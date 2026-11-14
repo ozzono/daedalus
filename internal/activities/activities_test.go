@@ -1299,18 +1299,13 @@ func TestRunJailedUnverifiedCliFacesClassifyNothing(t *testing.T) {
 // only a structured report decides — pi's last message_end (an error still
 // standing at stream end, its errorMessage or a shape fallback), the
 // claude result event, hands's last failed event (retriable, or any class
-// whose reason carries a transient provider serving signature or an
-// authentication/configuration rejection signature) — and chat text or
-// unstructured agents never do. Each report also carries its taxonomy kind
-// beside the text: a retriable hands event whose reason is a model-output
-// artifact (the incomplete_tool_call family, generationArtifactReason) is
-// the generation-artifact kind; a report whose text carries an
-// authentication/configuration rejection signature (authConfigRejection —
-// the recorded 401 "Missing Authentication header") is the auth/config
-// kind, retriable or cross-class alike, on all three structured faces;
-// every other report — retriable otherwise, the transient rider, pi,
-// claude — is exhaustion (their remediation is the family's); no report is
-// kind 0.
+// whose reason carries a transient provider serving signature) — and chat
+// text or unstructured agents never do. Each report also carries its
+// taxonomy kind beside the text: a retriable hands event whose reason is a
+// model-output artifact (the incomplete_tool_call family,
+// generationArtifactReason) is the generation-artifact kind; every other
+// report — retriable otherwise, the transient rider, pi, claude — is
+// exhaustion (their remediation is the family's); no report is kind 0.
 func TestAgentAPIErrorClassify(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1398,48 +1393,6 @@ func TestAgentAPIErrorClassify(t *testing.T) {
 			"provider transient (declared no-delivery): 429 rate limited", APIExhausted},
 		{"hands 409 without the unload phrase keeps its class", "hands",
 			`{"kind":"failed","payload":{"class":"terminal","reason":"409 conflicting session write"}}`, "", 0},
-		// The auth/config faces: a rejection signature in a structured
-		// report is the auth/config kind — never exhaustion, whose hourly
-		// crawl once absorbed the recorded 401 and sent an operator fixing
-		// the wrong layer. Matched on the status word and the rejection
-		// vocabulary only, so quota lines (429, credit balance) keep the
-		// exhaustion face and a 401 inside a larger number is not a word.
-		{"claude 401 result is the auth/config face", "claude",
-			`{"type":"result","terminal_reason":"api_error","result":"Failed to authenticate. API Error: 401 Missing Authentication header"}`,
-			"terminal_reason api_error: Failed to authenticate. API Error: 401 Missing Authentication header", APIAuthConfig},
-		{"claude invalid-key result is the auth/config face", "claude",
-			`{"type":"result","terminal_reason":"api_error","result":"invalid api key provided"}`,
-			"terminal_reason api_error: invalid api key provided", APIAuthConfig},
-		{"claude 429 result stays exhaustion", "claude",
-			`{"type":"result","terminal_reason":"api_error","result":"API Error: 429 rate limit exceeded"}`,
-			"terminal_reason api_error: API Error: 429 rate limit exceeded", APIExhausted},
-		{"claude 401 inside a larger number stays exhaustion", "claude",
-			`{"type":"result","terminal_reason":"api_error","result":"request 4012 was rejected"}`,
-			"terminal_reason api_error: request 4012 was rejected", APIExhausted},
-		{"pi 401 errorMessage is the auth/config face", "pi",
-			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"Failed to authenticate. API Error: 401 Missing Authentication header"}}`,
-			"Failed to authenticate. API Error: 401 Missing Authentication header", APIAuthConfig},
-		{"pi 429 errorMessage stays exhaustion", "pi",
-			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"provider 429 rate limited"}}`,
-			"provider 429 rate limited", APIExhausted},
-		{"hands retriable auth rejection keeps its report shape", "hands",
-			`{"kind":"failed","payload":{"class":"retriable","reason":"401 Missing Authentication header"}}`,
-			"class retriable: 401 Missing Authentication header", APIAuthConfig},
-		{"hands cross-class auth rejection reclassifies", "hands",
-			`{"kind":"failed","payload":{"class":"terminal","reason":"authentication_error: the wire's key was refused"}}`,
-			"provider auth/config rejection (declared terminal): authentication_error: the wire's key was refused", APIAuthConfig},
-		{"hands classless auth rejection reclassifies as none", "hands",
-			`{"kind":"failed","payload":{"reason":"missing authentication header"}}`,
-			"provider auth/config rejection (declared none): missing authentication header", APIAuthConfig},
-		{"hands 401 inside a larger number keeps its class", "hands",
-			`{"kind":"failed","payload":{"class":"terminal","reason":"request 4012 rejected"}}`, "", 0},
-		// The recorded healthy-shape warning: the unrecognized_model line
-		// rides around healthy and failed rounds alike — a CLI warning is
-		// never an authoritative terminal verdict, so it classifies nothing
-		// (no model change, no dry-hold, no quota recovery).
-		{"claude unrecognized_model warning beside a healthy result classifies nothing", "claude",
-			`[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"sdk"}` + "\n" +
-				`{"type":"result","result":"done"}`, "", 0},
 		{"hands a code inside a larger number is not a status", "hands",
 			`{"kind":"failed","payload":{"class":"terminal","reason":"error 4290 sub-codes"}}`, "", 0},
 		// The retriable branch decides first: a retriable event whose

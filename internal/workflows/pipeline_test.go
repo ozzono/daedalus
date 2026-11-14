@@ -3440,33 +3440,6 @@ var errPoolConfigStub error = temporal.NewApplicationError(
 	"relay pool refused the requested model: no pool entry matches glm-selfhost (pool state: pinned entry deleted)",
 	"", activities.APIPoolConfig)
 
-// errIntegrationStub is the local-integration face on the same typed
-// channel: the activities' integration label as the message (never the
-// exhaustion wording — isAPIExhaustion's text match must stay deaf to it)
-// with the captured round output carried verbatim, and the
-// integration-setup kind as the detail data.
-var errIntegrationStub error = temporal.NewApplicationError(
-	"agent local integration failed (not a provider error): codex round lost a local integration (mcp/hook/ai-memory): rmcp: http request failed for http://127.0.0.1:45921/mcp\nTransport channel closed",
-	"", activities.APIIntegrationSetup)
-
-// errAuthConfigStub is the auth/config face on the same typed channel: the
-// activities' authentication/configuration label as the message — the
-// recorded 401 "Missing Authentication header" refusal with its category,
-// behavior, and next diagnostic action (and no capacity wording) — with the
-// auth/config kind as the detail data. The error is the emitter's rendered
-// contract (credentials already redacted by redactSecrets at the source).
-var errAuthConfigStub error = temporal.NewApplicationError(
-	"agent api authentication/configuration rejected (non-retriable): claude round was refused by the provider (fix the provider credentials/endpoint configuration for this agent — no retry, failover, or quota wait answers a credential refusal): terminal_reason api_error: Failed to authenticate. API Error: 401 Missing Authentication header",
-	"", activities.APIAuthConfig)
-
-// errStaleSessionStub is the recorded test-review failure the FreshRetry
-// fix answers: a resumed round that never reached a model request and died
-// on claude's dead-session message. No marker set matches it — it must
-// answer no agent API kind and no exhaustion text, staying the ordinary
-// bounded failure (with its own fresh-start fallback) it is.
-var errStaleSessionStub = fmt.Errorf(
-	"run jailed: ai-jail agent run: exit status 1: No conversation found with session ID: da1bd429-dd6d-4b82-8551-dd28cab95072")
-
 // TestAPIErrorKindDecode pins the workflow-side kind reader: the kind
 // arrives as typed detail data on the application error and is decoded
 // against the known set — anything else (an unlisted value, no detail data
@@ -3483,8 +3456,6 @@ func TestAPIErrorKindDecode(t *testing.T) {
 		{"artifact kind", errArtifactStub, activities.APIGenerationArtifact, true},
 		{"exhausted kind", errTypedExhaustedStub, activities.APIExhausted, true},
 		{"pool-config kind", errPoolConfigStub, activities.APIPoolConfig, true},
-		{"integration kind", errIntegrationStub, activities.APIIntegrationSetup, true},
-		{"auth-config kind", errAuthConfigStub, activities.APIAuthConfig, true},
 		{"an unlisted detail value carries no kind", temporal.NewApplicationError("mystery", "", activities.APIErrorKind(99)), 0, false},
 		{"a zero detail value carries no kind", temporal.NewApplicationError("unset", "", activities.APIErrorKind(0)), 0, false},
 		{"no detail data carries no kind", temporal.NewApplicationError("plain application error", ""), 0, false},
@@ -3516,10 +3487,7 @@ func TestIsAgentAPIError(t *testing.T) {
 		{"typed artifact kind", errArtifactStub, true},
 		{"typed exhausted kind", errTypedExhaustedStub, true},
 		{"typed pool-config kind", errPoolConfigStub, true},
-		{"typed integration kind", errIntegrationStub, true},
-		{"typed auth-config kind", errAuthConfigStub, true},
 		{"pre-kind exhaustion text", errQuotaStub, true},
-		{"stale-session round failure", errStaleSessionStub, false},
 		{"stuck round", errStuckStub, false},
 		{"killed round", errKilledStub, false},
 		{"slot wait", errSlotStub, false},
@@ -3662,9 +3630,7 @@ func TestFeatureDevWorkflowGenerationArtifactStreakResets(t *testing.T) {
 			return activities.AgentRunResult{Text: "done"}, nil
 		})
 
-	// The artifact cap parks at the tests stage, ahead of the first green
-	// pass, so no reviewer dispatches — the registration is optional.
-	rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 	stubTestPhase(env)
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
@@ -3768,190 +3734,12 @@ func TestFeatureDevWorkflowPoolConfigParksFast(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
-// TestIsAPIExhaustionExcludesIntegrationFace pins the text-match boundary
-// the integration face depends on: isAPIExhaustion reads the boundary
-// message (the only thing an activity error survives as), and the
-// integration label deliberately never carries the exhaustion text — an
-// MCP transport or hook death joins no provider remediation family, while
-// both typed and pre-kind exhaustion faces keep matching.
-func TestIsAPIExhaustionExcludesIntegrationFace(t *testing.T) {
-	if isAPIExhaustion(errIntegrationStub) {
-		t.Errorf("isAPIExhaustion(%v) = true, want false — the integration label never speaks the exhaustion wording", errIntegrationStub)
-	}
-	if !isAPIExhaustion(errTypedExhaustedStub) {
-		t.Errorf("isAPIExhaustion(%v) = false, want true — the typed exhausted face carries the historical wrap verbatim", errTypedExhaustedStub)
-	}
-	if !isAPIExhaustion(errQuotaStub) {
-		t.Errorf("isAPIExhaustion(%v) = false, want true — pre-kind exhaustion history travels as text alone", errQuotaStub)
-	}
-}
-
-// TestIsAPIExhaustionExcludesAuthConfigFace pins the same text-match
-// boundary for the auth/config face: the credential-refusal label
-// deliberately never carries the exhaustion text — a 401 is a
-// configuration state no quota wait answers, and a text match routing it
-// into the hourly heartbeat is exactly the recorded mis-diagnosis.
-func TestIsAPIExhaustionExcludesAuthConfigFace(t *testing.T) {
-	if isAPIExhaustion(errAuthConfigStub) {
-		t.Errorf("isAPIExhaustion(%v) = true, want false — the auth/config label never speaks the exhaustion wording", errAuthConfigStub)
-	}
-}
-
-// TestFeatureDevWorkflowIntegrationParksFast pins the integration face's
-// routing: a round that lost a local integration (its MCP transport, a
-// hook, the jailed ai-memory command) is the operator's host to fix, not a
-// provider state to wait out or fail over from — the run parks in one step
-// (no hourly heartbeat, no short re-run, no fresh-session spend) with the
-// captured diagnostic carried verbatim for whoever must repair the host.
-func TestFeatureDevWorkflowIntegrationParksFast(t *testing.T) {
-	env := newTestEnv(t)
-	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
-		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
-
-	var calls int
-	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
-		Run(func(args mock.Arguments) { calls++ }).
-		Return(activities.AgentRunResult{}, errIntegrationStub)
-
-	stubTestPhase(env)
-	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
-
-	// The cancel 10 minutes in is the heartbeat discriminator: the park
-	// must land before it — an hourly backoff would still be sleeping and
-	// the run would die cancelled instead of parked.
-	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
-
-	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
-
-	err := env.GetWorkflowError()
-	if err == nil {
-		t.Fatal("want the workflow parked on the integration failure")
-	}
-	for _, want := range []string{
-		ErrAwaitingMaintainer.Error(),
-		"agent local integration failed",
-		`stage "implement"`,
-		"not a provider error",
-		"Transport channel closed",
-	} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("park error %q should contain %q", err, want)
-		}
-	}
-	if calls != 1 {
-		t.Errorf("agent calls = %d, want 1 — a dead integration is answered once, never retried", calls)
-	}
-	env.AssertExpectations(t)
-}
-
-// TestFeatureDevWorkflowAuthConfigParksFast pins the auth/config face's
-// routing: a round refused on its credentials or endpoint configuration is
-// the operator's wire to fix — the run parks in one step (no hourly
-// heartbeat, no short re-run, no failover dispatch) with the category, the
-// provider's evidence, and the next diagnostic action carried verbatim,
-// and the park never wears the exhaustion wording whose hourly crawl once
-// absorbed the recorded 401. The cancel 10 minutes in is the heartbeat
-// discriminator, same as the integration site's.
-func TestFeatureDevWorkflowAuthConfigParksFast(t *testing.T) {
-	env := newTestEnv(t)
-	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
-		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
-
-	var calls int
-	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
-		Run(func(args mock.Arguments) { calls++ }).
-		Return(activities.AgentRunResult{}, errAuthConfigStub)
-
-	stubTestPhase(env)
-	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
-
-	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
-
-	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
-
-	err := env.GetWorkflowError()
-	if err == nil {
-		t.Fatal("want the workflow parked on the auth/config rejection")
-	}
-	for _, want := range []string{
-		ErrAwaitingMaintainer.Error(),
-		"agent api authentication/configuration rejected",
-		`stage "implement"`,
-		"401 Missing Authentication header",
-		"fix the provider credentials/endpoint configuration for this stage's agent",
-		"no retry or quota wait is scheduled",
-	} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("park error %q should contain %q", err, want)
-		}
-	}
-	if strings.Contains(err.Error(), "still exhausted") {
-		t.Errorf("auth/config park %q must never wear the exhaustion wording", err)
-	}
-	if calls != 1 {
-		t.Errorf("agent calls = %d, want 1 — a credential refusal is answered once, never retried, never failed over, never waited out", calls)
-	}
-	env.AssertExpectations(t)
-}
-
-// TestFeatureDevWorkflowReviewerAuthConfigParksFast pins the same routing
-// on the review call site: a reviewer round refused on its credentials
-// parks the run in one step — the review path routes through the same
-// backoff dispatch, and no quota wait, failover, or re-run answers a
-// credential refusal there either.
-func TestFeatureDevWorkflowReviewerAuthConfigParksFast(t *testing.T) {
-	env := newTestEnv(t)
-	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
-		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
-
-	rec := &agentRecorder{env: env}
-	rec.record()
-	var reviewCalls int
-	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
-		Return(func(ctx context.Context, in activities.ReviewInput) (activities.ReviewResult, error) {
-			reviewCalls++
-			return activities.ReviewResult{}, errAuthConfigStub
-		})
-
-	stubTestPhase(env)
-	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
-
-	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
-
-	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
-
-	err := env.GetWorkflowError()
-	if err == nil {
-		t.Fatal("want the workflow parked on the reviewer's auth/config rejection")
-	}
-	for _, want := range []string{
-		ErrAwaitingMaintainer.Error(),
-		"agent api authentication/configuration rejected",
-		`stage "review"`,
-		"401 Missing Authentication header",
-	} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("park error %q should contain %q", err, want)
-		}
-	}
-	if reviewCalls != 1 {
-		t.Errorf("review calls = %d, want 1 — a credential refusal is answered once on the review path too", reviewCalls)
-	}
-	env.AssertExpectations(t)
-}
-
 // TestFeatureDevWorkflowReviewerGenerationArtifactRetries pins the review
 // call site: an artifact-killed reviewer round re-runs after the short
 // timer and the verdict then flows normally. The cancel 10 minutes in is
-// the hourly-heartbeat discriminator, same as the agent site's. The
-// terminal freshness gate is armed: the artifacted round is the opener
-// green pass's code gate, and its re-queue stamps an edit past that
-// pass's suite execution — the approval transition re-enters the test
-// phase (fresh pass, re-opened gate) before the suite review, the third
-// code-review round the count pins.
+// the hourly-heartbeat discriminator, same as the agent site's.
 func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
 	env := newTestEnv(t)
-	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
 
@@ -3974,22 +3762,14 @@ func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v — the artifact re-run must land before a 10-minute cancel (an hourly heartbeat would still be sleeping)", err)
 	}
-	// The re-queue's round stamped an edit past the opener pass's suite
-	// execution, so the flow runs: gate (artifacted), re-queue (approves),
-	// re-entry's code gate, suite review — three code-review rounds. The
-	// re-entry's gate runs fresh: only the artifacted attempt latched
-	// freshRetry, and the latch dies with that review loop.
-	if got := rev.devReviewCount(); got != 3 {
-		t.Errorf("code-review rounds = %d, want 3 (the artifacted round, its re-run, then the freshness re-entry's code gate)", got)
+	if got := rev.devReviewCount(); got != 2 {
+		t.Errorf("code-review rounds = %d, want 2 (the artifacted round, then its re-run)", got)
 	}
 	if rev.inputs[0].FreshRetry {
 		t.Error("first review carries FreshRetry; only a retried artifact may latch it")
 	}
 	if !rev.inputs[1].FreshRetry {
 		t.Error("the review re-run must run fresh (ReviewInput.FreshRetry)")
-	}
-	if rev.inputs[2].FreshRetry {
-		t.Error("the re-entry's gate carries FreshRetry; the latch must not cross review loops")
 	}
 	env.AssertExpectations(t)
 }
@@ -4020,11 +3800,11 @@ func TestFeatureDevWorkflowDiscoveryGenerationArtifactRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 4 {
-		t.Errorf("discovery ran %d times, want 4 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
+	if len(disc.agents) != 3 {
+		t.Errorf("discovery ran %d times, want 3 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
 	}
-	if len(suiteRec.runs) != 3 {
-		t.Errorf("suite ran %d times, want 3 (the gate's baseline after the re-run, phase 2, the gate's re-validation)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 2 {
+		t.Errorf("suite ran %d times, want 2 (the gate's baseline after the re-run, then phase 2)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }

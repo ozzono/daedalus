@@ -192,27 +192,29 @@ const alwaysExhaustedStubBody = `echo '{"type":"result","is_error":true,"result"
 exit 1
 `
 
-// generationArtifactEvents is the ride script's terminal face of a hands
+// generationArtifactEventLines is the terminal failed event of a hands
 // round declaring class "retriable" with an incomplete_tool_call reason —
 // the report agentAPIError classifies as the generation-artifact kind, the
 // face the dry-hold exemption spares.
-var generationArtifactEvents = []handsServeStep{
-	serveStarted(0, "conv-artifact").step(),
-	serveFailed(1, "retriable", "incomplete_tool_call: the tool call arrived truncated").step(),
-}
+const generationArtifactEventLines = `  printf '%s\n' \
+  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-artifact"}}' \
+  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool_call: the tool call arrived truncated"}}'`
 
-// deliveredEvents is the ride script of a successful hands round — the
-// fallback side of the branch, what makes the primary's exemption
-// observable.
-var deliveredEvents = []handsServeStep{
-	serveStarted(0, "conv-fallback").step(),
-	serveUsage(1).step(),
-	serveDelivered(2, "fallback delivered").step(),
-}
+// artifactPrimaryStubBody fails the primary round with the hands
+// generation-artifact stream and succeeds on any other key — the fallback
+// side of the branch is what makes the primary's exemption observable.
+const artifactPrimaryStubBody = `if [ "$ANTHROPIC_API_KEY" = "sk-primary" ]; then
+` + generationArtifactEventLines + `
+  exit 1
+fi
+exit 0
+`
 
-// alwaysArtifactEvents fails every ride with the hands generation-
+// alwaysArtifactStubBody fails every round with the hands generation-
 // artifact stream — both sides of the failover artifact.
-var alwaysArtifactEvents = generationArtifactEvents
+const alwaysArtifactStubBody = generationArtifactEventLines + `
+exit 1
+`
 
 // TestRunJailedSkipsFallbackRetryWhenBudgetShort pins the deadline gate:
 // with less than fallbackRetryFloor of activity budget left, an exhausted
@@ -314,59 +316,35 @@ func TestRunJailedFallbackAlsoExhaustedBenchesBoth(t *testing.T) {
 }
 
 // TestRunJailedArtifactRoundKeepsPrimaryUp pins the dry-hold exemption's
-// primary side: a hands ride that dies on the generation-artifact face
+// primary side: a hands round that dies on the generation-artifact face
 // still fails over (the face keeps ErrAPIExhausted on its chain) but does
 // not bench the primary — the artifact says the model's turn came back
 // broken, not the wire, and holding the provider here would park the
 // workflow's capped short retries through the hourly crawl under a false
 // exhaustion label. The exact negative of TestRunJailedFailsOverOnExhaustion's
-// hold assertions, on the branch-on-key failover shape — observable
-// serve-side as two rides on the one worktree daemon: the daemon's grants
-// derive from the primary and fallback faces together at the first spawn,
-// so the leg transition recycles nothing and the fallback ride joins the
-// primary's daemon, tagged -fb on the transport.
+// hold assertions, on the same branch-on-key failover shape.
 func TestRunJailedArtifactRoundKeepsPrimaryUp(t *testing.T) {
 	resetProviderState(t)
 	armFallback(t)
 	handsNoDeliveryRoundEnv(t)
 	t.Setenv("ANTHROPIC_API_KEY", "sk-primary")
 	log := newStubLog(t)
-	wt := shortGitRepo(t)
-	t.Cleanup(func() { StopHandsServeDaemon(wt) })
-	transport := stubHandsServeDaemon(t, handsServeScriptOf(
-		round(
-			generationArtifactEvents...,
-		),
-		roundTagged("-fb",
-			deliveredEvents...,
-		),
-	))
+	stubBin(t, "ai-jail", artifactPrimaryStubBody)
+	wt := gitRepo(t)
 
-	if _, err := runJailed(context.Background(), "", wt, "do the thing"); err != nil {
+	_, err := runJailed(context.Background(), "", wt, "do the thing")
+	if err != nil {
 		t.Fatalf("runJailed: %v", err)
 	}
 	calls := readCalls(t, log)
-	if len(calls) != 1 {
-		t.Fatalf("got %d jailed calls, want 1 — one daemon spawn for both legs: the grants derive from both provider faces at the first spawn, so the failover leg's egress matches and the daemon is reused", len(calls))
+	if len(calls) != 2 {
+		t.Fatalf("got %d jailed calls, want 2 (primary then fallback)", len(calls))
 	}
-	frames := readServeTransport(t, transport)
-	if len(frames) != 2 {
-		t.Fatalf("transport holds %d frames, want two start frames (primary, fallback — the start auto-attaches, no attach follows)", len(frames))
+	if got := calls[0].Env["ANTHROPIC_API_KEY"]; got != "sk-primary" {
+		t.Errorf("first round key = %q, want the primary's", got)
 	}
-	primaryID := frames[0].Request.RoundID
-	if frames[1].Request == nil || frames[1].Request.RoundID != primaryID+"-fb" {
-		t.Errorf("fallback round id = %v, want the primary's id tagged -fb — the leg tag keeps the failover round from colliding with the terminal-failed round it follows", frames[1].Request)
-	}
-	// The fallback family here is anthropic (armFallback's default), so
-	// the fallback leg's staged config resolves to the openai section the
-	// ambient env still carries — the anthropic override never reaches
-	// hands's openai-family bridge. The jail does not change legs either:
-	// the grant union already carries both provider hosts at the first
-	// spawn (hosts collapse on first sight), so the key is leg-stable and
-	// the daemon serves both rides — that is the calls==1 face above.
-	f, _ := readStagedHandsConfig(t, wt)
-	if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example/v1" || f.Provider.Key != "sk-local" {
-		t.Errorf("staged provider after the failover = %+v, want the openai wiring the ambient env still stages under an anthropic-family fallback", f.Provider)
+	if got := calls[1].Env["ANTHROPIC_API_KEY"]; got != "sk-backup" {
+		t.Errorf("retry round key = %q, want the fallback's", got)
 	}
 	providerState.Lock()
 	defer providerState.Unlock()
@@ -379,7 +357,7 @@ func TestRunJailedArtifactRoundKeepsPrimaryUp(t *testing.T) {
 }
 
 // TestRunJailedFallbackAlsoArtifactBenchesNeither pins the exemption's
-// fallback side: a fallback ride that also dies on a generation artifact
+// fallback side: a fallback retry that also dies on a generation artifact
 // benches neither provider, and the round returns the typed artifact face.
 // The exact negative of TestRunJailedFallbackAlsoExhaustedBenchesBoth's
 // both-benched assertion, on the same always-fail shape — without the
@@ -391,38 +369,26 @@ func TestRunJailedFallbackAlsoArtifactBenchesNeither(t *testing.T) {
 	handsNoDeliveryRoundEnv(t)
 	t.Setenv("ANTHROPIC_API_KEY", "sk-primary")
 	log := newStubLog(t)
-	wt := shortGitRepo(t)
-	t.Cleanup(func() { StopHandsServeDaemon(wt) })
-	transport := stubHandsServeDaemon(t, handsServeScriptOf(
-		round(
-			generationArtifactEvents...,
-		),
-		roundTagged("-fb",
-			alwaysArtifactEvents...,
-		),
-	))
+	stubBin(t, "ai-jail", alwaysArtifactStubBody)
+	wt := gitRepo(t)
 
-	if _, err := runJailed(context.Background(), "", wt, "prompt"); err == nil {
-		t.Fatal("want error when both rides die on a generation artifact")
-	} else {
-		var ae *APIError
-		if !errors.As(err, &ae) || ae.Kind != APIGenerationArtifact {
-			t.Fatalf("error = %v, want the typed artifact face", err)
-		}
-		if !strings.Contains(err.Error(), "generation artifact") || strings.Contains(err.Error(), "api exhausted") {
-			t.Errorf("error %q must ride the artifact label, never the exhaustion wording the hourly crawl routes on", err)
-		}
+	_, err := runJailed(context.Background(), "", wt, "prompt")
+	if err == nil {
+		t.Fatal("want error when both rounds die on a generation artifact")
+	}
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Kind != APIGenerationArtifact {
+		t.Fatalf("error = %v, want the typed artifact face", err)
+	}
+	if !strings.Contains(err.Error(), "generation artifact") || strings.Contains(err.Error(), "api exhausted") {
+		t.Errorf("error %q must ride the artifact label, never the exhaustion wording the hourly crawl routes on", err)
 	}
 	calls := readCalls(t, log)
-	if len(calls) != 1 {
-		t.Fatalf("got %d jailed calls, want 1 — the grants are leg-stable (both provider faces derive at the first spawn), so the fallback ride joins the primary's daemon without a recycle", len(calls))
+	if len(calls) != 2 {
+		t.Fatalf("got %d jailed calls, want 2 (primary round then fallback retry)", len(calls))
 	}
-	frames := readServeTransport(t, transport)
-	if len(frames) != 2 {
-		t.Fatalf("transport holds %d frames, want two start frames (primary, fallback — the start auto-attaches, no attach follows)", len(frames))
-	}
-	if frames[1].Request == nil || !strings.HasSuffix(frames[1].Request.RoundID, "-fb") {
-		t.Errorf("fallback round id = %v, want the -fb leg tag — the fallback-side gate is the branch under test", frames[1].Request)
+	if got := calls[1].Env["ANTHROPIC_API_KEY"]; got != "sk-backup" {
+		t.Errorf("retry round key = %q, want the fallback's — the fallback-side gate is the branch under test", got)
 	}
 	providerState.Lock()
 	defer providerState.Unlock()

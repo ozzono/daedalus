@@ -2315,6 +2315,20 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// from (the provider is not dry; runJailedKindFolders) — and hands the
 	// workflow a short-timer re-run instead of the hourly crawl.
 	apiErr, apiErrKind := agentAPIError(selected, res.Stdout)
+	// hands's stuck class is a face of its own, parsed beside the api-error
+	// report but never folded into it: the routing ruling (park to the
+	// preserved branch, no re-run, no failover) needs the face unmixed, so
+	// it must not inherit ErrAPIExhausted's failover-and-heartbeat rescue —
+	// the workflow parks on the bare sentinel instead. hands's protocol is
+	// the only one carrying a class field, so only its stream is scanned —
+	// another agent's stdout can never mint this face by printing the event
+	// shape.
+	stuck := ""
+	noDelivery := ""
+	if selected == "hands" {
+		stuck = handsStuck(res.Stdout)
+		noDelivery = handsNoDelivery(res.Stdout)
+	}
 	if err != nil && !isWaitDelay(err) {
 		// The loop watcher's own kill lands here as a signal death (it
 		// SIGKILLs the group from the stream), so this check outranks the
@@ -2741,32 +2755,6 @@ const (
 	// relay core; the kind and the workflow's handling exist first so the
 	// taxonomy is complete at the boundary.
 	APIPoolConfig
-	// APIIntegrationSetup marks a local-integration failure — an MCP
-	// server connection or transport, a hook transport, or the jailed
-	// ai-memory command unavailable: the agent's own configuration reached
-	// for a local integration and the sandbox or the host could not serve
-	// it. Nothing about the provider is wrong, so it is minted as its own
-	// face (apiIntegrationError) with no ErrAPIExhausted membership — no
-	// failover, no dry-hold, no quota heartbeat (the 2026-11-15 codex run
-	// mislabeled exactly this as "agent api exhausted or unavailable" and
-	// would have benched a healthy provider for it) — and the workflow
-	// parks with the captured diagnostics.
-	APIIntegrationSetup
-	// APIAuthConfig marks a provider authentication/configuration
-	// rejection — the provider refused the request on its credentials or
-	// endpoint configuration (the recorded HTTP 401 "Missing
-	// Authentication header" that previously reached the workflow as
-	// exhaustion and sent an operator fixing the wrong layer). Nothing
-	// about capacity is wrong: no ErrAPIExhausted membership, so no
-	// in-activity failover, no dry-hold, and no quota heartbeat — the
-	// workflow parks fast with the category, the provider's evidence, and
-	// the next diagnostic action (the wire's credentials/endpoint
-	// configuration). Distinct from quota/rate-limit exhaustion (429),
-	// which keeps the exhaustion face's bounded hourly retry: a 401 is a
-	// configuration refusal, a 429 a capacity state. Detection is
-	// authConfigRejection (agentstream.go), keyed to the status word and
-	// the rejection vocabulary — never ambiguous text.
-	APIAuthConfig
 )
 
 // APIError is the typed face of a classified agent API failure. The msg
@@ -2791,26 +2779,16 @@ func (e *APIError) Unwrap() error { return e.cause }
 
 // apiReportError renders the structured api-error report agentAPIError
 // extracted from a round's stream, per its taxonomy kind. The exhausted
-// face is ErrAPIExhausted's historical wrap, byte-identical (the payload
-// redacted of credential shapes, which no recorded payload carried —
-// redactSecrets); the artifact face is its own label — truthful about what
-// killed the round, never the exhaustion wording isAPIExhaustion's
-// workflow-side match would claim; the pool-config face is the typed
-// wrapper with no cause (a config error joins no family — no failover, no
-// dry-hold, no heartbeat); the auth/config face is its own typed wrapper,
-// likewise cause-free and likewise fast-parked by the workflow — the
-// provider refused the request's credentials/configuration, and no retry
-// answers a wrong key. Any kind the helper has no truthful face for is
-// refused, not rendered as exhaustion: the wrap names the unknown kind and
-// carries no ErrAPIExhausted membership, so a kind this helper predates
-// degrades to an ordinary bounded round failure instead of silently
-// stamping the hourly face.
+// face is ErrAPIExhausted's historical wrap, byte-identical; the artifact
+// face is its own label — truthful about what killed the round, never the
+// exhaustion wording isAPIExhaustion's workflow-side match would claim;
+// the pool-config face is the typed wrapper with no cause (a config error
+// joins no family — no failover, no dry-hold, no heartbeat). Any kind the
+// helper has no truthful face for is refused, not rendered as exhaustion:
+// the wrap names the unknown kind and carries no ErrAPIExhausted
+// membership, so a kind this helper predates degrades to an ordinary
+// bounded round failure instead of silently stamping the hourly face.
 func apiReportError(kind APIErrorKind, agent, apiErr string) error {
-	// The payload is provider-issued text that may quote the request's own
-	// credentials (an echoed bad key, an authorization header) — no
-	// rendered error carries a credential value, so every face redacts
-	// before rendering.
-	apiErr = redactSecrets(apiErr)
 	if kind == APIGenerationArtifact {
 		return &APIError{
 			Kind:  kind,
@@ -2824,94 +2802,11 @@ func apiReportError(kind APIErrorKind, agent, apiErr string) error {
 			msg:  "agent api pool config error (non-retriable): " + agent + " round died on an api error: " + apiErr,
 		}
 	}
-	if kind == APIAuthConfig {
-		return &APIError{
-			Kind: kind,
-			msg: "agent api authentication/configuration rejected (non-retriable): " + agent +
-				" round was refused by the provider (fix the provider credentials/endpoint configuration for this agent — no retry, failover, or quota wait answers a credential refusal): " + apiErr,
-		}
-	}
 	if kind == APIExhausted {
 		return fmt.Errorf("%w: %s round died on an api error: %s", ErrAPIExhausted, agent, apiErr)
 	}
 	return fmt.Errorf("agent api error report (unknown kind %d): %s round died on an api error: %s",
 		kind, agent, apiErr)
-}
-
-// apiIntegrationError renders the integration face (APIIntegrationSetup):
-// the typed wrapper whose chain carries its own sentinel (ErrAgentIntegration)
-// and nothing else — an integration failure joins no provider family (no
-// failover, no dry-hold, no heartbeat), and the sentinel membership is
-// what keeps the fresh-session fallback (brokenResume) from spending its
-// one start re-entering a dead integration — with the agent and the
-// round's captured output named. The output is the diagnostic the
-// workflow's park reason and Temporal failure carry; the task log already
-// holds it verbatim, and the rendered copy is redacted of credential
-// shapes (redactSecrets) — the criterion is that no rendered error carries
-// a credential value, and a captured round output is the one place an
-// agent could have echoed one. The message must never carry
-// ErrAPIExhausted's text — the exhaustion family's workflow-side match is
-// a text match over the error, and this face is not a member.
-func apiIntegrationError(agent, out string) error {
-	return &APIError{
-		Kind:  APIIntegrationSetup,
-		cause: ErrAgentIntegration,
-		msg: fmt.Sprintf("agent local integration failed (not a provider error): %s round lost a local integration (mcp/hook/ai-memory): %s",
-			agent, redactSecrets(out)),
-	}
-}
-
-// secretKeyPattern matches OpenAI-shaped and Anthropic-shaped key literals
-// (sk-…, sk-ant-…, sk-proj-…) — the credential shapes the relay pool's
-// wires carry — case-insensitive, since real key bodies mix case
-// (sk-ant-api03-…), and long enough (12+ body characters) that a
-// diagnostic naming "sk-test" or similar short fixture text survives
-// untouched.
-var secretKeyPattern = regexp.MustCompile(`(?i)\bsk-(?:ant-|proj-)?[a-z0-9_-]{12,}`)
-
-// secretBearerPattern matches a bearer-token authorization value: the
-// scheme word plus the token that follows it. The separator is same-line
-// whitespace only — [ \t], never \s — so a "bearer" at a line's end cannot
-// reach across the newline and mask the next line's first token (redaction
-// never crosses a line boundary).
-var secretBearerPattern = regexp.MustCompile(`(?i)\bbearer[ \t]+[a-z0-9._~+/=-]{8,}`)
-
-// secretHeaderPattern matches a credential-bearing header, variable, or
-// assignment name (x-api-key:, authorization:, api_key=, … — variable-name
-// prefixes like ANTHROPIC_API_KEY included, so an environment dump is
-// covered) through the rest of its line — the shape a rendered environment
-// or request dump quotes. End-of-line reach keeps multi-token values
-// (Authorization: Basic dXNlcjpwYXNzd29yZA==) from leaking past the first
-// token. The separator is same-line whitespace only — [ \t], never \s, on
-// either side of [: =] — so a credential name at a line's end cannot reach
-// across the newline and mask the line that follows (redaction never
-// crosses a line boundary).
-var secretHeaderPattern = regexp.MustCompile(`(?i)([a-z0-9_-]*(?:x-api-key|api-key|api_key|authorization|auth-token|access-token|auth_token|access_token))([ \t]*[:=][ \t]*)\S.*`)
-
-// secretURLUserPattern matches credentials embedded in an endpoint URL's
-// userinfo position (https://key@host — the shape a relay endpoint or
-// webhook URL can carry) — endpoint context renders without embedded
-// credentials.
-var secretURLUserPattern = regexp.MustCompile(`(?i)\b(https?://)([^\s/@]+)@`)
-
-// redactSecrets masks credential-shaped substrings — key literals, bearer
-// values, credential-header assignments, userinfo in URLs — replacing the
-// value with a ***REDACTED*** marker while keeping the surrounding
-// diagnostic. The acceptance criterion it serves: no rendered error, park
-// reason, workflow failure, or logging context includes an API key, auth
-// token, or other credential value; endpoint context renders without
-// embedded credentials. Matched on credential shapes, never free text, so
-// the redaction cannot mangle an ordinary diagnostic, and every match is
-// line-bounded (the separators are [ \t], never \s — a match never
-// crosses a newline); applied where a
-// round's provider response or captured output is rendered into an error
-// (apiReportError, apiIntegrationError, the plain-text failure wraps).
-func redactSecrets(s string) string {
-	s = secretKeyPattern.ReplaceAllString(s, "sk-***REDACTED***")
-	s = secretBearerPattern.ReplaceAllString(s, "bearer ***REDACTED***")
-	s = secretHeaderPattern.ReplaceAllString(s, "$1$2***REDACTED***")
-	s = secretURLUserPattern.ReplaceAllString(s, "$1***REDACTED***@")
-	return s
 }
 
 // apiErrorKind reports the taxonomy kind an error carries, false when it

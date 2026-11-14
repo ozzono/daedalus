@@ -191,11 +191,10 @@ type pipelineRun struct {
 	selfTestArmed  bool
 	selfTestCmdVal string
 
-	quotaHeartbeats         int
-	artifactRetries         int
-	consecutiveLiveBackoffs int
-	consecutiveTimeouts     int
-	reviewTimeouts          int
+	quotaHeartbeats     int
+	artifactRetries     int
+	consecutiveTimeouts int
+	reviewTimeouts      int
 	// testRebuilds counts the REBUILD rounds the test phase has spent
 	// against maxTestPhaseRebuilds (pipelineRun.rebuildRound, shared by
 	// every test-phase flow). Replayed history re-increments it
@@ -716,8 +715,12 @@ func (r *pipelineRun) heartbeat(err error, stage string) error {
 // byte-identical to the pre-pool behavior — so this dispatch merges safely
 // ahead of the relay.
 //
-// The read is an activity result, never a live in-process relay call inside
-// apiBackoff's dispatch: a decision not derived from recorded history could
+// Deliberately kept as an explicit forward contract until then —
+// relayPoolLive and poolLiveBackoff route nowhere today — the same
+// taxonomy-completes-first shape as activities.APIPoolConfig. When the real
+// read is wired it must reach the workflow through a replay-safe channel
+// (an activity result or query state), never a live in-process call inside
+// apiBackoff's dispatch: a decision not derived from recorded history can
 // answer differently on replay and fork the commands the history holds.
 type relayPoolState int
 
@@ -727,44 +730,20 @@ const (
 	relayPoolDry
 )
 
-const relayPoolLivenessChangeID = "relay-pool-live-backoff"
-
-func (r *pipelineRun) relayPoolLiveness() relayPoolState {
-	if !r.relayPoolProbe {
-		return relayPoolUnknown
-	}
-	var live bool
-	if err := workflow.ExecuteActivity(r.ctx, activities.RelayPoolLivenessActivity).Get(r.ctx, &live); err != nil {
-		return relayPoolUnknown
-	}
-	if live {
-		return relayPoolLive
-	}
-	return relayPoolDry
-}
+func relayPoolLiveness() relayPoolState { return relayPoolUnknown }
 
 // apiBackoff absorbs one agent-API failure per its taxonomy kind — the
 // dispatch every isAPIExhaustion call site routes through. Pool config
 // parks fast (non-retriable config error: the model or pool entry named in
 // the error is a maintainer decision, no retry answers it — never the
-// heartbeat, never the transients). An authentication/configuration
-// rejection parks the same way: the provider refused the request's
-// credentials or endpoint configuration (the recorded 401 "Missing
-// Authentication header" that previously entered this dispatch as
-// exhaustion and spent five hourly heartbeats teaching an operator the
-// wrong layer), and no retry, failover, or quota wait answers a wrong key
-// — the fix is the wire's configuration. A local-integration failure parks
-// the same way: a dead MCP transport, hook, or jailed ai-memory command is
-// the operator's host to fix, not a provider state to wait out or fail
-// over from (the 2026-11-15 codex run had exactly this enter the
-// exhaustion crawl and bench a healthy provider). A generation artifact
-// takes the short capped re-run. Exhaustion asks the relay pool first —
-// live capacity retries short against a key that can serve, and everything
-// else (full-pool dry, or unknown while the relay's status extension has
-// yet to land) rides the hourly heartbeat unchanged. Errors whose kind
-// predates the typed channel — every history recorded before it existed —
-// answer no kind here and fall through to the heartbeat: the exact
-// decisions their history holds.
+// heartbeat, never the transients). A generation artifact takes the short
+// capped re-run. Exhaustion asks the relay pool first — live capacity
+// retries short against a key that can serve, and everything else
+// (full-pool dry, or unknown while the relay's status extension has yet to
+// land) rides the hourly heartbeat unchanged. Errors whose kind predates
+// the typed channel — every history recorded before it existed — answer no
+// kind here and fall through to the heartbeat: the exact decisions their
+// history holds.
 func (r *pipelineRun) apiBackoff(err error, stage string) error {
 	kind, typed := apiErrorKind(err)
 	switch {
@@ -773,22 +752,9 @@ func (r *pipelineRun) apiBackoff(err error, stage string) error {
 		// refused (its construction is the emitter's contract); the park
 		// carries it verbatim.
 		return r.park(fmt.Sprintf("agent pool config error (stage %q): %v", stage, err))
-	case typed && kind == activities.APIAuthConfig:
-		// The error text names the agent and the provider's rejection
-		// evidence, credentials redacted (redactSecrets, the emitter's
-		// contract); the park carries it verbatim and states the
-		// category's behavior — a configuration refusal is the operator's
-		// fix, never a capacity state to wait out.
-		return r.park(fmt.Sprintf("agent api authentication/configuration rejected (stage %q): %v — fix the provider credentials/endpoint configuration for this stage's agent; no retry or quota wait is scheduled", stage, err))
-	case typed && kind == activities.APIIntegrationSetup:
-		// The error text carries the captured round output (the
-		// integration's own diagnostic — what the MCP transport or hook
-		// actually said); the park preserves it verbatim for the operator
-		// who must fix the host side.
-		return r.park(fmt.Sprintf("agent local integration failed (stage %q): %v", stage, err))
 	case typed && kind == activities.APIGenerationArtifact:
 		return r.artifactBackoff(err, stage)
-	case typed && kind == activities.APIExhausted && r.relayPoolLiveness() == relayPoolLive:
+	case typed && kind == activities.APIExhausted && relayPoolLiveness() == relayPoolLive:
 		return r.poolLiveBackoff(stage)
 	}
 	return r.heartbeat(err, stage)
@@ -818,19 +784,15 @@ func (r *pipelineRun) artifactBackoff(err error, stage string) error {
 // poolLiveBackoff re-runs the round on a short timer when the exhausted
 // hit landed on a pool that still has live capacity — the relay redirects
 // the retry's request to a live key, so the hourly heartbeat budget is not
-// spent on a pool that can serve. When consecutive live backoffs reach
-// maxPoolLiveBackoffs the run parks on the same exhaustion budget as a dry
-// pool instead of looping 30s re-runs; the counter resets on any successful
-// round. If the activity cannot read a complete live summary, the unknown
-// result keeps the hourly heartbeat as the safe fallback.
+// spent on a pool that can serve. Uncapped on purpose: the relay dry-marks
+// every key these retries keep failing, so a pool gone dry answers the
+// liveness check dry on the next exhausted hit and the dispatch falls back
+// to the heartbeat — the loop is self-limiting where the capacity state
+// actually lives. Unreachable until the relay's status extension answers
+// the check; until then only unknown exists and nothing routes here.
 func (r *pipelineRun) poolLiveBackoff(stage string) error {
-	if r.consecutiveLiveBackoffs >= maxPoolLiveBackoffs {
-		return fmt.Errorf("consecutive live backoffs exhausted after %d; falling back to hourly quota heartbeat",
-			maxPoolLiveBackoffs)
-	}
 	r.logger.Warn("Relay pool still has live capacity; short retry before re-running the round",
 		"Stage", stage, "Backoff", poolLiveRetryInterval)
-	r.consecutiveLiveBackoffs++
 	r.setStatus(StatusWaiting)
 	if serr := workflow.Sleep(r.ctx, poolLiveRetryInterval); serr != nil {
 		return fmt.Errorf("pool live retry sleep (stage %q): %w", stage, serr)
@@ -932,7 +894,6 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			r.consecutiveTimeouts = 0
 			r.quotaHeartbeats = 0
 			r.artifactRetries = 0
-			r.consecutiveLiveBackoffs = 0
 			r.touch()
 			// Any agent round may have edited the worktree — this is the
 			// terminal freshness gate's edit timestamp (suiteStale).
