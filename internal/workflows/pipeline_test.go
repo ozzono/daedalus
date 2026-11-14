@@ -2639,6 +2639,408 @@ func TestFeatureDevWorkflowWakeupInterruptsQuotaHeartbeat(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// The typed taxonomy stubs below mirror how the classified agent-API faces
+// cross the worker→workflow boundary once the activities attach their kind:
+// a temporal application error whose message is the activities' own wrap
+// verbatim and whose detail data carries the taxonomy kind
+// (activities.typedAPIError's wire shape). The backoff dispatch reads the
+// decoded kind, never the message text — errArtifactStub deliberately says
+// nothing matchable as exhaustion, and errTypedExhaustedStub deliberately
+// says nothing an agent could not have printed.
+
+// errArtifactStub is a hands round that died on a retriable model-output
+// generation artifact: the activities' artifact label as the message, the
+// generation-artifact kind as the detail data.
+var errArtifactStub error = temporal.NewApplicationError(
+	"agent api generation artifact (retriable): hands round died on an api error: class retriable: incomplete_tool_call: the tool call arrived truncated",
+	"", activities.APIGenerationArtifact)
+
+// errTypedExhaustedStub is an exhausted round on the same typed channel:
+// the historical exhaustion wrap as the message, the exhausted kind as the
+// detail data.
+var errTypedExhaustedStub error = temporal.NewApplicationError(
+	activities.ErrAPIExhausted.Error()+": hands round died on an api error: 429 usage limit reached",
+	"", activities.APIExhausted)
+
+// errPoolConfigStub is the pool-config face: a non-retriable relay
+// configuration failure naming the model and the pool state. Nothing in
+// this repo mints it yet — the relay's loud 4xx that carries it lands with
+// the relay core — so this stub is the boundary shape that landing will
+// carry, exercised here so the kind's workflow handling is pinned ahead of
+// it.
+var errPoolConfigStub error = temporal.NewApplicationError(
+	"relay pool refused the requested model: no pool entry matches glm-selfhost (pool state: pinned entry deleted)",
+	"", activities.APIPoolConfig)
+
+// TestAPIErrorKindDecode pins the workflow-side kind reader: the kind
+// arrives as typed detail data on the application error and is decoded
+// against the known set — anything else (an unlisted value, no detail data
+// at all, a pre-kind history's text-only error, an ordinary failure, no
+// error) carries no kind, so the dispatch falls back to isAPIExhaustion's
+// own boundary and replays the decisions those histories recorded.
+func TestAPIErrorKindDecode(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		err      error
+		wantKind activities.APIErrorKind
+		wantOK   bool
+	}{
+		{"artifact kind", errArtifactStub, activities.APIGenerationArtifact, true},
+		{"exhausted kind", errTypedExhaustedStub, activities.APIExhausted, true},
+		{"pool-config kind", errPoolConfigStub, activities.APIPoolConfig, true},
+		{"an unlisted detail value carries no kind", temporal.NewApplicationError("mystery", "", activities.APIErrorKind(99)), 0, false},
+		{"a zero detail value carries no kind", temporal.NewApplicationError("unset", "", activities.APIErrorKind(0)), 0, false},
+		{"no detail data carries no kind", temporal.NewApplicationError("plain application error", ""), 0, false},
+		{"pre-kind exhaustion travels as text alone", errQuotaStub, 0, false},
+		{"ordinary failure", errAgentStub, 0, false},
+		{"no error", nil, 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			kind, ok := apiErrorKind(c.err)
+			if kind != c.wantKind || ok != c.wantOK {
+				t.Errorf("apiErrorKind(%v) = (%d, %v), want (%d, %v)", c.err, kind, ok, c.wantKind, c.wantOK)
+			}
+		})
+	}
+}
+
+// TestIsAgentAPIError pins the dispatch gate every backoff routes through:
+// an agent API failure is either a typed taxonomy kind or the pre-kind
+// exhaustion face whose text match is isAPIExhaustion's own boundary —
+// never the sibling faces the taxonomy deliberately keeps out of the
+// channel (stuck, killed, slot, no-delivery, static overflow) and never an
+// ordinary failure.
+func TestIsAgentAPIError(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"typed artifact kind", errArtifactStub, true},
+		{"typed exhausted kind", errTypedExhaustedStub, true},
+		{"typed pool-config kind", errPoolConfigStub, true},
+		{"pre-kind exhaustion text", errQuotaStub, true},
+		{"stuck round", errStuckStub, false},
+		{"killed round", errKilledStub, false},
+		{"slot wait", errSlotStub, false},
+		{"no-delivery kill", errNoDeliveryBareStub, false},
+		{"window preflight refusal", errOverWindowStub, false},
+		{"ordinary failure", errAgentStub, false},
+		{"no error", nil, false},
+	} {
+		if got := isAgentAPIError(c.err); got != c.want {
+			t.Errorf("isAgentAPIError(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestFeatureDevWorkflowGenerationArtifactRetries pins the artifact call
+// site: a round that died on a retriable model-output artifact is re-run
+// unchanged after the short timer — never the hourly heartbeat, whose
+// premise (a dry provider) is false for an artifact — and the re-run
+// starts fresh like the heartbeat's, because the turn it died in is the
+// broken generation. The cancel 10 minutes in is the discriminator: an
+// hourly backoff would still be sleeping then and the run would die
+// cancelled; completion proves the timer is short.
+func TestFeatureDevWorkflowGenerationArtifactRetries(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	var calls int
+	var inputs []activities.AgentRunInput
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			for _, a := range args {
+				if in, ok := a.(activities.AgentRunInput); ok {
+					inputs = append(inputs, in)
+				}
+			}
+		}).
+		Return(func(ctx context.Context, in activities.AgentRunInput) (activities.AgentRunResult, error) {
+			calls++
+			if calls == 1 {
+				return activities.AgentRunResult{}, errArtifactStub
+			}
+			return activities.AgentRunResult{Text: "done"}, nil
+		})
+
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v — the artifact re-run must land before a 10-minute cancel (an hourly heartbeat would still be sleeping)", err)
+	}
+	if calls != 3 {
+		t.Fatalf("agent calls = %d, want 3 (the artifact re-run, then the tests round)", calls)
+	}
+	// The re-run must be the same round, not a continuation.
+	if inputs[1].Prompt != inputs[0].Prompt {
+		t.Errorf("artifact re-run changed the prompt:\n%q\n!=\n%q", inputs[1].Prompt, inputs[0].Prompt)
+	}
+	if !inputs[1].FreshRetry {
+		t.Error("the artifact re-run must start fresh (AgentRunInput.FreshRetry) — the turn it died in is the broken generation")
+	}
+	if inputs[2].FreshRetry {
+		t.Error("the tests round carries FreshRetry; the latch must not cross phases")
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowGenerationArtifactCapParks pins the cap: still
+// artifacting past three short re-runs, the run parks instead of looping on
+// a generation that never comes back whole — the park carrying the artifact
+// label (never the exhaustion wording) with the cause's report kept for the
+// maintainer.
+func TestFeatureDevWorkflowGenerationArtifactCapParks(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(activities.AgentRunResult{}, errArtifactStub)
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked when the generation artifact never clears")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent api generation artifact (retriable) still failing after 3 short retries",
+		`stage "implement"`,
+		"incomplete_tool_call",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "still exhausted") {
+		t.Errorf("artifact park %q must never wear the exhaustion wording", err)
+	}
+	// Three short re-runs follow the initial attempt: four artifact
+	// attempts, then the park.
+	if calls != 4 {
+		t.Errorf("agent calls = %d, want 4 (initial attempt plus three short re-runs)", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowGenerationArtifactStreakResets pins the streak's
+// reset: any completed round clears the artifact budget, like the quota
+// heartbeat's — the implement round's one artifact is repaid by its
+// completed re-run, so the tests round gets a full three short re-runs
+// before the park.
+func TestFeatureDevWorkflowGenerationArtifactStreakResets(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	// Implement round: one artifact, then through. Tests round: four
+	// artifacts — survivable only because the completed implement round
+	// reset the streak.
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Return(func(ctx context.Context, in activities.AgentRunInput) (activities.AgentRunResult, error) {
+			calls++
+			if calls == 1 || calls >= 3 {
+				return activities.AgentRunResult{}, errArtifactStub
+			}
+			return activities.AgentRunResult{Text: "done"}, nil
+		})
+
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked after the tests round burns its artifact budget")
+	}
+	if !strings.Contains(err.Error(), `stage "tests"`) {
+		t.Errorf("park error %q should name the tests stage", err)
+	}
+	// Six attempts: the implement artifact and its re-run, then the tests
+	// round's full budget (three re-runs, then the park). Without the
+	// reset the fifth attempt would already park.
+	if calls != 6 {
+		t.Errorf("agent calls = %d, want 6 (implement artifact+re-run, then the tests round's full budget)", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowTypedExhaustedStillHeartbeats pins the exhausted
+// face on the typed channel: a kind-bearing exhaustion hit rides the same
+// hourly five-heartbeat backoff the pre-kind text errors got — the pool
+// liveness check answers unknown until the relay's status extension lands,
+// and unknown is treated exactly as the full-pool dry it may be. The
+// dispatch decides on the decoded kind, never the message text.
+func TestFeatureDevWorkflowTypedExhaustedStillHeartbeats(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(activities.AgentRunResult{}, errTypedExhaustedStub)
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want workflow error when the typed exhaustion never clears")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"still exhausted after 5 hourly heartbeats",
+		`stage "implement"`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if calls != 6 {
+		t.Errorf("agent calls = %d, want 6 (initial attempt plus five heartbeat retries)", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowPoolConfigParksFast pins the pool-config face: a
+// relay configuration failure is a maintainer decision, not an outage — no
+// retry answers it. The run parks in one step (no heartbeat, no short
+// timer) with the model and the pool state the error names carried
+// verbatim.
+func TestFeatureDevWorkflowPoolConfigParksFast(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(activities.AgentRunResult{}, errPoolConfigStub)
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked on a pool config error")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent pool config error",
+		`stage "implement"`,
+		"glm-selfhost",
+		"pinned entry deleted",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("agent calls = %d, want 1 — a config error is answered once, never retried", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowReviewerGenerationArtifactRetries pins the review
+// call site: an artifact-killed reviewer round re-runs after the short
+// timer and the verdict then flows normally. The cancel 10 minutes in is
+// the hourly-heartbeat discriminator, same as the agent site's.
+func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{
+		env:    env,
+		script: []reviewStep{{err: errArtifactStub}},
+		stub:   []activities.ReviewResult{{Approved: true}},
+	}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v — the artifact re-run must land before a 10-minute cancel (an hourly heartbeat would still be sleeping)", err)
+	}
+	if got := rev.devReviewCount(); got != 2 {
+		t.Errorf("code-review rounds = %d, want 2 (the artifacted round, then its re-run)", got)
+	}
+	if rev.inputs[0].FreshRetry {
+		t.Error("first review carries FreshRetry; only a retried artifact may latch it")
+	}
+	if !rev.inputs[1].FreshRetry {
+		t.Error("the review re-run must run fresh (ReviewInput.FreshRetry)")
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowDiscoveryGenerationArtifactRetries pins the
+// discovery call site: the jailed discovery round can die on a generation
+// artifact too, and is re-run after the short timer before the suite ever
+// runs, rather than failing the run.
+func TestFeatureDevWorkflowDiscoveryGenerationArtifactRetries(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	disc, suiteRec := stubTestPhase(env)
+	disc.script = []discoveryStep{{err: errArtifactStub}}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(disc.agents) != 3 {
+		t.Errorf("discovery ran %d times, want 3 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
+	}
+	if len(suiteRec.runs) != 2 {
+		t.Errorf("suite ran %d times, want 2 (the gate's baseline after the re-run, then phase 2)", len(suiteRec.runs))
+	}
+	env.AssertExpectations(t)
+}
+
 // errOverWindowStub is a round the activities' window preflight refused
 // before launch, as the workflow sees it: the ErrPromptOverWindow sentinel
 // wrapped the way runJailedRoundFolders returns it.
