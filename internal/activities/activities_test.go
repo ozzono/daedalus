@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
 	"github.com/ozzono/daedalus/internal/config"
@@ -754,9 +755,41 @@ exit 0`,
 	}
 }
 
+// typedKindRide pins the boundary contract on an activity return: an error
+// carrying a taxonomy kind crosses the activity→workflow boundary as the
+// typed application error (typedAPIError) — the wrap chains are flattened
+// there, so the sentinel memberships an in-activity error answers no
+// longer hold on the return — whose message carries verbatim and whose
+// detail data decodes the kind. For the exhausted kind the message must
+// also keep the family wrap text: the workflow's rescue routes on it
+// (workflows.isAPIExhaustion), while the backoff dispatches on the decoded
+// kind — the two halves of the routing that survive the boundary.
+func typedKindRide(t *testing.T, err error, want APIErrorKind) {
+	t.Helper()
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("error = %v, want the typed application-error ride across the activity boundary (kind %d)", err, want)
+	}
+	var kind APIErrorKind
+	if !appErr.HasDetails() {
+		t.Fatalf("application error %q carries no detail data; the kind is the one typed field that crosses the boundary", appErr.Error())
+	}
+	if derr := appErr.Details(&kind); derr != nil {
+		t.Fatalf("Details: %v", derr)
+	}
+	if kind != want {
+		t.Errorf("detail kind = %d, want %d", kind, want)
+	}
+	if want == APIExhausted && !strings.Contains(appErr.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("error %q must keep the family wrap text the workflow-side text match reads", appErr.Error())
+	}
+}
+
 // TestRunJailedAPIExhaustion pins the halt labeling: when the agent CLI
-// fails with quota/rate-limit output, the error names ErrAPIExhausted so the
-// failure reads as "resume later" rather than a code bug.
+// fails with quota/rate-limit output, the error names ErrAPIExhausted (as
+// message text, riding the typed exhaustion kind across the boundary —
+// typedKindRide) so the failure reads as "resume later" rather than a code
+// bug.
 func TestRunJailedAPIExhaustion(t *testing.T) {
 	newStubLog(t)
 	stubBin(t, "ai-jail", "echo 'credit balance too low' >&2; exit 1")
@@ -768,9 +801,7 @@ func TestRunJailedAPIExhaustion(t *testing.T) {
 	if err == nil {
 		t.Fatal("want error when the agent api is exhausted")
 	}
-	if !errors.Is(err, ErrAPIExhausted) {
-		t.Errorf("error %v should wrap ErrAPIExhausted", err)
-	}
+	typedKindRide(t, err, APIExhausted)
 	if !strings.Contains(err.Error(), "credit balance too low") {
 		t.Errorf("error %q should keep the provider's message", err)
 	}
@@ -840,9 +871,9 @@ func TestRunJailedClaudeAPIErrorResultRescued(t *testing.T) {
 		WorktreePath: t.TempDir(),
 		Prompt:       "do things",
 	})
-	if !errors.Is(err, ErrAPIExhausted) {
-		t.Fatalf("error %v should wrap ErrAPIExhausted — an api_error result must route to the rescue, not a fatal wipe", err)
-	}
+	// The api_error result routes to the rescue, not a fatal wipe: the
+	// exhaustion wrap rides the typed kind across the boundary.
+	typedKindRide(t, err, APIExhausted)
 	if !strings.Contains(err.Error(), "API Error: 400") {
 		t.Errorf("error %q should keep the provider's message", err)
 	}
@@ -885,9 +916,9 @@ func TestRunJailedPiAPIErrorCleanExitRescued(t *testing.T) {
 		WorktreePath: t.TempDir(),
 		Prompt:       "do things",
 	})
-	if !errors.Is(err, ErrAPIExhausted) {
-		t.Fatalf("error %v should wrap ErrAPIExhausted — pi's error stopReason on a clean exit must not pass as success", err)
-	}
+	// pi's error stopReason on a clean exit must not pass as success: the
+	// failed-round wrap rides the typed kind across the boundary.
+	typedKindRide(t, err, APIExhausted)
 	if !strings.Contains(err.Error(), "provider 500") {
 		t.Errorf("error %q should keep pi's errorMessage", err)
 	}
@@ -919,21 +950,23 @@ func TestRunJailedPiAutoRetriedErrorCleared(t *testing.T) {
 // TestRunJailedAPIErrorCleanExitOnlyPlainFaces pins the success-path rule:
 // aider and opencode — plain-text faces whose API failures surface as
 // litellm/connection error text in otherwise-successful output — get
-// classified on a clean exit; claude and pi, structured faces, must not:
-// text an agent printed cannot decide their healthy rounds.
+// classified on a clean exit and ride the typed exhaustion kind across the
+// boundary; claude and pi, structured faces, must not: text an agent
+// printed cannot decide their healthy rounds, which pass clean with no
+// application error minted for the unkinded passthrough.
 func TestRunJailedAPIErrorCleanExitOnlyPlainFaces(t *testing.T) {
 	scrubBugFilingEnv(t)
 	fakeHome(t)
 	cases := []struct {
-		name  string
-		agent string
-		out   string
-		want  bool
+		name     string
+		agent    string
+		out      string
+		wantKind APIErrorKind // 0: the text must not classify the round at all
 	}{
-		{"aider litellm marker", "aider", "litellm.ratelimiterror: provider 429", true},
-		{"opencode connection error", "opencode", "api connection error: dial failed", true},
-		{"claude text must not forge", "claude", "api connection error: dial failed", false},
-		{"pi text must not forge", "pi", "litellm.ratelimiterror: provider 429", false},
+		{"aider litellm marker", "aider", "litellm.ratelimiterror: provider 429", APIExhausted},
+		{"opencode connection error", "opencode", "api connection error: dial failed", APIExhausted},
+		{"claude text must not forge", "claude", "api connection error: dial failed", 0},
+		{"pi text must not forge", "pi", "litellm.ratelimiterror: provider 429", 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -953,8 +986,19 @@ func TestRunJailedAPIErrorCleanExitOnlyPlainFaces(t *testing.T) {
 				WorktreePath: wt,
 				Prompt:       "do things",
 			})
-			if got := errors.Is(err, ErrAPIExhausted); got != c.want {
-				t.Fatalf("errors.Is(err, ErrAPIExhausted) = %v (%v), want %v", got, err, c.want)
+			if c.wantKind == 0 {
+				// A structured face is decided by its structured report
+				// alone: the printed text forges nothing, so the healthy
+				// round passes clean — the unkinded passthrough mints no
+				// application error and carries no exhaustion face.
+				if err != nil {
+					t.Fatalf("round = %v, want a clean pass — text cannot decide a structured face", err)
+				}
+				return
+			}
+			typedKindRide(t, err, c.wantKind)
+			if !strings.Contains(err.Error(), c.out) {
+				t.Errorf("error %q should keep the marker text the classification matched", err)
 			}
 		})
 	}
@@ -986,37 +1030,67 @@ func TestRunJailedGenuineFailureNotRescued(t *testing.T) {
 // standing at stream end, its errorMessage or a shape fallback), the
 // claude result event, hands's last failed event (retriable, or any class
 // whose reason carries a transient provider serving signature) — and chat
-// text or unstructured agents never do.
+// text or unstructured agents never do. Each report also carries its
+// taxonomy kind beside the text: a retriable hands event whose reason is a
+// model-output artifact (the incomplete_tool_call family,
+// generationArtifactReason) is the generation-artifact kind; every other
+// report — retriable otherwise, the transient rider, pi, claude — is
+// exhaustion (their remediation is the family's); no report is kind 0.
 func TestAgentAPIErrorClassify(t *testing.T) {
 	cases := []struct {
-		name   string
-		agent  string
-		stdout string
-		want   string
+		name     string
+		agent    string
+		stdout   string
+		want     string
+		wantKind APIErrorKind
 	}{
 		{"claude api_error result", "claude",
 			`{"type":"result","terminal_reason":"api_error","result":"boom"}`,
-			"terminal_reason api_error: boom"},
+			"terminal_reason api_error: boom", APIExhausted},
 		{"claude healthy result", "claude",
-			`{"type":"result","result":"done"}`, ""},
+			`{"type":"result","result":"done"}`, "", 0},
 		{"claude non-result events ignored", "claude",
-			"not json\n" + `{"type":"system","subtype":"init"}`, ""},
+			"not json\n" + `{"type":"system","subtype":"init"}`, "", 0},
 		{"pi error standing", "pi",
-			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"p500"}}`, "p500"},
+			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"p500"}}`, "p500", APIExhausted},
 		{"pi error standing without a message", "pi",
-			`{"type":"message_end","message":{"stopReason":"error"}}`, "stopReason error"},
+			`{"type":"message_end","message":{"stopReason":"error"}}`, "stopReason error", APIExhausted},
 		{"pi error then clean end", "pi",
 			`{"type":"message_end","message":{"stopReason":"error"}}` + "\n" +
-				`{"type":"message_end","message":{}}`, ""},
+				`{"type":"message_end","message":{}}`, "", 0},
 		{"pi clean stream", "pi",
-			`{"type":"message_end","message":{"content":[{"type":"text","text":"done"}]}}`, ""},
+			`{"type":"message_end","message":{"content":[{"type":"text","text":"done"}]}}`, "", 0},
 		{"hands retriable failure", "hands",
 			`{"kind":"failed","payload":{"class":"retriable","reason":"connection refused"}}`,
-			"class retriable: connection refused"},
+			"class retriable: connection refused", APIExhausted},
+		// The generation-artifact face: a retriable hands event whose
+		// reason names a model-output artifact — the work is good and the
+		// generation was not, so the kind must say artifact (the workflow's
+		// short re-run), never exhaustion (the hourly crawl whose premise,
+		// a dry provider, is false here). Matched on the artifact's shapes
+		// only: the underscore token, its spaced prose, any casing.
+		{"hands retriable generation artifact (the underscore token)", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool_call: the tool call arrived truncated"}}`,
+			"class retriable: incomplete_tool_call: the tool call arrived truncated", APIGenerationArtifact},
+		{"hands retriable generation artifact (the spaced prose)", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"the serving wire refused the incomplete tool call mid-stream"}}`,
+			"class retriable: the serving wire refused the incomplete tool call mid-stream", APIGenerationArtifact},
+		{"hands retriable generation artifact ignores case", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"Incomplete_Tool_Call while streaming the turn"}}`,
+			"class retriable: Incomplete_Tool_Call while streaming the turn", APIGenerationArtifact},
+		// Near-miss phrasings stay out of the artifact family and their
+		// rounds ride the exhaustion face — the bounded mis-bucket the
+		// shape match accepts until a live round's reason grows the family.
+		{"hands retriable near-miss stem stays exhaustion", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool: the turn arrived truncated"}}`,
+			"class retriable: incomplete_tool: the turn arrived truncated", APIExhausted},
+		{"hands retriable reordered artifact prose stays exhaustion", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"tool call incomplete: retry the turn"}}`,
+			"class retriable: tool call incomplete: retry the turn", APIExhausted},
 		{"hands last retriable wins", "hands",
 			`{"kind":"failed","payload":{"class":"retriable","reason":"first try"}}` + "\n" +
 				`{"kind":"failed","payload":{"class":"retriable","reason":"second try"}}`,
-			"class retriable: second try"},
+			"class retriable: second try", APIExhausted},
 		// hands's failed events are stream-terminal (probe-pinned
 		// 2026-10-25: always the stream's last line, exit 1 — internal
 		// retries are silent, so nothing real ever follows a failed
@@ -1030,47 +1104,58 @@ func TestAgentAPIErrorClassify(t *testing.T) {
 			`{"kind":"failed","payload":{"class":"retriable","reason":"first try"}}` + "\n" +
 				`{"kind":"started","payload":{"session":"s-9"}}` + "\n" +
 				`{"kind":"delivered","payload":{"payload":{"summary":"done"}}}`,
-			"class retriable: first try"},
+			"class retriable: first try", APIExhausted},
 		// The transient-serving reclassification: a non-retriable failed
 		// event whose reason names a transient provider state reports
 		// anyway — the harness cannot know a serving stack's vocabulary,
 		// and the 409 unload-pending wedge reached this parser as class
-		// terminal while the server answered minutes later.
+		// terminal while the server answered minutes later. The rider is
+		// unchanged by the taxonomy: a reclassified transient is the
+		// exhaustion face, never a kind of its own.
 		{"hands 409 unload-pending reclassifies a terminal round", "hands",
 			`{"kind":"failed","payload":{"class":"terminal","reason":"409 Model glm-selfhost is busy; cannot start work while unload is pending (try again shortly)"}}`,
-			"provider transient (declared terminal): 409 Model glm-selfhost is busy; cannot start work while unload is pending (try again shortly)"},
+			"provider transient (declared terminal): 409 Model glm-selfhost is busy; cannot start work while unload is pending (try again shortly)", APIExhausted},
 		{"hands a classless failed event reclassifies as none", "hands",
 			`{"kind":"failed","payload":{"reason":"502 bad gateway"}}`,
-			"provider transient (declared none): 502 bad gateway"},
+			"provider transient (declared none): 502 bad gateway", APIExhausted},
 		{"hands 429 reclassifies a round-level class", "hands",
 			`{"kind":"failed","payload":{"class":"no-delivery","reason":"429 rate limited"}}`,
-			"provider transient (declared no-delivery): 429 rate limited"},
+			"provider transient (declared no-delivery): 429 rate limited", APIExhausted},
 		{"hands 409 without the unload phrase keeps its class", "hands",
-			`{"kind":"failed","payload":{"class":"terminal","reason":"409 conflicting session write"}}`, ""},
+			`{"kind":"failed","payload":{"class":"terminal","reason":"409 conflicting session write"}}`, "", 0},
 		{"hands a code inside a larger number is not a status", "hands",
-			`{"kind":"failed","payload":{"class":"terminal","reason":"error 4290 sub-codes"}}`, ""},
+			`{"kind":"failed","payload":{"class":"terminal","reason":"error 4290 sub-codes"}}`, "", 0},
+		// The retriable branch decides first: a retriable event whose
+		// reason is a transient serving state keeps its face and its kind
+		// is plain exhaustion — the artifact question never reaches it,
+		// and the transient rider never overrides a declared-retriable
+		// class.
 		{"hands retriable keeps its face even on a transient reason", "hands",
 			`{"kind":"failed","payload":{"class":"retriable","reason":"503 upstream unavailable"}}`,
-			"class retriable: 503 upstream unavailable"},
+			"class retriable: 503 upstream unavailable", APIExhausted},
 		{"hands last failed event wins across classes", "hands",
 			`{"kind":"failed","payload":{"class":"retriable","reason":"first try"}}` + "\n" +
 				`{"kind":"failed","payload":{"class":"terminal","reason":"409 unload is pending; model busy"}}`,
-			"provider transient (declared terminal): 409 unload is pending; model busy"},
+			"provider transient (declared terminal): 409 unload is pending; model busy", APIExhausted},
 		{"hands no-delivery stays generic", "hands",
-			`{"kind":"failed","payload":{"class":"no-delivery","reason":"loop guard"}}`, ""},
+			`{"kind":"failed","payload":{"class":"no-delivery","reason":"loop guard"}}`, "", 0},
 		{"hands terminal class stays generic", "hands",
-			`{"kind":"failed","payload":{"class":"terminal","reason":"unusable response"}}`, ""},
+			`{"kind":"failed","payload":{"class":"terminal","reason":"unusable response"}}`, "", 0},
 		{"hands clean stream", "hands",
 			`{"kind":"started","payload":{"session":"s"}}` + "\n" +
-				`{"kind":"delivered","payload":{"payload":{"summary":"done"}}}`, ""},
-		{"hands non-json lines ignored", "hands", "not json", ""},
-		{"aider has no structured face", "aider", "litellm.apitimeouterror", ""},
-		{"opencode has no structured face", "opencode", "api connection error", ""},
+				`{"kind":"delivered","payload":{"payload":{"summary":"done"}}}`, "", 0},
+		{"hands non-json lines ignored", "hands", "not json", "", 0},
+		{"aider has no structured face", "aider", "litellm.apitimeouterror", "", 0},
+		{"opencode has no structured face", "opencode", "api connection error", "", 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := agentAPIError(c.agent, c.stdout); got != c.want {
+			got, kind := agentAPIError(c.agent, c.stdout)
+			if got != c.want {
 				t.Errorf("agentAPIError(%q, %q) = %q, want %q", c.agent, c.stdout, got, c.want)
+			}
+			if kind != c.wantKind {
+				t.Errorf("agentAPIError(%q, %q) kind = %d, want %d", c.agent, c.stdout, kind, c.wantKind)
 			}
 		})
 	}

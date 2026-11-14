@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/shrink"
@@ -681,8 +682,19 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 		return res, err
 	}
 	logger := activityLogger(ctx)
-	until := markProviderDry(side, err.Error())
-	logger.Info("provider api exhausted", "side", side, "dryUntil", until.Format(time.RFC3339))
+	// The generation-artifact face joins the exhaustion family only so the
+	// failover below runs — its own kind says the provider is not dry (the
+	// model's turn came back broken, not the wire), and holding it here
+	// would make the kind's own short re-run (workflow artifactBackoff)
+	// find every provider benched and park through the hourly crawl under a
+	// false exhaustion label, with the capped short retries never spent.
+	// Only real exhaustion holds a provider.
+	if kind, _ := apiErrorKind(err); kind != APIGenerationArtifact {
+		until := markProviderDry(side, err.Error())
+		logger.Info("provider api exhausted", "side", side, "dryUntil", until.Format(time.RFC3339))
+	} else {
+		logger.Info("provider api generation artifact; provider stays up", "side", side)
+	}
 	if other, otherSide := otherProviderEnv(side); other != nil {
 		// Only spend the retry when the activity budget can fit another
 		// full round: a fallback round truncated at the deadline would die
@@ -704,8 +716,12 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 			// matters downstream is that the primary is dry.
 			return res, err
 		}
-		until2 := markProviderDry(otherSide, err2.Error())
-		logger.Info("fallback provider api exhausted too", "side", otherSide, "dryUntil", until2.Format(time.RFC3339))
+		if kind2, _ := apiErrorKind(err2); kind2 != APIGenerationArtifact {
+			until2 := markProviderDry(otherSide, err2.Error())
+			logger.Info("fallback provider api exhausted too", "side", otherSide, "dryUntil", until2.Format(time.RFC3339))
+		} else {
+			logger.Info("fallback provider api generation artifact; provider stays up", "side", otherSide)
+		}
 		return res2, err2
 	}
 	return res, err
@@ -1726,7 +1742,12 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// worktree survives until the rescue decision: only the cleanup that
 	// runs after the workflow ends touches it. A signaled death below
 	// still outranks this report, exactly as it outranks the text markers.
-	apiErr := agentAPIError(selected, res.Stdout)
+	// The report carries its taxonomy kind: the exhaustion face keeps the
+	// rescue above untouched, the generation-artifact face keeps the same
+	// in-activity failover — minus the dry-hold, which its kind is exempt
+	// from (the provider is not dry; runJailedKindFolders) — and hands the
+	// workflow a short-timer re-run instead of the hourly crawl.
+	apiErr, apiErrKind := agentAPIError(selected, res.Stdout)
 	// hands's stuck class is a face of its own, parsed beside the api-error
 	// report but never folded into it: the routing ruling (park to the
 	// preserved branch, no re-run, no failover) needs the face unmixed, so
@@ -1809,7 +1830,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			return res, noDelErr
 		}
 		if apiErr != "" {
-			return res, fmt.Errorf("%w: %s round died on an api error: %s", ErrAPIExhausted, selected, apiErr)
+			return res, apiReportError(apiErrKind, selected, apiErr)
 		}
 		out := res.Stdout + res.Stderr
 		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
@@ -1820,7 +1841,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// A clean exit can still carry a structured api_error report (pi folds
 	// provider failures and exits 0) — same rescue routing as above.
 	if apiErr != "" {
-		return res, fmt.Errorf("%w: %s round died on an api error: %s", ErrAPIExhausted, selected, apiErr)
+		return res, apiReportError(apiErrKind, selected, apiErr)
 	}
 	// Exit-0 plain-text faces (aider, opencode, codex): their API failures
 	// surface only as litellm/connection error text in otherwise-successful
@@ -2128,6 +2149,127 @@ var errAgentStart = errors.New("ai-jail agent start failed")
 // API is still exhausted past that. Either way the work is preserved on
 // the aborted/ branch and the run is resumable via `daedalus continue`.
 var ErrAPIExhausted = errors.New("agent api exhausted or unavailable")
+
+// APIErrorKind is the taxonomy kind of an agent API failure — the typed
+// classification that rides an activity error across the activity→workflow
+// boundary (typedAPIError attaches it as application-error detail data,
+// the one field that survives that boundary as data rather than text) and
+// that the workflow's backoff dispatches on. Provider transients are not a
+// kind of their own: the transientProviderReason rider reclassifies them
+// at the same boundary as before, into the exhaustion face.
+type APIErrorKind int
+
+const (
+	// APIExhausted marks provider 429/dry (and, from the relay pool's
+	// landing onward, a full-pool-dry relay failure): the workflow's
+	// hourly five-heartbeat backoff, unchanged from the pre-kind
+	// behavior.
+	APIExhausted APIErrorKind = iota + 1
+	// APIGenerationArtifact marks a retriable model-output artifact — a
+	// terminal hands failed event carrying class "retriable" whose reason
+	// is the model's own turn coming back broken (the incomplete_tool_call
+	// family, generationArtifactReason). The work is good, the generation
+	// was not: the workflow re-runs the round on a short timer, capped,
+	// then parks — never the hourly crawl.
+	APIGenerationArtifact
+	// APIPoolConfig marks a pool configuration failure — a relay no-match
+	// for the requested model, or a pinned/assigned pool entry deleted or
+	// disabled-and-failing: non-retriable config error, the workflow parks
+	// fast with the model and pool state named. Nothing in this package
+	// mints it yet — the relay's loud 4xx that carries it lands with the
+	// relay core; the kind and the workflow's handling exist first so the
+	// taxonomy is complete at the boundary.
+	APIPoolConfig
+)
+
+// APIError is the typed face of a classified agent API failure. The msg
+// names its kind — the exhausted face keeps ErrAPIExhausted's exact
+// wording, the artifact face says "generation artifact" and must never say
+// "api exhausted" — and the chain carries the family sentinel where the
+// kind's remediation still starts from it: the in-activity provider
+// failover and the session-resume exclusion read ErrAPIExhausted
+// membership, exactly as they did before kinds existed, and a
+// generation-artifact failure keeps both (the same conversation handed to
+// the other provider may not produce the artifact). A pool-config error
+// wraps nothing — non-retriable config error, no failover, no dry-hold,
+// no heartbeat.
+type APIError struct {
+	Kind  APIErrorKind
+	cause error
+	msg   string
+}
+
+func (e *APIError) Error() string { return e.msg }
+func (e *APIError) Unwrap() error { return e.cause }
+
+// apiReportError renders the structured api-error report agentAPIError
+// extracted from a round's stream, per its taxonomy kind. The exhausted
+// face is ErrAPIExhausted's historical wrap, byte-identical; the artifact
+// face is its own label — truthful about what killed the round, never the
+// exhaustion wording isAPIExhaustion's workflow-side match would claim;
+// the pool-config face is the typed wrapper with no cause (a config error
+// joins no family — no failover, no dry-hold, no heartbeat). Any kind the
+// helper has no truthful face for is refused, not rendered as exhaustion:
+// the wrap names the unknown kind and carries no ErrAPIExhausted
+// membership, so a kind this helper predates degrades to an ordinary
+// bounded round failure instead of silently stamping the hourly face.
+func apiReportError(kind APIErrorKind, agent, apiErr string) error {
+	if kind == APIGenerationArtifact {
+		return &APIError{
+			Kind:  kind,
+			cause: ErrAPIExhausted,
+			msg:   "agent api generation artifact (retriable): " + agent + " round died on an api error: " + apiErr,
+		}
+	}
+	if kind == APIPoolConfig {
+		return &APIError{
+			Kind: kind,
+			msg:  "agent api pool config error (non-retriable): " + agent + " round died on an api error: " + apiErr,
+		}
+	}
+	if kind == APIExhausted {
+		return fmt.Errorf("%w: %s round died on an api error: %s", ErrAPIExhausted, agent, apiErr)
+	}
+	return fmt.Errorf("agent api error report (unknown kind %d): %s round died on an api error: %s",
+		kind, agent, apiErr)
+}
+
+// apiErrorKind reports the taxonomy kind an error carries, false when it
+// is no agent API failure. Kind-bearing errors answer through the typed
+// face; any other ErrAPIExhausted-family error (the text-marker wraps, the
+// both-providers-dry hold, the loop kill) answers exhausted — the family's
+// remediation is theirs.
+func apiErrorKind(err error) (APIErrorKind, bool) {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return ae.Kind, true
+	}
+	if errors.Is(err, ErrAPIExhausted) {
+		return APIExhausted, true
+	}
+	return 0, false
+}
+
+// typedAPIError re-renders an activity error that carries a taxonomy kind
+// as a temporal application error with the kind attached as detail data.
+// Across the activity→workflow boundary a plain error survives only as its
+// message text — every wrap's %w chain is flattened, so a typed Go value
+// on the chain would never reach the workflow — and the detail data is
+// the one typed field that does cross, decoded workflow-side into the
+// same APIErrorKind. The message carries verbatim (every workflow-side
+// text match and park reason reads it unchanged); the error type stays
+// empty so ApplicationError.Error() renders exactly that message. Errors
+// with no kind pass through untouched.
+func typedAPIError(err error) error {
+	if err == nil {
+		return err
+	}
+	kind, ok := apiErrorKind(err)
+	if !ok {
+		return err
+	}
+	return temporal.NewApplicationError(err.Error(), "", kind)
+}
 
 // ErrAgentSlotsBusy marks a jailed round that queued for a concurrency
 // slot past slotWaitTimeout and gave up without launching the agent. The

@@ -303,3 +303,34 @@ func TestHandsTextEvents(t *testing.T) {
 		})
 	}
 }
+
+// TestGenerationArtifactReason pins the artifact-family match: the
+// underscore token and its spaced prose decide, case-insensitively, and
+// free text around them never does — a near-miss stem, reordered prose, or
+// an unrelated reason stays out of the family and its round rides the
+// exhaustion face (the bounded mis-bucket the match accepts, never silent
+// wrong work).
+func TestGenerationArtifactReason(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		want   bool
+	}{
+		{"the underscore token", "incomplete_tool_call: the tool call arrived truncated", true},
+		{"the spaced prose", "the serving wire refused the incomplete tool call mid-stream", true},
+		{"case-insensitive underscore", "Incomplete_Tool_Call while streaming the turn", true},
+		{"case-insensitive prose", "an incomplete tool call was refused by the wire", true},
+		{"embedded in a longer reason", "provider said: incomplete_tool_call (turn 3)", true},
+		{"near-miss stem stays out", "incomplete_tool: the turn arrived truncated", false},
+		{"reordered prose stays out", "tool call incomplete: retry the turn", false},
+		{"a status code is not an artifact", "429 rate limited", false},
+		{"the empty reason", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := generationArtifactReason(c.reason); got != c.want {
+				t.Errorf("generationArtifactReason(%q) = %v, want %v", c.reason, got, c.want)
+			}
+		})
+	}
+}
