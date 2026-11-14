@@ -41,7 +41,8 @@ func TestStoreDSN(t *testing.T) {
 // TestStoreRoundTrip pins the ledger table's faithfulness: one entry with
 // every field set reads back whole — every json-tagged field its column,
 // At at nanosecond precision (the UnixNano round-trip), CostUSD included
-// (the column is faithful to the Entry; nothing in the relay writes it) —
+// (the column is faithful to the Entry; nothing in the relay writes it),
+// the consumer type stamped (worker/seat rows; "" the legacy shape) —
 // and the ordering contracts hold: Ascending oldest-first, Query
 // newest-first. An empty store serves its empty faces.
 func TestStoreRoundTrip(t *testing.T) {
@@ -63,6 +64,7 @@ func TestStoreRoundTrip(t *testing.T) {
 		Task: "listq-iss9", Role: "dev", Round: "3", Model: "glm-4",
 		InputTokens: 10, OutputTokens: 5, CacheReadTokens: 4, CacheWriteTokens: 2,
 		CostUSD: 0.5, DurationMS: 1500, Status: 429, Source: SourceOtel,
+		ConsumerType: ConsumerWorker,
 	}
 	s.Append(in)
 
@@ -77,7 +79,8 @@ func TestStoreRoundTrip(t *testing.T) {
 		got.InputTokens != in.InputTokens || got.OutputTokens != in.OutputTokens ||
 		got.CacheReadTokens != in.CacheReadTokens || got.CacheWriteTokens != in.CacheWriteTokens ||
 		got.CostUSD != in.CostUSD || got.DurationMS != in.DurationMS ||
-		got.Status != in.Status || got.Source != in.Source {
+		got.Status != in.Status || got.Source != in.Source ||
+		got.ConsumerType != in.ConsumerType {
 		t.Errorf("round-tripped entry = %+v, want every field carried (%+v)", got, in)
 	}
 	if !got.At.Equal(time.Unix(0, at.UnixNano())) {
