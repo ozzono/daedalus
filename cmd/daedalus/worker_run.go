@@ -239,6 +239,28 @@ func runWorker(cfg config.Config, workerType string) error {
 		if err := os.Setenv(config.MetricsOtelEndpointEnv, metricsRoot+"/v1/metrics"); err != nil {
 			return fmt.Errorf("set %s: %w", config.MetricsOtelEndpointEnv, err)
 		}
+		// The managed key pool's enrollment (config managed_key on the
+		// serving sections): the per-round staging reads this wire list to
+		// point the enrolled wires' rounds at the relay path and install
+		// the synthetic attribution key even into an empty credential slot
+		// — a managed wire registers no local real key, and the relay
+		// refuses an unkeyed managed round rather than spend a pool
+		// credential ungated. Exported only when metrics is on and at
+		// least one wire enrolls; absent means no wire is managed and
+		// staging behaves exactly as before. Unset symmetrically (and
+		// covered by the daemon-spawn scrub via config.ProviderEnvVars) so
+		// a stale export can never enroll a config that says nothing. The
+		// name is the literal, not the config constant: config's
+		// ManagedWiresEnv mirrors it — this package's export sites name
+		// scrub-list members by literal value.
+		wires := managedWireList(cfg)
+		if len(wires) > 0 {
+			if err := os.Setenv("DAEDALUS_MANAGED_WIRES", strings.Join(wires, ",")); err != nil {
+				return fmt.Errorf("set %s: %w", config.ManagedWiresEnv, err)
+			}
+		} else if err := os.Unsetenv(config.ManagedWiresEnv); err != nil {
+			return fmt.Errorf("unset %s: %w", config.ManagedWiresEnv, err)
+		}
 		// Boot retries a name conflict instead of exiting: a restart inside
 		// the registration TTL hits the relay's refusal while the dead
 		// process's entry lingers, and the retry budget outlives that window
@@ -306,7 +328,7 @@ func runWorker(cfg config.Config, workerType string) error {
 			}
 		}()
 	} else {
-		for _, name := range []string{config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv, config.MetricsOtelEndpointEnv} {
+		for _, name := range []string{config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv, config.MetricsOtelEndpointEnv, config.ManagedWiresEnv} {
 			if err := os.Unsetenv(name); err != nil {
 				return fmt.Errorf("unset %s: %w", name, err)
 			}
@@ -599,6 +621,7 @@ func runWorker(cfg config.Config, workerType string) error {
 		// eras still resolve to the same implementation.
 		w.RegisterActivity(activities.RunJailedClaudeActivity)
 		w.RegisterActivity(activities.RunJailedReviewerActivity)
+		w.RegisterActivity(activities.RelayPoolLivenessActivity)
 		w.RegisterActivity(activities.DiffDigestActivity)
 		w.RegisterActivity(activities.RunNativeTestsActivity)
 		w.RegisterActivity(activities.ResolveTestCommandActivity)

@@ -59,6 +59,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -109,6 +110,22 @@ func StagedBase(root, worker, wire, base string) string {
 	}
 	staged := *r
 	staged.Path = prefix + worker + "/" + wire + strings.TrimSuffix(b.Path, "/")
+	return staged.String()
+}
+
+// StagedManagedBase returns the staged base URL a managed wire's rounds
+// dial: the relay root plus the staged prefix (/relay/<worker>/<wire>)
+// with no upstream path — a managed section carries no provider base URL
+// (the pool entries own the endpoints), so there is no upstream path
+// prefix to preserve, and the serving entry's own origin carries the
+// request path the CLI appends. "" when root does not parse.
+func StagedManagedBase(root, worker, wire string) string {
+	r, err := url.Parse(strings.TrimSuffix(root, "/"))
+	if err != nil {
+		return ""
+	}
+	staged := *r
+	staged.Path = prefix + worker + "/" + wire
 	return staged.String()
 }
 
@@ -459,6 +476,50 @@ func (r *Registry) Live() int {
 		}
 	}
 	return n
+}
+
+// RegistrationView is one live registration's dash-readable face — the
+// orchestration loop's membership read (which workers are on the pool,
+// on which wires, at what consumer priority, polling which queue). No
+// credentials: upstreams, keys, and the restoration token stay behind.
+type RegistrationView struct {
+	Worker   string
+	Queue    string
+	Wires    []string
+	Managed  map[string]string
+	Priority int
+}
+
+// Views returns every unexpired registration's dash-readable face,
+// worker-ascending for stable ordering everywhere the loop scans.
+func (r *Registry) Views() []RegistrationView {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	views := make([]RegistrationView, 0, len(r.m))
+	for name, reg := range r.m {
+		if now.After(reg.Expires) {
+			continue
+		}
+		wires := make([]string, 0, len(reg.Upstreams))
+		for wire := range reg.Upstreams {
+			wires = append(wires, wire)
+		}
+		sort.Strings(wires)
+		managed := make(map[string]string, len(reg.Managed))
+		for wire, marker := range reg.Managed {
+			managed[wire] = marker
+		}
+		views = append(views, RegistrationView{
+			Worker:   name,
+			Queue:    reg.Queue,
+			Wires:    wires,
+			Managed:  managed,
+			Priority: reg.Priority,
+		})
+	}
+	sort.Slice(views, func(a, b int) bool { return views[a].Worker < views[b].Worker })
+	return views
 }
 
 // Relay is the loopback proxy: the metrics daemon owns its lifecycle.
@@ -935,7 +996,10 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 // allowed) or a pinned alias (that entry always, no reroute — D8).
 func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, worker, wire, upstreamPath, queue, regToken, mode string, priority int) {
 	if r.pool == nil {
-		http.Error(w, "metricsrelay: managed marker but no pool wired", http.StatusInternalServerError)
+		// Memory mode wires no pool: answer the same shaped pool_error a
+		// store-less pool's acquire refuses with, so a managed worker's
+		// rounds fail loudly and legibly rather than as a bare 500.
+		writePoolRefusal(w, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error()})
 		return
 	}
 	// The token check is unchanged: the managed path substitutes a pool
