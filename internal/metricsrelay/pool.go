@@ -1,0 +1,1062 @@
+// The managed key pool: the in-process machinery behind the relay's
+// per-request selection (the D13 five-step path) and the dry-state owner
+// (D25 — the relay probes, nothing else marks or revives). One Pool hangs
+// off the relay; the store beneath it persists the entries, the runtime
+// half — per-entry in-flight counters, the priority hold queues, the
+// stopped FIFO, the probe journal — lives and dies with the daemon.
+// Selection is ephemeral per request: an assignment or a seat binding
+// names the preferred entry, eligibility and the tier-then-LRU scan pick
+// the serving one, and nothing the request does rewrites the persistent
+// state except the dry marks and the last-used stamps it earns.
+package metricsrelay
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The D19 dry-kind taxonomy (D17-1's vocabulary): what a 429-class
+// response means for the entry that served it, and how long the entry
+// stands down when the response itself does not say. The kinds and their
+// default constants live here, in the relay that classifies and probes —
+// never in config.
+const (
+	// DryTransient is a rate-limit blip: a 429 with a Retry-After, or
+	// one with no markers at all. Retry-After sets the boundary, else
+	// five minutes.
+	DryTransient = "dry-transient"
+	// DryWindow is a body-stated short-window reset — the stated reset
+	// sets the boundary, else five hours.
+	DryWindow = "dry-window"
+	// DryWeek is a stated reset on the weekly horizon — the stated reset
+	// sets the boundary, else seven days.
+	DryWeek = "dry-week"
+	// DryPermanent is a billing face (a 402, or an insufficient-quota
+	// error type): the entry never auto-revives; only the operator's
+	// re-enable returns it.
+	DryPermanent = "dry-permanent"
+)
+
+const (
+	dryTransientDefault = 5 * time.Minute
+	dryWindowDefault    = 5 * time.Hour
+	dryWeekDefault      = 7 * 24 * time.Hour
+	// dryWeekThreshold splits a body-stated reset between the window and
+	// the weekly kind: a stated refill inside a day is a window, at or
+	// past a day is a weekly horizon.
+	dryWeekThreshold = 24 * time.Hour
+	// managedBodyCap bounds how much of an inbound request body the
+	// relay buffers to read the model field before selection. Bodies past
+	// the cap forward streaming from the buffered head plus the live
+	// remainder, and their model arrives unparsed — selection then skips
+	// the model constraint rather than guess.
+	managedBodyCap = 8 << 20
+)
+
+// dryKindDefaults are the fallback boundaries: the kind's constant when
+// the response's own markers parse to nothing (D19 — garbage reads as the
+// default, never as a guess).
+var dryKindDefaults = map[string]time.Duration{
+	DryTransient: dryTransientDefault,
+	DryWindow:    dryWindowDefault,
+	DryWeek:      dryWeekDefault,
+}
+
+// dryKindRank orders the kinds by strictness — the probe's re-mark may
+// hold or step up a kind, never step down or silently re-admit.
+var dryKindRank = map[string]int{
+	DryTransient: 1,
+	DryWindow:    2,
+	DryWeek:      3,
+	DryPermanent: 4,
+}
+
+// PoolStop is one entry of a pool's stopped FIFO (D16): a worker that hit
+// a full-pool-dry refusal at the relay, or a wedge the dash pushed through
+// the in-process surface. The orchestration loop consumes it in stop
+// order — priority-then-stop-order admissions are the consumer's reading
+// of these entries.
+type PoolStop struct {
+	Wire     string    `json:"wire"`
+	Worker   string    `json:"worker"`
+	Priority int       `json:"priority"`
+	Reason   string    `json:"reason"`
+	At       time.Time `json:"at"`
+}
+
+// The FIFO's feed reasons: all-dry refusals observed at the relay, and
+// wedges detected dash-side (dry at last check, no live round, stale
+// registration).
+const (
+	StopReasonAllDry = "all-dry"
+	StopReasonWedge  = "wedge"
+)
+
+// poolStopCap bounds the FIFO; past it the oldest entries drop (the
+// newest stop is the actionable one, and an unbounded queue would grow
+// with every refused request during a long outage).
+const poolStopCap = 1024
+
+// poolRefusal is the loud per-request failure the relay answers with when
+// nothing eligible serves a request. Code shapes the body for the workflow
+// side: pool_config failures are non-retriable (the model or pool entry
+// named is a maintainer decision); pool_dry failures are the full-pool-dry
+// exhausted face (the run waits — a dry or disabled pool answers waiting,
+// never a config park).
+type poolRefusal struct {
+	status  int
+	code    string
+	message string
+}
+
+const (
+	poolCodeConfig = "pool_config"
+	poolCodeDry    = "pool_dry"
+	poolCodeError  = "pool_error"
+)
+
+// ProbeResult is one probe's outcome, readable in-process by the dash and
+// UI: when the relay last probed the entry, the raw status it saw (0 when
+// the probe never reached an HTTP answer), and the verdict.
+type ProbeResult struct {
+	At     time.Time `json:"at"`
+	Status int       `json:"status"`
+	Live   bool      `json:"live"`
+}
+
+// KeyStatus is one entry's full runtime face — the dash's keys screen and
+// the metrics folds read the pool through this. No key material: the key
+// renders masked only.
+type KeyStatus struct {
+	Alias               string       `json:"alias"`
+	Wire                string       `json:"wire"`
+	URL                 string       `json:"url"`
+	KeyMasked           string       `json:"key_masked"`
+	Models              []string     `json:"models,omitempty"`
+	Tier                int          `json:"tier"`
+	MaxWorkers          int          `json:"max_workers"`
+	MaxRuns             int          `json:"max_runs"`
+	EffectiveMaxWorkers int          `json:"effective_max_workers"`
+	EffectiveMaxRuns    int          `json:"effective_max_runs"`
+	Enabled             bool         `json:"enabled"`
+	DryKind             string       `json:"dry_kind,omitempty"`
+	DryUntil            time.Time    `json:"dry_until,omitempty"`
+	DrySince            time.Time    `json:"dry_since,omitempty"`
+	ExpiresAt           *time.Time   `json:"expires_at,omitempty"`
+	LastUsed            time.Time    `json:"last_used,omitempty"`
+	Inflight            int          `json:"inflight"`
+	Holding             []string     `json:"holding,omitempty"`
+	LastProbe           *ProbeResult `json:"last_probe,omitempty"`
+	AssignedWorkers     []string     `json:"assigned_workers,omitempty"`
+	BoundSeats          []string     `json:"bound_seats,omitempty"`
+	UpdatedAt           time.Time    `json:"updated_at,omitempty"`
+}
+
+// WirePoolState is one wire's pool face on the /status extension: counts
+// only, no identities and no secrets — anything on the host may read the
+// relay listener. Live is the exhausted-backoff check's answer: at least
+// one enabled entry neither dry nor expired means live capacity.
+type WirePoolState struct {
+	Entries   int `json:"entries"`
+	Enabled   int `json:"enabled"`
+	Live      int `json:"live"`
+	Dry       int `json:"dry"`
+	Permanent int `json:"permanent"`
+	Expired   int `json:"expired"`
+	Holding   int `json:"holding"`
+	Stopped   int `json:"stopped"`
+}
+
+// gateWaiter is one request holding at a full key. Priority is the D22
+// consumer priority (1 highest); seq orders same-level arrivals FIFO.
+type gateWaiter struct {
+	consumer string
+	priority int
+	seq      int64
+	deadline time.Time
+	ch       chan struct{}
+}
+
+// entryRuntime is one alias's live gate state: the in-flight count the
+// max-runs cap bounds, and the hold queue in priority-then-arrival order.
+type entryRuntime struct {
+	inflight int
+	waiters  []*gateWaiter
+}
+
+// Pool is the managed key pool's runtime half over its store. Safe for
+// concurrent use; the relay's serving goroutines and the probe loop are
+// its only users in-process, and the dash reads through the exported
+// faces.
+type Pool struct {
+	store *Store
+
+	mu      sync.Mutex
+	runtime map[string]*entryRuntime
+	seq     int64
+	stops   []PoolStop
+	probes  map[string]ProbeResult
+
+	now       func() time.Time
+	client    *http.Client
+	probeStop chan struct{}
+}
+
+// NewPool returns the pool over store. The store is the pool's persistent
+// half — entries, assignments, seats — and must be open (the daemon's
+// sqlite mode); without it there is nothing to serve and nothing to
+// persist dry state to, so every call on such a pool fails loudly.
+func NewPool(store *Store) *Pool {
+	return &Pool{
+		store:   store,
+		runtime: map[string]*entryRuntime{},
+		probes:  map[string]ProbeResult{},
+		now:     time.Now,
+		client:  &http.Client{Timeout: 15 * time.Second},
+	}
+}
+
+// Store exposes the pool's persistent half — the dash mutates entries and
+// seats through it in-process (D21); the CRUD endpoints wrap the same
+// calls.
+func (p *Pool) Store() *Store { return p.store }
+
+var errNoPoolStore = errors.New("metricsrelay: pool has no store wired")
+
+// entryRuntimeOf returns (creating) the gate state for an alias. Caller
+// holds p.mu.
+func (p *Pool) entryRuntimeOf(alias string) *entryRuntime {
+	rt := p.runtime[alias]
+	if rt == nil {
+		rt = &entryRuntime{}
+		p.runtime[alias] = rt
+	}
+	return rt
+}
+
+// entryEligible is the eligibility check every path shares (D13/D23):
+// enabled, not dry (any standing kind holds until the probe or the
+// operator clears it), not expired, and — when the request's model was
+// parsed — serving that model.
+func entryEligible(k *ManagedKey, model string, now time.Time) bool {
+	return k.Enabled && k.DryKind == "" && !k.Expired(now) && k.ServesModel(model)
+}
+
+// acquire selects and admits the serving entry for one request — steps
+// 2 and 3 of the D13 path (pre-flight, throttle gate) in one pass.
+// preferred is the assignment or seat binding's alias ("" for an
+// unassigned worker); pinned selects the preferred entry always and never
+// redirects (D8); priority orders the hold queues. release is non-nil
+// exactly when the entry was admitted and must be called once the
+// response is done. ref is non-nil exactly when nothing was admitted —
+// its shape is the loud 4xx the relay answers with.
+func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, priority int) (k *ManagedKey, release func(), ref *poolRefusal) {
+	if p.store == nil {
+		return nil, nil, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error()}
+	}
+	keys, err := p.store.KeysForWire(wire)
+	if err != nil {
+		return nil, nil, &poolRefusal{http.StatusInternalServerError, poolCodeError, err.Error()}
+	}
+	now := p.now()
+	deadline := now.Add(throttleHoldWait)
+
+	// A pinned worker rides its alias entry always (D8): no redirect, no
+	// scan — the entry's failures are the request's failures, each failure
+	// shape carrying which.
+	if pinned {
+		var pinnedKey *ManagedKey
+		for i := range keys {
+			if keys[i].Alias == preferred {
+				pinnedKey = &keys[i]
+				break
+			}
+		}
+		if pinnedKey == nil {
+			return nil, nil, &poolRefusal{http.StatusBadRequest, poolCodeConfig,
+				fmt.Sprintf("pinned key %q is not enrolled on wire %s", preferred, wire)}
+		}
+		switch {
+		case !pinnedKey.Enabled:
+			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+				fmt.Sprintf("pinned key %q is disabled — the run waits for the operator's re-enable", pinnedKey.Alias)}
+		case pinnedKey.Expired(now):
+			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+				fmt.Sprintf("pinned key %q expired %s — set the expiry to the future or clear it to revive",
+					pinnedKey.Alias, pinnedKey.ExpiresAt.Format(time.RFC3339))}
+		case pinnedKey.DryKind != "":
+			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+				fmt.Sprintf("pinned key %q is dry (%s) — the run waits on revival", pinnedKey.Alias, dryState(pinnedKey, now))}
+		case !pinnedKey.ServesModel(model):
+			return nil, nil, &poolRefusal{http.StatusBadRequest, poolCodeConfig,
+				fmt.Sprintf("pinned key %q does not serve model %q", pinnedKey.Alias, model)}
+		}
+		if !p.admit(consumer, pinnedKey.Alias, priority, EffectiveMaxRuns(*pinnedKey), deadline) {
+			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+				fmt.Sprintf("pinned key %q is at its concurrency cap (%d runs)", pinnedKey.Alias, EffectiveMaxRuns(*pinnedKey))}
+		}
+		p.markUsed(pinnedKey.Alias, now)
+		alias := pinnedKey.Alias
+		return pinnedKey, func() { p.releaseEntry(alias) }, nil
+	}
+
+	// Pool worker or seat: the binding is a preference, not a reservation.
+	// The preferred entry goes first when it is eligible right now (cache
+	// warmth); the rest of the wire's eligible entries follow in the
+	// redirect order — tier ascending, then last-used ascending, then
+	// alias for a stable tie-break.
+	var pref *ManagedKey
+	if preferred != "" {
+		for i := range keys {
+			if keys[i].Alias == preferred {
+				if entryEligible(&keys[i], model, now) {
+					pref = &keys[i]
+				}
+				break
+			}
+		}
+	}
+	cands := make([]*ManagedKey, 0, len(keys)+1)
+	if pref != nil {
+		cands = append(cands, pref)
+	}
+	for i := range keys {
+		k := &keys[i]
+		if k.Alias == preferred || !entryEligible(k, model, now) {
+			continue
+		}
+		cands = append(cands, k)
+	}
+	rest := cands
+	if pref != nil {
+		rest = cands[1:] // the preferred head keeps its place
+	}
+	sort.Slice(rest, func(a, b int) bool {
+		x, y := rest[a], rest[b]
+		if x.Tier != y.Tier {
+			return x.Tier < y.Tier
+		}
+		if !x.LastUsed.Equal(y.LastUsed) {
+			return x.LastUsed.Before(y.LastUsed)
+		}
+		return x.Alias < y.Alias
+	})
+	if len(cands) == 0 {
+		return nil, nil, p.classifyRefusal(keys, wire, model, now)
+	}
+	for _, c := range cands {
+		// The hold budget is the request's, not the candidate's: the
+		// throttle hold on the first pick may spend all of it, and a
+		// redirect that finds the budget spent admits only a key with
+		// capacity free right now — admit's zero-wait fast path answers
+		// before the deadline is ever read, and a spent budget fails a
+		// queued candidate instantly. Either way the total wait is
+		// bounded by throttleHoldWait.
+		if p.admit(consumer, c.Alias, priority, EffectiveMaxRuns(*c), deadline) {
+			p.markUsed(c.Alias, now)
+			alias := c.Alias
+			return c, func() { p.releaseEntry(alias) }, nil
+		}
+	}
+	return nil, nil, p.classifyRefusal(keys, wire, model, now)
+}
+
+// classifyRefusal builds the loud nothing-eligible answer from the wire's
+// pool state. The split is deliberate: a pool that cannot serve the model
+// at all — no entries, or none serving the model — is a config error the
+// workflow parks fast; a pool whose entries are all disabled, dry,
+// expired, or saturated is a waiting state (D18 — disable is waiting,
+// never pool-config), and rides the exhausted face.
+func (p *Pool) classifyRefusal(keys []ManagedKey, wire, model string, now time.Time) *poolRefusal {
+	if len(keys) == 0 {
+		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
+			fmt.Sprintf("no managed keys are enrolled for wire %s", wire)}
+	}
+	ready, serving := 0, 0
+	for i := range keys {
+		k := &keys[i]
+		if !k.Enabled || k.DryKind != "" || k.Expired(now) {
+			continue
+		}
+		ready++
+		if k.ServesModel(model) {
+			serving++
+		}
+	}
+	if ready == 0 {
+		return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+			fmt.Sprintf("every managed key on wire %s is disabled, dry, or expired (%s) — the pool is waiting, not misconfigured",
+				wire, poolState(keys, now))}
+	}
+	if model != "" && serving == 0 {
+		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
+			fmt.Sprintf("no managed key on wire %s serves model %q (%s)", wire, model, poolState(keys, now))}
+	}
+	return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+		fmt.Sprintf("every eligible managed key on wire %s is at its concurrency cap (%s)", wire, poolState(keys, now))}
+}
+
+// poolState renders the wire's entry counts for a refusal message — the
+// model and pool state the loud 4xx names (D17-4).
+func poolState(keys []ManagedKey, now time.Time) string {
+	enabled, dry, expired := 0, 0, 0
+	for i := range keys {
+		k := &keys[i]
+		switch {
+		case k.Expired(now):
+			expired++
+		case k.DryKind != "":
+			dry++
+		case k.Enabled:
+			enabled++
+		}
+	}
+	wire := ""
+	if len(keys) > 0 {
+		wire = keys[0].Wire
+	}
+	return fmt.Sprintf("wire %s: %d entries, %d enabled, %d dry, %d expired",
+		wire, len(keys), enabled, dry, expired)
+}
+
+// dryState renders an entry's dry state for messages: the kind with its
+// boundary when one is stated, the reprobe-pending face when the boundary
+// has passed and the probe has not yet spoken.
+func dryState(k *ManagedKey, now time.Time) string {
+	if k.DryKind == DryPermanent {
+		return "permanent — manual re-enable only"
+	}
+	if now.Before(k.DryUntil) {
+		return fmt.Sprintf("%s until %s", k.DryKind, k.DryUntil.Format(time.RFC3339))
+	}
+	return fmt.Sprintf("%s, reprobe pending", k.DryKind)
+}
+
+// admit takes one in-flight slot on an entry, bounded by its max runs.
+// A newcomer walks straight in when the gate is idle and under cap;
+// otherwise it joins the hold queue (priority 1 over 2 over 3, FIFO
+// within a level — D22) and waits until it heads the queue and capacity
+// frees, or the request's hold budget runs out. The budget is absolute:
+// every waiter of one request shares the same deadline.
+func (p *Pool) admit(consumer, alias string, priority, maxRuns int, deadline time.Time) bool {
+	p.mu.Lock()
+	rt := p.entryRuntimeOf(alias)
+	if len(rt.waiters) == 0 && rt.inflight < maxRuns {
+		rt.inflight++
+		p.mu.Unlock()
+		return true
+	}
+	p.seq++
+	w := &gateWaiter{
+		consumer: consumer,
+		priority: clampPriority(priority),
+		seq:      p.seq,
+		deadline: deadline,
+		ch:       make(chan struct{}, 1),
+	}
+	rt.waiters = insertWaiter(rt.waiters, w)
+	for {
+		if len(rt.waiters) > 0 && rt.waiters[0] == w && rt.inflight < maxRuns {
+			rt.waiters = removeWaiter(rt.waiters, w)
+			rt.inflight++
+			signalHead(rt)
+			p.mu.Unlock()
+			return true
+		}
+		remain := deadline.Sub(p.now())
+		if remain <= 0 {
+			rt.waiters = removeWaiter(rt.waiters, w)
+			signalHead(rt)
+			p.mu.Unlock()
+			return false
+		}
+		p.mu.Unlock()
+		timer := time.NewTimer(remain)
+		select {
+		case <-w.ch:
+		case <-timer.C:
+		}
+		timer.Stop()
+		p.mu.Lock()
+	}
+}
+
+// releaseEntry returns one in-flight slot and wakes the hold queue's head.
+func (p *Pool) releaseEntry(alias string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if rt := p.runtime[alias]; rt != nil && rt.inflight > 0 {
+		rt.inflight--
+		signalHead(rt)
+	}
+}
+
+// clampPriority folds any out-of-range priority onto the D22 default
+// (3, the lowest): an unregistered or misregistered consumer holds last.
+func clampPriority(priority int) int {
+	if priority < 1 || priority > 3 {
+		return 3
+	}
+	return priority
+}
+
+// insertWaiter slots w into the queue by priority then arrival seq.
+func insertWaiter(waiters []*gateWaiter, w *gateWaiter) []*gateWaiter {
+	i := sort.Search(len(waiters), func(i int) bool {
+		q := waiters[i]
+		return q.priority > w.priority || (q.priority == w.priority && q.seq > w.seq)
+	})
+	waiters = append(waiters, nil)
+	copy(waiters[i+1:], waiters[i:])
+	waiters[i] = w
+	return waiters
+}
+
+func removeWaiter(waiters []*gateWaiter, w *gateWaiter) []*gateWaiter {
+	for i, q := range waiters {
+		if q == w {
+			return append(waiters[:i], waiters[i+1:]...)
+		}
+	}
+	return waiters
+}
+
+// signalHead wakes the queue's head — the only waiter whose admission
+// check could have changed.
+func signalHead(rt *entryRuntime) {
+	if len(rt.waiters) > 0 {
+		select {
+		case rt.waiters[0].ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// markUsed stamps the serving entry's last-used time — the LRU dimension
+// of the redirect order. Best-effort: a failed stamp costs one request's
+// LRU accuracy, never the forward.
+func (p *Pool) markUsed(alias string, at time.Time) {
+	if err := p.store.MarkKeyUsed(alias, at); err != nil {
+		log.Printf("metricsrelay: %v", err)
+	}
+}
+
+// markDry writes a dry state the classifier produced. Loud: the log line
+// is how an operator watching the daemon log sees a key go down.
+func (p *Pool) markDry(alias, kind string, until, now time.Time) {
+	if err := p.store.SetKeyDry(alias, kind, until, now); err != nil {
+		log.Printf("metricsrelay: %v", err)
+		return
+	}
+	if kind == "" {
+		log.Printf("metricsrelay: managed key %s re-admitted to the pool", alias)
+		return
+	}
+	log.Printf("metricsrelay: managed key %s marked %s until %s", alias, kind, until.Format(time.RFC3339))
+}
+
+// PushStop appends to the pool's stopped FIFO (D16): the all-dry failures
+// the relay observes, and the wedges the dash pushes through this
+// in-process surface. A (wire, worker, reason) already queued keeps its
+// earliest stop — a thousand refusals during one outage are one stop.
+func (p *Pool) PushStop(st PoolStop) {
+	if st.Priority = clampPriority(st.Priority); st.Reason == "" {
+		st.Reason = StopReasonAllDry
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.stops {
+		if p.stops[i].Wire == st.Wire && p.stops[i].Worker == st.Worker && p.stops[i].Reason == st.Reason {
+			return
+		}
+	}
+	p.stops = append(p.stops, st)
+	if len(p.stops) > poolStopCap {
+		p.stops = p.stops[1:]
+	}
+}
+
+// Stops returns the FIFO's contents in stop order without consuming them.
+func (p *Pool) Stops() []PoolStop {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]PoolStop, len(p.stops))
+	copy(out, p.stops)
+	return out
+}
+
+// TakeStops consumes the FIFO — the orchestration loop's admissions read
+// (P3): everything queued, stop order preserved, queue emptied.
+func (p *Pool) TakeStops() []PoolStop {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := p.stops
+	p.stops = nil
+	return out
+}
+
+// Snapshot returns every entry's full runtime face for the dash and UI.
+// Store failures degrade to fewer rows (logged) — the screen renders what
+// the pool can see, never invents.
+func (p *Pool) Snapshot() []KeyStatus {
+	if p.store == nil {
+		log.Printf("metricsrelay: %v", errNoPoolStore)
+		return nil
+	}
+	keys, err := p.store.Keys()
+	if err != nil {
+		log.Printf("metricsrelay: %v", err)
+		return nil
+	}
+	assigned := map[string][]string{}
+	if as, err := p.store.Assignments(); err != nil {
+		log.Printf("metricsrelay: %v", err)
+	} else {
+		for _, a := range as {
+			assigned[a.Alias] = append(assigned[a.Alias], a.Worker)
+		}
+	}
+	bound := map[string][]string{}
+	if seats, err := p.store.Seats(); err != nil {
+		log.Printf("metricsrelay: %v", err)
+	} else {
+		for _, st := range seats {
+			bound[st.BoundAlias] = append(bound[st.BoundAlias], st.Name)
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]KeyStatus, 0, len(keys))
+	for i := range keys {
+		k := &keys[i]
+		v := KeyStatus{
+			Alias:               k.Alias,
+			Wire:                k.Wire,
+			URL:                 k.URL,
+			KeyMasked:           maskKey(k.Key),
+			Models:              k.Models,
+			Tier:                k.Tier,
+			MaxWorkers:          k.MaxWorkers,
+			MaxRuns:             k.MaxRuns,
+			EffectiveMaxWorkers: EffectiveMaxWorkers(*k),
+			EffectiveMaxRuns:    EffectiveMaxRuns(*k),
+			Enabled:             k.Enabled,
+			DryKind:             k.DryKind,
+			DryUntil:            k.DryUntil,
+			DrySince:            k.DrySince,
+			ExpiresAt:           k.ExpiresAt,
+			LastUsed:            k.LastUsed,
+			AssignedWorkers:     assigned[k.Alias],
+			BoundSeats:          bound[k.Alias],
+			UpdatedAt:           k.UpdatedAt,
+		}
+		if rt := p.runtime[k.Alias]; rt != nil {
+			v.Inflight = rt.inflight
+			for _, w := range rt.waiters {
+				v.Holding = append(v.Holding, w.consumer)
+			}
+		}
+		if pr, ok := p.probes[k.Alias]; ok {
+			pr := pr
+			v.LastProbe = &pr
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// WireStates folds the pool into the per-wire counts the /status extension
+// serves — the exhausted-backoff check reads Live. Stopped carries the
+// FIFO depth for the wire.
+func (p *Pool) WireStates() map[string]WirePoolState {
+	states := map[string]WirePoolState{}
+	if p.store == nil {
+		return states
+	}
+	keys, err := p.store.Keys()
+	if err != nil {
+		log.Printf("metricsrelay: %v", err)
+		return states
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range keys {
+		k := &keys[i]
+		st := states[k.Wire]
+		st.Entries++
+		switch {
+		case k.Expired(now):
+			st.Expired++
+		case k.DryKind == DryPermanent:
+			st.Permanent++
+		case k.DryKind != "":
+			st.Dry++
+		}
+		if k.Enabled && k.DryKind == "" && !k.Expired(now) {
+			st.Live++
+			st.Enabled++
+		} else if k.Enabled {
+			st.Enabled++
+		}
+		if rt := p.runtime[k.Alias]; rt != nil {
+			st.Holding += len(rt.waiters)
+		}
+		states[k.Wire] = st
+	}
+	for i := range p.stops {
+		st := states[p.stops[i].Wire]
+		st.Stopped++
+		states[p.stops[i].Wire] = st
+	}
+	return states
+}
+
+// maskKey renders key material for display: a leading hint and the tail,
+// never the middle. Short keys render as nothing but the ellipsis.
+func maskKey(key string) string {
+	if len(key) <= 8 {
+		return "…"
+	}
+	return key[:3] + "…" + key[len(key)-4:]
+}
+
+// beginProbes starts the reprobe loop (D19/D25): the relay owns the dry
+// state, so the relay re-probes entries at their revival boundaries.
+// Idempotent; the relay starts it when a pool is wired and stops it at
+// close.
+func (p *Pool) beginProbes() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.probeStop != nil {
+		return
+	}
+	p.probeStop = make(chan struct{})
+	go p.probeLoop(p.probeStop)
+}
+
+// stopProbes ends the reprobe loop; a pool never probed is a no-op.
+func (p *Pool) stopProbes() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.probeStop == nil {
+		return
+	}
+	close(p.probeStop)
+	p.probeStop = nil
+}
+
+// probeTick is the reprobe cadence: dry boundaries are minutes long
+// (the kinds' shortest default is 5m), so a half-minute lag on a revival
+// is nothing against the kind constants.
+const probeTick = 30 * time.Second
+
+func (p *Pool) probeLoop(stop chan struct{}) {
+	ticker := time.NewTicker(probeTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			p.probePass()
+		}
+	}
+}
+
+// probePass probes every entry standing at its revival boundary — enabled,
+// dry with a kind that can revive, past its dry_until, not expired (an
+// expired entry never probes: revival there is edit-only, D23) — and
+// re-admits or re-marks per the verdict. Still-dry entries re-mark with
+// the same or the next-stricter kind, never a silent re-admit.
+func (p *Pool) probePass() {
+	if p.store == nil {
+		return
+	}
+	keys, err := p.store.Keys()
+	if err != nil {
+		log.Printf("metricsrelay: probe pass: %v", err)
+		return
+	}
+	for i := range keys {
+		k := &keys[i]
+		now := p.now()
+		if !k.Enabled || k.DryKind == "" || k.DryKind == DryPermanent || k.Expired(now) || now.Before(k.DryUntil) {
+			continue
+		}
+		status, retryAfter, body, perr := p.probeOnce(k)
+		live := perr == nil && probeLive(status)
+		p.setProbe(k.Alias, ProbeResult{At: now, Status: status, Live: live})
+		if live {
+			if err := p.store.ClearKeyDry(k.Alias); err != nil {
+				log.Printf("metricsrelay: %v", err)
+				continue
+			}
+			log.Printf("metricsrelay: managed key %s probe live (status %d) — re-admitted", k.Alias, status)
+			continue
+		}
+		cause := "probe unreachable"
+		if perr != nil {
+			cause = perr.Error()
+		} else {
+			cause = fmt.Sprintf("status %d", status)
+		}
+		kind, until, _ := classifyDry(status, retryAfter, body, p.now())
+		switch {
+		case kind == "" || dryKindRank[kind] < dryKindRank[k.DryKind]:
+			// The probe gave nothing classifiable, or something milder
+			// than the standing kind: hold the stricter kind on its
+			// default boundary and try again there.
+			kind = k.DryKind
+			until = p.now().Add(dryKindDefaults[kind])
+		case until.IsZero() || !until.After(p.now()):
+			until = p.now().Add(dryKindDefaults[kind])
+		}
+		log.Printf("metricsrelay: managed key %s probe still dry (%s) — re-marked %s until %s",
+			k.Alias, cause, kind, until.Format(time.RFC3339))
+		p.markDry(k.Alias, kind, until, p.now())
+	}
+}
+
+// setProbe records one probe outcome for the dash's in-process reads.
+func (p *Pool) setProbe(alias string, res ProbeResult) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.probes[alias] = res
+}
+
+// probeLive reads a probe response as "the key can serve": anything the
+// provider processed past authentication and quota admission — a success,
+// or a request-shape rejection (our minimal body was wrong, the key was
+// not the problem). A quota-dry key answers 429 and a dead key 401/403;
+// neither reads live.
+func probeLive(status int) bool {
+	return (status >= 200 && status < 300) || status == 400 || status == 404 || status == 422
+}
+
+// probeOnce sends the minimal request the probe machinery rides: one
+// token of user content at the entry's first model (a placeholder name
+// when the entry lists none — a model-shape rejection still proves the
+// key passed auth and quota). The probe dials the entry's own url and
+// key directly; it never rides the proxy path, so it lands in no ledger
+// and marks nothing but what probePass decides.
+func (p *Pool) probeOnce(k *ManagedKey) (status int, retryAfter string, body []byte, err error) {
+	u, err := url.Parse(k.URL)
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("key %q url %q: %v", k.Alias, k.URL, err)
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return 0, "", nil, fmt.Errorf("key %q url %q has no scheme/host", k.Alias, k.URL)
+	}
+	path := "/v1/messages"
+	if k.Wire == WireOpenAI {
+		path = "/chat/completions"
+	}
+	model := "probe"
+	if len(k.Models) > 0 {
+		model = k.Models[0]
+	}
+	payload, err := json.Marshal(map[string]any{
+		"model":      model,
+		"max_tokens": 1,
+		"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+	})
+	if err != nil { // unreachable: map of marshalable values
+		return 0, "", nil, err
+	}
+	// The entry's url is a bare origin (PutKey rejects path-bearing ones),
+	// so the probe dials what entryForward composes: scheme and host plus
+	// the wire's provider path.
+	req, err := http.NewRequest(http.MethodPost, u.Scheme+"://"+u.Host+path, bytes.NewReader(payload))
+	if err != nil {
+		return 0, "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	setCredential(req.Header, k.Wire, k.Key)
+	if k.Wire == WireAnthropic {
+		// The Messages API rejects a version-less request with 400 before
+		// auth or quota admission is consulted — and probeLive reads 400
+		// as live — so without it every revival boundary would re-admit a
+		// still-dry key. Same header the provider probe machinery sends.
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return resp.StatusCode, resp.Header.Get("Retry-After"), nil, err
+	}
+	return resp.StatusCode, resp.Header.Get("Retry-After"), b, nil
+}
+
+// classifyDry applies the D19 taxonomy to a raw provider response: status
+// plus structured error type, never message text. dry is true exactly
+// when the response should stand its entry down.
+func classifyDry(status int, retryAfter string, body []byte, now time.Time) (kind string, until time.Time, dry bool) {
+	if status == http.StatusPaymentRequired || errorTypeIsBilling(body) {
+		return DryPermanent, time.Time{}, true
+	}
+	if status != http.StatusTooManyRequests {
+		return "", time.Time{}, false
+	}
+	if reset, found, ok := bodyReset(body, now); found {
+		if ok && reset.After(now) {
+			kind = DryWindow
+			if reset.Sub(now) >= dryWeekThreshold {
+				kind = DryWeek
+			}
+			return kind, reset, true
+		}
+		// The body carried a reset marker whose value was garbage or
+		// already past: the shape says window, the value says nothing —
+		// the kind's default constant.
+		return DryWindow, now.Add(dryWindowDefault), true
+	}
+	if d, ok := retryAfterDelta(retryAfter, now); ok && d > 0 {
+		return DryTransient, now.Add(d), true
+	}
+	return DryTransient, now.Add(dryTransientDefault), true
+}
+
+// billingTypeFragments are the structured error-type substrings that read
+// as a permanent dry: a billing face the operator resolves, not a rate
+// limit the pool waits out. Matched case-insensitively against the body's
+// error.type field — never against message text.
+var billingTypeFragments = []string{"billing", "insufficient"}
+
+// errorTypeIsBilling reports whether the response body's structured error
+// type names a billing/insufficient-quota face. A body that is not an
+// error object reads false.
+func errorTypeIsBilling(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var doc struct {
+		Error struct {
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return false
+	}
+	t := strings.ToLower(doc.Error.Type)
+	for _, frag := range billingTypeFragments {
+		if strings.Contains(t, frag) {
+			return true
+		}
+	}
+	return false
+}
+
+// bodyReset extracts a body-stated reset timestamp from a 429 body — the
+// absolute or relative marker the window/week kinds set their boundary
+// from. found is true when a reset-shaped key stood in the body (top level
+// or the error object); ok is true when its value parsed to a sane time.
+// The first present key in the fixed order decides, garbage included —
+// garbage reads as the kind's default at the caller.
+func bodyReset(body []byte, now time.Time) (until time.Time, found bool, ok bool) {
+	if len(body) == 0 {
+		return time.Time{}, false, false
+	}
+	var doc map[string]any
+	if json.Unmarshal(body, &doc) != nil {
+		return time.Time{}, false, false
+	}
+	if until, found, ok = scanReset(doc, now); found {
+		return until, found, ok
+	}
+	if sub, isMap := doc["error"].(map[string]any); isMap {
+		until, found, ok = scanReset(sub, now)
+	}
+	return until, found, ok
+}
+
+// resetKeys are the body field names a stated reset may ride, in the
+// order the scan prefers them; keys containing "after" carry
+// delta-seconds, the others absolute stamps.
+var resetKeys = []string{"resets_at", "reset_at", "reset", "resets", "retry_after", "retry-after", "reset_after"}
+
+func scanReset(m map[string]any, now time.Time) (until time.Time, found bool, ok bool) {
+	for _, key := range resetKeys {
+		v, has := m[key]
+		if !has {
+			continue
+		}
+		t, parsed := resetValue(v, strings.Contains(key, "after"), now)
+		return t, true, parsed
+	}
+	return time.Time{}, false, false
+}
+
+// resetValue parses one reset marker's value: JSON numbers as
+// delta-seconds (after-keys, or small bare numbers) or epoch seconds /
+// milliseconds (large bare numbers); strings as RFC3339, HTTP-date, or a
+// numeric form of the same. A parsed value outside a day's past to a
+// month's future is garbage — nothing a real reset looks like.
+func resetValue(v any, relative bool, now time.Time) (time.Time, bool) {
+	sane := func(t time.Time) (time.Time, bool) {
+		if t.After(now.Add(-24*time.Hour)) && t.Before(now.Add(30*24*time.Hour)) {
+			return t, true
+		}
+		return time.Time{}, false
+	}
+	numeric := func(n float64) (time.Time, bool) {
+		// Bare numbers read by magnitude: under a billion the only sane
+		// reading is delta-seconds; the epoch-seconds and epoch-millises
+		// ranges sit above it (today's epochs are ~1.8e9 and ~1.8e12).
+		switch {
+		case relative || n < 1e9:
+			return sane(now.Add(time.Duration(n) * time.Second))
+		case n < 1e12:
+			return sane(time.Unix(0, int64(n)*int64(time.Second)))
+		default:
+			return sane(time.Unix(0, int64(n)*int64(time.Millisecond)))
+		}
+	}
+	switch val := v.(type) {
+	case float64:
+		return numeric(val)
+	case string:
+		s := strings.TrimSpace(val)
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return sane(t)
+		}
+		if t, err := http.ParseTime(s); err == nil {
+			return sane(t)
+		}
+		if n, err := strconv.ParseFloat(s, 64); err == nil {
+			return numeric(n)
+		}
+	}
+	return time.Time{}, false
+}
+
+// retryAfterDelta parses the Retry-After header's delta-seconds or
+// HTTP-date form; garbage reads as absent (the kind's default applies).
+func retryAfterDelta(h string, now time.Time) (time.Duration, bool) {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(h); err == nil {
+		return time.Duration(n) * time.Second, true
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		return t.Sub(now), true
+	}
+	return 0, false
+}

@@ -119,6 +119,9 @@ type pipelineRun struct {
 	// starved-run-status version marker: heartbeat stamps StatusStarved
 	// with it, StatusWaiting without, matching whatever history recorded.
 	starvedStatus bool
+	// relayPoolProbe records whether this execution may query the relay pool
+	// through the replay-safe activity used by exhausted backoff.
+	relayPoolProbe bool
 
 	// suiteGate records whether this execution recorded the terminal
 	// suite-freshness version marker; the gate emits activity commands at
@@ -170,6 +173,7 @@ type pipelineRun struct {
 	suiteCommand string
 
 	quotaHeartbeats     int
+	artifactRetries     int
 	consecutiveTimeouts int
 	reviewTimeouts      int
 	// testRebuilds counts the REBUILD rounds the test phase has spent
@@ -388,6 +392,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	}
 	r.vis = visibilityEnabled(ctx)
 	r.starvedStatus = starvedStatusEnabled(ctx)
+	r.relayPoolProbe = workflow.GetVersion(ctx, relayPoolLivenessChangeID, workflow.DefaultVersion, 1) == 1
 	r.suiteGate = suiteFreshnessEnabled(ctx)
 	r.swiftProbe = swiftReviewProbeEnabled(ctx)
 	// Evaluated pre-await like the four gates above — see
@@ -624,6 +629,112 @@ func (r *pipelineRun) heartbeat(err error, stage string) error {
 	return nil
 }
 
+// relayPoolLiveness answers whether the relay pool serving this run still
+// has live capacity — the exhausted backoff's discriminator: full-pool dry
+// keeps the hourly heartbeat, live capacity takes the short retry (the
+// relay redirecting the re-run's request to a live key). The answer comes
+// from the relay's per-wire status extension, which lands with the relay
+// core; before that exists the only answer is unknown, and unknown is
+// treated exactly as the full-pool dry it may be — the hourly heartbeat,
+// byte-identical to the pre-pool behavior — so this dispatch merges safely
+// ahead of the relay.
+//
+// The read is an activity result, never a live in-process relay call inside
+// apiBackoff's dispatch: a decision not derived from recorded history could
+// answer differently on replay and fork the commands the history holds.
+type relayPoolState int
+
+const (
+	relayPoolUnknown relayPoolState = iota
+	relayPoolLive
+	relayPoolDry
+)
+
+const relayPoolLivenessChangeID = "relay-pool-live-backoff"
+
+func (r *pipelineRun) relayPoolLiveness() relayPoolState {
+	if !r.relayPoolProbe {
+		return relayPoolUnknown
+	}
+	var live bool
+	if err := workflow.ExecuteActivity(r.ctx, activities.RelayPoolLivenessActivity).Get(r.ctx, &live); err != nil {
+		return relayPoolUnknown
+	}
+	if live {
+		return relayPoolLive
+	}
+	return relayPoolDry
+}
+
+// apiBackoff absorbs one agent-API failure per its taxonomy kind — the
+// dispatch every isAPIExhaustion call site routes through. Pool config
+// parks fast (non-retriable config error: the model or pool entry named in
+// the error is a maintainer decision, no retry answers it — never the
+// heartbeat, never the transients). A generation artifact takes the short
+// capped re-run. Exhaustion asks the relay pool first — live capacity
+// retries short against a key that can serve, and everything else
+// (full-pool dry, or unknown while the relay's status extension has yet to
+// land) rides the hourly heartbeat unchanged. Errors whose kind predates
+// the typed channel — every history recorded before it existed — answer no
+// kind here and fall through to the heartbeat: the exact decisions their
+// history holds.
+func (r *pipelineRun) apiBackoff(err error, stage string) error {
+	kind, typed := apiErrorKind(err)
+	switch {
+	case typed && kind == activities.APIPoolConfig:
+		// The error text names the model and the pool state the relay
+		// refused (its construction is the emitter's contract); the park
+		// carries it verbatim.
+		return r.park(fmt.Sprintf("agent pool config error (stage %q): %v", stage, err))
+	case typed && kind == activities.APIGenerationArtifact:
+		return r.artifactBackoff(err, stage)
+	case typed && kind == activities.APIExhausted && r.relayPoolLiveness() == relayPoolLive:
+		return r.poolLiveBackoff(stage)
+	}
+	return r.heartbeat(err, stage)
+}
+
+// artifactBackoff absorbs one generation-artifact failure: sleep
+// artifactBackoffInterval and re-run the round, up to maxArtifactRetries,
+// then park. Any completed round resets the streak, like the quota
+// heartbeat's. Unlike the heartbeat there is no wakeup race — the wait is
+// seconds and the provider is not the party that needs to recover.
+func (r *pipelineRun) artifactBackoff(err error, stage string) error {
+	r.artifactRetries++
+	if r.artifactRetries > maxArtifactRetries {
+		return r.park(fmt.Sprintf("agent api generation artifact (retriable) still failing after %d short retries (stage %q): %v",
+			maxArtifactRetries, stage, err))
+	}
+	r.logger.Warn("Generation artifact killed the round; sleeping before re-running it",
+		"Stage", stage, "Retry", r.artifactRetries, "Of", maxArtifactRetries, "Backoff", artifactBackoffInterval)
+	r.setStatus(StatusWaiting)
+	if serr := workflow.Sleep(r.ctx, artifactBackoffInterval); serr != nil {
+		return fmt.Errorf("artifact retry sleep (stage %q): %w", stage, serr)
+	}
+	r.setStatus(StatusRunning)
+	return nil
+}
+
+// poolLiveBackoff re-runs the round on a short timer when the exhausted
+// hit landed on a pool that still has live capacity — the relay redirects
+// the retry's request to a live key, so the hourly heartbeat budget is not
+// spent on a pool that can serve. Uncapped on purpose: the relay dry-marks
+// every key these retries keep failing, so a pool gone dry answers the
+// liveness check dry on the next exhausted hit and the dispatch falls back
+// to the heartbeat — the loop is self-limiting where the capacity state
+// actually lives. If the activity cannot read a complete live summary, the
+// unknown result keeps the hourly heartbeat as the safe fallback.
+func (r *pipelineRun) poolLiveBackoff(stage string) error {
+	r.logger.Warn("Relay pool still has live capacity; short retry before re-running the round",
+		"Stage", stage, "Backoff", poolLiveRetryInterval)
+	r.setStatus(StatusWaiting)
+	if serr := workflow.Sleep(r.ctx, poolLiveRetryInterval); serr != nil {
+		return fmt.Errorf("pool live retry sleep (stage %q): %w", stage, serr)
+	}
+	r.setStatus(StatusRunning)
+	return nil
+}
+
 // jailedAgentActivityChangeID gates the agent-activity rename behind
 // workflow.GetVersion: the activity type name is a wire string whose
 // replay consumer is immutable — the SDK matches replay commands against
@@ -702,6 +813,7 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 		if err == nil {
 			r.consecutiveTimeouts = 0
 			r.quotaHeartbeats = 0
+			r.artifactRetries = 0
 			r.touch()
 			// Any agent round may have edited the worktree — this is the
 			// terminal freshness gate's edit timestamp (suiteStale).
@@ -753,8 +865,8 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			}
 			return activities.AgentRunResult{}, r.park(noDeliveryParkReason(stage, err))
 		}
-		if !killed && isAPIExhaustion(err) {
-			if herr := r.heartbeat(err, stage); herr != nil {
+		if !killed && isAgentAPIError(err) {
+			if herr := r.apiBackoff(err, stage); herr != nil {
 				return activities.AgentRunResult{}, herr
 			}
 			// The heartbeat retries the round after the quota pause; the
@@ -762,6 +874,10 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			// the exhaustion (the live incident: a 27k-token prompt
 			// re-read to 30k on a 32k window, clamping pi to one-token
 			// replies). The retry starts fresh instead of resuming it.
+			// The artifact backoff's re-run starts fresh for the same
+			// reason — the turn it died in is the broken generation — and
+			// the pool-live short retry inherits the flag unused (a
+			// redirected request has no saturated conversation to drop).
 			freshRetry = true
 			retryAttempt = true
 			continue
@@ -953,6 +1069,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		if err == nil {
 			r.reviewTimeouts = 0
 			r.quotaHeartbeats = 0
+			r.artifactRetries = 0
 			r.touch()
 			// The previous round's digest is read before this round's
 			// overwrites it: the verdictless strike accounting below
@@ -1068,8 +1185,8 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// heartbeat can succeed — return instead of burning them.
 			return result, fmt.Errorf("reviewer prompt cannot fit the serving model's context window (focus %q); the prompt size is static, so no retry can succeed: %w", focus, err)
 		}
-		if !killed && isAPIExhaustion(err) {
-			if herr := r.heartbeat(err, "review"); herr != nil {
+		if !killed && isAgentAPIError(err) {
+			if herr := r.apiBackoff(err, "review"); herr != nil {
 				return result, herr
 			}
 			// The retried review runs fresh for pi (the conversation it
@@ -1178,10 +1295,11 @@ func (r *pipelineRun) resolveTestCommand() (string, error) {
 			// carry no salvage seat, so the kill parks like a stuck one.
 			return "", fmt.Errorf("resolve test command: %w", r.park(fmt.Sprintf("test-command discovery round killed on a no-delivery watchdog: %v", err)))
 		}
-		if isAPIExhaustion(err) {
+		if isAgentAPIError(err) {
 			// Test-command discovery runs a jailed agent round, so it
-			// can hit the provider cap too.
-			if herr := r.heartbeat(err, "tests"); herr != nil {
+			// can hit the provider cap too — and the rest of the
+			// taxonomy: the dispatch answers per kind.
+			if herr := r.apiBackoff(err, "tests"); herr != nil {
 				return "", fmt.Errorf("resolve test command: %w", herr)
 			}
 			continue
@@ -1207,6 +1325,7 @@ func (r *pipelineRun) runSuite(command string) (activities.TestResult, error) {
 		// like any other completed round — even a red one, since the
 		// provider was reachable for it.
 		r.quotaHeartbeats = 0
+		r.artifactRetries = 0
 		r.touch()
 		// The terminal freshness gate's suite timestamp (suiteStale): an
 		// execution happened and produced a verdict, red or green.

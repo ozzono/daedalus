@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.temporal.io/sdk/temporal"
+
 	"github.com/ozzono/daedalus/internal/config"
 	"gopkg.in/yaml.v3"
 )
@@ -1350,13 +1352,69 @@ exit 1`)
 		WorktreePath: wt,
 		Prompt:       "do things",
 	})
-	if !errors.Is(err, ErrAPIExhausted) {
-		t.Fatalf("error = %v, want ErrAPIExhausted — the transient serving state must reach the rescue, not park as a genuine failure", err)
-	}
+	// The transient serving state must reach the rescue, not park as a
+	// genuine failure: the exhaustion wrap rides the typed kind across the
+	// boundary.
+	typedKindRide(t, err, APIExhausted)
 	if errors.Is(err, ErrAgentNoDelivery) || errors.Is(err, ErrAgentStuck) {
 		t.Errorf("error %v rides a round-level face, want the exhaustion route alone", err)
 	}
 	if !strings.Contains(err.Error(), "unload is pending") {
 		t.Errorf("error %q must keep the serving stack's reason for the heartbeat's diagnostics", err)
+	}
+}
+
+// TestHandsRoundGenerationArtifactRidesTypedKind pins the artifact face at
+// the round boundary: a hands round whose terminal failed event declares
+// class "retriable" with a model-output artifact reason (the
+// incomplete_tool_call family) routes into the artifact face — its own
+// label, never the exhaustion wording the workflow-side text match would
+// mis-claim — and the activity boundary re-renders it as the typed
+// application error whose detail data carries the taxonomy kind the
+// workflow's backoff dispatches on (the failover-and-dry-hold machinery
+// already ran above this return, reading the family sentinel the artifact
+// face keeps on its chain).
+func TestHandsRoundGenerationArtifactRidesTypedKind(t *testing.T) {
+	resetProviderState(t)
+	handsNoDeliveryRoundEnv(t)
+	wt := gitRepo(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' \
+  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-artifact"}}' \
+  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool_call: the tool call arrived truncated"}}'
+exit 1`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: wt,
+		Prompt:       "do things",
+	})
+	if err == nil {
+		t.Fatal("want error when the round dies on a generation artifact")
+	}
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("error = %v, want the typed application-error ride across the activity boundary", err)
+	}
+	var kind APIErrorKind
+	if !appErr.HasDetails() {
+		t.Fatalf("application error %q carries no detail data; the kind is the one typed field that crosses the boundary", appErr.Error())
+	}
+	if derr := appErr.Details(&kind); derr != nil {
+		t.Fatalf("Details: %v", derr)
+	}
+	if kind != APIGenerationArtifact {
+		t.Errorf("detail kind = %d, want APIGenerationArtifact", kind)
+	}
+	for _, want := range []string{
+		"agent api generation artifact (retriable)",
+		"hands round died on an api error",
+		"incomplete_tool_call",
+	} {
+		if !strings.Contains(appErr.Error(), want) {
+			t.Errorf("error %q should contain %q", appErr.Error(), want)
+		}
+	}
+	if strings.Contains(appErr.Error(), "api exhausted") {
+		t.Errorf("artifact label %q must never say \"api exhausted\"", appErr.Error())
 	}
 }

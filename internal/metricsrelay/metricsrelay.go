@@ -31,6 +31,20 @@
 // operator's price
 // table (the dashboard's models tab) prices entries when the dashboard
 // reads them, and CostUSD is never written.
+//
+// The managed key pool (pool.go, store.go) rides beside all of that, off
+// by default: a worker whose registration carries no managed marker
+// resolves and is served exactly as above — no managed machinery engages.
+// A marker (pool mode, or a pinned alias) moves that worker's wire onto
+// the pool: the relay resolves the serving key from the managed entries
+// (enabled, not dry, not expired, serving the request's model — tier
+// ascending then last-used ascending when the assignment misses), holds
+// it at the per-key concurrency gate, substitutes the entry's key and
+// url upstream, and observes the tee — 429-class responses stand the
+// entry down per the D19 taxonomy, successes stamp the ledger row with
+// the serving alias. Seats (D20) are static consumers beside the worker
+// paths: one bound key each through the identical selection pipeline,
+// attributed seat:<name>.
 package metricsrelay
 
 import (
@@ -45,6 +59,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +75,24 @@ const (
 
 // prefix is the staged path root: /relay/<worker>/<wire>/…
 const prefix = "/relay/"
+
+// seatPrefix is the seats' staged path root: /seat/<seat>/<wire>/… (D20).
+const seatPrefix = "/seat/"
+
+// ModePool is the managed marker's pool value: a worker registered
+// "pool" on a wire rides key_assignments (the placement hint the
+// orchestration loop keeps), with the ephemeral tier-then-LRU redirect
+// when the hint misses. Any other non-empty marker value names a pinned
+// alias — that entry always, no reroute (D8).
+const ModePool = "pool"
+
+// ConsumerType values stamped on ledger rows: which kind of consumer the
+// traffic rode. "" is the unmanaged shape — legacy rows and legacy
+// registrations, byte-identical to the pre-pool ledger.
+const (
+	ConsumerWorker = "worker"
+	ConsumerSeat   = "seat"
+)
 
 // StagedBase joins a relay root, the staged prefix (/relay/<worker>/<wire>)
 // and a provider base URL's path prefix — the base URL a caller stages so
@@ -77,6 +110,22 @@ func StagedBase(root, worker, wire, base string) string {
 	}
 	staged := *r
 	staged.Path = prefix + worker + "/" + wire + strings.TrimSuffix(b.Path, "/")
+	return staged.String()
+}
+
+// StagedManagedBase returns the staged base URL a managed wire's rounds
+// dial: the relay root plus the staged prefix (/relay/<worker>/<wire>)
+// with no upstream path — a managed section carries no provider base URL
+// (the pool entries own the endpoints), so there is no upstream path
+// prefix to preserve, and the serving entry's own origin carries the
+// request path the CLI appends. "" when root does not parse.
+func StagedManagedBase(root, worker, wire string) string {
+	r, err := url.Parse(strings.TrimSuffix(root, "/"))
+	if err != nil {
+		return ""
+	}
+	staged := *r
+	staged.Path = prefix + worker + "/" + wire
 	return staged.String()
 }
 
@@ -110,6 +159,12 @@ type Entry struct {
 	// folded from an OTLP export by the receiver (otel.go) — those rows
 	// carry no per-request status or duration.
 	Source string `json:"source,omitempty"`
+	// ConsumerType stamps the kind of consumer the traffic rode
+	// (ConsumerWorker / ConsumerSeat; "" for the unmanaged shape). Alias
+	// is the serving entry's alias — attribution per key even when the
+	// request redirected (D13) — and Worker is the worker name, or the
+	// seat:<name> pseudo-worker for a seat's request (D20).
+	ConsumerType string `json:"consumer_type,omitempty"`
 }
 
 // Ledger is the relay's usage record: sqlite mode when a Store is wired
@@ -250,7 +305,11 @@ func (l *Ledger) Query(worker string, page, pageSize int) (entries []Entry, tota
 // (the config's key_alias) stamped onto ledger entries beside Queue —
 // metadata about the credential, not a credential. Token is the worker's
 // credential-restoration secret, minted worker-side (NewToken) and
-// presented at every registration and by every keyed round.
+// presented at every registration and by every keyed round. Managed is
+// the optional per-wire pool marker (ModePool, or a pinned alias) that
+// moves the wire's resolution onto the managed key pool; Priority is the
+// worker's D22 consumer priority (1-3) for the throttle-gate hold
+// queues. Both zero on a legacy registration — the pre-pool shape.
 type registration struct {
 	Queue     string
 	Upstreams map[string]*url.URL
@@ -258,6 +317,22 @@ type registration struct {
 	Aliases   map[string]string
 	Token     string
 	Expires   time.Time
+	Managed   map[string]string
+	Priority  int
+}
+
+// RegisterOption carries a registration extension the legacy callers
+// never pass.
+type RegisterOption func(*registration)
+
+// WithManaged arms a registration's pool marker: wire → ModePool (ride
+// the assignments) or a pinned alias (that entry always, D8), plus the
+// worker's D22 consumer priority for the hold queues.
+func WithManaged(managed map[string]string, priority int) RegisterOption {
+	return func(reg *registration) {
+		reg.Managed = managed
+		reg.Priority = priority
+	}
 }
 
 // Registry holds the live registrations. TTL-refreshed: the worker
@@ -289,7 +364,7 @@ func NewRegistry(ttl time.Duration) *Registry {
 // squatter's secret. Expired entries are pruned in the same pass, so a
 // worker that stopped heartbeating is dropped by the next registration
 // from anywhere and the map cannot grow without bound.
-func (r *Registry) Register(worker, queue string, upstreams map[string]*url.URL, keys, aliases map[string]string, token string) error {
+func (r *Registry) Register(worker, queue string, upstreams map[string]*url.URL, keys, aliases map[string]string, token string, opts ...RegisterOption) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
@@ -301,7 +376,11 @@ func (r *Registry) Register(worker, queue string, upstreams map[string]*url.URL,
 	if reg, live := r.m[worker]; live && !tokenPresented(token, reg.Token) {
 		return fmt.Errorf("worker %q is already registered", worker)
 	}
-	r.m[worker] = registration{Queue: queue, Upstreams: upstreams, Keys: keys, Aliases: aliases, Token: token, Expires: now.Add(r.ttl)}
+	reg := registration{Queue: queue, Upstreams: upstreams, Keys: keys, Aliases: aliases, Token: token, Expires: now.Add(r.ttl)}
+	for _, opt := range opts {
+		opt(&reg)
+	}
+	r.m[worker] = reg
 	return nil
 }
 
@@ -369,6 +448,22 @@ func (r *Registry) Resolve(worker, wire string) (upstream *url.URL, queue, alias
 	return u, reg.Queue, reg.Aliases[wire], reg.Keys[wire], reg.Token, known
 }
 
+// ManagedMode reads one worker's pool marker and consumer priority off
+// its live registration — the resolve step's gate. "" means the worker
+// rides the legacy path untouched (D2: the pool is off by default, and a
+// worker with its own key/url or a worker-registered key_alias never
+// engages the managed machinery). A second read beside Resolve rather
+// than a wider signature: the legacy resolve shape is frozen.
+func (r *Registry) ManagedMode(worker, wire string) (mode string, priority int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	reg, known := r.m[worker]
+	if !known || r.now().After(reg.Expires) {
+		return "", 0
+	}
+	return reg.Managed[wire], reg.Priority
+}
+
 // Live reports how many workers currently hold an unexpired registration.
 func (r *Registry) Live() int {
 	r.mu.Lock()
@@ -383,14 +478,70 @@ func (r *Registry) Live() int {
 	return n
 }
 
+// RegistrationView is one live registration's dash-readable face — the
+// orchestration loop's membership read (which workers are on the pool,
+// on which wires, at what consumer priority, polling which queue). No
+// credentials: upstreams, keys, and the restoration token stay behind.
+type RegistrationView struct {
+	Worker   string
+	Queue    string
+	Wires    []string
+	Managed  map[string]string
+	Priority int
+}
+
+// Views returns every unexpired registration's dash-readable face,
+// worker-ascending for stable ordering everywhere the loop scans.
+func (r *Registry) Views() []RegistrationView {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	views := make([]RegistrationView, 0, len(r.m))
+	for name, reg := range r.m {
+		if now.After(reg.Expires) {
+			continue
+		}
+		wires := make([]string, 0, len(reg.Upstreams))
+		for wire := range reg.Upstreams {
+			wires = append(wires, wire)
+		}
+		sort.Strings(wires)
+		managed := make(map[string]string, len(reg.Managed))
+		for wire, marker := range reg.Managed {
+			managed[wire] = marker
+		}
+		views = append(views, RegistrationView{
+			Worker:   name,
+			Queue:    reg.Queue,
+			Wires:    wires,
+			Managed:  managed,
+			Priority: reg.Priority,
+		})
+	}
+	sort.Slice(views, func(a, b int) bool { return views[a].Worker < views[b].Worker })
+	return views
+}
+
 // Relay is the loopback proxy: the metrics daemon owns its lifecycle.
 type Relay struct {
 	ledger   *Ledger
 	registry *Registry
 	captures Captures
+	pool     *Pool // nil = no managed pool wired; every pool face answers off
 	started  time.Time
 	srv      *http.Server
 	listener net.Listener
+}
+
+// Option is a Start extension.
+type Option func(*Relay)
+
+// WithPool wires the managed key pool: the managed markers on
+// registrations begin to engage selection, the seat endpoints and the
+// CRUD endpoints answer, and the reprobe loop runs. Without it the relay
+// is the pre-pool relay, byte for byte (D2 default off).
+func WithPool(p *Pool) Option {
+	return func(r *Relay) { r.pool = p }
 }
 
 // Start binds the relay on 127.0.0.1:port and serves it until Close. The
@@ -398,7 +549,7 @@ type Relay struct {
 // authentication — credential restoration additionally requires the
 // registration's token (see Register), so a loopback peer cannot spend a
 // registered worker's key with a fabricated attribution key.
-func Start(port int, ledger *Ledger, registry *Registry) (*Relay, error) {
+func Start(port int, ledger *Ledger, registry *Registry, opts ...Option) (*Relay, error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		return nil, fmt.Errorf("listen on 127.0.0.1:%d: %w", port, err)
@@ -414,6 +565,15 @@ func Start(port int, ledger *Ledger, registry *Registry) (*Relay, error) {
 		started:  time.Now(),
 		listener: ln,
 	}
+	for _, opt := range opts {
+		opt(r)
+	}
+	// The relay owns the dry state (D25), so the relay runs the reprobe
+	// loop when a pool is wired — started with the listener, stopped at
+	// close.
+	if r.pool != nil {
+		r.pool.beginProbes()
+	}
 	// Close goes through the server so Serve exits on http.ErrServerClosed
 	// (the designed shutdown) rather than a raw accept error.
 	r.srv = &http.Server{Handler: r, ReadHeaderTimeout: 30 * time.Second}
@@ -425,9 +585,18 @@ func Start(port int, ledger *Ledger, registry *Registry) (*Relay, error) {
 	return r, nil
 }
 
+// Pool returns the wired managed pool, or nil — the dash and orchestration
+// read the runtime state in-process through it (D21).
+func (r *Relay) Pool() *Pool { return r.pool }
+
 // Close stops the relay; in-flight requests are not drained — the metrics
 // daemon owns the lifecycle and exits whole.
-func (r *Relay) Close() error { return r.srv.Close() }
+func (r *Relay) Close() error {
+	if r.pool != nil {
+		r.pool.stopProbes()
+	}
+	return r.srv.Close()
+}
 
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	switch {
@@ -448,6 +617,20 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.Write([]byte("{}"))
 	case req.URL.Path == "/capture" && req.Method == http.MethodGet:
 		r.serveCapture(w, req)
+	// The managed pool's surfaces (off entirely with no pool wired): the
+	// seat proxies beside the worker proxies, and the CRUD endpoints the
+	// keys screen's remote callers ride — loopback only, like everything
+	// else on this listener.
+	case strings.HasPrefix(req.URL.Path, seatPrefix):
+		r.serveSeatProxy(w, req)
+	case req.URL.Path == "/keys":
+		r.serveKeysCollection(w, req)
+	case strings.HasPrefix(req.URL.Path, "/keys/"):
+		r.serveKeyItem(w, req)
+	case req.URL.Path == "/seats":
+		r.serveSeatsCollection(w, req)
+	case strings.HasPrefix(req.URL.Path, "/seats/"):
+		r.serveSeatItem(w, req)
 	case strings.HasPrefix(req.URL.Path, prefix):
 		r.serveProxy(w, req)
 	default:
@@ -473,6 +656,14 @@ type registerRequest struct {
 	// credential, not a credential, carried here because the registration
 	// is the one worker→relay channel.
 	Aliases map[string]string `json:"aliases,omitempty"`
+	// Managed is the optional per-wire pool marker: "pool" rides the
+	// assignments, a pinned alias name rides that entry always (D8).
+	// Absent on a legacy registration — the pre-pool shape, byte for
+	// byte.
+	Managed map[string]string `json:"managed,omitempty"`
+	// Priority is the worker's D22 consumer priority (1 highest, 3 the
+	// default) for the throttle-gate hold queues.
+	Priority int `json:"priority,omitempty"`
 	// Token is the worker's own restoration secret (worker-minted — see
 	// Register). Stored, compared, never returned: the response carries no
 	// body.
@@ -521,7 +712,33 @@ func (r *Relay) serveRegister(w http.ResponseWriter, req *http.Request) {
 			aliases[wire] = alias
 		}
 	}
-	if err := r.registry.Register(rr.Worker, rr.Queue, upstreams, keys, aliases, rr.Token); err != nil {
+	// The managed marker (opted-in workers): per staged wire, the pool
+	// mode or a pinned alias, plus the worker's D22 consumer priority for
+	// the hold queues. A registration without the marker is exactly the
+	// legacy shape — the option is not applied and nothing else differs.
+	var opts []RegisterOption
+	if len(rr.Managed) > 0 {
+		for wire, marker := range rr.Managed {
+			if _, staged := upstreams[wire]; !staged {
+				http.Error(w, "metricsrelay: managed marker on unstaged wire "+wire, http.StatusBadRequest)
+				return
+			}
+			if marker == "" {
+				http.Error(w, fmt.Sprintf("metricsrelay: managed marker on wire %s needs %q or a pinned alias", wire, ModePool), http.StatusBadRequest)
+				return
+			}
+		}
+		if rr.Priority < 0 || rr.Priority > 3 {
+			http.Error(w, fmt.Sprintf("metricsrelay: priority %d out of range 0-3 (0 = the default)", rr.Priority), http.StatusBadRequest)
+			return
+		}
+		priority := rr.Priority
+		if priority == 0 {
+			priority = 3
+		}
+		opts = append(opts, WithManaged(rr.Managed, priority))
+	}
+	if err := r.registry.Register(rr.Worker, rr.Queue, upstreams, keys, aliases, rr.Token, opts...); err != nil {
 		http.Error(w, "metricsrelay: "+err.Error(), http.StatusConflict)
 		return
 	}
@@ -558,13 +775,20 @@ func (r *Relay) serveDeregister(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) serveStatus(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	doc := map[string]any{
 		"status":             "ok",
 		"uptime_seconds":     int64(time.Since(r.started) / time.Second),
 		"entries":            r.ledger.Len(),
 		"live_registrations": r.registry.Live(),
-	})
+	}
+	if r.pool != nil {
+		// The pool extension: per-wire liveness for the worker-side
+		// exhausted-backoff check (P1's branch reads it). Counts only —
+		// no identities, no aliases, no key material in the reply.
+		doc["pools"] = r.pool.WireStates()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(doc)
 }
 
 func (r *Relay) serveLedger(w http.ResponseWriter, req *http.Request) {
@@ -616,6 +840,18 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	upstream, queue, alias, cred, regToken, ok := r.registry.Resolve(worker, wire)
 	if !ok {
 		http.Error(w, "metricsrelay: no live registration for worker "+worker+" on wire "+wire, http.StatusBadGateway)
+		return
+	}
+	// The managed branch (D13's five-step path): a worker whose
+	// registration carries the pool marker for this wire resolves through
+	// the managed entries — pre-flight, redirect, throttle gate, entry
+	// substitution, dry observation. Non-pooled workers never reach it:
+	// a worker with its own key/url, or a key_alias riding this same
+	// registration, continues below through the unchanged legacy
+	// restoration path, its provider rate-limit behavior exactly as
+	// before the pool existed (D2 default off).
+	if mode, priority := r.registry.ManagedMode(worker, wire); mode != "" {
+		r.serveManagedProxy(w, req, worker, wire, upstreamPath, queue, regToken, mode, priority)
 		return
 	}
 	// The remainder — the upstream's own path prefix plus whatever the CLI
@@ -746,6 +982,383 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 			})
 		}
 	}
+}
+
+// serveManagedProxy is the D13 five-step path for a pooled worker's wire:
+// resolve (the marker and its assignment, token check unchanged),
+// pre-flight (enabled, dry, expired, serving the request's model — each
+// failure redirecting tier-then-LRU among the eligible), the throttle
+// gate (per-entry in-flight bounded by max runs, priority hold queue,
+// bounded hold then redirect), substitute + forward (the serving entry's
+// key and url), and the tee's observation (429-class stands the entry
+// down per the D19 taxonomy; the ledger row stamps the serving alias).
+// mode is the registration's marker: ModePool (assignment-driven, redirect
+// allowed) or a pinned alias (that entry always, no reroute — D8).
+func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, worker, wire, upstreamPath, queue, regToken, mode string, priority int) {
+	if r.pool == nil {
+		// Memory mode wires no pool: answer the same shaped pool_error a
+		// store-less pool's acquire refuses with, so a managed worker's
+		// rounds fail loudly and legibly rather than as a bare 500.
+		writePoolRefusal(w, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error()})
+		return
+	}
+	// The token check is unchanged: the managed path substitutes a pool
+	// key into the request, and the substitution is gated exactly like
+	// the legacy restoration it extends — a keyed round presenting the
+	// registration's secret. An unkeyed request has no worker credential
+	// behind it (a managed worker registers no local key to pass
+	// through), so it answers unauthorized rather than spend a pool key
+	// ungated.
+	task, role, round, token, keyed := parseAttribution(attributionKey(req, wire))
+	if !keyed || !tokenPresented(token, regToken) {
+		http.Error(w, "metricsrelay: managed wire presents no valid registration token", http.StatusUnauthorized)
+		return
+	}
+	inspect := req.Method == http.MethodPost &&
+		(strings.HasSuffix("/"+upstreamPath, "/chat/completions") ||
+			strings.HasSuffix("/"+upstreamPath, "/v1/messages"))
+	// Pre-flight wants the request's model (serves the model?), so an
+	// inspected request's body buffers up front — the same bytes replay
+	// upstream, and a keyed round's capture keeps them. Bodies past the
+	// cap forward from the buffered head plus the live remainder; their
+	// model reads unparsed and selection skips the model constraint.
+	// ponytail: the model field has sat first in both wires' request
+	// shapes so far — a body that big is a capture-truncating outlier
+	// already.
+	var head []byte
+	var reqCap *cappedBuffer
+	var body io.Reader = req.Body
+	if inspect {
+		b, err := io.ReadAll(io.LimitReader(req.Body, managedBodyCap))
+		if err != nil {
+			http.Error(w, "metricsrelay: read request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		head = b
+		body = io.MultiReader(bytes.NewReader(head), req.Body)
+		if keyed {
+			reqCap = newCappedBuffer(contentCap)
+			reqCap.Write(head)
+		}
+	}
+	model := requestModel(head)
+	// Resolve: pinned rides its alias always; pool mode rides the
+	// worker's assignment hint (the relay never rewrites it — the
+	// ephemeral scan below is what serves when the hint misses, D13).
+	preferred := mode
+	pinned := mode != ModePool
+	// A store-less pool (NewPool(nil)) has nothing to read the hint from:
+	// skip the read rather than dereference the nil store — acquire below
+	// refuses it with the same loud pool_error a pinned worker on this
+	// pool already gets, so both registration modes fail identically.
+	if !pinned && r.pool.store != nil {
+		if alias, found, err := r.pool.store.Assignment(worker, wire); err != nil {
+			log.Printf("metricsrelay: assignment read worker=%s wire=%s: %v", worker, wire, err)
+		} else if found {
+			preferred = alias
+		} else {
+			preferred = ""
+		}
+	}
+	k, release, ref := r.pool.acquire(worker, wire, model, preferred, pinned, priority)
+	if ref != nil {
+		if ref.code == poolCodeDry && !pinned {
+			// A full-pool-dry refusal feeds the pool's stopped FIFO (D16).
+			// Pinned workers and seats never enter it (D8/D20).
+			r.pool.PushStop(PoolStop{Wire: wire, Worker: worker, Priority: priority, Reason: StopReasonAllDry, At: time.Now()})
+		}
+		log.Printf("metricsrelay: pool refusal worker=%s wire=%s model=%q pinned=%v: %s",
+			worker, wire, model, pinned, ref.message)
+		writePoolRefusal(w, ref)
+		return
+	}
+	defer release()
+	start := time.Now()
+	forward, ok := entryForward(k, upstreamPath, req.URL.RawQuery)
+	if !ok {
+		http.Error(w, "metricsrelay: serving entry url has no scheme/host", http.StatusBadGateway)
+		return
+	}
+	fr, ok := r.forwardManaged(w, req, forward, body, wire, k.Key, inspect)
+	if !ok {
+		return
+	}
+	rec := managedRecord{
+		worker:   worker,
+		queue:    queue,
+		task:     task,
+		role:     role,
+		round:    round,
+		keyed:    true,
+		inspect:  inspect,
+		reqCap:   reqCap,
+		consumer: ConsumerWorker,
+	}
+	r.observeManaged(wire, k, rec, start, fr)
+}
+
+// managedRecord carries what one managed request's ledger row and capture
+// need beyond the serving entry — worker (or seat pseudo-worker), queue,
+// the keyed attribution, the request-side capture buffer, and whether the
+// shape is one of the inspected provider calls (only those are recorded;
+// see forward's ledger comment).
+type managedRecord struct {
+	worker   string
+	queue    string
+	task     string
+	role     string
+	round    string
+	keyed    bool
+	inspect  bool
+	reqCap   *cappedBuffer
+	consumer string
+}
+
+// forwardResult is what the observer needs from a completed forward.
+type forwardResult struct {
+	status     int
+	retryAfter string
+	body       []byte // inspected shapes only
+}
+
+// entryForward composes the upstream URL from the serving entry: the
+// entry is a bare origin by enrollment (PutKey rejects path-bearing
+// urls), so it contributes scheme and host only, and the staged path's
+// remainder — the upstream's own path prefix plus whatever the CLI
+// appended — forwards verbatim, the same composition the registered
+// upstream gets.
+func entryForward(k *ManagedKey, upstreamPath, rawQuery string) (string, bool) {
+	u, err := url.Parse(k.URL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", false
+	}
+	forward := u.Scheme + "://" + u.Host + "/" + upstreamPath
+	if rawQuery != "" {
+		forward += "?" + rawQuery
+	}
+	return forward, true
+}
+
+// forwardManaged substitutes the serving entry's credential into the
+// clone of the inbound request, sends it upstream, streams the response
+// back (teeing the body when the shape is inspected), and returns what
+// the observer needs. ok is false when the forward never happened — the
+// error response is already written.
+func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward string, body io.Reader, wire, key string, inspect bool) (forwardResult, bool) {
+	up, err := http.NewRequestWithContext(req.Context(), req.Method, forward, body)
+	if err != nil {
+		http.Error(w, "metricsrelay: build upstream request: "+err.Error(), http.StatusBadGateway)
+		return forwardResult{}, false
+	}
+	// http.NewRequestWithContext leaves ContentLength unset for a body it
+	// did not size itself; without it the forward goes out chunked and a
+	// strict upstream may refuse the length-less request.
+	up.ContentLength = req.ContentLength
+	up.Header = cloneHeaders(req.Header)
+	// A transport asked to negotiate gzip transparently unwraps the body —
+	// pin identity so the bytes tee'd into the ledger are the client's
+	// bytes (same invariant as the legacy path).
+	up.Header.Set("Accept-Encoding", "identity")
+	setCredential(up.Header, wire, key)
+	resp, err := http.DefaultTransport.RoundTrip(up)
+	if err != nil {
+		log.Printf("metricsrelay: upstream unreachable wire=%s: %v", wire, err)
+		http.Error(w, "metricsrelay: upstream unreachable", http.StatusBadGateway)
+		return forwardResult{}, false
+	}
+	defer resp.Body.Close()
+	hdr := w.Header()
+	for k, vv := range resp.Header {
+		if inspect && (k == "Content-Length" || k == "Connection") {
+			// The tee re-chunks (it cannot know the length up front); a
+			// trusted-then-violated Content-Length would truncate the
+			// client's body.
+			continue
+		}
+		if !inspect && (k == "Connection" || k == "Keep-Alive") {
+			continue
+		}
+		for _, v := range vv {
+			hdr.Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	var buf bytes.Buffer
+	if inspect {
+		stream(w, io.TeeReader(resp.Body, &buf))
+		return forwardResult{
+			status:     resp.StatusCode,
+			retryAfter: resp.Header.Get("Retry-After"),
+			body:       buf.Bytes(),
+		}, true
+	}
+	stream(w, resp.Body)
+	return forwardResult{
+		status:     resp.StatusCode,
+		retryAfter: resp.Header.Get("Retry-After"),
+	}, true
+}
+
+// observeManaged lands a completed managed forward's observations: the
+// D19 dry mark the classifier produces from the raw response — the relay
+// owns the dry state (D25), so the mark happens here, at the only point
+// the raw 429-class response is in hand, and for uninspected shapes too
+// (status and Retry-After are shape-independent) — and, for the inspected
+// provider-call shapes only, the usage ledger row stamped with the
+// serving entry's alias and the consumer type (attribution per key even
+// when redirected) and the keyed round's capture. Uninspected calls stay
+// unrecorded for the reason serveProxy's tee gives: this ledger is the
+// usage ledger behind `metrics list`, not a request log.
+func (r *Relay) observeManaged(wire string, k *ManagedKey, rec managedRecord, start time.Time, fr forwardResult) {
+	if rec.inspect {
+		e := Entry{
+			At:           start,
+			Worker:       rec.worker,
+			Queue:        rec.queue,
+			Alias:        k.Alias,
+			Wire:         wire,
+			DurationMS:   time.Since(start).Milliseconds(),
+			Status:       fr.status,
+			ConsumerType: rec.consumer,
+		}
+		if rec.keyed {
+			e.Task, e.Role, e.Round = rec.task, rec.role, rec.round
+		}
+		applyUsage(&e, fr.body)
+		r.ledger.Append(e)
+		log.Printf("metricsrelay: recorded worker=%s wire=%s key=%s model=%s in=%d out=%d status=%d",
+			e.Worker, e.Wire, e.Alias, e.Model, e.InputTokens, e.OutputTokens, e.Status)
+		if rec.keyed {
+			// Keyed rounds capture content beside usage: the round's last
+			// provider call carries the whole conversation its -cot renders.
+			r.captures.Put(rec.task, rec.role, rec.round, CapturedRound{
+				At:       start,
+				Prompt:   rec.reqCap.String(),
+				Response: assistantText(fr.body),
+			})
+		}
+	}
+	if kind, until, dry := classifyDry(fr.status, fr.retryAfter, fr.body, time.Now()); dry {
+		r.pool.markDry(k.Alias, kind, until, time.Now())
+	}
+}
+
+// serveSeatProxy is the seat path (D20): /seat/<seat>/<wire><upstream-path>
+// beside the worker proxies. The seat's optional Bearer secret gates the
+// endpoint (set ⇒ required and matched; unset ⇒ open — the listener is
+// loopback-only, the decided posture); its one bound key resolves through
+// the identical D13 pipeline, with redirect allowed on a bound key that
+// is dry, expired, disabled, or not serving the model. Attribution is the
+// seat:<name> pseudo-worker; nothing else of the pool machinery applies
+// to a seat — no assignment residency, no worker budget, no revival FIFO.
+func (r *Relay) serveSeatProxy(w http.ResponseWriter, req *http.Request) {
+	rest, ok := strings.CutPrefix(req.URL.Path, seatPrefix)
+	seat, remainder, seatFound := strings.Cut(rest, "/")
+	wire, upstreamPath, wireFound := strings.Cut(remainder, "/")
+	if !ok || !seatFound || !wireFound || seat == "" ||
+		(wire != WireAnthropic && wire != WireOpenAI) {
+		http.Error(w, "metricsrelay: seat path needs /seat/<seat>/<wire>/…", http.StatusNotFound)
+		return
+	}
+	if !r.poolReady(w) {
+		return
+	}
+	st, found, err := r.pool.store.Seat(seat)
+	if err != nil {
+		http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !found || !st.Enabled {
+		http.Error(w, "metricsrelay: no such seat (or it is disabled)", http.StatusNotFound)
+		return
+	}
+	if st.Secret != "" {
+		auth := req.Header.Get("Authorization")
+		bearer, _ := strings.CutPrefix(auth, "Bearer ")
+		if !tokenPresented(strings.TrimSpace(bearer), st.Secret) {
+			http.Error(w, "metricsrelay: seat presents no valid secret", http.StatusUnauthorized)
+			return
+		}
+		if wire == WireAnthropic {
+			// The anthropic wire's credential slot is X-Api-Key — the
+			// secret rode Authorization only for this gate and must not
+			// forward upstream (the forward substitutes the entry's key
+			// into X-Api-Key; nothing upstream should see the seat's).
+			req.Header.Del("Authorization")
+		}
+	}
+	inspect := req.Method == http.MethodPost &&
+		(strings.HasSuffix("/"+upstreamPath, "/chat/completions") ||
+			strings.HasSuffix("/"+upstreamPath, "/v1/messages"))
+	// Same model read as the worker path; seats have no per-round
+	// attribution, so no capture rides the buffer.
+	var head []byte
+	var body io.Reader = req.Body
+	if inspect {
+		b, err := io.ReadAll(io.LimitReader(req.Body, managedBodyCap))
+		if err != nil {
+			http.Error(w, "metricsrelay: read request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		head = b
+		body = io.MultiReader(bytes.NewReader(head), req.Body)
+	}
+	model := requestModel(head)
+	pseudo := "seat:" + st.Name
+	k, release, ref := r.pool.acquire(pseudo, wire, model, st.BoundAlias, false, st.Priority)
+	if ref != nil {
+		log.Printf("metricsrelay: pool refusal seat=%s wire=%s model=%q: %s", st.Name, wire, model, ref.message)
+		writePoolRefusal(w, ref)
+		return
+	}
+	defer release()
+	start := time.Now()
+	forward, ok := entryForward(k, upstreamPath, req.URL.RawQuery)
+	if !ok {
+		http.Error(w, "metricsrelay: serving entry url has no scheme/host", http.StatusBadGateway)
+		return
+	}
+	fr, ok := r.forwardManaged(w, req, forward, body, wire, k.Key, inspect)
+	if !ok {
+		return
+	}
+	rec := managedRecord{worker: pseudo, inspect: inspect, consumer: ConsumerSeat}
+	r.observeManaged(wire, k, rec, start, fr)
+}
+
+// requestModel reads the model field off a buffered request body — the
+// pre-flight's model dimension. A body that is not the plain JSON both
+// inspected shapes carry (including one truncated at the buffer cap)
+// reads "".
+func requestModel(body []byte) string {
+	var head struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &head) == nil {
+		return head.Model
+	}
+	return ""
+}
+
+// writePoolRefusal answers with the loud JSON error shape the provider
+// CLIs render: the type field carries the taxonomy face (pool_config vs
+// pool_dry) and the message names the model and the pool state (D17-4).
+func writePoolRefusal(w http.ResponseWriter, ref *poolRefusal) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(ref.status)
+	json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]string{"type": ref.code, "message": ref.message},
+	})
+}
+
+// poolReady gates every pool-backed endpoint: without a wired pool (the
+// default, D2) they answer unavailable rather than pretend.
+func (r *Relay) poolReady(w http.ResponseWriter) bool {
+	if r.pool == nil || r.pool.store == nil {
+		http.Error(w, "metricsrelay: no managed pool wired", http.StatusServiceUnavailable)
+		return false
+	}
+	return true
 }
 
 // stream copies body to w, flushing after every chunk so SSE arrives as
@@ -971,4 +1584,299 @@ func setTokens(e *Entry, u *wireUsage) {
 	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil {
 		e.CacheReadTokens = *u.PromptTokensDetails.CachedTokens
 	}
+}
+
+// keyUpsert is the key CRUD endpoint's body: the entry's configuration
+// face. Dry state and last-used never ride it — an edit preserves the
+// entry's live state; the re-enable action is the dry state's writer.
+type keyUpsert struct {
+	Alias      string     `json:"alias"`
+	Wire       string     `json:"wire"`
+	URL        string     `json:"url"`
+	Key        string     `json:"key"`
+	Models     []string   `json:"models"`
+	Tier       int        `json:"tier"`
+	MaxWorkers int        `json:"max_workers"`
+	MaxRuns    int        `json:"max_runs"`
+	Enabled    *bool      `json:"enabled"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+}
+
+// serveKeysCollection answers GET (the screen's list — every entry's
+// runtime face, key material masked) and POST (an upsert: create, or an
+// edit that preserves the live dry/last-used state).
+func (r *Relay) serveKeysCollection(w http.ResponseWriter, req *http.Request) {
+	if !r.poolReady(w) {
+		return
+	}
+	switch req.Method {
+	case http.MethodGet:
+		views := r.pool.Snapshot()
+		if views == nil {
+			views = []KeyStatus{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"keys": views})
+	case http.MethodPost:
+		var up keyUpsert
+		if err := json.NewDecoder(req.Body).Decode(&up); err != nil {
+			http.Error(w, "metricsrelay: bad key body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		stored, found, err := r.pool.store.Key(up.Alias)
+		if err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		k := ManagedKey{
+			Alias:      up.Alias,
+			Wire:       up.Wire,
+			URL:        up.URL,
+			Key:        up.Key,
+			Models:     cleanModels(up.Models),
+			Tier:       up.Tier,
+			MaxWorkers: up.MaxWorkers,
+			MaxRuns:    up.MaxRuns,
+			ExpiresAt:  up.ExpiresAt,
+			UpdatedAt:  time.Now(),
+		}
+		if found {
+			// An edit: the alias's enrollment age and its live state
+			// survive; only what the body names changes. Expiry edits are
+			// the D23 revival — clearing or future-dating returns an
+			// expired entry to the pool with no probe and no re-enable.
+			k.CreatedAt = stored.CreatedAt
+			k.DryKind, k.DryUntil, k.DrySince = stored.DryKind, stored.DryUntil, stored.DrySince
+			k.LastUsed = stored.LastUsed
+			k.Enabled = stored.Enabled
+			if up.Enabled != nil {
+				k.Enabled = *up.Enabled
+			}
+		} else {
+			// A create defaults to enabled.
+			k.Enabled = up.Enabled == nil || *up.Enabled
+		}
+		if err := r.pool.store.PutKey(k); err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "metricsrelay: keys answers GET and POST", http.StatusMethodNotAllowed)
+	}
+}
+
+// cleanModels trims whitespace and drops empties from a models list.
+func cleanModels(models []string) []string {
+	var out []string
+	for _, m := range models {
+		if m = strings.TrimSpace(m); m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// serveKeyItem answers DELETE /keys/<alias> (refused while consumed —
+// assignments and seats named — unless ?force=1, which cascades the
+// assignments per the D18 confirm) and POST /keys/<alias>/reenable (the
+// screen's dry re-enable: clears the dry state and enables; inert for an
+// expired entry, whose revival is the expiry edit, D23).
+func (r *Relay) serveKeyItem(w http.ResponseWriter, req *http.Request) {
+	if !r.poolReady(w) {
+		return
+	}
+	alias, action, hasAction := strings.Cut(strings.TrimPrefix(req.URL.Path, "/keys/"), "/")
+	switch {
+	case req.Method == http.MethodDelete && !hasAction && alias != "":
+		_, found, err := r.pool.store.Key(alias)
+		if err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !found {
+			http.Error(w, "metricsrelay: no such key "+alias, http.StatusNotFound)
+			return
+		}
+		// The confirm's reads are the guard, not display: a store error
+		// must fail the delete loud, or the empty lists it yields would
+		// wave a consumed key through without the ?force=1 confirm.
+		as, err := r.pool.store.Assignments()
+		if err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var workers []string
+		for _, a := range as {
+			if a.Alias == alias {
+				workers = append(workers, a.Worker)
+			}
+		}
+		seats, err := r.pool.store.SeatsBoundTo(alias)
+		if err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if len(workers) > 0 || len(seats) > 0 {
+			if req.URL.Query().Get("force") != "1" {
+				http.Error(w, fmt.Sprintf("metricsrelay: key %q is consumed — assigned workers %s, bound seats %s; re-issue with ?force=1 after the confirm (the assignments cascade; in-flight rounds die loud at the next request)",
+					alias, strings.Join(workers, ", "), strings.Join(seats, ", ")), http.StatusConflict)
+				return
+			}
+			if err := r.pool.store.DeleteAliasAssignments(alias); err != nil {
+				http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		if err := r.pool.store.DeleteKey(alias); err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case req.Method == http.MethodPost && hasAction && action == "reenable":
+		k, found, err := r.pool.store.Key(alias)
+		if err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !found {
+			http.Error(w, "metricsrelay: no such key "+alias, http.StatusNotFound)
+			return
+		}
+		k.DryKind, k.DryUntil, k.DrySince = "", time.Time{}, time.Time{}
+		k.Enabled = true
+		k.UpdatedAt = time.Now()
+		if err := r.pool.store.PutKey(k); err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "metricsrelay: key item answers DELETE, or POST .../reenable", http.StatusMethodNotAllowed)
+	}
+}
+
+// seatUpsert is the seat CRUD endpoint's body. Secret rides the write
+// only; reads answer has_secret, never the material (D20's masked
+// posture).
+type seatUpsert struct {
+	Name       string `json:"name"`
+	Secret     string `json:"secret"`
+	BoundAlias string `json:"bound_alias"`
+	Priority   int    `json:"priority"`
+	Enabled    *bool  `json:"enabled"`
+}
+
+// seatView is the seat read face: the secret as presence only.
+type seatView struct {
+	Name       string    `json:"name"`
+	HasSecret  bool      `json:"has_secret"`
+	BoundAlias string    `json:"bound_alias"`
+	Priority   int       `json:"priority"`
+	Enabled    bool      `json:"enabled"`
+	CreatedAt  time.Time `json:"created_at,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at,omitempty"`
+}
+
+func seatViewOf(st Seat) seatView {
+	return seatView{
+		Name:       st.Name,
+		HasSecret:  st.Secret != "",
+		BoundAlias: st.BoundAlias,
+		Priority:   st.Priority,
+		Enabled:    st.Enabled,
+		CreatedAt:  st.CreatedAt,
+		UpdatedAt:  st.UpdatedAt,
+	}
+}
+
+// serveSeatsCollection answers GET (the seats list, secret presence only)
+// and POST (an upsert; priority 0 means the seat default 1).
+func (r *Relay) serveSeatsCollection(w http.ResponseWriter, req *http.Request) {
+	if !r.poolReady(w) {
+		return
+	}
+	switch req.Method {
+	case http.MethodGet:
+		seats, err := r.pool.store.Seats()
+		if err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		views := make([]seatView, 0, len(seats))
+		for _, st := range seats {
+			views = append(views, seatViewOf(st))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"seats": views})
+	case http.MethodPost:
+		var up seatUpsert
+		if err := json.NewDecoder(req.Body).Decode(&up); err != nil {
+			http.Error(w, "metricsrelay: bad seat body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if _, found, err := r.pool.store.Key(up.BoundAlias); err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		} else if !found {
+			http.Error(w, fmt.Sprintf("metricsrelay: seat %q cannot bind unknown key %q", up.Name, up.BoundAlias), http.StatusBadRequest)
+			return
+		}
+		if up.Priority == 0 {
+			up.Priority = 1
+		}
+		stored, found, err := r.pool.store.Seat(up.Name)
+		if err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		st := Seat{
+			Name:       up.Name,
+			Secret:     up.Secret,
+			BoundAlias: up.BoundAlias,
+			Priority:   up.Priority,
+			Enabled:    true,
+			UpdatedAt:  time.Now(),
+		}
+		if found {
+			st.CreatedAt = stored.CreatedAt
+			st.Enabled = stored.Enabled
+		}
+		if up.Enabled != nil {
+			st.Enabled = *up.Enabled
+		}
+		if err := r.pool.store.PutSeat(st); err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "metricsrelay: seats answers GET and POST", http.StatusMethodNotAllowed)
+	}
+}
+
+// serveSeatItem answers DELETE /seats/<name>.
+func (r *Relay) serveSeatItem(w http.ResponseWriter, req *http.Request) {
+	if !r.poolReady(w) {
+		return
+	}
+	name := strings.TrimPrefix(req.URL.Path, "/seats/")
+	if req.Method != http.MethodDelete || name == "" || strings.Contains(name, "/") {
+		http.Error(w, "metricsrelay: seat item answers DELETE /seats/<name>", http.StatusMethodNotAllowed)
+		return
+	}
+	_, found, err := r.pool.store.Seat(name)
+	if err != nil {
+		http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !found {
+		http.Error(w, "metricsrelay: no such seat "+name, http.StatusNotFound)
+		return
+	}
+	if err := r.pool.store.DeleteSeat(name); err != nil {
+		http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

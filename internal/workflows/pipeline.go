@@ -242,6 +242,24 @@ const maxIdenticalVerdicts = 3
 // round unchanged.
 const quotaHeartbeatInterval = time.Hour
 
+// artifactBackoffInterval is how long a run sleeps before re-running a
+// round that died on a model-output generation artifact
+// (activities.APIGenerationArtifact). The work and prompt are sound and
+// the generation regenerates, so a short wait covers the transient
+// truncation — never the hourly crawl, whose premise (a dry provider) is
+// false for an artifact.
+const artifactBackoffInterval = 30 * time.Second
+
+// maxArtifactRetries caps the short artifact re-runs; past it the run
+// parks instead of looping on a generation that never comes back whole.
+const maxArtifactRetries = 3
+
+// poolLiveRetryInterval is the exhausted backoff's short wait when the
+// relay pool still reports live capacity: the relay redirects the retry's
+// request to a live key, so the round re-runs soon and the hourly
+// heartbeat budget is not spent on a pool that can serve.
+const poolLiveRetryInterval = 30 * time.Second
+
 // slotBackoffInterval is how long a run sleeps before re-queueing a round
 // that gave up waiting for an agent concurrency slot
 // (activities.ErrAgentSlotsBusy). Unlike the quota heartbeat it is
@@ -1110,9 +1128,49 @@ func isPromptOverflow(err error) bool {
 // Crossing the worker→workflow boundary an activity error survives only as
 // the application error's message text, and the activities wrap the
 // sentinel with %w (directly in runJailed, nested inside test-command
-// discovery), so a plain substring match covers every case.
+// discovery), so a plain substring match covers every case. One taxonomy
+// face deliberately does not match: the activities' generation-artifact
+// errors carry their own label — "generation artifact", never "api
+// exhausted" — and their kind travels as typed detail data (apiErrorKind),
+// so the backoff dispatch reads the kind, never this match.
 func isAPIExhaustion(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAPIExhausted.Error())
+}
+
+// apiErrorKind reads the taxonomy kind an activity error carries across
+// the worker→workflow boundary. The activities attach it as typed detail
+// data on the application error (activities.typedAPIError) — the one
+// field that crosses as data rather than text, so no substring over a
+// message an agent could have printed decides the backoff. Decoded
+// against the known set: a detail that decodes to anything else carries
+// no kind. Old histories record no details (pre-kind errors traveled as
+// text alone), so their replays answer false and fall back to
+// isAPIExhaustion — the same hourly decisions that history recorded.
+func apiErrorKind(err error) (activities.APIErrorKind, bool) {
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) || !appErr.HasDetails() {
+		return 0, false
+	}
+	var k activities.APIErrorKind
+	if appErr.Details(&k) != nil {
+		return 0, false
+	}
+	switch k {
+	case activities.APIExhausted, activities.APIGenerationArtifact, activities.APIPoolConfig:
+		return k, true
+	}
+	return 0, false
+}
+
+// isAgentAPIError reports whether err is an agent API failure at all — the
+// gate every backoff dispatch routes through: a typed taxonomy kind
+// (apiErrorKind), or the pre-kind exhaustion face whose text match is
+// isAPIExhaustion's own boundary.
+func isAgentAPIError(err error) bool {
+	if _, ok := apiErrorKind(err); ok {
+		return true
+	}
+	return isAPIExhaustion(err)
 }
 
 // isNoSuite reports whether err is the activities' ErrNoSuite. Crossing

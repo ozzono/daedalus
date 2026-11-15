@@ -4,14 +4,23 @@
 // fields as columns, At indexed for the age prune and the ascending
 // walks. The golens-metrics embed opens its own connections to the same
 // file (its tables are black-box); this package owns only its namespaced
-// table and touches nothing else in the database.
+// tables and touches nothing else in the database. The managed key pool's
+// persistent state lives beside the ledger in the same file — managed_keys
+// (the enrolled keys, dry state included), key_assignments (the pool
+// workers' locality hints), and seats (the static seat bindings) — config
+// state the age pruner never sweeps, unlike the ledger rows it exists to
+// bound.
 package metricsrelay
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
+	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -44,7 +53,10 @@ CREATE TABLE IF NOT EXISTS relay_entries (
     cost_usd REAL NOT NULL,
     duration_ms INTEGER NOT NULL,
     status INTEGER NOT NULL,
-    source TEXT NOT NULL
+    source TEXT NOT NULL,
+    -- consumer_type postdates the table; DEFAULT '' keeps this face
+    -- fresh-loadable while migrate's ALTER below covers standing files.
+    consumer_type TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_relay_entries_at ON relay_entries(at);
 CREATE INDEX IF NOT EXISTS idx_relay_entries_worker ON relay_entries(worker, at);
@@ -58,12 +70,48 @@ CREATE TABLE IF NOT EXISTS relay_captures (
     PRIMARY KEY (task, role, round)
 );
 CREATE INDEX IF NOT EXISTS idx_relay_captures_at ON relay_captures(at);
+CREATE TABLE IF NOT EXISTS managed_keys (
+    alias TEXT PRIMARY KEY,
+    wire TEXT NOT NULL,
+    url TEXT NOT NULL,
+    key TEXT NOT NULL,
+    models TEXT NOT NULL,
+    tier INTEGER NOT NULL,
+    max_workers INTEGER NOT NULL,
+    max_runs INTEGER NOT NULL,
+    enabled INTEGER NOT NULL,
+    dry_until INTEGER NOT NULL,
+    dry_kind TEXT NOT NULL,
+    dry_since INTEGER NOT NULL,
+    last_used INTEGER NOT NULL,
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_managed_keys_wire ON managed_keys(wire);
+CREATE TABLE IF NOT EXISTS key_assignments (
+    worker TEXT NOT NULL,
+    wire TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (worker, wire)
+);
+CREATE INDEX IF NOT EXISTS idx_key_assignments_alias ON key_assignments(alias);
+CREATE TABLE IF NOT EXISTS seats (
+    name TEXT PRIMARY KEY,
+    secret TEXT NOT NULL,
+    bound_alias TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    enabled INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 `
 
 // relayCols is the SELECT/INSERT column list, in scan and bind order.
 const relayCols = `at, worker, queue, alias, wire, task, role, round, model,
 	input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-	cost_usd, duration_ms, status, source`
+	cost_usd, duration_ms, status, source, consumer_type`
 
 // StoreDSN appends the connection pragmas the shared file needs: WAL so
 // the co-owners' readers never block on the ledger's writes, and a busy
@@ -91,9 +139,13 @@ type Store struct {
 	lastPrune atomic.Int64
 }
 
-// OpenStore opens the shared database at path, ensures the ledger schema,
-// and runs the first age prune. The caller owns the path (MkdirAll'd) and
-// closes the store with the daemon.
+// OpenStore opens the shared database at path, ensures the schema, and
+// runs the first age prune. The caller owns the path (MkdirAll'd) and
+// closes the store with the daemon. The managed pool stores its keys
+// plaintext in this file by decision (D1) — the file permission is the
+// boundary, so the open tightens it to operator-only on every boot
+// (best-effort: a filesystem that refuses the chmod still serves, the
+// posture is the operator's to enforce).
 func OpenStore(path string, maxAge time.Duration) (*Store, error) {
 	db, err := sql.Open("sqlite", StoreDSN(path))
 	if err != nil {
@@ -104,12 +156,69 @@ func OpenStore(path string, maxAge time.Duration) (*Store, error) {
 		return nil, fmt.Errorf("metricsrelay: init ledger schema: %w", err)
 	}
 	s := &Store{db: db, maxAge: maxAge}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("metricsrelay: migrate ledger schema: %w", err)
+	}
+	if err := chmodOperatorOnly(path); err != nil {
+		log.Printf("metricsrelay: %v", err)
+	}
 	if maxAge > 0 {
 		now := time.Now()
 		s.prune(now)
 		s.lastPrune.Store(now.Unix() / int64(time.Hour/time.Second))
 	}
 	return s, nil
+}
+
+// chmodOperatorOnly tightens the database file and its WAL sidecars to
+// operator-only — the plaintext-keys-at-rest boundary (D1). The sidecars
+// may not exist yet on a quiet database; a missing file is fine.
+func chmodOperatorOnly(path string) error {
+	for _, f := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(f, 0o600); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("chmod %s operator-only: %w", f, err)
+		}
+	}
+	return nil
+}
+
+// migrate brings a database created before a schema addition up to date —
+// CREATE TABLE IF NOT EXISTS cannot add a column to a table it finds
+// standing, and sqlite's only additive path is ALTER TABLE. Runs after the
+// schema script on every open; idempotent by inspection.
+func (s *Store) migrate() error {
+	rows, err := s.db.Query(`PRAGMA table_info(relay_entries)`)
+	if err != nil {
+		return err
+	}
+	hasConsumer := false
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull, pk int
+			dflt        any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "consumer_type" {
+			hasConsumer = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasConsumer {
+		if _, err := s.db.Exec(`ALTER TABLE relay_entries ADD COLUMN consumer_type TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close releases the database connection.
@@ -121,10 +230,11 @@ func (s *Store) Close() error { return s.db.Close() }
 // (the task log's best-effort posture). The hourly prune rides along.
 func (s *Store) Append(e Entry) {
 	_, err := s.db.Exec(`INSERT INTO relay_entries (`+relayCols+`) VALUES
-		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.At.UnixNano(), e.Worker, e.Queue, e.Alias, e.Wire, e.Task, e.Role,
 		e.Round, e.Model, e.InputTokens, e.OutputTokens, e.CacheReadTokens,
-		e.CacheWriteTokens, e.CostUSD, e.DurationMS, e.Status, e.Source)
+		e.CacheWriteTokens, e.CostUSD, e.DurationMS, e.Status, e.Source,
+		e.ConsumerType)
 	if err != nil {
 		log.Printf("metricsrelay: ledger insert: %v", err)
 	}
@@ -146,6 +256,11 @@ func (s *Store) maybePrune(now time.Time) {
 }
 
 func (s *Store) prune(now time.Time) {
+	// The age prune sweeps exactly the two observation tables — the
+	// ledger rows and the captures whose life the retention horizon
+	// bounds. The pool's tables (managed_keys, key_assignments, seats)
+	// are configuration, not observation: they are never swept, however
+	// long they sit idle (D18).
 	cutoff := now.Add(-s.maxAge).UnixNano()
 	if _, err := s.db.Exec(`DELETE FROM relay_entries WHERE at < ?`, cutoff); err != nil {
 		log.Printf("metricsrelay: ledger prune: %v", err)
@@ -290,9 +405,525 @@ func scanEntry(rows *sql.Rows) (Entry, error) {
 	if err := rows.Scan(&at, &e.Worker, &e.Queue, &e.Alias, &e.Wire, &e.Task,
 		&e.Role, &e.Round, &e.Model, &e.InputTokens, &e.OutputTokens,
 		&e.CacheReadTokens, &e.CacheWriteTokens, &e.CostUSD, &e.DurationMS,
-		&e.Status, &e.Source); err != nil {
+		&e.Status, &e.Source, &e.ConsumerType); err != nil {
 		return Entry{}, err
 	}
 	e.At = time.Unix(0, at)
 	return e, nil
+}
+
+// TierConcurrencyDefaults is the per-tier concurrency the pool derives
+// when an entry carries no explicit override (D12): a tier-1 key takes 4,
+// tier-2 takes 2, tier-3 takes 1 — of workers placed on it (max workers)
+// and of requests it serves at once (max runs). The map lives here, in the
+// package that owns the pool machinery — never in config: the tiers are
+// the pool's vocabulary, not an operator knob.
+var TierConcurrencyDefaults = map[int]int{1: 4, 2: 2, 3: 1}
+
+// throttleHoldWait bounds how long a request holds at a key that is at its
+// concurrency cap before redirecting elsewhere (D13 review stamp): a full
+// key is load, not death — the wait gives same-key cache warmth a chance,
+// the bound keeps a saturated pool from stacking waits.
+const throttleHoldWait = 10 * time.Second
+
+// EffectiveMaxWorkers resolves an entry's worker cap: the explicit
+// max_workers override, else the tier default. Out-of-range tiers (only
+// possible from a store written outside PutKey's validation) read as the
+// most conservative tier.
+func EffectiveMaxWorkers(k ManagedKey) int {
+	if k.MaxWorkers > 0 {
+		return k.MaxWorkers
+	}
+	return tierConcurrencyDefault(k.Tier)
+}
+
+// EffectiveMaxRuns resolves an entry's per-key in-flight cap: the explicit
+// max_runs override, else the tier default (D12). This is the bound the
+// relay's throttle gate enforces; max_workers is the placement budget the
+// orchestration loop spends.
+func EffectiveMaxRuns(k ManagedKey) int {
+	if k.MaxRuns > 0 {
+		return k.MaxRuns
+	}
+	return tierConcurrencyDefault(k.Tier)
+}
+
+func tierConcurrencyDefault(tier int) int {
+	if d, ok := TierConcurrencyDefaults[tier]; ok {
+		return d
+	}
+	return TierConcurrencyDefaults[3]
+}
+
+// ManagedKey is one enrolled pool key: the credential the relay serves
+// managed wires from, its routing metadata, its concurrency caps, and its
+// live dry state. Keys rest plaintext in the database file by decision —
+// the file permission is the boundary (D1). Models is the list the entry
+// serves (empty serves everything); MaxWorkers/MaxRuns are 0 = tier
+// default (D12); ExpiresAt is the D23 nullable expiry — nil never expires,
+// past means dry-permanent at every eligibility check with revival only by
+// edit. DryKind/DryUntil/DrySince carry the D19 taxonomy state: kind ""
+// is a live entry, DryPermanent never auto-revives.
+type ManagedKey struct {
+	Alias      string
+	Wire       string
+	URL        string
+	Key        string
+	Models     []string
+	Tier       int
+	MaxWorkers int // 0 = tier default
+	MaxRuns    int // 0 = tier default
+	Enabled    bool
+	DryUntil   time.Time
+	DryKind    string
+	DrySince   time.Time
+	LastUsed   time.Time
+	ExpiresAt  *time.Time
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// Expired reports whether the entry's D23 expiry has passed — an expired
+// entry is ineligible everywhere and never probed; it returns to the pool
+// only when the operator moves the date to the future or clears it.
+func (k ManagedKey) Expired(now time.Time) bool {
+	return k.ExpiresAt != nil && now.After(*k.ExpiresAt)
+}
+
+// ServesModel reports whether the entry may carry a request for model:
+// an empty models list serves everything.
+func (k ManagedKey) ServesModel(model string) bool {
+	if model == "" || len(k.Models) == 0 {
+		return true
+	}
+	for _, m := range k.Models {
+		if m == model {
+			return true
+		}
+	}
+	return false
+}
+
+const managedKeyCols = `alias, wire, url, key, models, tier, max_workers,
+	max_runs, enabled, dry_until, dry_kind, dry_since, last_used, expires_at,
+	created_at, updated_at`
+
+// PutKey upserts one entry by alias. CreatedAt survives an update (the
+// alias's enrollment age); everything else takes the stored struct's
+// values, dry state included — a caller that means to keep the dry state
+// reads the row first and writes it back. Validation lives here, the one
+// write path every caller (handler, test, future tooling) routes through.
+func (s *Store) PutKey(k ManagedKey) error {
+	if k.Alias == "" || strings.ContainsAny(k.Alias, "/\x00") {
+		return fmt.Errorf("managed key alias must be non-empty with no '/' (got %q)", k.Alias)
+	}
+	if k.Wire != WireAnthropic && k.Wire != WireOpenAI {
+		return fmt.Errorf("managed key %q: unknown wire %q", k.Alias, k.Wire)
+	}
+	u, err := url.Parse(k.URL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("managed key %q: url %q has no scheme/host", k.Alias, k.URL)
+	}
+	// Entries are bare origins: the request path rides each worker's
+	// staged relay path (the forward composes scheme://host plus that
+	// path alone), so a path-bearing url would sit on the entry unused
+	// by the forward — rejected loud here rather than misrouting every
+	// managed request to a bare-origin endpoint the operator never
+	// configured while the probe certifies the path-prefixed one live.
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("managed key %q: url %q carries a path — entries are bare origins (scheme://host); the request path comes from the staged relay path", k.Alias, k.URL)
+	}
+	if k.Key == "" {
+		return fmt.Errorf("managed key %q: key material is required", k.Alias)
+	}
+	if k.Tier < 1 || k.Tier > 3 {
+		return fmt.Errorf("managed key %q: tier %d out of range 1-3", k.Alias, k.Tier)
+	}
+	if k.MaxWorkers < 0 || k.MaxRuns < 0 {
+		return fmt.Errorf("managed key %q: negative max_workers/max_runs", k.Alias)
+	}
+	models, err := json.Marshal(k.Models)
+	if err != nil { // unreachable: []string always marshals
+		return err
+	}
+	now := time.Now()
+	if k.UpdatedAt.IsZero() {
+		k.UpdatedAt = now
+	}
+	if k.CreatedAt.IsZero() {
+		k.CreatedAt = now
+	}
+	var exp any
+	if k.ExpiresAt != nil {
+		exp = k.ExpiresAt.UnixNano()
+	}
+	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
+		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(alias) DO UPDATE SET
+			wire = excluded.wire, url = excluded.url, key = excluded.key,
+			models = excluded.models, tier = excluded.tier,
+			max_workers = excluded.max_workers, max_runs = excluded.max_runs,
+			enabled = excluded.enabled, dry_until = excluded.dry_until,
+			dry_kind = excluded.dry_kind, dry_since = excluded.dry_since,
+			last_used = excluded.last_used, expires_at = excluded.expires_at,
+			updated_at = excluded.updated_at`,
+		k.Alias, k.Wire, k.URL, k.Key, string(models), k.Tier,
+		k.MaxWorkers, k.MaxRuns, boolInt(k.Enabled), unixNano(k.DryUntil),
+		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
+		k.CreatedAt.UnixNano(), k.UpdatedAt.UnixNano())
+	if err != nil {
+		return fmt.Errorf("metricsrelay: managed key upsert %q: %w", k.Alias, err)
+	}
+	return nil
+}
+
+// Key reads one entry back; found is false when the alias is not enrolled.
+func (s *Store) Key(alias string) (ManagedKey, bool, error) {
+	rows, err := s.db.Query(`SELECT `+managedKeyCols+` FROM managed_keys WHERE alias = ?`, alias)
+	if err != nil {
+		return ManagedKey{}, false, fmt.Errorf("metricsrelay: managed key read %q: %w", alias, err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return ManagedKey{}, false, fmt.Errorf("metricsrelay: managed key read %q: %w", alias, err)
+		}
+		return ManagedKey{}, false, nil
+	}
+	k, err := scanManagedKey(rows)
+	if err != nil {
+		return ManagedKey{}, false, err
+	}
+	return k, true, nil
+}
+
+// Keys returns every enrolled entry, alias-ascending for stable ordering
+// everywhere the pool scans.
+func (s *Store) Keys() ([]ManagedKey, error) {
+	return s.queryKeys(`SELECT ` + managedKeyCols + ` FROM managed_keys ORDER BY alias ASC`)
+}
+
+// KeysForWire returns the entries enrolled on one wire, alias-ascending.
+func (s *Store) KeysForWire(wire string) ([]ManagedKey, error) {
+	return s.queryKeys(`SELECT `+managedKeyCols+` FROM managed_keys WHERE wire = ? ORDER BY alias ASC`, wire)
+}
+
+func (s *Store) queryKeys(q string, args ...any) ([]ManagedKey, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("metricsrelay: managed keys read: %w", err)
+	}
+	defer rows.Close()
+	var out []ManagedKey
+	for rows.Next() {
+		k, err := scanManagedKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metricsrelay: managed keys read: %w", err)
+	}
+	return out, nil
+}
+
+func scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
+	var k ManagedKey
+	var models string
+	var enabled int
+	var dryUntil, drySince, lastUsed, created, updated int64
+	var exp sql.NullInt64
+	if err := rows.Scan(&k.Alias, &k.Wire, &k.URL, &k.Key, &models, &k.Tier,
+		&k.MaxWorkers, &k.MaxRuns, &enabled, &dryUntil, &k.DryKind,
+		&drySince, &lastUsed, &exp, &created, &updated); err != nil {
+		return ManagedKey{}, fmt.Errorf("metricsrelay: managed key scan: %w", err)
+	}
+	_ = json.Unmarshal([]byte(models), &k.Models)
+	k.Enabled = enabled != 0
+	k.DryUntil = unixTime(dryUntil)
+	k.DrySince = unixTime(drySince)
+	k.LastUsed = unixTime(lastUsed)
+	k.CreatedAt = time.Unix(0, created)
+	k.UpdatedAt = time.Unix(0, updated)
+	if exp.Valid {
+		t := time.Unix(0, exp.Int64)
+		k.ExpiresAt = &t
+	}
+	return k, nil
+}
+
+// DeleteKey removes an enrollment. The caller owns the consumed-key guard
+// (assignments cascaded, seats named) — the store deletes the row and
+// nothing else.
+func (s *Store) DeleteKey(alias string) error {
+	if _, err := s.db.Exec(`DELETE FROM managed_keys WHERE alias = ?`, alias); err != nil {
+		return fmt.Errorf("metricsrelay: managed key delete %q: %w", alias, err)
+	}
+	return nil
+}
+
+// MarkKeyUsed stamps an entry's last-used time — the LRU dimension of the
+// redirect order. Operational, not a config edit: updated_at moves only
+// because the row moved.
+func (s *Store) MarkKeyUsed(alias string, at time.Time) error {
+	if _, err := s.db.Exec(`UPDATE managed_keys SET last_used = ?, updated_at = ? WHERE alias = ?`,
+		at.UnixNano(), at.UnixNano(), alias); err != nil {
+		return fmt.Errorf("metricsrelay: managed key mark-used %q: %w", alias, err)
+	}
+	return nil
+}
+
+// SetKeyDry writes an entry's dry state (D19): the classifier's kind and
+// revival boundary. kind "" clears the state (the probe's re-admit and the
+// operator's re-enable both land here via ClearKeyDry).
+func (s *Store) SetKeyDry(alias, kind string, until, since time.Time) error {
+	if _, err := s.db.Exec(`UPDATE managed_keys SET dry_kind = ?, dry_until = ?, dry_since = ?, updated_at = ? WHERE alias = ?`,
+		kind, unixNano(until), unixNano(since), time.Now().UnixNano(), alias); err != nil {
+		return fmt.Errorf("metricsrelay: managed key dry-mark %q: %w", alias, err)
+	}
+	return nil
+}
+
+// ClearKeyDry re-admits a dry entry (the probe-pass verdict or the
+// operator's re-enable). Expiry is untouched — revival there is edit-only
+// (D23).
+func (s *Store) ClearKeyDry(alias string) error {
+	return s.SetKeyDry(alias, "", time.Time{}, time.Time{})
+}
+
+// KeyAssignment is one pool worker's locality hint: the alias the
+// orchestration loop last placed it on for a wire. Never a reservation —
+// the relay's per-request selection treats it as preference only and never
+// rewrites it (D13).
+type KeyAssignment struct {
+	Worker    string
+	Wire      string
+	Alias     string
+	UpdatedAt time.Time
+}
+
+// SetAssignment upserts one worker's placement hint.
+func (s *Store) SetAssignment(worker, wire, alias string) error {
+	if worker == "" || alias == "" {
+		return fmt.Errorf("assignment needs worker and alias (got %q, %q)", worker, alias)
+	}
+	_, err := s.db.Exec(`INSERT INTO key_assignments (worker, wire, alias, updated_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(worker, wire) DO UPDATE SET alias = excluded.alias, updated_at = excluded.updated_at`,
+		worker, wire, alias, time.Now().UnixNano())
+	if err != nil {
+		return fmt.Errorf("metricsrelay: assignment upsert %s/%s: %w", worker, wire, err)
+	}
+	return nil
+}
+
+// Assignment reads one worker's placement hint for a wire; found is false
+// when the worker has none.
+func (s *Store) Assignment(worker, wire string) (string, bool, error) {
+	var alias string
+	var updated int64
+	err := s.db.QueryRow(`SELECT alias, updated_at FROM key_assignments WHERE worker = ? AND wire = ?`,
+		worker, wire).Scan(&alias, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("metricsrelay: assignment read %s/%s: %w", worker, wire, err)
+	}
+	return alias, true, nil
+}
+
+// DeleteAssignment clears one hint (membership change).
+func (s *Store) DeleteAssignment(worker, wire string) error {
+	if _, err := s.db.Exec(`DELETE FROM key_assignments WHERE worker = ? AND wire = ?`, worker, wire); err != nil {
+		return fmt.Errorf("metricsrelay: assignment delete %s/%s: %w", worker, wire, err)
+	}
+	return nil
+}
+
+// DeleteAliasAssignments cascades a key deletion: every worker hint
+// pointing at the alias goes with it.
+func (s *Store) DeleteAliasAssignments(alias string) error {
+	if _, err := s.db.Exec(`DELETE FROM key_assignments WHERE alias = ?`, alias); err != nil {
+		return fmt.Errorf("metricsrelay: assignment cascade %q: %w", alias, err)
+	}
+	return nil
+}
+
+// Assignments returns every hint, worker-then-wire ascending.
+func (s *Store) Assignments() ([]KeyAssignment, error) {
+	rows, err := s.db.Query(`SELECT worker, wire, alias, updated_at FROM key_assignments ORDER BY worker ASC, wire ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("metricsrelay: assignments read: %w", err)
+	}
+	defer rows.Close()
+	var out []KeyAssignment
+	for rows.Next() {
+		var a KeyAssignment
+		var updated int64
+		if err := rows.Scan(&a.Worker, &a.Wire, &a.Alias, &updated); err != nil {
+			return nil, fmt.Errorf("metricsrelay: assignment scan: %w", err)
+		}
+		a.UpdatedAt = time.Unix(0, updated)
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metricsrelay: assignments read: %w", err)
+	}
+	return out, nil
+}
+
+// Seat is one static consumer binding (D20): a named caller that rides the
+// relay's per-request path on its one bound key. A seat shares nothing
+// with the pool machinery — no assignment residency, no worker budget, no
+// revival FIFO — its priority orders only the throttle-gate hold queue.
+// Secret is the optional Bearer the seat endpoint demands (empty is open,
+// loopback posture per D9).
+type Seat struct {
+	Name       string
+	Secret     string
+	BoundAlias string
+	Priority   int // 1-3, the hold-queue order (default 1)
+	Enabled    bool
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+const seatCols = `name, secret, bound_alias, priority, enabled, created_at, updated_at`
+
+// PutSeat upserts one seat by name; CreatedAt survives an update.
+func (s *Store) PutSeat(st Seat) error {
+	if st.Name == "" || strings.ContainsAny(st.Name, "/\x00") {
+		return fmt.Errorf("seat name must be non-empty with no '/' (got %q)", st.Name)
+	}
+	if st.BoundAlias == "" {
+		return fmt.Errorf("seat %q: bound key alias is required", st.Name)
+	}
+	if st.Priority < 1 || st.Priority > 3 {
+		return fmt.Errorf("seat %q: priority %d out of range 1-3", st.Name, st.Priority)
+	}
+	now := time.Now()
+	if st.UpdatedAt.IsZero() {
+		st.UpdatedAt = now
+	}
+	if st.CreatedAt.IsZero() {
+		st.CreatedAt = now
+	}
+	_, err := s.db.Exec(`INSERT INTO seats (`+seatCols+`) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			secret = excluded.secret, bound_alias = excluded.bound_alias,
+			priority = excluded.priority, enabled = excluded.enabled,
+			updated_at = excluded.updated_at`,
+		st.Name, st.Secret, st.BoundAlias, st.Priority, boolInt(st.Enabled),
+		st.CreatedAt.UnixNano(), st.UpdatedAt.UnixNano())
+	if err != nil {
+		return fmt.Errorf("metricsrelay: seat upsert %q: %w", st.Name, err)
+	}
+	return nil
+}
+
+// Seat reads one seat back; found is false when the name is unknown.
+func (s *Store) Seat(name string) (Seat, bool, error) {
+	rows, err := s.db.Query(`SELECT `+seatCols+` FROM seats WHERE name = ?`, name)
+	if err != nil {
+		return Seat{}, false, fmt.Errorf("metricsrelay: seat read %q: %w", name, err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return Seat{}, false, fmt.Errorf("metricsrelay: seat read %q: %w", name, err)
+		}
+		return Seat{}, false, nil
+	}
+	st, err := scanSeat(rows)
+	if err != nil {
+		return Seat{}, false, err
+	}
+	return st, true, nil
+}
+
+// Seats returns every seat, name-ascending.
+func (s *Store) Seats() ([]Seat, error) {
+	rows, err := s.db.Query(`SELECT ` + seatCols + ` FROM seats ORDER BY name ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("metricsrelay: seats read: %w", err)
+	}
+	defer rows.Close()
+	var out []Seat
+	for rows.Next() {
+		st, err := scanSeat(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metricsrelay: seats read: %w", err)
+	}
+	return out, nil
+}
+
+func scanSeat(rows *sql.Rows) (Seat, error) {
+	var st Seat
+	var enabled int
+	var created, updated int64
+	if err := rows.Scan(&st.Name, &st.Secret, &st.BoundAlias, &st.Priority,
+		&enabled, &created, &updated); err != nil {
+		return Seat{}, fmt.Errorf("metricsrelay: seat scan: %w", err)
+	}
+	st.Enabled = enabled != 0
+	st.CreatedAt = time.Unix(0, created)
+	st.UpdatedAt = time.Unix(0, updated)
+	return st, nil
+}
+
+// DeleteSeat removes one seat binding.
+func (s *Store) DeleteSeat(name string) error {
+	if _, err := s.db.Exec(`DELETE FROM seats WHERE name = ?`, name); err != nil {
+		return fmt.Errorf("metricsrelay: seat delete %q: %w", name, err)
+	}
+	return nil
+}
+
+// SeatsBoundTo names every seat bound to an alias — the consumed-key
+// guard's seat half.
+func (s *Store) SeatsBoundTo(alias string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT name FROM seats WHERE bound_alias = ? ORDER BY name ASC`, alias)
+	if err != nil {
+		return nil, fmt.Errorf("metricsrelay: seat binding read: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("metricsrelay: seat binding scan: %w", err)
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+// unixNano serializes a mark time with 0 as the zero-time sentinel: the
+// raw UnixNano of time.Time{} is platform-undefined (it wraps to a 1754
+// wall clock on read), so zero round-trips as zero. unixTime restores it.
+func unixNano(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
+}
+
+func unixTime(n int64) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

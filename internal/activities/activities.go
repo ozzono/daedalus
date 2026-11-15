@@ -433,7 +433,9 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 		res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+foldersNote, input.Folders, agentArgs...)
 	}
 	if err != nil {
-		return AgentRunResult{}, err
+		// The taxonomy kind rides as typed detail data (see typedAPIError):
+		// the workflow's backoff dispatches on it, message text unchanged.
+		return AgentRunResult{}, typedAPIError(err)
 	}
 	// Raw figures per the maintainer decision: the CLI's own duration
 	// figure when it reported one, the measured wall time otherwise (a CLI
@@ -631,7 +633,9 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		res, err = runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, agentArgs...)
 	}
 	if err != nil {
-		return ReviewResult{}, fmt.Errorf("review run: %w", err)
+		// Same typed-kind ride as the agent rounds (see typedAPIError);
+		// the message text keeps its "review run: " prefix verbatim.
+		return ReviewResult{}, typedAPIError(fmt.Errorf("review run: %w", err))
 	}
 	logger := activityLogger(ctx)
 	logger.Info("Reviewer run completed", "Duration", time.Since(start).Round(time.Second))

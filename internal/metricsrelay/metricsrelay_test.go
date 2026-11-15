@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1356,4 +1357,133 @@ func mustURL(t *testing.T, raw string) *url.URL {
 		t.Fatalf("parse %q: %v", raw, err)
 	}
 	return u
+}
+
+// TestStagedManagedBase pins the managed wire's staged-URL composition: the
+// relay root alone carries the /relay/<worker>/<wire> prefix with no
+// upstream path — a managed section configures no provider base URL (the
+// pool entries own the endpoints), so there is no upstream path prefix to
+// preserve; the serving pool entry's own origin carries whatever path the
+// CLI appends. A trailing slash — and a root's own path — are trimmed away;
+// an unparseable root stages nothing.
+func TestStagedManagedBase(t *testing.T) {
+	for _, c := range []struct {
+		name, root, worker, wire, want string
+	}{
+		{
+			name: "openai wire carries no upstream path",
+			root: "http://127.0.0.1:7778", worker: "w", wire: WireOpenAI,
+			want: "http://127.0.0.1:7778/relay/w/openai",
+		},
+		{
+			name: "anthropic wire",
+			root: "http://127.0.0.1:7778", worker: "wrkr", wire: WireAnthropic,
+			want: "http://127.0.0.1:7778/relay/wrkr/anthropic",
+		},
+		{
+			name: "trailing slash on the root is trimmed",
+			root: "http://127.0.0.1:7778/", worker: "w", wire: WireOpenAI,
+			want: "http://127.0.0.1:7778/relay/w/openai",
+		},
+		{
+			name: "a root's own path is replaced, not joined",
+			root: "http://127.0.0.1:7778/base", worker: "w", wire: WireOpenAI,
+			want: "http://127.0.0.1:7778/relay/w/openai",
+		},
+		{
+			name: "unparseable root stages nothing",
+			root: "://bad", worker: "w", wire: WireOpenAI,
+			want: "",
+		},
+	} {
+		if got := StagedManagedBase(c.root, c.worker, c.wire); got != c.want {
+			t.Errorf("%s: StagedManagedBase = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestRegistryViews pins the membership read the orchestration loop scans:
+// every unexpired registration's dash-readable face — worker, queue, the
+// staged wires, the per-wire pool markers, the consumer priority — in
+// worker-ascending order, with the lapsed registration left out and the
+// credentials staying behind (no upstream keys in any view). The managed
+// map is a copy: a caller mutating one view must not corrupt the registry.
+func TestRegistryViews(t *testing.T) {
+	reg := NewRegistry(time.Minute)
+	base := time.Now()
+	reg.now = func() time.Time { return base }
+	up := map[string]*url.URL{
+		"anthropic": {Scheme: "https", Host: "a.example"},
+		"openai":    {Scheme: "https", Host: "o.example"},
+	}
+	// w3 registers first, so its registration lapses 30s before the
+	// others': the views leave it out once past its TTL.
+	reg.Register("w3", "q7", up, nil, nil, testToken)
+	base = base.Add(30 * time.Second)
+	reg.Register("w2", "q-nine", up, nil, nil, testToken,
+		WithManaged(map[string]string{"anthropic": ModePool, "openai": "team-b"}, 1))
+	reg.Register("w1", "q7", up, map[string]string{"anthropic": "sk-real"}, nil, testToken)
+	base = base.Add(45 * time.Second) // 75s after w3's registration, 45 after the rest
+
+	views := reg.Views()
+	if len(views) != 2 {
+		t.Fatalf("Views = %d entries, want the two live registrations", len(views))
+	}
+	if views[0].Worker != "w1" || views[1].Worker != "w2" {
+		t.Fatalf("Views = [%s, %s], want worker-ascending", views[0].Worker, views[1].Worker)
+	}
+	w1 := views[0]
+	if !slices.Equal(w1.Wires, []string{"anthropic", "openai"}) || w1.Queue != "q7" ||
+		w1.Priority != 0 || len(w1.Managed) != 0 {
+		t.Errorf("w1 view = %+v, want the plain registration's face", w1)
+	}
+	w2 := views[1]
+	if !slices.Equal(w2.Wires, []string{"anthropic", "openai"}) || w2.Queue != "q-nine" || w2.Priority != 1 ||
+		w2.Managed["anthropic"] != ModePool || w2.Managed["openai"] != "team-b" || len(w2.Managed) != 2 {
+		t.Errorf("w2 view = %+v, want both markers and the priority carried", w2)
+	}
+
+	// No credentials: the registered real key appears nowhere in the face.
+	raw, err := json.Marshal(views)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "sk-real") {
+		t.Errorf("views carry key material: %s", raw)
+	}
+
+	// The managed map is the view's own: a caller-side write stays there.
+	views[1].Managed["anthropic"] = "corrupted"
+	if again := reg.Views(); again[1].Managed["anthropic"] != ModePool {
+		t.Errorf("after a caller-side mutation the registry reads %q, want the stored marker intact",
+			again[1].Managed["anthropic"])
+	}
+}
+
+// TestManagedProxyWithoutPoolAnswersPoolError pins memory mode's loud
+// posture: the relay without a wired pool (storage_backend: memory) still
+// resolves a registered managed marker onto the managed path and refuses
+// the round with the same shaped pool_error a store-less pool's acquire
+// answers with — a managed worker's round fails legibly instead of as a
+// bare 500, and no upstream is dialed.
+func TestManagedProxyWithoutPoolAnswersPoolError(t *testing.T) {
+	rec := &recorder{}
+	up := scriptedUpstream(rec, http.StatusOK, "", managedReply())
+	defer up.Close()
+
+	_, root := startRelay(t, &Ledger{}, NewRegistry(time.Minute)) // no pool wired
+	registerManagedWorker(t, root, "w-mem", WireOpenAI, up.URL+"/v1", ModePool, 0)
+
+	stagedURL := staged(root, "w-mem", WireOpenAI, up.URL+"/v1")
+	status, body := postRelay(t, stagedURL+"/chat/completions", keyedHeader(WireOpenAI), []byte(`{"model":"glm-managed"}`))
+	if status != http.StatusInternalServerError {
+		t.Fatalf("managed round without a pool = (%d) %s, want the 500 pool refusal", status, body)
+	}
+	doc := decodePoolError(t, status, body)
+	if doc.Error.Type != poolCodeError || !strings.Contains(doc.Error.Message, "no store wired") {
+		t.Errorf("refusal = %+v, want the pool_error face naming the missing store", doc)
+	}
+	if len(rec.all()) != 0 {
+		t.Errorf("the stub upstream saw %d requests, want none (nothing bypasses the missing pool)", len(rec.all()))
+	}
 }

@@ -370,7 +370,7 @@ func parseRoundOutput(agent, stdout string) (thinking, text, session string, usa
 }
 
 // agentAPIError reports the API-level failure a round's structured output
-// declares, "" when none: claude's terminal result event carries
+// declares, ("", 0) when none, with its taxonomy kind: claude's terminal result event carries
 // terminal_reason "api_error" when the CLI died on a provider error
 // (shape verified against the img-upload incident stdout), and pi's
 // json stream folds the same failures into a message whose stopReason is
@@ -398,10 +398,18 @@ func parseRoundOutput(agent, stdout string) (thinking, text, session string, usa
 // the harness cannot know a serving stack's transient vocabulary, and the
 // 409 unload-pending wedge reached this parser as class terminal while
 // the server answered normally minutes later.
-func agentAPIError(agent, stdout string) string {
+// agentAPIError returns the taxonomy kind beside the report: the hands
+// branch decides it — a declared-retriable event whose reason is a
+// model-output artifact (generationArtifactReason) is a generation
+// artifact; every other report, retriable or transient-rider alike, is
+// exhaustion (the rescue those faces share). claude's and pi's faces are
+// exhaustion by definition — their reports say the provider folded, never
+// how the model's turn was shaped.
+func agentAPIError(agent, stdout string) (string, APIErrorKind) {
 	switch agent {
 	case "hands":
 		apiErr := ""
+		var kind APIErrorKind // ("", 0) when no failed event qualifies
 		for line := range strings.SplitSeq(stdout, "\n") {
 			var e handsEvent
 			if json.Unmarshal([]byte(line), &e) != nil {
@@ -422,19 +430,28 @@ func agentAPIError(agent, stdout string) string {
 			// retryable at this boundary regardless of the declared class:
 			// the harness cannot know a serving stack's vocabulary, and
 			// the recorded event is never touched — only this read
-			// reclassifies.
+			// reclassifies. A retriable event whose reason is a
+			// model-output artifact is the generation-artifact kind — the
+			// work is good and the generation was not, a short re-run's
+			// job, never the exhaustion crawl.
 			switch {
 			case e.Payload.Class == "retriable":
 				apiErr = "class retriable: " + e.Payload.Reason
+				if generationArtifactReason(e.Payload.Reason) {
+					kind = APIGenerationArtifact
+				} else {
+					kind = APIExhausted
+				}
 			case transientProviderReason(e.Payload.Reason):
 				declared := e.Payload.Class
 				if declared == "" {
 					declared = "none"
 				}
 				apiErr = "provider transient (declared " + declared + "): " + e.Payload.Reason
+				kind = APIExhausted
 			}
 		}
-		return apiErr
+		return apiErr, kind
 	case "pi":
 		// The last message_end decides, mirroring parsePiStream's own
 		// authority rule: pi writes an error-stopReason message_end the
@@ -462,7 +479,10 @@ func agentAPIError(agent, stdout string) string {
 				errMsg = ""
 			}
 		}
-		return errMsg
+		if errMsg != "" {
+			return errMsg, APIExhausted
+		}
+		return "", 0
 	case "claude":
 		for line := range strings.SplitSeq(stdout, "\n") {
 			var m streamMessage
@@ -471,13 +491,13 @@ func agentAPIError(agent, stdout string) string {
 			}
 			if m.Type == "result" && m.TerminalReason == "api_error" {
 				if m.Result != "" {
-					return "terminal_reason api_error: " + m.Result
+					return "terminal_reason api_error: " + m.Result, APIExhausted
 				}
-				return "terminal_reason api_error"
+				return "terminal_reason api_error", APIExhausted
 			}
 		}
 	}
-	return ""
+	return "", 0
 }
 
 // transientProviderStatus matches the HTTP status a provider error line
@@ -512,6 +532,24 @@ func transientProviderReason(reason string) bool {
 		return strings.Contains(strings.ToLower(reason), "unload")
 	}
 	return true
+}
+
+// generationArtifactReason reports whether a declared-retriable hands
+// failed event's reason names a model-output artifact — the model's own
+// turn coming back broken (the incomplete_tool_call family: the serving
+// wire refused or truncated the tool call the model was emitting), not the
+// provider being dry. Matched on the artifact's shapes — the underscore
+// token and its spaced prose — status-and-type keyed like the transient
+// rider, never on free text around them. Such a failure is retriable by
+// the class the harness declared and worth short attempts: the work and
+// prompt are sound, a re-run regenerates the turn. ponytail: the family
+// list is the one observed shape; an unlisted artifact phrasing still
+// lands in the exhaustion face — bounded (failover, short or hourly
+// retry, park — never silent wrong work) until a live round's reason
+// grows the family.
+func generationArtifactReason(reason string) bool {
+	r := strings.ToLower(reason)
+	return strings.Contains(r, "incomplete_tool_call") || strings.Contains(r, "incomplete tool call")
 }
 
 // handsStuck reports a hands round's structured stream declaring its own

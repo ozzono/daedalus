@@ -430,7 +430,10 @@ func goTotalCoverage(ctx context.Context, profile string) string {
 func ResolveTestCommandActivity(ctx context.Context, worktreePath, agent string) (string, error) {
 	argv, err := nativeTestCommand(ctx, worktreePath, agent)
 	if err != nil {
-		return "", err
+		// The AI discovery round is a jailed agent round; its taxonomy kind
+		// rides as typed detail data like every jailed round's (see
+		// typedAPIError). Non-kind failures pass through untouched.
+		return "", typedAPIError(err)
 	}
 	// Quote element-wise. nativeTestCommand wraps declared and discovered
 	// commands as ["sh", "-c", cmd], and a bare join would let the outer

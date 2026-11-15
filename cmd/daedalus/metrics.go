@@ -362,6 +362,7 @@ func runMetricsDaemon(cfg config.Config) error {
 	// all (storage_backend: memory is the decided no-disk posture).
 	ledger := &metricsrelay.Ledger{}
 	var pstore *priceStore
+	var pool *metricsrelay.Pool
 	if cfg.Metrics.StorageBackend != "memory" {
 		path, err := metricsDBPath(cfg)
 		if err != nil {
@@ -373,6 +374,12 @@ func runMetricsDaemon(cfg config.Config) error {
 		}
 		defer store.Close()
 		ledger = metricsrelay.NewLedger(store)
+		// The managed key pool rides the same store (its tables live beside
+		// the ledger's) — sqlite mode only: memory mode has no file for the
+		// entries, dry state, and assignments to persist, so no pool wires
+		// and every pool face answers off (a managed worker's rounds then
+		// get the loud pool_error refusal, never a silent bypass).
+		pool = metricsrelay.NewPool(store)
 		// The model price table's own connection to the same file — each
 		// owner opens its own, the module's coexistence shape.
 		pstore, err = openPriceStore(path)
@@ -406,11 +413,29 @@ func runMetricsDaemon(cfg config.Config) error {
 	uiSrv.golensSyncLayout()
 
 	registry := metricsrelay.NewRegistry(metricsRegistrationTTL)
-	relay, err := metricsrelay.Start(cfg.Metrics.RelayPort, ledger, registry)
+	relayOpts := []metricsrelay.Option{}
+	if pool != nil {
+		relayOpts = append(relayOpts, metricsrelay.WithPool(pool))
+	}
+	relay, err := metricsrelay.Start(cfg.Metrics.RelayPort, ledger, registry, relayOpts...)
 	if err != nil {
 		return fmt.Errorf("start relay: %w", err)
 	}
 	defer relay.Close()
+
+	// The pool orchestration loop (P3): assignments, revival admissions,
+	// asleep-worker wakeups, wedge detection — one goroutine for the
+	// daemon's life, stopped with it. No pool wired (memory mode), no
+	// loop: there is nothing to orchestrate.
+	stopOrch := make(chan struct{})
+	defer close(stopOrch)
+	if pool != nil {
+		go runPoolOrchestrator(poolOrchestrator{
+			pool:     pool,
+			registry: registry,
+			cfg:      cfg,
+		}, stopOrch)
+	}
 
 	// The UI mux binds all interfaces — the LAN serving Q17 decided (no
 	// auth; the relay stays loopback-only). The dashboard (ui.go, htmx-ui
@@ -612,10 +637,28 @@ func workerFilterNote(worker string) string {
 // a keyless section's pass-through usage labels as nothing. Called once at
 // boot (fail the start when the working listener refuses the endpoint) and
 // refreshed on the heartbeat ticker.
+//
+// The pool extension (config managed_key): a worker whose config enrolls a
+// wire in the managed key pool adds that wire's marker — "pool" or a
+// pinned alias — and its consumer priority to the same registration, and
+// registers no real key for the wire (the pool owns the credential; an
+// ambient key never leaks past the enrollment). A config that enrolls
+// nothing marshals the exact pre-pool body, byte for byte.
 func metricsRegister(cfg config.Config, root, token string) error {
 	upstreams := map[string]string{}
 	keys := map[string]string{}
 	aliases := map[string]string{}
+	// The managed-key enrollment (config managed_key): per enrolled wire,
+	// the registration carries the pool marker and this deployment's
+	// consumer priority, and — because the pool owns the credential — no
+	// local real key. A managed section configures no base URL, and the
+	// ambient environment must not leak one (or a real key) past the
+	// enrollment, so the wire's upstream below is overridden to the relay
+	// root itself: the registry only needs the wire staged (the relay
+	// refuses a marker on an unstaged wire), and the legacy path's
+	// scheme/host never applies to a managed round — the serving pool
+	// entry's origin is dialed instead.
+	managed := cfg.ManagedWires()
 	if v := os.Getenv("ANTHROPIC_BASE_URL"); v != "" {
 		upstreams["anthropic"] = v
 		if k := os.Getenv("ANTHROPIC_API_KEY"); k != "" {
@@ -632,6 +675,10 @@ func metricsRegister(cfg config.Config, root, token string) error {
 		if k := os.Getenv("OPENAI_API_KEY"); k != "" {
 			keys["openai"] = k
 		}
+	}
+	for wire := range managed {
+		upstreams[wire] = root
+		delete(keys, wire)
 	}
 	if cfg.Provider != nil && cfg.Provider.KeyAlias != "" {
 		// The alias labels this section's key, so it rides only a wire
@@ -651,18 +698,25 @@ func metricsRegister(cfg config.Config, root, token string) error {
 		fmt.Printf("metrics relay: no provider base URL configured — nothing registered; rounds dial their CLI defaults and stay invisible to the ledger\n")
 		return nil
 	}
-	body, err := json.Marshal(map[string]any{
+	body := map[string]any{
 		"worker":    cfg.WorkerName(),
 		"queue":     cfg.Temporal.TaskQueue,
 		"upstreams": upstreams,
 		"keys":      keys,
 		"aliases":   aliases,
 		"token":     token,
-	})
+	}
+	if len(managed) > 0 {
+		// The pool extension, on opted-in workers only: a legacy
+		// registration's body stays byte-identical to the pre-pool shape.
+		body["managed"] = managed
+		body["priority"] = cfg.ConsumerPriority()
+	}
+	data, err := json.Marshal(body)
 	if err != nil { // unreachable: map of marshalable values
 		return err
 	}
-	resp, err := metricsHTTP.Post(root+"/register", "application/json", bytes.NewReader(body))
+	resp, err := metricsHTTP.Post(root+"/register", "application/json", bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
