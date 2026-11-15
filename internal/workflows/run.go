@@ -119,6 +119,9 @@ type pipelineRun struct {
 	// starved-run-status version marker: heartbeat stamps StatusStarved
 	// with it, StatusWaiting without, matching whatever history recorded.
 	starvedStatus bool
+	// relayPoolProbe records whether this execution may query the relay pool
+	// through the replay-safe activity used by exhausted backoff.
+	relayPoolProbe bool
 
 	// suiteGate records whether this execution recorded the terminal
 	// suite-freshness version marker; the gate emits activity commands at
@@ -389,6 +392,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	}
 	r.vis = visibilityEnabled(ctx)
 	r.starvedStatus = starvedStatusEnabled(ctx)
+	r.relayPoolProbe = workflow.GetVersion(ctx, relayPoolLivenessChangeID, workflow.DefaultVersion, 1) == 1
 	r.suiteGate = suiteFreshnessEnabled(ctx)
 	r.swiftProbe = swiftReviewProbeEnabled(ctx)
 	// Evaluated pre-await like the four gates above — see
@@ -635,12 +639,8 @@ func (r *pipelineRun) heartbeat(err error, stage string) error {
 // byte-identical to the pre-pool behavior — so this dispatch merges safely
 // ahead of the relay.
 //
-// Deliberately kept as an explicit forward contract until then —
-// relayPoolLive and poolLiveBackoff route nowhere today — the same
-// taxonomy-completes-first shape as activities.APIPoolConfig. When the real
-// read is wired it must reach the workflow through a replay-safe channel
-// (an activity result or query state), never a live in-process call inside
-// apiBackoff's dispatch: a decision not derived from recorded history can
+// The read is an activity result, never a live in-process relay call inside
+// apiBackoff's dispatch: a decision not derived from recorded history could
 // answer differently on replay and fork the commands the history holds.
 type relayPoolState int
 
@@ -650,7 +650,21 @@ const (
 	relayPoolDry
 )
 
-func relayPoolLiveness() relayPoolState { return relayPoolUnknown }
+const relayPoolLivenessChangeID = "relay-pool-live-backoff"
+
+func (r *pipelineRun) relayPoolLiveness() relayPoolState {
+	if !r.relayPoolProbe {
+		return relayPoolUnknown
+	}
+	var live bool
+	if err := workflow.ExecuteActivity(r.ctx, activities.RelayPoolLivenessActivity).Get(r.ctx, &live); err != nil {
+		return relayPoolUnknown
+	}
+	if live {
+		return relayPoolLive
+	}
+	return relayPoolDry
+}
 
 // apiBackoff absorbs one agent-API failure per its taxonomy kind — the
 // dispatch every isAPIExhaustion call site routes through. Pool config
@@ -674,7 +688,7 @@ func (r *pipelineRun) apiBackoff(err error, stage string) error {
 		return r.park(fmt.Sprintf("agent pool config error (stage %q): %v", stage, err))
 	case typed && kind == activities.APIGenerationArtifact:
 		return r.artifactBackoff(err, stage)
-	case typed && kind == activities.APIExhausted && relayPoolLiveness() == relayPoolLive:
+	case typed && kind == activities.APIExhausted && r.relayPoolLiveness() == relayPoolLive:
 		return r.poolLiveBackoff(stage)
 	}
 	return r.heartbeat(err, stage)
@@ -708,8 +722,8 @@ func (r *pipelineRun) artifactBackoff(err error, stage string) error {
 // every key these retries keep failing, so a pool gone dry answers the
 // liveness check dry on the next exhausted hit and the dispatch falls back
 // to the heartbeat — the loop is self-limiting where the capacity state
-// actually lives. Unreachable until the relay's status extension answers
-// the check; until then only unknown exists and nothing routes here.
+// actually lives. If the activity cannot read a complete live summary, the
+// unknown result keeps the hourly heartbeat as the safe fallback.
 func (r *pipelineRun) poolLiveBackoff(stage string) error {
 	r.logger.Warn("Relay pool still has live capacity; short retry before re-running the round",
 		"Stage", stage, "Backoff", poolLiveRetryInterval)

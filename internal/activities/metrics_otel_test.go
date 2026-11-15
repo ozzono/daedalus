@@ -100,6 +100,79 @@ func TestProbeOTelVersionFloors(t *testing.T) {
 	})
 }
 
+// TestMetricsRoundEnvManagedWireKeepsTheRelay pins the managed wire's hold
+// on the relay path: a managed wire (config managed_key) keeps its rounds
+// on the relay even for an OTLP-capable CLI — an OTLP-only round presents
+// no registration token, which the relay's managed path requires before
+// spending a pool credential — so the one-capture-path-per-round contract
+// keeps holding through the relay. The hold binds only while a relay root
+// is still staged: the override and fallback paths strip the roots and keep
+// the otel endpoint, and such a round keeps the agent-native path.
+func TestMetricsRoundEnvManagedWireKeepsTheRelay(t *testing.T) {
+	// The probe caches process-wide on first use; reset it so this test's
+	// fake bin is the one probed, and leave the cache pristine afterwards.
+	writeVersionBin(t, "claude", "2.1.304 (Claude Code)\n")
+	otelProbeOnce = sync.Once{}
+	otelCapable = nil
+	t.Cleanup(func() { otelProbeOnce = sync.Once{}; otelCapable = nil })
+
+	endpoint := "http://127.0.0.1:7778/v1/metrics"
+	managedEnv := func() []string {
+		return append(metricsRoundBaseEnv(),
+			config.MetricsOtelEndpointEnv+"="+endpoint,
+			config.ManagedWiresEnv+"=anthropic")
+	}
+
+	t.Run("a managed wire holds the relay path", func(t *testing.T) {
+		keyedRoundEnv(t, func(ctx context.Context) []string {
+			identity := metricsAttributionKey(ctx, RoleDev)
+			got, args, capture := metricsRoundEnv(ctx, slices.Clone(managedEnv()), RoleDev, "claude")
+			if identity == "" {
+				t.Fatal("no attribution key built inside the activity context")
+			}
+			if args != nil {
+				t.Errorf("otel args = %v, want none (the managed round stays on the relay)", args)
+			}
+			if capture != "" {
+				t.Errorf("capture endpoint = %q, want none surfaced (the relay path rides the staged URLs)", capture)
+			}
+			want := metricsrelay.StagedManagedBase("http://127.0.0.1:7778", "w-metrics", metricsrelay.WireAnthropic)
+			if base := envValue(got, "ANTHROPIC_BASE_URL"); base != want {
+				t.Errorf("ANTHROPIC_BASE_URL = %q, want the managed staged %q", base, want)
+			}
+			if key := envValue(got, "ANTHROPIC_API_KEY"); key != identity+"-rk-regtok" {
+				t.Errorf("ANTHROPIC_API_KEY = %q, want the synthetic key with the token tail", key)
+			}
+			for _, name := range []string{"CLAUDE_CODE_ENABLE_TELEMETRY", "OTEL_RESOURCE_ATTRIBUTES"} {
+				if slices.ContainsFunc(got, func(kv string) bool { return strings.HasPrefix(kv, name+"=") }) {
+					t.Errorf("%s staged on a managed round, want the relay path only", name)
+				}
+			}
+			return nil
+		})
+	})
+
+	t.Run("stripped roots release the hold", func(t *testing.T) {
+		env := managedEnv()
+		env = removeEnvVar(env, config.MetricsRelayAnthropicEnv)
+		env = removeEnvVar(env, config.MetricsRelayOpenAIEnv)
+
+		got, args, capture := metricsRoundEnv(context.Background(), env, RoleDev, "claude")
+		if args != nil {
+			t.Errorf("otel args = %v, want none (claude stages env, not argv)", args)
+		}
+		if capture != endpoint {
+			t.Errorf("capture endpoint = %q, want %q (the override shape keeps telemetry coverage)", capture, endpoint)
+		}
+		if base := envValue(got, "ANTHROPIC_BASE_URL"); base != "https://primary.example" {
+			t.Errorf("ANTHROPIC_BASE_URL = %q, want the round's own endpoint untouched", base)
+		}
+		if attrs := envValue(got, "OTEL_RESOURCE_ATTRIBUTES"); !strings.HasPrefix(attrs, "service.name=claude-code,daedalus.worker=w-metrics,") {
+			t.Errorf("OTEL_RESOURCE_ATTRIBUTES = %q, want the agent-native staging", attrs)
+		}
+	})
+}
+
 // TestClaudeOtelEnvStagesTheEightNames pins the metrics-on claude staging:
 // the eight documented env names with their exact values — the enable
 // switch, the otlp http/json exporter pointed at the endpoint, the

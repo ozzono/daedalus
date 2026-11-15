@@ -2,6 +2,8 @@ package activities
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,28 @@ import (
 	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/metricsrelay"
 )
+
+func TestRelayPoolLivenessActivityReadsStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/status" {
+			t.Errorf("status path = %q, want /status", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"pools":{"anthropic":{"live":1}}}`))
+	}))
+	defer server.Close()
+	t.Setenv(config.MetricsRelayAnthropicEnv, server.URL+"/relay/worker/anthropic")
+	t.Setenv(config.MetricsRelayOpenAIEnv, "")
+	t.Setenv(config.ManagedWiresEnv, "anthropic")
+
+	live, err := RelayPoolLivenessActivity(context.Background())
+	if err != nil {
+		t.Fatalf("RelayPoolLivenessActivity: %v", err)
+	}
+	if !live {
+		t.Fatal("RelayPoolLivenessActivity = false, want live")
+	}
+}
 
 // metricsRoundBaseEnv is the environment a metrics-enabled worker hands a
 // round: the provider settings, the worker's name, and the relay roots the
@@ -268,4 +292,98 @@ func TestRunJailedMetricsStaging(t *testing.T) {
 	if got := env["ANTHROPIC_API_KEY"]; got != "sk-primary" {
 		t.Errorf("round env ANTHROPIC_API_KEY = %q, want the unkeyed round's own untouched", got)
 	}
+}
+
+// TestMetricsRelayEnvStagesManagedWire pins the managed wire's staging
+// (config managed_key): the base URL is constructed from the relay root
+// alone — no upstream path prefix to preserve, the serving pool entry's
+// origin carries whatever path the CLI appends — and the synthetic
+// attribution key installs even into an empty credential slot, since no
+// local real key exists to displace and the relay refuses an unkeyed
+// managed round. The identity-less corner (no activity context — tests)
+// stays unstaged entirely: the round rides ambient rather than a guaranteed
+// relay refusal. A wire that enrolls nothing keeps the legacy staging, so
+// one managed wire never disturbs its neighbor.
+func TestMetricsRelayEnvStagesManagedWire(t *testing.T) {
+	wantManagedBase := metricsrelay.StagedManagedBase("http://127.0.0.1:7778", "w-metrics", metricsrelay.WireAnthropic)
+
+	t.Run("a keyed managed round stages the root-alone base and mints the key into the empty slot", func(t *testing.T) {
+		env := metricsRoundBaseEnv()
+		env = removeEnvVar(env, "ANTHROPIC_API_KEY") // a managed section carries no key of its own
+		env = append(env, config.ManagedWiresEnv+"=anthropic")
+
+		got := keyedRoundEnv(t, func(ctx context.Context) []string {
+			out := metricsRelayEnv(ctx, env, RoleDev)
+			return append(out, "DAEDALUS_TEST_ATTRIBUTION="+metricsAttributionKey(ctx, RoleDev))
+		})
+		if base := envValue(got, "ANTHROPIC_BASE_URL"); base != wantManagedBase {
+			t.Errorf("ANTHROPIC_BASE_URL = %q, want the managed staged %q (no upstream path)", base, wantManagedBase)
+		}
+		identity := envValue(got, "DAEDALUS_TEST_ATTRIBUTION")
+		if identity == "" {
+			t.Fatal("no attribution key built inside the activity context")
+		}
+		if gotKey := envValue(got, "ANTHROPIC_API_KEY"); gotKey != identity+"-rk-regtok" {
+			t.Errorf("ANTHROPIC_API_KEY = %q, want the synthetic key %q minted into the empty slot with the token tail", gotKey, identity)
+		}
+	})
+
+	t.Run("the identity-less corner stays unstaged", func(t *testing.T) {
+		env := metricsRoundBaseEnv()
+		env = removeEnvVar(env, "ANTHROPIC_API_KEY")
+		env = removeEnvVar(env, "OPENAI_API_KEY")
+		env = append(env, config.ManagedWiresEnv+"=anthropic,openai")
+
+		got := metricsRelayEnv(context.Background(), append([]string(nil), env...), RoleDev)
+		if !slices.Equal(got, env) {
+			t.Errorf("an unkeyed managed round rewired the env: %v, want it riding ambient untouched", got)
+		}
+	})
+
+	t.Run("the openai wire stages both URL vars from the root alone", func(t *testing.T) {
+		env := metricsRoundBaseEnv()
+		env = removeEnvVar(env, "OPENAI_API_KEY")
+		env = append(env, config.ManagedWiresEnv+"=openai")
+
+		got := keyedRoundEnv(t, func(ctx context.Context) []string {
+			out := metricsRelayEnv(ctx, env, RoleDev)
+			return append(out, "DAEDALUS_TEST_ATTRIBUTION="+metricsAttributionKey(ctx, RoleDev))
+		})
+		wantOpenAI := metricsrelay.StagedManagedBase("http://127.0.0.1:7778", "w-metrics", metricsrelay.WireOpenAI)
+		for _, name := range []string{"OPENAI_BASE_URL", "OPENAI_API_BASE"} {
+			if gotVal := envValue(got, name); gotVal != wantOpenAI {
+				t.Errorf("%s = %q, want the managed staged %q (versions disagree on which they honor)", name, gotVal, wantOpenAI)
+			}
+		}
+		identity := envValue(got, "DAEDALUS_TEST_ATTRIBUTION")
+		if gotKey := envValue(got, "OPENAI_API_KEY"); gotKey != identity+"-rk-regtok" {
+			t.Errorf("OPENAI_API_KEY = %q, want the synthetic key minted into the empty slot", gotKey)
+		}
+	})
+
+	t.Run("an unmanaged wire keeps the legacy staging beside a managed one", func(t *testing.T) {
+		env := metricsRoundBaseEnv()
+		env = append(env, config.ManagedWiresEnv+"=anthropic")
+
+		got := keyedRoundEnv(t, func(ctx context.Context) []string {
+			return metricsRelayEnv(ctx, env, RoleDev)
+		})
+		if base := envValue(got, "ANTHROPIC_BASE_URL"); base != wantManagedBase {
+			t.Errorf("ANTHROPIC_BASE_URL = %q, want the managed staged %q", base, wantManagedBase)
+		}
+		wantOpenAI := metricsrelay.StagedBase("http://127.0.0.1:7778", "w-metrics", metricsrelay.WireOpenAI, "https://oai.example/v1")
+		if base := envValue(got, "OPENAI_BASE_URL"); base != wantOpenAI {
+			t.Errorf("OPENAI_BASE_URL = %q, want the legacy staged %q (the upstream path prefix preserved)", base, wantOpenAI)
+		}
+	})
+
+	t.Run("the wire list parses with spaces and stays empty when unset", func(t *testing.T) {
+		got := managedWiresOf([]string{config.ManagedWiresEnv + "=anthropic, openai"})
+		if !got["anthropic"] || !got["openai"] || len(got) != 2 {
+			t.Errorf("managedWiresOf = %v, want both wires", got)
+		}
+		if got := managedWiresOf([]string{"OTHER=x"}); len(got) != 0 {
+			t.Errorf("managedWiresOf without the export = %v, want empty", got)
+		}
+	})
 }

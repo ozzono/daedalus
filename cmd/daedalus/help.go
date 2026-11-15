@@ -657,6 +657,15 @@ CONFIGURATION REFERENCE
                         "<task_queue>-test" queue, schedulable only by its
                         own workers — flip it and upgrade this
                         deployment's daemons in the same pass.
+  priority              This deployment's consumer priority in the host's
+                        managed key pool (only consulted when a serving
+                        section sets managed_key): 1 highest, 3 the
+                        default; out of range fails the load. It orders
+                        the waits — a saturated key's hold queue and the
+                        revival that wakes provider-starved runs as a
+                        dried key comes back — never the routing: a
+                        lower priority waits longer at the same key, it
+                        is not served by a different one.
   metrics               Host metrics participation: on unless the config
                         opts out (enabled: false). The worker's start is
                         gated on the host metrics daemon ("daedalus
@@ -667,7 +676,11 @@ CONFIGURATION REFERENCE
                         auth); relay_port (default 7778) the loopback
                         relay. The daemon is host-global — one per
                         machine, its ports taken from the config it was
-                        started with
+                        started with. The managed key pool (managed_key)
+                        lives here: its enrolled keys rest plaintext in
+                        the shared metrics database — the file's
+                        permission is the boundary, and any backup of
+                        that file contains live key material
   bug_filing            Out-of-scope-bug filing toggle. Off by default (the
                         section absent, or enabled: false): no bug files are
                         written and out-of-scope bugs surface in round
@@ -763,6 +776,18 @@ CONFIGURATION REFERENCE
                         unset one falls through to the legacy value; the
                         legacy anthropic:/openai: sections are compatibility
                         and keep working unchanged
+  provider.managed_key  Enroll this wire in the host's managed key pool
+                        (the metrics daemon juggles a set of enrolled keys
+                        instead of this section's own; the same field
+                        exists on the legacy anthropic:/openai: sections):
+                        "" off (default), "pool" rides the pool's
+                        assignments, any other value pins the wire to the
+                        pool entry of that alias — that entry always, never
+                        rerouted. A managed section carries no key or url
+                        of its own (the pool entries own both — setting
+                        them together is a load error), and the pool needs
+                        the metrics relay enabled (also a load error).
+                        top-level priority orders this deployment's waits
   provider.heartbeat    Which request "worker status" spends to learn the
                         backend is alive — a property of the backend behind
                         url, not of the wire rounds speak: openai (GET
