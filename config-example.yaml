@@ -274,6 +274,15 @@ max_concurrent_tests: 2
 # suites; flip it and upgrade this deployment's daemons in the same pass,
 # or suites sit Scheduled with no poller on the new queue.
 shared_test_queue: true
+# This deployment's consumer priority in the host's managed key pool —
+# only consulted when a serving section enrolls in the pool through
+# managed_key (see the provider: section below). 1 is admitted first, 3
+# last: it orders this worker's requests in a saturated key's hold queue
+# and its runs' revival when a dried key comes back. It never reroutes
+# anything — a lower priority waits longer at the same key, it is not
+# served by a different one. 0/unset = 3. Out-of-range values fail the
+# load.
+priority: 3
 
 temporal:
   # Temporal frontend address. 7233 is Temporal's own default, so a plain
@@ -357,6 +366,14 @@ anthropic:
   # the default is generous: 3000000 = 50 minutes. Zero/unset falls back to
   # this default; there is no inherit-the-environment escape hatch.
   timeout_ms: 3000000
+  # Enroll this wire in the host's managed key pool (see the provider:
+  # section's managed_key below for the full description): "" (unset) is
+  # off, "pool" rides the pool's assignments, any other value pins this
+  # wire to the pool entry of that alias. The same rules as the provider
+  # section's field: a managed section carries no key or url of its own
+  # (a load error names both facts), and the pool requires the metrics
+  # relay to be enabled (also a load error).
+  managed_key: ""
   # Context window for the jailed agent's model, in tokens. When set, it
   # exports as CLAUDE_CODE_MAX_CONTEXT_TOKENS (which jailed claude honors
   # for its compaction/budget math), replaces the input side of the
@@ -483,6 +500,14 @@ openai:
   # standing. Reviewer rounds key on the reviewer section's
   # disable_thinking instead — the two never cross.
   disable_thinking: false
+  # Enroll this wire in the host's managed key pool — the provider:
+  # section's managed_key below, spelled for this legacy section: ""
+  # (unset) is off, "pool" rides the pool's assignments, any other value
+  # pins this wire to the pool entry of that alias. A managed section
+  # carries no key or url of its own (a load error names both facts),
+  # and the pool requires the metrics relay to be enabled (also a load
+  # error).
+  managed_key: ""
 
 # The wire-agnostic primary provider: the PREFERRED section for serving a
 # model. Its type — not the section name — selects the wire format, so one
@@ -525,6 +550,28 @@ provider:
   # to the jailed agent: it reaches the metrics ledger through the worker's
   # registration. Unset, the key's usage buckets by model as before.
   key_alias: ""
+  # Enroll this wire in the host's managed key pool: the metrics daemon
+  # then owns this wire's serving credential, juggling a set of enrolled
+  # keys (edited on the dash's keys screen) instead of this section's
+  # own. "" (unset, the default) is off — the section's url/key serve
+  # every round exactly as before. "pool" rides the pool's assignments:
+  # the relay picks the serving key per request, redirecting around dry
+  # entries and holding at a saturated one (top-level priority above
+  # orders the waits). Any other non-empty value pins this wire to the
+  # pool entry of that alias — that entry always, never rerouted. Rules:
+  # a managed section carries no endpoint of its own — the pool entries
+  # own the url and the key material — so managed_key together with key
+  # or url here is a load error, as is managed_key while metrics.enabled
+  # is false (the pool lives in the metrics daemon). Under managed mode
+  # the worker registers no local real key for the wire: rounds stage
+  # the relay path with the synthetic attribution key and the relay
+  # substitutes the serving entry's credential. A role override or
+  # fallback with its own key/url bypasses the pool; without, it
+  # inherits managed mode. Posture note: pool keys rest plaintext in the
+  # shared metrics database (the file's permission is the boundary), so
+  # any backup of that file contains live key material — treat it like
+  # the keys themselves.
+  managed_key: ""
   # Small/fast model for tiny prompts, exported as
   # ANTHROPIC_DEFAULT_HAIKU_MODEL and probed by "worker status" — an
   # anthropic-wire knob (claude's var is its only consumer), so an
@@ -902,7 +949,10 @@ metrics:
   # storage_backend: sqlite
   # The shared metrics database file (storage_path). Unset =
   # ~/.config/daedalus/metrics.db; set it to relocate. Meaningless with
-  # storage_backend: memory (a load error named together).
+  # storage_backend: memory (a load error named together). The managed
+  # key pool's enrolled keys (provider.managed_key above) rest plaintext
+  # in this same file — the file's permission is the boundary, so any
+  # backup of it contains live key material.
   # The relay ledger's retention (ledger_max_age): per-request rows older
   # than this are pruned, once an hour and once at daemon boot. Unset =
   # 720h (45 days); an explicit 0s keeps every row forever. Meaningless

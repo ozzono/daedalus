@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -763,6 +764,198 @@ func TestFallbackInactiveOmitted(t *testing.T) {
 				t.Errorf("%s: AgentEnv() leaked %q from inactive fallback", name, kv)
 			}
 		}
+	}
+}
+
+// TestManagedWiresEnrollment pins the enrollment read off the resolved
+// provider channels: a legacy section's managed_key lands on its own wire,
+// the provider section's lands on the channel its type selects, a set
+// provider value beats the legacy one per the per-field merge (and an unset
+// provider field falls through to the legacy value), and a config that
+// enrolls nothing reads empty — every consumer then keeps the unmanaged
+// behavior byte-identically.
+func TestManagedWiresEnrollment(t *testing.T) {
+	t.Run("the legacy sections enroll their own wires", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "anthropic:\n  managed_key: pool\nopenai:\n  managed_key: team-b\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		want := map[string]string{"anthropic": "pool", "openai": "team-b"}
+		if got := cfg.ManagedWires(); !maps.Equal(got, want) {
+			t.Errorf("ManagedWires() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("the provider section enrolls its type's wire", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  managed_key: team-c\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got, want := cfg.ManagedWires(), map[string]string{"openai": "team-c"}; !maps.Equal(got, want) {
+			t.Errorf("ManagedWires() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("the provider section's value wins the merge", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "anthropic:\n  managed_key: legacy-alias\nprovider:\n  type: anthropic\n  managed_key: pool\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got, want := cfg.ManagedWires(), map[string]string{"anthropic": "pool"}; !maps.Equal(got, want) {
+			t.Errorf("ManagedWires() = %v, want the provider section's %v", got, want)
+		}
+	})
+
+	t.Run("an unset provider field falls through to the legacy value", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "anthropic:\n  managed_key: pool\nprovider:\n  type: anthropic\n  model: claude-x\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got, want := cfg.ManagedWires(), map[string]string{"anthropic": "pool"}; !maps.Equal(got, want) {
+			t.Errorf("ManagedWires() = %v, want the legacy section's %v standing", got, want)
+		}
+	})
+
+	t.Run("nothing enrolls reads empty", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "anthropic:\n  key: sk\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got := cfg.ManagedWires(); len(got) != 0 {
+			t.Errorf("ManagedWires() = %v, want empty (no wire is managed)", got)
+		}
+	})
+}
+
+// TestLoadManagedKeyValidation pins the two enrollment refusals as load
+// errors, never worker-boot puzzles: a managed section carries no endpoint
+// of its own (the pool entries own the url and the key material), and the
+// pool lives in the metrics relay process. The conflict check runs on the
+// resolved channels, so the cross-surface mixes — provider.managed_key over
+// a legacy endpoint field, and the inverse — refuse identically, and the
+// disabled-relay refusal names the enrolled wires.
+func TestLoadManagedKeyValidation(t *testing.T) {
+	t.Run("managed_key together with this section's key", func(t *testing.T) {
+		_, err := Load(writeConfig(t, "anthropic:\n  key: sk\n  managed_key: pool\n"))
+		if err == nil || !strings.Contains(err.Error(), "anthropic: managed_key") ||
+			!strings.Contains(err.Error(), `"pool"`) || !strings.Contains(err.Error(), "no key or url of its own") {
+			t.Errorf("Load error = %v, want the anthropic conflict naming both facts", err)
+		}
+	})
+
+	t.Run("managed_key together with this section's url", func(t *testing.T) {
+		_, err := Load(writeConfig(t, "openai:\n  url: https://o.example/v1\n  managed_key: team-b\n"))
+		if err == nil || !strings.Contains(err.Error(), "openai: managed_key") ||
+			!strings.Contains(err.Error(), "no key or url of its own") {
+			t.Errorf("Load error = %v, want the openai conflict naming both facts", err)
+		}
+	})
+
+	t.Run("the conflict reaches across surfaces", func(t *testing.T) {
+		// provider.managed_key over the legacy section's endpoint field —
+		// or the inverse — lands both facts on one resolved channel, where
+		// the pool would silently win while the section's own endpoint went
+		// inert.
+		for _, yc := range []struct{ name, yaml string }{
+			{"provider managed_key over a legacy url", "anthropic:\n  url: https://legacy.example\nprovider:\n  type: anthropic\n  managed_key: pool\n"},
+			{"legacy managed_key over the provider url", "provider:\n  type: anthropic\n  url: https://p.example\nanthropic:\n  managed_key: pool\n"},
+		} {
+			_, err := Load(writeConfig(t, yc.yaml))
+			if err == nil || !strings.Contains(err.Error(), "anthropic: managed_key") ||
+				!strings.Contains(err.Error(), "no key or url of its own") {
+				t.Errorf("%s: Load error = %v, want the resolved-channel conflict", yc.name, err)
+			}
+		}
+	})
+
+	t.Run("managed_key with the metrics relay disabled", func(t *testing.T) {
+		_, err := Load(writeConfig(t, "anthropic:\n  managed_key: pool\nopenai:\n  managed_key: team-b\nmetrics:\n  enabled: false\n"))
+		if err == nil || !strings.Contains(err.Error(), "metrics relay is disabled") ||
+			!strings.Contains(err.Error(), "anthropic=pool, openai=team-b") || !strings.Contains(err.Error(), "re-enable metrics") {
+			t.Errorf("Load error = %v, want the disabled-relay refusal naming both enrollments and the remedy", err)
+		}
+	})
+
+	t.Run("legal enrollments load", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "anthropic:\n  managed_key: pool\n"))
+		if err != nil {
+			t.Fatalf("Load (legacy pool): %v", err)
+		}
+		if got := cfg.Anthropic.ManagedKey; got != "pool" {
+			t.Errorf("Anthropic.ManagedKey = %q, want pool", got)
+		}
+		if cfg, err = Load(writeConfig(t, "provider:\n  type: anthropic\n  managed_key: team-a\n")); err != nil {
+			t.Fatalf("Load (pinned alias): %v", err)
+		}
+		if got, want := cfg.ManagedWires(), map[string]string{"anthropic": "team-a"}; !maps.Equal(got, want) {
+			t.Errorf("ManagedWires() = %v, want the pinned alias %v", got, want)
+		}
+	})
+}
+
+// TestLoadPriorityValidation pins the deployment's consumer-priority knob
+// for the pool's wait arbitration: 1–3 load verbatim, unset (and an
+// explicit 0) default to 3 — the pool's own default for an unregistered
+// consumer — out-of-range values fail the load naming the range, the
+// render carries the value, and a config built without Load folds an
+// out-of-range value onto the default through ConsumerPriority.
+func TestLoadPriorityValidation(t *testing.T) {
+	for _, p := range []int{1, 2, 3} {
+		cfg, err := Load(writeConfig(t, "priority: "+strconv.Itoa(p)+"\n"))
+		if err != nil {
+			t.Fatalf("Load(priority %d): %v", p, err)
+		}
+		if cfg.Priority != p {
+			t.Errorf("Priority = %d, want %d", cfg.Priority, p)
+		}
+		if got := cfg.ConsumerPriority(); got != p {
+			t.Errorf("ConsumerPriority() = %d, want %d", got, p)
+		}
+	}
+
+	cfg, err := Load(writeConfig(t, ""))
+	if err != nil {
+		t.Fatalf("Load(unset): %v", err)
+	}
+	if cfg.Priority != 3 {
+		t.Errorf("unset Priority = %d, want the default 3", cfg.Priority)
+	}
+	if cfg, err = Load(writeConfig(t, "priority: 0\n")); err != nil || cfg.Priority != 3 {
+		t.Errorf("explicit priority 0 = (%d, %v), want the default 3 (0 is not in the vocabulary)", cfg.Priority, err)
+	}
+
+	for _, lit := range []string{"4", "-1"} {
+		_, err := Load(writeConfig(t, "priority: "+lit+"\n"))
+		if err == nil || !strings.Contains(err.Error(), "priority: "+lit+" out of range 1-3") {
+			t.Errorf("Load(priority %s) error = %v, want the range rejection", lit, err)
+		}
+	}
+
+	raw, err := LoadRaw(writeConfig(t, "priority: 2\n"))
+	if err != nil {
+		t.Fatalf("LoadRaw: %v", err)
+	}
+	out, err := raw.RenderYAML()
+	if err != nil {
+		t.Fatalf("RenderYAML: %v", err)
+	}
+	if !strings.Contains(out, "priority: 2") {
+		t.Errorf("RenderYAML output is missing the priority:\n%s", out)
+	}
+
+	for _, c := range []struct{ priority, want int }{{2, 2}, {9, 3}, {0, 3}, {-5, 3}} {
+		if got := (Config{Priority: c.priority}).ConsumerPriority(); got != c.want {
+			t.Errorf("Config{Priority: %d}.ConsumerPriority() = %d, want %d", c.priority, got, c.want)
+		}
+	}
+}
+
+// TestProviderEnvVarsIncludesManagedWiresEnv pins the daemon-spawn scrub
+// list: DAEDALUS_MANAGED_WIRES rides it with the relay vars, so a stale
+// export can never enroll a config that says nothing.
+func TestProviderEnvVarsIncludesManagedWiresEnv(t *testing.T) {
+	if !slices.Contains(ProviderEnvVars(), ManagedWiresEnv) {
+		t.Errorf("ProviderEnvVars() = %v, want %s listed", ProviderEnvVars(), ManagedWiresEnv)
 	}
 }
 

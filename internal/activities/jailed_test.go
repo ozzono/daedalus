@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/sdk/temporal"
+
 	"github.com/ozzono/daedalus/internal/config"
 	"gopkg.in/yaml.v3"
 )
@@ -288,6 +290,178 @@ func TestRunJailedAgentActivityAiderContextTokensOverride(t *testing.T) {
 			if entry.MaxInputTokens != c.wantIn || entry.MaxOutputTokens != aiderMaxOutputTokens {
 				t.Errorf("staged metadata budget = %d/%d, want %d/%d",
 					entry.MaxInputTokens, entry.MaxOutputTokens, c.wantIn, aiderMaxOutputTokens)
+			}
+		})
+	}
+}
+
+// artifactReport is the structured api-error report a hands round's
+// retriable generation artifact carries — agentAPIError's composite, which
+// apiReportError receives verbatim from runJailedRoundFolders.
+const artifactReport = "class retriable: incomplete_tool_call: the tool call arrived truncated"
+
+// TestAPIReportErrorFaces pins apiReportError's four faces. The artifact
+// face is its own label — truthful about what killed the round, "generation
+// artifact", never the exhaustion wording isAPIExhaustion's workflow-side
+// match would claim — while the chain still carries the family sentinel,
+// because the in-activity provider failover and the session-resume
+// exclusion read ErrAPIExhausted membership: the same conversation handed
+// to the other provider may not produce the artifact. The exhausted face is
+// the historical wrap byte-identical, and it carries no typed face of its
+// own — the family's remediation answers apiErrorKind exhausted without one.
+// The pool-config face is the typed wrapper that joins no family — no
+// ErrAPIExhausted membership, hence no failover and no dry-hold; the kind
+// rides the typed face alone for the workflow's fast park. The unknown-kind
+// face is the refusal: no membership, no typed face, the kind named — a
+// kind this helper predates degrades to an ordinary bounded round failure
+// instead of silently stamping the hourly face.
+func TestAPIReportErrorFaces(t *testing.T) {
+	artifact := apiReportError(APIGenerationArtifact, "hands", artifactReport)
+	want := "agent api generation artifact (retriable): hands round died on an api error: " + artifactReport
+	if artifact.Error() != want {
+		t.Errorf("artifact face = %q, want %q", artifact.Error(), want)
+	}
+	if strings.Contains(artifact.Error(), "api exhausted") {
+		t.Errorf("artifact label %q must never say \"api exhausted\" — the exhaustion wording would hand the round to the hourly crawl", artifact.Error())
+	}
+	if !strings.Contains(artifact.Error(), "generation artifact") {
+		t.Errorf("artifact label %q must name the artifact", artifact.Error())
+	}
+	if !errors.Is(artifact, ErrAPIExhausted) {
+		t.Errorf("artifact face %v must carry ErrAPIExhausted — the in-activity failover and the session-resume exclusion read family membership", artifact)
+	}
+	var ae *APIError
+	if !errors.As(artifact, &ae) || ae.Kind != APIGenerationArtifact {
+		t.Errorf("artifact face %v must carry its kind (APIGenerationArtifact) on the typed face", artifact)
+	}
+
+	exhausted := apiReportError(APIExhausted, "hands", "429 usage limit reached")
+	wantExhausted := ErrAPIExhausted.Error() + ": hands round died on an api error: 429 usage limit reached"
+	if exhausted.Error() != wantExhausted {
+		t.Errorf("exhausted face = %q, want the historical wrap %q byte-identical", exhausted.Error(), wantExhausted)
+	}
+	if !errors.Is(exhausted, ErrAPIExhausted) {
+		t.Errorf("exhausted face %v must wrap ErrAPIExhausted", exhausted)
+	}
+	var typed *APIError
+	if errors.As(exhausted, &typed) {
+		t.Errorf("exhausted face %v carries a typed face; the family's remediation answers apiErrorKind exhausted without one", exhausted)
+	}
+
+	pool := apiReportError(APIPoolConfig, "hands", "no pool entry serves the requested model")
+	if errors.Is(pool, ErrAPIExhausted) {
+		t.Errorf("pool-config face %v must wrap nothing — a config error joins no family, so no failover and no dry-hold", pool)
+	}
+	var poolTyped *APIError
+	if !errors.As(pool, &poolTyped) || poolTyped.Kind != APIPoolConfig {
+		t.Errorf("pool-config face %v must carry its kind (APIPoolConfig) on the typed face — the workflow parks on it", pool)
+	}
+	if !strings.Contains(pool.Error(), "pool config") {
+		t.Errorf("pool-config label %q must name the pool config", pool.Error())
+	}
+
+	unknown := apiReportError(APIErrorKind(99), "hands", "an unclassified api failure")
+	if errors.Is(unknown, ErrAPIExhausted) {
+		t.Errorf("unknown-kind face %v must carry no ErrAPIExhausted membership — a kind this helper predates degrades to an ordinary bounded round failure", unknown)
+	}
+	var unknownTyped *APIError
+	if errors.As(unknown, &unknownTyped) {
+		t.Errorf("unknown-kind face %v carries a typed face; the helper refuses kinds it has no truthful face for", unknown)
+	}
+	if !strings.Contains(unknown.Error(), "unknown kind 99") {
+		t.Errorf("unknown-kind label %q must name the kind", unknown.Error())
+	}
+}
+
+// TestAPIErrorKindReads pins the kind reader: a kind-bearing error answers
+// through the typed face, directly or through any wrap; any other
+// ErrAPIExhausted-family error — the text-marker wraps, the
+// both-providers-dry hold, the loop kill — answers exhausted, because the
+// family's remediation is theirs; and everything outside the family
+// answers no kind at all.
+func TestAPIErrorKindReads(t *testing.T) {
+	artifact := apiReportError(APIGenerationArtifact, "hands", artifactReport)
+	cases := []struct {
+		name     string
+		err      error
+		wantKind APIErrorKind
+		wantOK   bool
+	}{
+		{"typed artifact face", artifact, APIGenerationArtifact, true},
+		{"typed artifact through a wrap", fmt.Errorf("review run: %w", artifact), APIGenerationArtifact, true},
+		{"the bare family sentinel", ErrAPIExhausted, APIExhausted, true},
+		{"family wrap without a typed face", fmt.Errorf("%w: 429 usage limit reached", ErrAPIExhausted), APIExhausted, true},
+		{"the loop kill rides the family", fmt.Errorf("%w: pi round repeated the identical tool call %d times: %w", ErrAgentLoop, toolLoopThreshold, ErrAPIExhausted), APIExhausted, true},
+		{"slots busy is no api failure", fmt.Errorf("%w: no slot freed within 5m0s", ErrAgentSlotsBusy), 0, false},
+		{"stuck kill is no api failure", fmt.Errorf("%w: hands round died on a stuck kill: class stuck: no wire events for 14m0s", ErrAgentStuck), 0, false},
+		{"signal kill is no api failure", fmt.Errorf("%w: signal: killed", ErrAgentKilled), 0, false},
+		{"ordinary failure", errors.New("agent exploded"), 0, false},
+		{"no error", nil, 0, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			kind, ok := apiErrorKind(c.err)
+			if kind != c.wantKind || ok != c.wantOK {
+				t.Errorf("apiErrorKind(%v) = (%d, %v), want (%d, %v)", c.err, kind, ok, c.wantKind, c.wantOK)
+			}
+		})
+	}
+}
+
+// TestTypedAPIErrorRidesKindDetail pins the boundary ride: an error with a
+// kind re-renders as a temporal application error whose message carries
+// verbatim (every workflow-side text match and park reason reads it
+// unchanged) with an empty error type (so Error() renders exactly that
+// message), and whose detail data carries the kind — the one typed field
+// that crosses the activity→workflow boundary as data rather than text.
+// Errors with no kind pass through untouched.
+func TestTypedAPIErrorRidesKindDetail(t *testing.T) {
+	if err := typedAPIError(nil); err != nil {
+		t.Errorf("typedAPIError(nil) = %v, want nil", err)
+	}
+
+	// A no-kind error passes through: the sentinel and the message it
+	// already carries are its whole story — no application error is
+	// minted for it.
+	plain := fmt.Errorf("%w: no slot freed within 5m0s", ErrAgentSlotsBusy)
+	passed := typedAPIError(plain)
+	if !errors.Is(passed, ErrAgentSlotsBusy) {
+		t.Errorf("no-kind passthrough %v no longer answers ErrAgentSlotsBusy", passed)
+	}
+	var passApp *temporal.ApplicationError
+	if errors.As(passed, &passApp) {
+		t.Errorf("no-kind passthrough %v re-rendered as an application error; only kind-bearing errors ride the typed channel", passed)
+	}
+
+	for _, c := range []struct {
+		name string
+		err  error
+		want APIErrorKind
+	}{
+		{"artifact face", apiReportError(APIGenerationArtifact, "hands", artifactReport), APIGenerationArtifact},
+		{"exhausted face", fmt.Errorf("%w: hands round died on an api error: 429 usage limit reached", ErrAPIExhausted), APIExhausted},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			kindErr := typedAPIError(c.err)
+			var appErr *temporal.ApplicationError
+			if !errors.As(kindErr, &appErr) {
+				t.Fatalf("typedAPIError(%v) = %v, want a temporal application error", c.err, kindErr)
+			}
+			if appErr.Error() != c.err.Error() {
+				t.Errorf("message = %q, want the source message verbatim %q", appErr.Error(), c.err.Error())
+			}
+			if appErr.Type() != "" {
+				t.Errorf("error type = %q, want empty — Error() must render exactly the message", appErr.Type())
+			}
+			if !appErr.HasDetails() {
+				t.Fatalf("application error %q carries no detail data; the kind is the one typed field that crosses the boundary", appErr.Error())
+			}
+			var got APIErrorKind
+			if derr := appErr.Details(&got); derr != nil {
+				t.Fatalf("Details: %v", derr)
+			}
+			if got != c.want {
+				t.Errorf("detail kind = %d, want %d", got, c.want)
 			}
 		})
 	}

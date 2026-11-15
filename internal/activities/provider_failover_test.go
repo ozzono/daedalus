@@ -192,6 +192,30 @@ const alwaysExhaustedStubBody = `echo '{"type":"result","is_error":true,"result"
 exit 1
 `
 
+// generationArtifactEventLines is the terminal failed event of a hands
+// round declaring class "retriable" with an incomplete_tool_call reason —
+// the report agentAPIError classifies as the generation-artifact kind, the
+// face the dry-hold exemption spares.
+const generationArtifactEventLines = `  printf '%s\n' \
+  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-artifact"}}' \
+  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool_call: the tool call arrived truncated"}}'`
+
+// artifactPrimaryStubBody fails the primary round with the hands
+// generation-artifact stream and succeeds on any other key — the fallback
+// side of the branch is what makes the primary's exemption observable.
+const artifactPrimaryStubBody = `if [ "$ANTHROPIC_API_KEY" = "sk-primary" ]; then
+` + generationArtifactEventLines + `
+  exit 1
+fi
+exit 0
+`
+
+// alwaysArtifactStubBody fails every round with the hands generation-
+// artifact stream — both sides of the failover artifact.
+const alwaysArtifactStubBody = generationArtifactEventLines + `
+exit 1
+`
+
 // TestRunJailedSkipsFallbackRetryWhenBudgetShort pins the deadline gate:
 // with less than fallbackRetryFloor of activity budget left, an exhausted
 // primary round is not retried on the fallback — the primary's exhaustion
@@ -288,6 +312,88 @@ func TestRunJailedFallbackAlsoExhaustedBenchesBoth(t *testing.T) {
 	defer providerState.Unlock()
 	if providerState.primary.up(time.Now()) || providerState.fallback.up(time.Now()) {
 		t.Error("both providers must be benched after each side exhausted a round")
+	}
+}
+
+// TestRunJailedArtifactRoundKeepsPrimaryUp pins the dry-hold exemption's
+// primary side: a hands round that dies on the generation-artifact face
+// still fails over (the face keeps ErrAPIExhausted on its chain) but does
+// not bench the primary — the artifact says the model's turn came back
+// broken, not the wire, and holding the provider here would park the
+// workflow's capped short retries through the hourly crawl under a false
+// exhaustion label. The exact negative of TestRunJailedFailsOverOnExhaustion's
+// hold assertions, on the same branch-on-key failover shape.
+func TestRunJailedArtifactRoundKeepsPrimaryUp(t *testing.T) {
+	resetProviderState(t)
+	armFallback(t)
+	handsNoDeliveryRoundEnv(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-primary")
+	log := newStubLog(t)
+	stubBin(t, "ai-jail", artifactPrimaryStubBody)
+	wt := gitRepo(t)
+
+	_, err := runJailed(context.Background(), "", wt, "do the thing")
+	if err != nil {
+		t.Fatalf("runJailed: %v", err)
+	}
+	calls := readCalls(t, log)
+	if len(calls) != 2 {
+		t.Fatalf("got %d jailed calls, want 2 (primary then fallback)", len(calls))
+	}
+	if got := calls[0].Env["ANTHROPIC_API_KEY"]; got != "sk-primary" {
+		t.Errorf("first round key = %q, want the primary's", got)
+	}
+	if got := calls[1].Env["ANTHROPIC_API_KEY"]; got != "sk-backup" {
+		t.Errorf("retry round key = %q, want the fallback's", got)
+	}
+	providerState.Lock()
+	defer providerState.Unlock()
+	if !providerState.primary.up(time.Now()) {
+		t.Error("primary benched after a generation-artifact round; only real exhaustion holds a provider")
+	}
+	if !providerState.fallback.up(time.Now()) {
+		t.Error("fallback benched; it succeeded")
+	}
+}
+
+// TestRunJailedFallbackAlsoArtifactBenchesNeither pins the exemption's
+// fallback side: a fallback retry that also dies on a generation artifact
+// benches neither provider, and the round returns the typed artifact face.
+// The exact negative of TestRunJailedFallbackAlsoExhaustedBenchesBoth's
+// both-benched assertion, on the same always-fail shape — without the
+// artifact kind this stream would bench both sides and strand the short
+// retries on a benched pool.
+func TestRunJailedFallbackAlsoArtifactBenchesNeither(t *testing.T) {
+	resetProviderState(t)
+	armFallback(t)
+	handsNoDeliveryRoundEnv(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-primary")
+	log := newStubLog(t)
+	stubBin(t, "ai-jail", alwaysArtifactStubBody)
+	wt := gitRepo(t)
+
+	_, err := runJailed(context.Background(), "", wt, "prompt")
+	if err == nil {
+		t.Fatal("want error when both rounds die on a generation artifact")
+	}
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Kind != APIGenerationArtifact {
+		t.Fatalf("error = %v, want the typed artifact face", err)
+	}
+	if !strings.Contains(err.Error(), "generation artifact") || strings.Contains(err.Error(), "api exhausted") {
+		t.Errorf("error %q must ride the artifact label, never the exhaustion wording the hourly crawl routes on", err)
+	}
+	calls := readCalls(t, log)
+	if len(calls) != 2 {
+		t.Fatalf("got %d jailed calls, want 2 (primary round then fallback retry)", len(calls))
+	}
+	if got := calls[1].Env["ANTHROPIC_API_KEY"]; got != "sk-backup" {
+		t.Errorf("retry round key = %q, want the fallback's — the fallback-side gate is the branch under test", got)
+	}
+	providerState.Lock()
+	defer providerState.Unlock()
+	if !providerState.primary.up(time.Now()) || !providerState.fallback.up(time.Now()) {
+		t.Error("both providers must stay up after artifact rounds — the dry-hold exemption covers the fallback side too")
 	}
 }
 

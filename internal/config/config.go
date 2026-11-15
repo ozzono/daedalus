@@ -305,6 +305,23 @@ const (
 	// metrics is enabled and the worker registered; absent — metrics
 	// off — means no round stages any capture path.
 	MetricsOtelEndpointEnv = "DAEDALUS_METRICS_OTEL_ENDPOINT"
+	// ManagedWiresEnv names the worker's wires enrolled in the managed key
+	// pool (config managed_key on the provider or legacy sections),
+	// comma-separated ("anthropic,openai"). The round staging reads it to
+	// point those wires' rounds at the relay path and install the
+	// synthetic attribution key even into an empty credential slot — a
+	// managed wire registers no local real key, and the relay refuses an
+	// unkeyed managed round rather than spend a pool credential ungated —
+	// and to keep the agent-native OTLP path off them (an OTLP-only round
+	// presents no registration token, which the managed path requires).
+	// Exported only when metrics is enabled and at least one wire
+	// enrolls; absent means no wire is managed and every round stages
+	// exactly as before. Unset symmetrically and scrubbed from the daemon
+	// spawn (ProviderEnvVars); it reaches the round env (it is not
+	// worker-side), and the relay vars' removal by the failover and
+	// reviewer override paths leaves it inert there — the staging never
+	// runs without its relay root.
+	ManagedWiresEnv = "DAEDALUS_MANAGED_WIRES"
 	// SlimParserModelEnv carries the slim flow's parser model (config
 	// slim.parser_model) to the worker process env for the parse-salvage
 	// activity: when a slim parse round dies on the deliver contract with
@@ -377,6 +394,14 @@ type AnthropicConfig struct {
 	// provider's model entry; codex has no wired route. Zero
 	// (unset) keeps the aider constant and every other agent's API default.
 	MaxOutputTokens int `yaml:"max_output_tokens"`
+	// ManagedKey is ProviderConfig.ManagedKey's legacy-section spelling:
+	// the same enrollment of the anthropic wire in the managed key pool,
+	// with the same rules — "" off, "pool" or a pinned alias on; a load
+	// error together with this section's key or url, and one while the
+	// metrics relay is disabled. A provider section's set value wins per
+	// the per-field merge; unset here falls through nowhere — the field
+	// exists only where a serving section carries an endpoint.
+	ManagedKey string `yaml:"managed_key"`
 }
 
 // FallbackConfig is a fully independent secondary provider: its url/key/
@@ -563,6 +588,13 @@ type OpenAIConfig struct {
 	// exactly as before; a probe pinning a different shape edits the one
 	// staging spot per consuming agent.
 	DisableThinking bool `yaml:"disable_thinking"`
+	// ManagedKey is ProviderConfig.ManagedKey's legacy-section spelling:
+	// the same enrollment of the openai wire in the managed key pool,
+	// with the same rules — "" off, "pool" or a pinned alias on; a load
+	// error together with this section's key or url, and one while the
+	// metrics relay is disabled. A provider section's set value wins per
+	// the per-field merge.
+	ManagedKey string `yaml:"managed_key"`
 }
 
 // ProviderConfig is the wire-agnostic primary provider section: its type
@@ -621,6 +653,24 @@ type ProviderConfig struct {
 	// sections and role overrides carry no alias, so a key_alias misplaced
 	// there is a load error, not a silent no-op.
 	KeyAlias string `yaml:"key_alias"`
+	// ManagedKey enrolls this section's wire in the host's managed key
+	// pool (the metrics daemon's key juggling): "" (unset) stays off —
+	// the section's own url/key serve every round exactly as before;
+	// "pool" rides the pool's key assignments, the relay picking the
+	// serving key per request (redirecting around dry entries); any
+	// other non-empty value pins the wire to that one pool entry (the
+	// named alias always, never rerouted). A managed section carries no
+	// endpoint of its own: the pool entries own the url and the key
+	// material, so setting managed_key together with key or url here is
+	// a load error — as is setting it while the metrics relay is
+	// disabled, since the pool lives in the relay process. Under managed
+	// mode the worker registers no local real key for the wire: rounds
+	// stage the relay path with the synthetic attribution key, and the
+	// relay substitutes the serving entry's credential. A role override
+	// or fallback with its own key/url bypasses the pool (its relay
+	// staging is stripped); without, it inherits this section's managed
+	// mode per the usual per-field merge.
+	ManagedKey string `yaml:"managed_key"`
 	// HeartbeatModel is AnthropicConfig.HeartbeatModel's counterpart:
 	// exported as ANTHROPIC_DEFAULT_HAIKU_MODEL and probed by `worker
 	// status`. It is an anthropic-wire knob (claude's small/fast-model var
@@ -1414,10 +1464,21 @@ type Config struct {
 	// (TestQueueFor) that only workers started from this config poll, so
 	// a stale worker of any other deployment can no longer serve — or
 	// fail — its suites.
-	SharedTestQueue *bool           `yaml:"shared_test_queue"`
-	Temporal        TemporalConfig  `yaml:"temporal"`
-	Anthropic       AnthropicConfig `yaml:"anthropic"`
-	OpenAI          OpenAIConfig    `yaml:"openai"`
+	SharedTestQueue *bool `yaml:"shared_test_queue"`
+	// Priority is this deployment's consumer priority in the host's
+	// managed key pool (when any of its wires enrolls through
+	// provider.managed_key / the legacy sections' managed_key): 1 highest,
+	// 3 lowest. It orders this worker's admission everywhere the pool
+	// arbitrates waiting — the throttle gate's hold queue at a saturated
+	// key, and the revival admissions that wake provider-starved runs as
+	// a dried key comes back. It never reroutes anything: a lower
+	// priority waits longer at the same key, it is not served by a
+	// different one. Out-of-range values are a load error; unset defaults
+	// to 3 (the pool's own default for an unregistered consumer).
+	Priority  int             `yaml:"priority"`
+	Temporal  TemporalConfig  `yaml:"temporal"`
+	Anthropic AnthropicConfig `yaml:"anthropic"`
+	OpenAI    OpenAIConfig    `yaml:"openai"`
 	// Provider is the wire-agnostic primary provider section (see
 	// ProviderConfig) — the preferred config surface; the legacy
 	// anthropic:/openai: sections are compatibility. Nil — the key absent,
@@ -1624,6 +1685,7 @@ type renderConfig struct {
 	MaxRequestsPerMinute   int                 `yaml:"max_requests_per_minute"`
 	MaxConcurrentTests     int                 `yaml:"max_concurrent_tests"`
 	SharedTestQueue        *bool               `yaml:"shared_test_queue,omitempty"`
+	Priority               int                 `yaml:"priority"`
 	Slim                   SlimConfig          `yaml:"slim"`
 	Mid                    bool                `yaml:"mid"`
 	Temporal               TemporalConfig      `yaml:"temporal"`
@@ -1667,6 +1729,7 @@ func (c Config) RenderYAML() (string, error) {
 		MaxRequestsPerMinute:   c.MaxRequestsPerMinute,
 		MaxConcurrentTests:     c.MaxConcurrentTests,
 		SharedTestQueue:        c.SharedTestQueue,
+		Priority:               c.Priority,
 		Slim:                   c.Slim,
 		Mid:                    c.Mid,
 		Temporal:               c.Temporal,
@@ -1818,6 +1881,9 @@ func (c Config) ProviderChannels() (AnthropicConfig, OpenAIConfig) {
 		if p.HeartbeatModel != "" {
 			anth.HeartbeatModel = p.HeartbeatModel
 		}
+		if p.ManagedKey != "" {
+			anth.ManagedKey = p.ManagedKey
+		}
 	} else {
 		if p.URL != "" {
 			open.URL = p.URL
@@ -1827,6 +1893,9 @@ func (c Config) ProviderChannels() (AnthropicConfig, OpenAIConfig) {
 		}
 		if p.Model != "" {
 			open.Model = p.Model
+		}
+		if p.ManagedKey != "" {
+			open.ManagedKey = p.ManagedKey
 		}
 		// The samplers' zero-ness is their unset marker (an explicit 0 is
 		// indistinguishable from unset by the absent-never-sent discipline),
@@ -1864,6 +1933,35 @@ func (c Config) ProviderChannels() (AnthropicConfig, OpenAIConfig) {
 		open.TimeoutMS = p.TimeoutMS
 	}
 	return anth, open
+}
+
+// ManagedWires reads the config's managed-key-pool enrollment off the
+// resolved provider channels: wire → the registration marker the worker
+// sends ("pool" rides the assignments, an alias name pins that entry).
+// Empty when nothing enrolls — every consumer (the worker's registration,
+// the round staging) then keeps the unmanaged behavior byte-identically.
+func (c Config) ManagedWires() map[string]string {
+	anth, open := c.ProviderChannels()
+	wires := map[string]string{}
+	if anth.ManagedKey != "" {
+		wires["anthropic"] = anth.ManagedKey
+	}
+	if open.ManagedKey != "" {
+		wires["openai"] = open.ManagedKey
+	}
+	return wires
+}
+
+// ConsumerPriority returns the deployment's D22 consumer priority for the
+// pool's wait arbitration, folded onto the 1–3 vocabulary: out-of-range
+// values read as the default 3, matching the relay's own clamp for an
+// unregistered consumer. Load rejects out-of-range values, so this sees
+// them only on a config built without Load.
+func (c Config) ConsumerPriority() int {
+	if c.Priority < 1 || c.Priority > 3 {
+		return 3
+	}
+	return c.Priority
 }
 
 // AgentWireConflict reports whether this config's serving channels leave
@@ -2111,6 +2209,7 @@ func ProviderEnvVars() []string {
 		MetricsRelayOpenAIEnv,
 		MetricsRelayTokenEnv,
 		MetricsOtelEndpointEnv,
+		ManagedWiresEnv,
 		BugDirEnv,
 		BugMirrorEnv,
 		TestOutputMirrorEnv,
@@ -2563,6 +2662,45 @@ func (c Config) validate(path string) error {
 			return fmt.Errorf("config %s: provider: %w", path, err)
 		}
 	}
+	// The managed-key enrollment owns its channel's endpoint: the pool
+	// entries carry the url and the key material, so a channel that both
+	// enrolls and names its own key or url has no defined serving shape —
+	// rejected at load naming the wire and both facts, never silently
+	// resolved toward either side. The check runs on the resolved
+	// channels (ProviderChannels' per-field merge), not the raw sections:
+	// provider.managed_key over a legacy endpoint field — or the inverse —
+	// lands both on one channel, where the pool would silently win while
+	// the section's own key and url go inert. Role overrides and fallback
+	// name their own sections and never merge here, so a resolved hit is
+	// always this conflict.
+	anth, open := c.ProviderChannels()
+	for _, s := range []struct {
+		section          string
+		managed, key, ur string
+	}{
+		{"anthropic", anth.ManagedKey, anth.Key, anth.URL},
+		{"openai", open.ManagedKey, open.Key, open.URL},
+	} {
+		if s.managed != "" && (s.key != "" || s.ur != "") {
+			return fmt.Errorf("config %s: %s: managed_key (%q) is set together with this wire's own endpoint (key %q, url %q) — a managed section carries no key or url of its own: the pool entries own both, so delete them (provider section or legacy %s section) or remove managed_key", path, s.section, s.managed, s.key, s.ur, s.section)
+		}
+	}
+	// The pool lives in the metrics relay process: an enrollment with the
+	// relay disabled would stage nothing, register nothing, and only ever
+	// surface as a worker-boot-time puzzle — the load names both facts
+	// instead, so the operator fixes one line.
+	if managed := c.ManagedWires(); len(managed) > 0 && !c.MetricsEnabled() {
+		var wires []string
+		for _, w := range []string{"anthropic", "openai"} {
+			if m, ok := managed[w]; ok {
+				wires = append(wires, w+"="+m)
+			}
+		}
+		return fmt.Errorf("config %s: managed_key (%s) is set while the metrics relay is disabled (metrics.enabled: false) — the pool lives in the metrics daemon; re-enable metrics or remove the managed_key lines", path, strings.Join(wires, ", "))
+	}
+	if c.Priority < 1 || c.Priority > 3 {
+		return fmt.Errorf("config %s: priority: %d out of range 1-3 — this deployment's consumer priority in the managed key pool (1 highest, 3 lowest; unset defaults to 3)", path, c.Priority)
+	}
 	if f := c.Fallback; f.Active() {
 		if f.URL == "" || f.Key == "" || f.Model == "" {
 			return fmt.Errorf("config %s: fallback: enabled fallback needs url, key, and model", path)
@@ -2790,6 +2928,11 @@ func (c *Config) applyDefaults() {
 	}
 	if c.MaxConcurrentTests == 0 {
 		c.MaxConcurrentTests = DefaultMaxConcurrentTests
+	}
+	// The pool consumer priority: unset is the lowest (3), matching the
+	// relay's own default for an unregistered consumer.
+	if c.Priority == 0 {
+		c.Priority = 3
 	}
 	if c.Metrics.Port == 0 {
 		c.Metrics.Port = DefaultMetricsUIPort
