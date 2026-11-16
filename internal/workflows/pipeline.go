@@ -1128,11 +1128,13 @@ func isPromptOverflow(err error) bool {
 // Crossing the worker→workflow boundary an activity error survives only as
 // the application error's message text, and the activities wrap the
 // sentinel with %w (directly in runJailed, nested inside test-command
-// discovery), so a plain substring match covers every case. One taxonomy
-// face deliberately does not match: the activities' generation-artifact
+// discovery), so a plain substring match covers every case. Two taxonomy
+// faces deliberately do not match: the activities' generation-artifact
 // errors carry their own label — "generation artifact", never "api
-// exhausted" — and their kind travels as typed detail data (apiErrorKind),
-// so the backoff dispatch reads the kind, never this match.
+// exhausted" — and so do the local-integration errors ("agent local
+// integration failed", never the provider's name for anything); both
+// kinds travel as typed detail data (apiErrorKind), so the backoff
+// dispatch reads the kind, never this match.
 func isAPIExhaustion(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAPIExhausted.Error())
 }
@@ -1156,7 +1158,7 @@ func apiErrorKind(err error) (activities.APIErrorKind, bool) {
 		return 0, false
 	}
 	switch k {
-	case activities.APIExhausted, activities.APIGenerationArtifact, activities.APIPoolConfig:
+	case activities.APIExhausted, activities.APIGenerationArtifact, activities.APIPoolConfig, activities.APIIntegrationSetup:
 		return k, true
 	}
 	return 0, false

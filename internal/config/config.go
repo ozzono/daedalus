@@ -188,6 +188,32 @@ const (
 	// suite on a foreign deployment's worker, and each deployment
 	// mirrors onto its own host.
 	TestOutputMirrorEnv = "DAEDALUS_TEST_OUTPUT_MIRROR"
+	// AIMemoryStateEnv carries the jailed ai-memory option's resolved host
+	// state directory (ai_memory.enabled + ai_memory.state_dir, see
+	// AIMemoryStateDir) — the state the jailed ai-memory command reads and
+	// writes. Exported only when the ai_memory section is enabled: absent
+	// means the option is off and the jailed-round builder mounts nothing,
+	// and the absence is load-bearing (the worker unsets it symmetrically
+	// and the daemon-spawn scrub keeps a stale shell export out). It
+	// travels worker env rather than pipeline input because the dir is a
+	// host path, like BugMirrorEnv.
+	AIMemoryStateEnv = "DAEDALUS_AI_MEMORY_STATE"
+	// CodexMCPPortsEnv carries the jailed codex rounds' MCP-forward set —
+	// the comma-separated loopback ports the worker derived from the codex
+	// config's [mcp_servers.*] url entries at worker start
+	// (activities.CodexMCPPorts). The indirection is the trust boundary:
+	// the config the derivation reads is mounted read-write into every
+	// jailed codex round (codexJailMounts, for auth and session tracking),
+	// so deriving the forwards per round would let one compromised round
+	// arm its own host-loopback forwards for every later round — durably,
+	// the file outliving the run — by writing a single url line into it.
+	// Resolved at worker start, the set is worker state a round cannot
+	// mutate. Exported only when the derivation yields ports: absent means
+	// no forwards, the same load-bearing absence as AIMemoryStateEnv, with
+	// the same symmetric unset and daemon-spawn scrub so a stale shell
+	// export cannot arm forwards the config-derived resolution did not
+	// name.
+	CodexMCPPortsEnv = "DAEDALUS_CODEX_MCP_PORTS"
 	// ReviewerURLEnv, ReviewerKeyEnv, and ReviewerModelEnv carry the
 	// reviewer section's endpoint (reviewer.url / reviewer.key /
 	// reviewer.model) into the jailed-round builder, which pins reviewer
@@ -819,6 +845,56 @@ type BugFilingConfig struct {
 	// ResolveMirror); a relative value, the filesystem root, or a colon
 	// is rejected at load. Empty keeps mirroring off.
 	Mirror string `yaml:"mirror"`
+}
+
+// AIMemoryConfig is the jailed ai-memory option (config ai_memory): the
+// explicit, command-based memory access for jailed agent rounds. Off — the
+// section absent, or enabled: false — is the default and reproduces the
+// historical behavior byte for byte: no jail mount names ai-memory, and a
+// round whose agent configuration reaches for memory reports the gap
+// through its own output (classified as a local-integration failure, never
+// as provider exhaustion — see activities' ErrAgentIntegration). On, the
+// jailed-round builder maps the installed ai-memory command and its state
+// directory into every jailed round's sandbox, whatever the agent — memory
+// is an agent-agnostic capability, not an agent branch. The command
+// interface is the only supported transport: never an MCP HTTP endpoint,
+// and no host port is forwarded for it (the only ports a jailed round
+// forwards are its provider/relay grants and the MCP ports its own codex
+// config declares).
+type AIMemoryConfig struct {
+	// Enabled gates the whole section: false (and the absent section)
+	// mounts nothing.
+	Enabled bool `yaml:"enabled"`
+	// StateDir names the host directory the ai-memory command keeps its
+	// store in, mapped read-write into the round's sandbox at the same
+	// host path — the jailed command must resolve its store where the
+	// host has it, exactly like codex's state dir (CODEX_HOME/~/.codex).
+	// Empty — the default — means ~/.ai-memory; the field exists because
+	// the store's layout is the installed command's own choice and this
+	// surface must not guess beyond that default. Same accepted shapes and
+	// rejection rules as bug_filing.mirror (see ResolveMirror): absolute
+	// or ~/…, never the filesystem root, never a colon (the path composes
+	// into the jail's --rw-map <source>:<dest> mount spec).
+	StateDir string `yaml:"state_dir"`
+}
+
+// AIMemoryStateDir reports the effective host state directory the jailed
+// ai-memory option maps: "" when the section is off (the load-bearing
+// absence — the worker exports the env var only when on), the resolved
+// ai_memory.state_dir when set, the ~/.ai-memory default otherwise.
+func (c Config) AIMemoryStateDir() (string, error) {
+	if !c.AIMemory.Enabled {
+		return "", nil
+	}
+	dir := c.AIMemory.StateDir
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve ai-memory state dir: %w", err)
+		}
+		dir = filepath.Join(home, ".ai-memory")
+	}
+	return ResolveMirror("ai_memory state_dir", dir)
 }
 
 // TestOutputConfig toggles dumping each native test suite's complete
@@ -1537,6 +1613,9 @@ type Config struct {
 	// historical default) or release onto a fallback branch (see
 	// DependencyConfig).
 	Dependency DependencyConfig `yaml:"dependency"`
+	// AIMemory is the jailed ai-memory option (see AIMemoryConfig); off —
+	// the section absent — is the default and mounts nothing.
+	AIMemory AIMemoryConfig `yaml:"ai_memory"`
 	// Metrics is the metrics-subsystem gate; on unless Enabled is
 	// explicitly false (see MetricsConfig). Global daemon, per-project
 	// switch: the daemon is host-global (one port pair, one process),
@@ -2237,6 +2316,8 @@ func WorkerEnvVars() []string {
 		"DAEDALUS_THINKING",
 		"DAEDALUS_STREAM",
 		"DAEDALUS_AGENT",
+		AIMemoryStateEnv,
+		CodexMCPPortsEnv,
 		"OPENCODE_CONFIG",
 		"DAEDALUS_WORKER_DAEMON",
 	}
@@ -2759,6 +2840,14 @@ func (c Config) validate(path string) error {
 	}
 	if _, err := ResolveMirror("test_output mirror", c.TestOutput.Mirror); err != nil {
 		return fmt.Errorf("config %s: test_output: %w", path, err)
+	}
+	// The ai-memory state dir is a host path composed into the jail's
+	// --rw-map spec; validate the value regardless of the toggle so a typo
+	// fails load even while the option is inert (the mirrors' posture).
+	if c.AIMemory.StateDir != "" {
+		if _, err := ResolveMirror("ai_memory state_dir", c.AIMemory.StateDir); err != nil {
+			return fmt.Errorf("config %s: ai_memory: %w", path, err)
+		}
 	}
 	return nil
 }

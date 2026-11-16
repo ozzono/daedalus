@@ -722,11 +722,20 @@ func (o *poolOrchestrator) detectWedges(views []metricsrelay.RegistrationView, k
 		}
 		return false
 	}
+	// Re-arm the wedge latch from this pass's registrations, not from
+	// lastReg's membership: a lapse empties lastReg (the tracker rebuild
+	// below keeps only live views), so a return tick must still clear the
+	// latch even though the returned worker stands in no previous pass —
+	// a latch left set across the return would drop the second lapse's
+	// drain restart. Any current view re-arms, matching the "still" rule
+	// in the loop below.
+	for _, v := range views {
+		o.wedgeDone[v.Worker] = false
+	}
 	for worker, prev := range o.lastReg {
 		// "Still" is any live registration: a worker that re-registered
 		// even unmanaged is alive and heartbeating — never a wedge.
 		if viewOf(worker, views) != nil {
-			o.wedgeDone[worker] = false
 			continue
 		}
 		// Stale registration on a dry wire: the pool-caused wedge shape.

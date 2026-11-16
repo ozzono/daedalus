@@ -279,24 +279,185 @@ func aiderJailMounts() ([]string, error) {
 // the same verification class as those blocks. Probe on the first live
 // host, alongside them.
 func codexJailMounts() ([]string, error) {
-	dir := os.Getenv("CODEX_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("resolve codex state dir: %w", err)
-		}
-		dir = filepath.Join(home, ".codex")
-	}
-	// Same invariant FolderMounts and the bug-mirror block enforce for
-	// their --rw-map specs: a colon in the path splits the spec at the
-	// wrong boundary.
-	if strings.ContainsRune(dir, ':') {
-		return nil, fmt.Errorf("codex state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", dir, ":")
+	dir, err := codexStateDir()
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("prepare codex state dir %s: %w", dir, err)
 	}
 	return []string{"--rw-map", dir + ":" + dir}, nil
+}
+
+// codexStateDir resolves the codex state dir the jail must bridge for auth
+// and session tracking: CODEX_HOME when the operator set it, ~/.codex
+// otherwise. Shared by the mount (codexJailMounts) and the MCP-port
+// derivation (codexMCPPorts), so the config the ports are read from is the
+// config the jail actually mounts. The colon cap is the --rw-map
+// invariant FolderMounts and the bug-mirror block enforce for their mount
+// specs: a colon in the path splits the spec at the wrong boundary.
+func codexStateDir() (string, error) {
+	dir := os.Getenv("CODEX_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve codex state dir: %w", err)
+		}
+		dir = filepath.Join(home, ".codex")
+	}
+	if strings.ContainsRune(dir, ':') {
+		return "", fmt.Errorf("codex state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", dir, ":")
+	}
+	return dir, nil
+}
+
+// codexMCPPorts derives the host loopback ports the mounted codex config
+// declares for its MCP servers — the explicit, config-derived half of the
+// jail's MCP policy (the 2026-11-15 failed run: the host config's
+// [mcp_servers.ai-memory] pointed at a loopback URL the jail argv never
+// forwarded, and every MCP call died to the sandbox's closed loopback).
+// A jailed codex round keeps its own configured MCP servers reachable, but
+// only through the ports its own config names — never a hardcoded or
+// ambient port, and never one derived from anywhere but that file. The
+// derivation runs once per worker process, not per round: runWorker calls
+// it through CodexMCPPorts at worker start and exports the result as
+// config.CodexMCPPortsEnv, and the jailed-round builder reads only that
+// env var (codexMCPPortsFromEnv). The config file is mounted read-write
+// into every jailed codex round (codexJailMounts, for auth and session
+// tracking), so a fresh read per launch would let one compromised round
+// arm its own host-loopback forwards for every later round — durably, the
+// file outliving the run — by writing a single [mcp_servers.*] url line
+// into it; resolved at worker start, the set is worker state no round can
+// mutate. Only
+// 127.0.0.1/localhost URLs yield a port — --forward-port exposes only the
+// host's 127.0.0.1 (the same classification jailEgressHosts applies to the
+// staged provider URLs); a loopback URL on any other address (127.0.0.2,
+// ::1) has no bridgeable grant and is skipped, and a non-loopback MCP URL
+// needs no forward at all. stdio MCP servers (a command, no url) yield
+// nothing. A config naming no MCP server — a fresh host's absent
+// config.toml included — yields no ports and no error: the policy is
+// "forward what the mounted config declares", not "require one". An
+// unreadable config fails the worker-start resolution (runWorker aborts
+// before launching any round): codex itself would run without its
+// servers silently, and a silent half-policy is the exact gap this exists
+// to close. ponytail: the parse is the line-shaped subset of TOML codex's
+// documented [mcp_servers.<name>] / url = "…" form needs (a table-header
+// tracker plus the url line), not a whole-TOML parser; a config spelling
+// its servers some other way yields no ports, and the round reports the
+// transport failure through the integration face rather than a parse
+// guess.
+func codexMCPPorts() ([]int, error) {
+	dir, err := codexStateDir()
+	if err != nil {
+		return nil, err
+	}
+	cfgPath := filepath.Join(dir, "config.toml")
+	data, err := os.ReadFile(cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read codex config %s: %w", cfgPath, err)
+	}
+	var ports []int
+	inMCP := false
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inMCP = strings.HasPrefix(line, "[mcp_servers.")
+			continue
+		}
+		if !inMCP {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(key) != "url" {
+			continue
+		}
+		raw := strings.TrimSpace(val)
+		// A trailing comment after the closing quote is legal TOML and
+		// common in hand-edited configs — cut everything past the closing
+		// quote before the strip below, or the value would not end in its
+		// quote and the port would be silently lost. A # inside the value
+		// (a URL fragment) stays: it precedes the closing quote. An
+		// unterminated or unquoted value has no closing quote to cut past
+		// and fails the strip below, as before.
+		if q := strings.IndexAny(raw, "\"'"); q >= 0 {
+			if end := strings.IndexByte(raw[q+1:], raw[q]); end >= 0 {
+				raw = raw[:q+end+2]
+			}
+		}
+		if len(raw) >= 2 && (raw[0] == '"' && raw[len(raw)-1] == '"' || raw[0] == '\'' && raw[len(raw)-1] == '\'') {
+			raw = raw[1 : len(raw)-1]
+		}
+		u, perr := url.Parse(raw)
+		if perr != nil {
+			continue
+		}
+		host := u.Hostname()
+		if host != "localhost" && host != "127.0.0.1" {
+			continue
+		}
+		port := u.Port()
+		if port == "" {
+			switch u.Scheme {
+			case "http":
+				port = "80"
+			case "https":
+				port = "443"
+			default:
+				continue
+			}
+		}
+		n, nerr := strconv.Atoi(port)
+		if nerr != nil || n <= 0 {
+			continue
+		}
+		if !slices.Contains(ports, n) {
+			ports = append(ports, n)
+		}
+	}
+	return ports, nil
+}
+
+// CodexMCPPorts is the worker-start entry point for the jailed codex
+// rounds' MCP-forward derivation (codexMCPPorts): runWorker resolves the
+// set once per worker process through it and exports the result as
+// config.CodexMCPPortsEnv, and jailed rounds forward exactly that
+// env-carried set. See codexMCPPorts for why the derivation must run here
+// and not in the jailed-round builder.
+func CodexMCPPorts() ([]int, error) {
+	return codexMCPPorts()
+}
+
+// codexMCPPortsFromEnv reads the worker-exported MCP-forward set
+// (config.CodexMCPPortsEnv — the comma-separated ports runWorker derived
+// from the codex config at worker start) for the jailed-round builder.
+// Unset means the worker derived no ports: no forwards and no error — the
+// same load-bearing absence as the other worker exports, whose symmetric
+// unset and the daemon-spawn scrub (config.AllWorkerEnvVars) keep a stale
+// shell export from arming forwards the config-derived resolution did not
+// name. A malformed value fails the round: the only legitimate writer is
+// the worker's own export, so garbage names a bug or tampering, and the
+// silent half-policy (rounds launching without the servers their config
+// names) is the exact gap the forwarding exists to close.
+func codexMCPPortsFromEnv() ([]int, error) {
+	raw := os.Getenv(config.CodexMCPPortsEnv)
+	if raw == "" {
+		return nil, nil
+	}
+	var ports []int
+	for part := range strings.SplitSeq(raw, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("parse %s=%s: %q is not a port", config.CodexMCPPortsEnv, raw, part)
+		}
+		ports = append(ports, n)
+	}
+	return ports, nil
 }
 
 // opencodeJailMounts resolves the opencode state dir a jailed opencode
@@ -337,6 +498,77 @@ func opencodeJailMounts() ([]string, error) {
 		return nil, fmt.Errorf("prepare opencode state dir %s: %w", dir, err)
 	}
 	return []string{"--rw-map", dir + ":" + dir}, nil
+}
+
+// aiMemoryJailMounts resolves the jailed ai-memory option's mounts (config
+// ai_memory, exported as the resolved state dir — config.AIMemoryStateEnv)
+// and returns them as ai-jail arguments. This is the command interface and
+// the only supported ai-memory transport for a jailed round — never the
+// MCP HTTP server the host's codex config may also name, and no port is
+// forwarded for it (the only MCP ports a round forwards are the ones its
+// own codex config declares — the worker-start codexMCPPorts derivation,
+// exported as config.CodexMCPPortsEnv). The command resolves like
+// every jailed tool: LookPath on the host, symlinks resolved, and — the
+// layout the 2026-11-15 run's evidence shows this host uses — a Homebrew
+// Cellar install recognized by its /Cellar/ marker, with the whole brew
+// prefix mapped read-only because the launcher in <prefix>/bin is a symlink
+// into Cellar and the Cellar tool may need the prefix's own interpreters;
+// one read-only program mount is the least-knowledge shape that lets the
+// installed command run whatever its internal layout. Source and
+// destination are identical on purpose: the command's embedded paths must
+// resolve where the host has them (the aider pattern). Any other layout
+// fails the round with the offending path named rather than launch a round
+// known to be missing the command, and an armed option that resolves
+// nothing fails the same way — an operator who armed the option wants the
+// command, never a silently memory-less round. The state dir is prepared
+// before spawn (an empty store dir is what the command's first run would
+// create anyway, and the armed option wants the mount to have a real
+// target — the codexJailMounts posture). ponytail: assembled but never
+// probed against a real ai-jail or a live ai-memory — this sandbox has
+// neither, and this task's rounds must not invoke ai-memory by any
+// transport; the Cellar rule and the state-dir default (~/.ai-memory,
+// overridable by ai_memory.state_dir) are probe-owed on the first live
+// host.
+func aiMemoryJailMounts(stateDir string) ([]string, error) {
+	bin, err := exec.LookPath("ai-memory")
+	if err != nil {
+		return nil, fmt.Errorf("resolve ai-memory on PATH: %w", err)
+	}
+	real, err := filepath.EvalSymlinks(bin)
+	if err != nil {
+		return nil, fmt.Errorf("resolve ai-memory launcher %s: %w", bin, err)
+	}
+	prefix, ok := cellarPrefix(real)
+	if !ok {
+		return nil, fmt.Errorf("ai-memory install %s does not match the supported Homebrew Cellar layout (<prefix>/Cellar/<name>/…)", real)
+	}
+	if strings.ContainsRune(prefix, ':') {
+		return nil, fmt.Errorf("ai-memory prefix %s must not contain %q — it composes into the jail's --map <source>:<dest> mount spec", prefix, ":")
+	}
+	// Same invariant FolderMounts, codexStateDir, and the bug-mirror block
+	// enforce for their mount specs: a colon in the path splits the spec at
+	// the wrong boundary. (The config load rejects a colon in
+	// ai_memory.state_dir; this is the same defense in depth at the
+	// consumer.)
+	if strings.ContainsRune(stateDir, ':') {
+		return nil, fmt.Errorf("ai-memory state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", stateDir, ":")
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return nil, fmt.Errorf("prepare ai-memory state dir %s: %w", stateDir, err)
+	}
+	return []string{"--map", prefix + ":" + prefix, "--rw-map", stateDir + ":" + stateDir}, nil
+}
+
+// cellarPrefix reports the Homebrew prefix a resolved Cellar install sits
+// under — the path up to its /Cellar/ component. ok is false for any
+// non-Cellar layout.
+func cellarPrefix(real string) (string, bool) {
+	marker := string(filepath.Separator) + "Cellar" + string(filepath.Separator)
+	i := strings.Index(real, marker)
+	if i <= 0 {
+		return "", false
+	}
+	return real[:i], true
 }
 
 // agentResumeFlag returns the flag that resumes a previous conversation on
@@ -1270,6 +1502,35 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			return jailResult{}, err
 		}
 		args = append(args, mounts...)
+		// The mounted codex config's own MCP servers (ai-memory on this
+		// host) ride loopback URLs the sandbox cannot reach — ai-jail
+		// denies loopback egress, and jailEgressHosts derives grants only
+		// from the staged provider/proxy/metrics URLs. Forward exactly the
+		// loopback ports the worker resolved at start (codexMCPPortsFromEnv
+		// — runWorker read the config once through CodexMCPPorts and
+		// exported the set as DAEDALUS_CODEX_MCP_PORTS), never a hardcoded
+		// or ambient one: the MCP transport stays codex's own configured
+		// dependency, and a failure of it classifies as the integration
+		// face (ErrAgentIntegration below), never as provider exhaustion.
+		// The indirection is the trust boundary: the config file is mounted
+		// read-write (codexJailMounts), so a fresh read here would let one
+		// compromised round arm its own host-loopback forwards for every
+		// later round — durably, the file outliving the run — by writing a
+		// single [mcp_servers.*] url line into it; the env travels worker →
+		// round and never back, so the set a round launches with is fixed
+		// by the worker's start-time resolution. Absent means no forwards,
+		// and a malformed value fails the round — never a silent
+		// half-policy. Already-forwarded ports (a staged URL on the same
+		// listener) are skipped — one grant per port.
+		mcpPorts, err := codexMCPPortsFromEnv()
+		if err != nil {
+			return jailResult{}, err
+		}
+		for _, p := range mcpPorts {
+			if !slices.Contains(ports, p) {
+				args = append(args, "--forward-port", strconv.Itoa(p))
+			}
+		}
 	}
 	// Same for opencode: its session database (and auth.json) lives under
 	// the data home (opencodeJailMounts), and an operator-set
@@ -1295,6 +1556,23 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// provider bridge is the staged file.
 	if selected == "hands" {
 		mounts, err := handsJailMounts(worktreePath)
+		if err != nil {
+			return jailResult{}, err
+		}
+		args = append(args, mounts...)
+	}
+	// The jailed ai-memory option (config ai_memory, exported as the
+	// resolved state dir): mounted for every agent when armed — memory is
+	// an agent-agnostic capability of the shared launcher, not an agent
+	// branch, and this block is the one place every supported CLI's jail
+	// argv passes through. aiMemoryJailMounts maps the installed
+	// ai-memory command and its state dir; the command interface is the
+	// only supported transport (never the MCP HTTP server, never a
+	// forwarded port for it), and a resolution failure fails the round
+	// before launch with the path named, never a silently memory-less
+	// round. Off, the env var is absent and the args stay byte-identical.
+	if stateDir := os.Getenv(config.AIMemoryStateEnv); stateDir != "" {
+		mounts, err := aiMemoryJailMounts(stateDir)
 		if err != nil {
 			return jailResult{}, err
 		}
@@ -1833,6 +2111,18 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			return res, apiReportError(apiErrKind, selected, apiErr)
 		}
 		out := res.Stdout + res.Stderr
+		// A round that died on its local integration ends on the
+		// integration's own face — the same final-line rule the clean-exit
+		// classification below holds — so the failure carries the
+		// integration kind instead of falling into the exhaustion text
+		// scan: an MCP transport or hook death is not a provider event, and
+		// the structured reports above never speak for one. Mid-output
+		// integration noise beside a provider death stays exhaustion, the
+		// recorded provider shape (the final line names the provider, not
+		// the integration).
+		if last := finalOutputLine(out); last != "" && matchesAny(last, integrationFailureMarkers) {
+			return res, apiIntegrationError(selected, out)
+		}
 		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
 			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, out)
 		}
@@ -1851,15 +2141,32 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// this check's. The structured faces never reach this branch
 	// (agentAPIError handled them above), which is what keeps the
 	// forgeable match off claude and pi.
-	// ponytail: this match IS forgeable — chat text an agent printed can
-	// park a healthy run in the heartbeat; accepted because the markers
-	// are litellm-internal shapes an agent has no honest reason to print,
-	// and the cost is bounded (failover, heartbeat, park), never silent
-	// wrong work.
+	// The match reads the final non-empty output line only
+	// (finalOutputLine): whole-output matching classified the 2026-11-15
+	// codex round as "agent api exhausted or unavailable" on the strength
+	// of its mid-stream rmcp MCP noise — a round that had completed its
+	// work — and an agent-authored diff or review prose quoting a marker
+	// line is the same forge in miniature. A provider error does end its
+	// output (the litellm faces are exit-time prints), so genuine
+	// exhaustion survives the narrowing unchanged. The integration markers
+	// are checked on the same line and outrank the exhaustion ones: a
+	// round that ends on its MCP transport death is the integration face,
+	// never the provider's.
+	// ponytail: this match IS forgeable — a round whose last printed line
+	// quotes a marker can still be mislabeled; accepted because the
+	// markers are litellm/rmcp-internal shapes an agent has no honest
+	// reason to end on, and the cost is bounded (failover, heartbeat,
+	// park), never silent wrong work.
 	if selected == "aider" || selected == "opencode" || selected == "codex" {
-		if out := res.Stdout + res.Stderr; matchesAny(out, apiErrorTextMarkers) {
-			return res, fmt.Errorf("%w: %s round reported an api error and exited clean: %s",
-				ErrAPIExhausted, selected, out)
+		if last := finalOutputLine(res.Stdout + res.Stderr); last != "" {
+			out := res.Stdout + res.Stderr
+			if matchesAny(last, integrationFailureMarkers) {
+				return res, apiIntegrationError(selected, out)
+			}
+			if matchesAny(last, apiErrorTextMarkers) {
+				return res, fmt.Errorf("%w: %s round reported an api error and exited clean: %s",
+					ErrAPIExhausted, selected, out)
+			}
 		}
 	}
 	return res, nil
@@ -2136,6 +2443,29 @@ var apiErrorTextMarkers = []string{
 	"api connection error",
 }
 
+// integrationFailureMarkers are the plain-text faces of a jailed round's
+// local-integration failure — the MCP transport shapes an agent prints
+// when a configured local integration cannot be reached or its channel
+// dies (the 2026-11-15 codex run's rmcp face: "http request failed" /
+// "Transport channel closed" against its loopback MCP endpoint). They are
+// matched on the final non-empty output line only (finalOutputLine),
+// never across a whole stream: mid-output integration noise beside
+// completed work is the recorded healthy shape — codex reports the
+// transport failure and finishes the round anyway — and an agent's own
+// diff or review prose quoting a marker line must not mint a failure. A
+// matched line classifies the round as ErrAgentIntegration, never as
+// provider exhaustion. Deliberately absent: connection-refused and bare
+// "http request failed" family shapes that a provider dial or a webfetch
+// could print with equal honesty — a provider connection failure is the
+// exhaustion markers' face (checked beside these, and the two sets are
+// disjoint on purpose), and a webfetch death is a round failure, not an
+// integration verdict. ponytail: the set is the two transport shapes the
+// failed run recorded; a live round's own vocabulary grows it.
+var integrationFailureMarkers = []string{
+	"rmcp",
+	"transport channel closed",
+}
+
 // errAgentStart marks a jailed round whose agent process never launched —
 // ai-jail itself failed to spawn. It says nothing about any conversation,
 // so the session-resume fallback must not treat it as a dead session.
@@ -2180,6 +2510,17 @@ const (
 	// relay core; the kind and the workflow's handling exist first so the
 	// taxonomy is complete at the boundary.
 	APIPoolConfig
+	// APIIntegrationSetup marks a local-integration failure — an MCP
+	// server connection or transport, a hook transport, or the jailed
+	// ai-memory command unavailable: the agent's own configuration reached
+	// for a local integration and the sandbox or the host could not serve
+	// it. Nothing about the provider is wrong, so it is minted as its own
+	// face (apiIntegrationError) with no ErrAPIExhausted membership — no
+	// failover, no dry-hold, no quota heartbeat (the 2026-11-15 codex run
+	// mislabeled exactly this as "agent api exhausted or unavailable" and
+	// would have benched a healthy provider for it) — and the workflow
+	// parks with the captured diagnostics.
+	APIIntegrationSetup
 )
 
 // APIError is the typed face of a classified agent API failure. The msg
@@ -2232,6 +2573,26 @@ func apiReportError(kind APIErrorKind, agent, apiErr string) error {
 	}
 	return fmt.Errorf("agent api error report (unknown kind %d): %s round died on an api error: %s",
 		kind, agent, apiErr)
+}
+
+// apiIntegrationError renders the integration face (APIIntegrationSetup):
+// the typed wrapper whose chain carries its own sentinel (ErrAgentIntegration)
+// and nothing else — an integration failure joins no provider family (no
+// failover, no dry-hold, no heartbeat), and the sentinel membership is
+// what keeps the fresh-session fallback (brokenResume) from spending its
+// one start re-entering a dead integration — with the agent and the
+// round's captured output named. The output is the diagnostic the
+// workflow's park reason and Temporal failure carry; the task log already
+// holds it verbatim. The message must never carry ErrAPIExhausted's text —
+// the exhaustion family's workflow-side match is a text match over the
+// error, and this face is not a member.
+func apiIntegrationError(agent, out string) error {
+	return &APIError{
+		Kind:  APIIntegrationSetup,
+		cause: ErrAgentIntegration,
+		msg: fmt.Sprintf("agent local integration failed (not a provider error): %s round lost a local integration (mcp/hook/ai-memory): %s",
+			agent, out),
+	}
 }
 
 // apiErrorKind reports the taxonomy kind an error carries, false when it
@@ -2355,6 +2716,25 @@ var ErrAgentStuck = errors.New("jailed agent round stuck")
 // reach the task log's round-exit dump and the park reason.
 var ErrAgentNoDelivery = errors.New("jailed agent round delivered nothing")
 
+// ErrAgentIntegration marks a jailed round that failed because a local
+// integration the agent's own configuration reaches for — an MCP server
+// connection or transport, a hook transport, or the jailed ai-memory
+// command — was unavailable or died at its transport. It is its own face
+// on purpose (the pool-config pattern): the only thing its face wraps is
+// this sentinel, so it joins no provider remediation family — not
+// ErrAPIExhausted's failover and quota heartbeat
+// (the provider was never the failing party; the 2026-11-15 codex run
+// mislabeled exactly this — an rmcp MCP transport dead against the jail's
+// closed loopback — as "agent api exhausted or unavailable" and would have
+// benched a healthy provider and crawled the hourly heartbeat for it), not
+// the killed face's continuation. The captured output rides the wrap, so
+// the park reason and the Temporal failure show what the integration said;
+// the task log carried the same output before classification. The workflow
+// parks (apiBackoff's integration face). The message never carries
+// ErrAPIExhausted's text — the exhaustion family's workflow-side match is
+// a text match, and this face is not a member.
+var ErrAgentIntegration = errors.New("agent local integration failed")
+
 // noDeliveryCaptureBegin and noDeliveryCaptureEnd bracket the stranded
 // round text inside an ErrAgentNoDelivery error's message — the salvage
 // envelope the workflow extracts with NoDeliveryCapturedText. The markers
@@ -2383,6 +2763,33 @@ func NoDeliveryCapturedText(err error) string {
 	}
 	text, _, _ := strings.Cut(rest, noDeliveryCaptureEnd)
 	return strings.TrimSpace(text)
+}
+
+// finalOutputLine returns a round's captured output trimmed to its last
+// non-empty line — the face the exit-0 plain-text classification reads.
+// The clean-exit marker match was whole-output: any marker anywhere in a
+// successful round's stream classified it as a provider failure, and the
+// 2026-11-15 codex run's rmcp MCP noise (mid-stream, beside completed
+// work) landed exactly there — "agent api exhausted or unavailable" on a
+// round that had finished its work. An agent-authored diff or review prose
+// quoting a marker line is the same forge in miniature; only a round that
+// ENDS on its failure face is classified by it — a provider error does end
+// its output (the litellm faces are exit-time prints), so genuine
+// exhaustion survives the narrowing unchanged.
+func finalOutputLine(out string) string {
+	for out != "" {
+		i := strings.LastIndexByte(out, '\n')
+		var line string
+		if i < 0 {
+			line, out = out, ""
+		} else {
+			line, out = out[i+1:], out[:i]
+		}
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // matchesAny reports whether s contains any marker, case-insensitively.
