@@ -670,9 +670,13 @@ func (r *pipelineRun) relayPoolLiveness() relayPoolState {
 // dispatch every isAPIExhaustion call site routes through. Pool config
 // parks fast (non-retriable config error: the model or pool entry named in
 // the error is a maintainer decision, no retry answers it — never the
-// heartbeat, never the transients). A generation artifact takes the short
-// capped re-run. Exhaustion asks the relay pool first — live capacity
-// retries short against a key that can serve, and everything else
+// heartbeat, never the transients). A local-integration failure parks the
+// same way: a dead MCP transport, hook, or jailed ai-memory command is the
+// operator's host to fix, not a provider state to wait out or fail over
+// from (the 2026-11-15 codex run had exactly this enter the exhaustion
+// crawl and bench a healthy provider). A generation artifact takes the
+// short capped re-run. Exhaustion asks the relay pool first — live
+// capacity retries short against a key that can serve, and everything else
 // (full-pool dry, or unknown while the relay's status extension has yet to
 // land) rides the hourly heartbeat unchanged. Errors whose kind predates
 // the typed channel — every history recorded before it existed — answer no
@@ -686,6 +690,12 @@ func (r *pipelineRun) apiBackoff(err error, stage string) error {
 		// refused (its construction is the emitter's contract); the park
 		// carries it verbatim.
 		return r.park(fmt.Sprintf("agent pool config error (stage %q): %v", stage, err))
+	case typed && kind == activities.APIIntegrationSetup:
+		// The error text carries the captured round output (the
+		// integration's own diagnostic — what the MCP transport or hook
+		// actually said); the park preserves it verbatim for the operator
+		// who must fix the host side.
+		return r.park(fmt.Sprintf("agent local integration failed (stage %q): %v", stage, err))
 	case typed && kind == activities.APIGenerationArtifact:
 		return r.artifactBackoff(err, stage)
 	case typed && kind == activities.APIExhausted && r.relayPoolLiveness() == relayPoolLive:

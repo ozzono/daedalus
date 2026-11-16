@@ -3,11 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +58,48 @@ func mustPutPoolKey(t *testing.T, s *metricsrelay.Store, k metricsrelay.ManagedK
 	t.Helper()
 	if err := s.PutKey(k); err != nil {
 		t.Fatalf("PutKey(%s): %v", k.Alias, err)
+	}
+}
+
+// startPoolRelay binds a real relay with the pool wired on a free
+// loopback port and returns its root URL — the exported transport a
+// dial's seat-hold rides, which the saturation pin below needs because
+// Pool's exported face has no hold of its own. The port comes from a
+// listener this helper opens and closes (the relay's own is unexported);
+// Start fails loudly if the window is stolen.
+func startPoolRelay(t *testing.T, p *metricsrelay.Pool) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick a loopback port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("free the picked port: %v", err)
+	}
+	r, err := metricsrelay.Start(port, &metricsrelay.Ledger{}, metricsrelay.NewRegistry(time.Minute), metricsrelay.WithPool(p))
+	if err != nil {
+		t.Fatalf("start the pool relay: %v", err)
+	}
+	t.Cleanup(func() { r.Close() })
+	return "http://127.0.0.1:" + strconv.Itoa(port)
+}
+
+// waitForInflight polls the pool's snapshot read face until alias's
+// in-flight count reaches want — a dial's admit and its deferred release
+// land inside the relay's serving goroutine, so the test waits on the
+// exported read instead of assuming completion.
+func waitForInflight(t *testing.T, p *metricsrelay.Pool, alias string, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		for _, st := range p.Snapshot() {
+			if st.Alias == alias && st.Inflight == want {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s inflight never reached %d", alias, want)
+		}
 	}
 }
 
@@ -467,7 +514,7 @@ func TestMaintainAssignments(t *testing.T) {
 // A discovery failure keeps a FIFO member's stop queued: runs unknown are
 // not runs absent.
 func TestAdmitAndWake(t *testing.T) {
-	newCase := func(t *testing.T, k metricsrelay.ManagedKey) (*metricsrelay.Store, *metricsrelay.Pool, *poolOrchestrator, *stubPoolTemporal) {
+	newCase := func(t *testing.T, k metricsrelay.ManagedKey) (*metricsrelay.Store, *metricsrelay.Pool, poolOrchestrator, *stubPoolTemporal) {
 		t.Helper()
 		s := openPoolStore(t)
 		if k.Alias != "" {
@@ -544,7 +591,28 @@ func TestAdmitAndWake(t *testing.T) {
 	})
 
 	t.Run("a sleeper beyond capacity stays asleep, wakes as slots free", func(t *testing.T) {
-		s, p, o, tp := newCase(t, poolTestKey("k-live", 2, 1, 1))
+		// The serving entry answers from a blocking upstream: the
+		// saturation dial below must still be in flight while the tick
+		// runs.
+		hold := make(chan struct{})
+		// release unblocks the handler exactly once: a failing assertion
+		// below must free the still-blocked dial before the deferred
+		// up.Close waits for outstanding requests to finish, or the red
+		// test deadlocks the whole package until the go-test timeout
+		// panics the run.
+		release := sync.OnceFunc(func() { close(hold) })
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			<-hold
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte("{}"))
+		}))
+		defer func() {
+			release()
+			up.Close()
+		}()
+		k := poolTestKey("k-live", 2, 1, 1)
+		k.URL = up.URL
+		s, p, o, tp := newCase(t, k)
 		now := time.Now()
 		tp.runs = []*workflowpb.WorkflowExecutionInfo{
 			starvedRun(t, o.dc, "task-w1-a", now),
@@ -564,12 +632,23 @@ func TestAdmitAndWake(t *testing.T) {
 			t.Fatalf("FIFO after the partial wake = %v, want the stop kept", stops)
 		}
 
-		// The woken run dials: its seat is taken, and a no-headroom tick
-		// dispatches nothing.
-		got, release, ref := p.acquire("c", "anthropic", "", "", false, 3)
-		if ref != nil || got == nil {
-			t.Fatalf("acquire the woken run's seat: (%v, %v)", got, ref)
+		// The woken run dials, for real: a seat bound to the entry takes
+		// its run seat through the relay's seat transport — the exported
+		// path a dial's hold actually rides, no internal acquire — and
+		// the no-headroom tick dispatches nothing.
+		root := startPoolRelay(t, p)
+		if err := s.PutSeat(metricsrelay.Seat{Name: "s1", BoundAlias: "k-live", Priority: 1, Enabled: true}); err != nil {
+			t.Fatal(err)
 		}
+		dialed := make(chan error, 1)
+		go func() {
+			resp, err := http.Post(root+"/seat/s1/anthropic/ping", "text/plain", strings.NewReader("x"))
+			if err == nil {
+				resp.Body.Close()
+			}
+			dialed <- err
+		}()
+		waitForInflight(t, p, "k-live", 1)
 		o.admitAndWake(views, poolKeys(t, s))
 		if len(tp.signals) != 1 {
 			t.Fatalf("wakeups after the saturated tick = %v, want nothing further", tp.signals)
@@ -577,7 +656,14 @@ func TestAdmitAndWake(t *testing.T) {
 		if stops := p.Stops(); len(stops) != 1 {
 			t.Fatalf("FIFO after the saturated tick = %d stops, want the stop kept", len(stops))
 		}
+
+		// The dial's round trip completes; its deferred release frees the
+		// seat.
 		release()
+		if err := <-dialed; err != nil {
+			t.Fatalf("the saturation dial: %v", err)
+		}
+		waitForInflight(t, p, "k-live", 0)
 
 		// The freed seat is the headroom growth: the rest wakes into it,
 		// the stop is spent, the placement lands.

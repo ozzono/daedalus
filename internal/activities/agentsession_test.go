@@ -295,8 +295,10 @@ func TestWatchTranscriptsStopsWhenClosed(t *testing.T) {
 // start shrinks it), a stuck round (the ruled no-retry face: a fresh
 // session would re-enter the very silence the round was killed for), a
 // no-delivery round (same ruled face: a fresh session would regenerate the
-// same prose into the same deliver-contract kill), a cancelled or expired
-// context — keeps the round as it is.
+// same prose into the same deliver-contract kill), a local-integration
+// failure (same ruled face: the dead MCP transport, hook, or missing
+// ai-memory command is there regardless of which conversation serves the
+// round), a cancelled or expired context — keeps the round as it is.
 func TestBrokenResume(t *testing.T) {
 	cases := []struct {
 		name string
@@ -312,6 +314,7 @@ func TestBrokenResume(t *testing.T) {
 		{"window preflight refusal", fmt.Errorf("run jailed: %w: pi round refused before launch", ErrPromptOverWindow), false},
 		{"stuck round", fmt.Errorf("wrap: %w", ErrAgentStuck), false},
 		{"no-delivery round", fmt.Errorf("wrap: %w", ErrAgentNoDelivery), false},
+		{"local-integration failure", fmt.Errorf("wrap: %w", ErrAgentIntegration), false},
 		{"cancelled", fmt.Errorf("wrap: %w", context.Canceled), false},
 		{"deadline exceeded", context.DeadlineExceeded, false},
 	}

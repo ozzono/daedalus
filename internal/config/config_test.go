@@ -1688,6 +1688,16 @@ func TestExampleYAML(t *testing.T) {
 	if fb := cfg.Fallback; fb != (FallbackConfig{Type: DefaultFallbackType}) {
 		t.Errorf("ExampleYAML fallback section = %+v, want the typed-but-inert defaults", fb)
 	}
+	// The jailed ai-memory option ships off — the documented default
+	// reproduces the historical behavior byte for byte (no jail mount
+	// names ai-memory, nothing is exported, and the state dir resolves to
+	// nothing).
+	if cfg.AIMemory != (AIMemoryConfig{}) {
+		t.Errorf("ExampleYAML ai_memory section = %+v, want the armed-off defaults", cfg.AIMemory)
+	}
+	if dir, err := cfg.AIMemoryStateDir(); err != nil || dir != "" {
+		t.Errorf("ExampleYAML ai_memory resolves (%q, %v), want (\"\", nil) — the example's off shape exports nothing", dir, err)
+	}
 	// The per-role provider override groups document every field but ship
 	// inert: an example-file deployment shares the serving endpoint, model,
 	// window, and thinking default exactly as an unconfigured one would.
@@ -2355,13 +2365,20 @@ func TestProviderEnvVarsIncludesKnobExports(t *testing.T) {
 // detached daemon's inherited env at spawn forever (AllWorkerEnvVars →
 // envWithoutWorkerVars) although runWorker never re-exports it, silently
 // changing daemon behavior with every suite green. The list must equal
-// exactly these ten names (set equality + length); OPENCODE_CONFIG is
+// exactly these twelve names (set equality + length); OPENCODE_CONFIG is
 // the one deliberate non-re-exported member (the opencode bridge stages
 // it round-scoped), DAEDALUS_WORKER_DAEMON the daemon marker carried on
-// the spawned daemon's env (worker.go's daemonEnv). An intentional
-// addition requires touching this pin, which is the point. The add
-// direction against runWorker's actual export set is guarded by
-// TestRunWorkerExportsAreScrubbed in cmd/daedalus.
+// the spawned daemon's env (worker.go's daemonEnv),
+// DAEDALUS_AI_MEMORY_STATE the jailed ai-memory option's resolved state
+// dir, exported only when the section is enabled, and
+// DAEDALUS_CODEX_MCP_PORTS the jailed codex rounds' MCP-forward set —
+// the codex config's loopback ports resolved once at worker start and
+// comma-joined, exported only when the derivation yields ports (both in
+// the mirrors' load-bearing-absence shape — runWorker unsets them
+// symmetrically). An intentional addition requires touching this pin,
+// which is the point. The add direction against runWorker's actual
+// export set is guarded by TestRunWorkerExportsAreScrubbed in
+// cmd/daedalus.
 func TestWorkerEnvVarsExactMembership(t *testing.T) {
 	want := []string{
 		"DAEDALUS_WORKER_NAME",
@@ -2372,6 +2389,8 @@ func TestWorkerEnvVarsExactMembership(t *testing.T) {
 		"DAEDALUS_THINKING",
 		"DAEDALUS_STREAM",
 		"DAEDALUS_AGENT",
+		"DAEDALUS_AI_MEMORY_STATE",
+		"DAEDALUS_CODEX_MCP_PORTS",
 		"OPENCODE_CONFIG",
 		"DAEDALUS_WORKER_DAEMON",
 	}
@@ -3095,6 +3114,96 @@ func TestResolveMirrorBareTilde(t *testing.T) {
 	}
 	if got != home {
 		t.Errorf("ResolveMirror(\"~\") = %q, want %q", got, home)
+	}
+}
+
+// TestAIMemoryStateDir pins the jailed ai-memory option's resolved host
+// state dir — the value the worker exports as DAEDALUS_AI_MEMORY_STATE:
+// off (the absent or disabled section) resolves to "" and the load-bearing
+// absence is the whole answer (the worker exports nothing, the jailed-round
+// builder mounts nothing); enabled with no state_dir resolves the
+// ~/.ai-memory default; enabled with a state_dir resolves it through the
+// mirrors' host-path rules (~/… against the home, absolute cleaned); and
+// the filesystem root — and any other ResolveMirror rejection — fails the
+// resolution, never a read-write window on the whole host.
+func TestAIMemoryStateDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, c := range []struct {
+		name    string
+		cfg     Config
+		wantDir string
+		wantErr string
+	}{
+		{"off section resolves nothing", Config{}, "", ""},
+		{"explicitly disabled resolves nothing", Config{AIMemory: AIMemoryConfig{StateDir: "/srv/store"}}, "", ""},
+		{"enabled default is the home's .ai-memory", Config{AIMemory: AIMemoryConfig{Enabled: true}}, filepath.Join(home, ".ai-memory"), ""},
+		{"enabled ~/… state dir expands against the home", Config{AIMemory: AIMemoryConfig{Enabled: true, StateDir: "~/mem"}}, filepath.Join(home, "mem"), ""},
+		{"enabled absolute state dir cleans verbatim", Config{AIMemory: AIMemoryConfig{Enabled: true, StateDir: "/srv//store/./"}}, "/srv/store", ""},
+		{"enabled filesystem root rejected", Config{AIMemory: AIMemoryConfig{Enabled: true, StateDir: "/"}}, "", "filesystem root"},
+		{"enabled colon state dir rejected", Config{AIMemory: AIMemoryConfig{Enabled: true, StateDir: "/srv/weird:store"}}, "", "rw-map"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := c.cfg.AIMemoryStateDir()
+			if c.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("AIMemoryStateDir() = (%q, %v), want a rejection naming %q", got, err, c.wantErr)
+				}
+				if got != "" {
+					t.Errorf("AIMemoryStateDir() dir = %q on error, want empty", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("AIMemoryStateDir() error = %v, want nil", err)
+			}
+			if got != c.wantDir {
+				t.Errorf("AIMemoryStateDir() = %q, want %q", got, c.wantDir)
+			}
+		})
+	}
+}
+
+// TestLoadAIMemoryValidation pins the ai_memory load-time gate and its
+// asymmetry with the toggle: a state_dir is a host path composed into the
+// jail's --rw-map spec, so it is validated regardless of enabled — a
+// relative path or a colon fails load even while the option is inert (the
+// mirrors' posture) — while accepted shapes load with the raw value
+// intact (resolution is the worker's job) and the absent section loads
+// off.
+func TestLoadAIMemoryValidation(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		doc     string
+		wantErr string
+	}{
+		{"relative state dir rejected even when disabled", "ai_memory:\n  enabled: false\n  state_dir: rel/store\n", "absolute"},
+		{"relative state dir rejected when enabled", "ai_memory:\n  enabled: true\n  state_dir: rel/store\n", "absolute"},
+		{"colon state dir rejected", "ai_memory:\n  enabled: true\n  state_dir: /srv/weird:store\n", "rw-map"},
+		{"filesystem root rejected", "ai_memory:\n  enabled: true\n  state_dir: /\n", "filesystem root"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, c.doc))
+			if err == nil || !strings.Contains(err.Error(), "ai_memory") || !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("Load error = %v, want an ai_memory rejection naming %q", err, c.wantErr)
+			}
+		})
+	}
+	cfg, err := Load(writeConfig(t, "ai_memory:\n  enabled: true\n  state_dir: /srv/store\n"))
+	if err != nil {
+		t.Fatalf("Load (valid enabled section): %v", err)
+	}
+	if cfg.AIMemory != (AIMemoryConfig{Enabled: true, StateDir: "/srv/store"}) {
+		t.Errorf("AIMemory section = %+v, want the raw value kept (resolution is the worker's job)", cfg.AIMemory)
+	}
+	if cfg, err = Load(writeConfig(t, "")); err != nil {
+		t.Fatalf("Load (absent section): %v", err)
+	}
+	if cfg.AIMemory != (AIMemoryConfig{}) {
+		t.Errorf("AIMemory section = %+v, want the zero section — the absent section is off", cfg.AIMemory)
+	}
+	if dir, err := cfg.AIMemoryStateDir(); err != nil || dir != "" {
+		t.Errorf("AIMemoryStateDir() on an off config = (%q, %v), want (\"\", nil)", dir, err)
 	}
 }
 

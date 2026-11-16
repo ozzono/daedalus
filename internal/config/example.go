@@ -681,8 +681,8 @@ provider:
 
 // exampleBase3 is the base provider plumbing and toggles: the fallback,
 // per-role provider override groups (dev, reviewer, final_reviewer),
-// review_skill_list, bug_filing, test_output, dependency, and metrics
-// sections.
+// review_skill_list, bug_filing, test_output, ai_memory, dependency, and
+// metrics sections.
 const exampleBase3 = `
 # Secondary provider for automatic failover — fully independent of the
 # primary: the url/key/model may point at a different vendor's
@@ -898,6 +898,31 @@ test_output:
   enabled: false
   dir: ""
   mirror: ""
+
+# The jailed ai-memory option: the explicit, command-based memory access
+# for jailed agent rounds, whatever the agent (the mounts ride the shared
+# launcher, not an agent branch). Off by default (the section absent, or
+# enabled: false): no jail mount names ai-memory and rounds behave exactly
+# as before — an agent whose own configuration reaches for memory reports
+# the gap through its output, which daedalus classifies as a
+# local-integration failure, never as provider exhaustion. When enabled,
+# each jailed round's sandbox gains the installed ai-memory command (the
+# Homebrew Cellar install resolved from the worker's PATH, mapped
+# read-only at its host prefix) and its state directory (mapped read-write
+# at its host path). The command interface is the only supported
+# transport: daedalus never dials an ai-memory MCP HTTP endpoint and never
+# forwards a port for it (the only MCP ports a jailed codex round forwards
+# are the ones its own codex config declares). state_dir, when set, names
+# the host directory the command keeps its store in (~/.ai-memory when
+# empty); it is the store's host path, so it must be absolute or ~/… —
+# never the filesystem root, never a colon — and the round's sandbox sees
+# it at the same path. An enabled option whose command cannot be resolved
+# (not on the worker's PATH, or not a Homebrew Cellar install) fails the
+# round before it launches, naming the offending path — a deliberately
+# armed option never degrades into a silently memory-less round.
+ai_memory:
+  enabled: false
+  state_dir: ""
 
 # What a run chained behind another (-dep/--depends) does when its
 # dependency stops without approval. The default — every skip flag false,

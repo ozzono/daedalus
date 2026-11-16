@@ -2672,6 +2672,15 @@ var errPoolConfigStub error = temporal.NewApplicationError(
 	"relay pool refused the requested model: no pool entry matches glm-selfhost (pool state: pinned entry deleted)",
 	"", activities.APIPoolConfig)
 
+// errIntegrationStub is the local-integration face on the same typed
+// channel: the activities' integration label as the message (never the
+// exhaustion wording — isAPIExhaustion's text match must stay deaf to it)
+// with the captured round output carried verbatim, and the
+// integration-setup kind as the detail data.
+var errIntegrationStub error = temporal.NewApplicationError(
+	"agent local integration failed (not a provider error): codex round lost a local integration (mcp/hook/ai-memory): rmcp: http request failed for http://127.0.0.1:45921/mcp\nTransport channel closed",
+	"", activities.APIIntegrationSetup)
+
 // TestAPIErrorKindDecode pins the workflow-side kind reader: the kind
 // arrives as typed detail data on the application error and is decoded
 // against the known set — anything else (an unlisted value, no detail data
@@ -2688,6 +2697,7 @@ func TestAPIErrorKindDecode(t *testing.T) {
 		{"artifact kind", errArtifactStub, activities.APIGenerationArtifact, true},
 		{"exhausted kind", errTypedExhaustedStub, activities.APIExhausted, true},
 		{"pool-config kind", errPoolConfigStub, activities.APIPoolConfig, true},
+		{"integration kind", errIntegrationStub, activities.APIIntegrationSetup, true},
 		{"an unlisted detail value carries no kind", temporal.NewApplicationError("mystery", "", activities.APIErrorKind(99)), 0, false},
 		{"a zero detail value carries no kind", temporal.NewApplicationError("unset", "", activities.APIErrorKind(0)), 0, false},
 		{"no detail data carries no kind", temporal.NewApplicationError("plain application error", ""), 0, false},
@@ -2719,6 +2729,7 @@ func TestIsAgentAPIError(t *testing.T) {
 		{"typed artifact kind", errArtifactStub, true},
 		{"typed exhausted kind", errTypedExhaustedStub, true},
 		{"typed pool-config kind", errPoolConfigStub, true},
+		{"typed integration kind", errIntegrationStub, true},
 		{"pre-kind exhaustion text", errQuotaStub, true},
 		{"stuck round", errStuckStub, false},
 		{"killed round", errKilledStub, false},
@@ -2962,6 +2973,71 @@ func TestFeatureDevWorkflowPoolConfigParksFast(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("agent calls = %d, want 1 — a config error is answered once, never retried", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestIsAPIExhaustionExcludesIntegrationFace pins the text-match boundary
+// the integration face depends on: isAPIExhaustion reads the boundary
+// message (the only thing an activity error survives as), and the
+// integration label deliberately never carries the exhaustion text — an
+// MCP transport or hook death joins no provider remediation family, while
+// both typed and pre-kind exhaustion faces keep matching.
+func TestIsAPIExhaustionExcludesIntegrationFace(t *testing.T) {
+	if isAPIExhaustion(errIntegrationStub) {
+		t.Errorf("isAPIExhaustion(%v) = true, want false — the integration label never speaks the exhaustion wording", errIntegrationStub)
+	}
+	if !isAPIExhaustion(errTypedExhaustedStub) {
+		t.Errorf("isAPIExhaustion(%v) = false, want true — the typed exhausted face carries the historical wrap verbatim", errTypedExhaustedStub)
+	}
+	if !isAPIExhaustion(errQuotaStub) {
+		t.Errorf("isAPIExhaustion(%v) = false, want true — pre-kind exhaustion history travels as text alone", errQuotaStub)
+	}
+}
+
+// TestFeatureDevWorkflowIntegrationParksFast pins the integration face's
+// routing: a round that lost a local integration (its MCP transport, a
+// hook, the jailed ai-memory command) is the operator's host to fix, not a
+// provider state to wait out or fail over from — the run parks in one step
+// (no hourly heartbeat, no short re-run, no fresh-session spend) with the
+// captured diagnostic carried verbatim for whoever must repair the host.
+func TestFeatureDevWorkflowIntegrationParksFast(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(activities.AgentRunResult{}, errIntegrationStub)
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	// The cancel 10 minutes in is the heartbeat discriminator: the park
+	// must land before it — an hourly backoff would still be sleeping and
+	// the run would die cancelled instead of parked.
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked on the integration failure")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent local integration failed",
+		`stage "implement"`,
+		"not a provider error",
+		"Transport channel closed",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("agent calls = %d, want 1 — a dead integration is answered once, never retried", calls)
 	}
 	env.AssertExpectations(t)
 }

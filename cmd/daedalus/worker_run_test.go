@@ -694,6 +694,120 @@ func TestRunWorkerMirrorEnvExports(t *testing.T) {
 	}
 }
 
+// TestRunWorkerAIMemoryEnvExports pins the jailed ai-memory option's env
+// channel: DAEDALUS_AI_MEMORY_STATE carries the resolved host state dir
+// (ai_memory.state_dir, or the ~/.ai-memory default) only when the section
+// is enabled — absent means the option is off and the jailed-round builder
+// mounts nothing, and a stale shell export is cleared by a config that
+// says off (the mirrors' load-bearing-absence shape, symmetric unset
+// included). A disabled section with a state_dir configured stays absent,
+// a broken state_dir fails startup at resolve before preflight, and the
+// env name is in the scrub list so a daemon spawn clears it too
+// (TestWorkerEnvVarsExactMembership pins the list side).
+func TestRunWorkerAIMemoryEnvExports(t *testing.T) {
+	// runWorker touches both load-bearing-absence exports (the ai-memory
+	// state dir and the codex MCP-forward set — every runWorker call here
+	// re-runs its symmetric set/unset), so both are restored at cleanup.
+	restoreProcessEnv(t, config.AIMemoryStateEnv, config.CodexMCPPortsEnv)
+
+	// A stale export must not outlive a config that says off.
+	t.Setenv(config.AIMemoryStateEnv, "stale/store")
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.AIMemoryStateEnv); got != "" {
+		t.Errorf("%s = %q after an off config, want the stale export cleared", config.AIMemoryStateEnv, got)
+	}
+
+	// Enabled exports the resolved dir — the explicit one verbatim, the
+	// empty one as the ~/.ai-memory default under the worker's home.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, c := range []struct {
+		cfg  config.Config
+		want string
+	}{
+		{config.Config{AIMemory: config.AIMemoryConfig{Enabled: true}, Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, filepath.Join(home, ".ai-memory")},
+		{config.Config{AIMemory: config.AIMemoryConfig{Enabled: true, StateDir: "/srv/ai-memory"}, Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, "/srv/ai-memory"},
+	} {
+		if err := runWorker(c.cfg, ""); err == nil {
+			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+		}
+		if got := os.Getenv(config.AIMemoryStateEnv); got != c.want {
+			t.Errorf("%s = %q after an enabled config, want %q", config.AIMemoryStateEnv, got, c.want)
+		}
+	}
+
+	// A state_dir configured while the section is disabled: absent, even
+	// though the value itself would resolve.
+	if err := runWorker(config.Config{
+		AIMemory: config.AIMemoryConfig{StateDir: "/srv/ai-memory"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.AIMemoryStateEnv); got != "" {
+		t.Errorf("%s = %q with the section disabled, want it absent", config.AIMemoryStateEnv, got)
+	}
+
+	// A state_dir that cannot resolve fails startup at resolve, before
+	// preflight — the error names the config key, distinguishing it from
+	// the empty-queue preflight failure every case above rides on.
+	_, relErr := config.ResolveMirror("ai_memory state_dir", "rel/store")
+	if err := runWorker(config.Config{
+		AIMemory: config.AIMemoryConfig{Enabled: true, StateDir: "rel/store"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil || err.Error() != "resolve ai_memory.state_dir: "+relErr.Error() {
+		t.Errorf("runWorker (relative ai_memory.state_dir) error = %v, want the resolver's rejection wrapped under resolve ai_memory.state_dir", err)
+	}
+	if got := os.Getenv(config.AIMemoryStateEnv); got != "" {
+		t.Errorf("%s = %q after a failed resolve, want it absent", config.AIMemoryStateEnv, got)
+	}
+}
+
+// TestRunWorkerCodexMCPPortsEnvExports pins the jailed codex rounds'
+// MCP-forward env channel: DAEDALUS_CODEX_MCP_PORTS carries the
+// comma-joined ports activities.CodexMCPPorts derives from the codex
+// config at worker start only when the derivation names any — absent
+// means no forwards and the jailed-round builder mounts none, and a stale
+// shell export is cleared by a config that derives nothing (the ai-memory
+// state dir's load-bearing-absence shape, symmetric unset included). The
+// scrub-list side is pinned by TestWorkerEnvVarsExactMembership and
+// TestRunWorkerExportsAreScrubbed; the derivation itself — including an
+// unreadable codex config's failure — is pinned by TestCodexMCPPorts.
+func TestRunWorkerCodexMCPPortsEnvExports(t *testing.T) {
+	// runWorker touches both load-bearing-absence exports (the ai-memory
+	// state dir and this one — every runWorker call re-runs both symmetric
+	// set/unsets), so both are restored at cleanup.
+	restoreProcessEnv(t, config.AIMemoryStateEnv, config.CodexMCPPortsEnv)
+
+	// A stale export must not outlive a config that derives nothing — a
+	// CODEX_HOME with no config.toml (an absent [mcp_servers.*] entry is
+	// the same empty derivation) clears it.
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv(config.CodexMCPPortsEnv, "45999")
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.CodexMCPPortsEnv); got != "" {
+		t.Errorf("%s = %q after a config deriving no ports, want the stale export cleared", config.CodexMCPPortsEnv, got)
+	}
+
+	// A declaring config exports exactly the derivation, comma-joined in
+	// file order.
+	cfg := "[mcp_servers.a]\nurl = \"http://127.0.0.1:45921/mcp\"\n[mcp_servers.b]\nurl = \"http://localhost:45922/sse\"\n"
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(cfg), 0o644); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.CodexMCPPortsEnv); got != "45921,45922" {
+		t.Errorf("%s = %q after a declaring config, want the derivation comma-joined (45921,45922)", config.CodexMCPPortsEnv, got)
+	}
+}
+
 // TestRunWorkerExportsAreScrubbed pins the add-direction reconciliation
 // between the worker daemon's env exports and the test-suite scrub
 // lists: every env name the non-test sources of this package set must
@@ -746,6 +860,8 @@ func TestRunWorkerExportsAreScrubbed(t *testing.T) {
 		"BugDirEnv":                config.BugDirEnv,
 		"BugMirrorEnv":             config.BugMirrorEnv,
 		"TestOutputMirrorEnv":      config.TestOutputMirrorEnv,
+		"AIMemoryStateEnv":         config.AIMemoryStateEnv,
+		"CodexMCPPortsEnv":         config.CodexMCPPortsEnv,
 	}
 	const dynamicFunc = "runWorker"
 	scrubbed := config.AllWorkerEnvVars()

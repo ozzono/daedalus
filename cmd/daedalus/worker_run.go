@@ -519,6 +519,62 @@ func runWorker(cfg config.Config, workerType string) error {
 	} else if err := os.Unsetenv(config.TestOutputMirrorEnv); err != nil {
 		return fmt.Errorf("unset %s: %w", config.TestOutputMirrorEnv, err)
 	}
+	// The jailed ai-memory option (config ai_memory): the resolved host
+	// state dir (AIMemoryStateDir — ai_memory.state_dir, or the
+	// ~/.ai-memory default) is exported only when the section is enabled —
+	// absent means the option is off and the jailed-round builder mounts
+	// nothing, the same load-bearing absence as DAEDALUS_BUG_MIRROR, with
+	// the same symmetric unset and daemon-spawn scrub
+	// (config.AllWorkerEnvVars) so a stale shell export cannot arm a
+	// config that says off. The jailed-round builder resolves the
+	// ai-memory command itself per round (activities aiMemoryJailMounts);
+	// only the state dir needs the config-resolved value, and it is a host
+	// path, so it rides worker env like the mirrors.
+	stateDir, err := cfg.AIMemoryStateDir()
+	if err != nil {
+		return fmt.Errorf("resolve ai_memory.state_dir: %w", err)
+	}
+	if stateDir != "" {
+		if err := os.Setenv(config.AIMemoryStateEnv, stateDir); err != nil {
+			return fmt.Errorf("set %s: %w", config.AIMemoryStateEnv, err)
+		}
+	} else if err := os.Unsetenv(config.AIMemoryStateEnv); err != nil {
+		return fmt.Errorf("unset %s: %w", config.AIMemoryStateEnv, err)
+	}
+	// The jailed codex rounds' MCP forwards: the loopback ports the codex
+	// config declares for its [mcp_servers.*] servers, resolved HERE —
+	// once per worker process, through activities.CodexMCPPorts — and
+	// exported comma-separated for the jailed-round builder
+	// (activities codexMCPPortsFromEnv). The resolution must not happen per
+	// round: the config file the ports are read from is mounted read-write
+	// into every jailed codex round (activities codexJailMounts, for auth
+	// and session tracking), so a per-round derivation would let one
+	// compromised round arm its own host-loopback forwards for every later
+	// round — durably, the file outliving the run — by writing one url
+	// line into it; resolved at worker start, the set is worker state a
+	// round cannot mutate. Exported only when the derivation yields ports
+	// — absent means no forwards, the same load-bearing absence as
+	// DAEDALUS_AI_MEMORY_STATE, with the same symmetric unset and
+	// daemon-spawn scrub (config.AllWorkerEnvVars) so a stale shell export
+	// cannot arm forwards the resolution did not name. A resolution
+	// failure fails the worker before it ever launches a round: a codex
+	// round whose MCP servers would die silently is the gap the forwarding
+	// exists to close.
+	codexPorts, err := activities.CodexMCPPorts()
+	if err != nil {
+		return fmt.Errorf("resolve codex MCP ports: %w", err)
+	}
+	if len(codexPorts) > 0 {
+		parts := make([]string, len(codexPorts))
+		for i, p := range codexPorts {
+			parts[i] = strconv.Itoa(p)
+		}
+		if err := os.Setenv(config.CodexMCPPortsEnv, strings.Join(parts, ",")); err != nil {
+			return fmt.Errorf("set %s: %w", config.CodexMCPPortsEnv, err)
+		}
+	} else if err := os.Unsetenv(config.CodexMCPPortsEnv); err != nil {
+		return fmt.Errorf("unset %s: %w", config.CodexMCPPortsEnv, err)
+	}
 	// The worker's name is stamped into every round's captured Usage (so
 	// `daedalus worker report` aggregates per worker) and keys the status
 	// file published below.

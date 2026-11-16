@@ -879,7 +879,12 @@ func newestJSONLMtime(dir string) (time.Time, bool) {
 // no-delivery round joins it for the same reason: the harness killed the
 // round on its deliver contract after clean turns, the workflow parks
 // (or, on the slim planner seat, salvages) on its sentinel, and a fresh
-// start here would only regenerate the same prose into the same kill.
+// start here would only regenerate the same prose into the same kill. A
+// local-integration failure joins them for the same shape: the MCP
+// transport, hook, or jailed ai-memory command the agent's own
+// configuration reached for is dead or absent regardless of which
+// conversation serves the round, the workflow parks on its sentinel, and
+// the one fresh start would only re-enter the same missing integration.
 // The classification rides the in-package sentinels (errors.Is), never
 // output text — and every excluded class wraps its sentinel with %w
 // across runJailedRound's error paths.
@@ -892,6 +897,7 @@ func brokenResume(err error) bool {
 		!errors.Is(err, ErrPromptOverWindow) &&
 		!errors.Is(err, ErrAgentStuck) &&
 		!errors.Is(err, ErrAgentNoDelivery) &&
+		!errors.Is(err, ErrAgentIntegration) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded)
 }
