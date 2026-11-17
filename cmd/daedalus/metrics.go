@@ -403,6 +403,19 @@ func runMetricsDaemon(cfg config.Config) error {
 	// The dashboard server is built first: the feed below reads its price
 	// snapshot for the per-model cost counters.
 	uiSrv := newUIServer(cfg, ledger, gl, pstore)
+	registry := metricsrelay.NewRegistry(metricsRegistrationTTL)
+	// The keys screen reads the pool in-process (D21): the pool object for
+	// the runtime faces, the store handle for the persistent half, the
+	// registry for the workers' registered aliases (the D18 collision
+	// warning's source). All nil in memory mode — the screen renders its
+	// not-wired face. The wiring precedes the layout sync below: that sync
+	// places the managed keys/Seats bands from the store handle, and its
+	// merge drops any daedalus- section the want set lacks — run before the
+	// wiring, it would strip the bands an earlier save had placed.
+	uiSrv.pool, uiSrv.registry = pool, registry
+	if pool != nil {
+		uiSrv.mstore = pool.Store()
+	}
 	// The feed: every request lands in the registry as it lands in the
 	// ledger — same goroutine, non-blocking — so a mount without data
 	// cannot exist.
@@ -412,7 +425,6 @@ func runMetricsDaemon(cfg config.Config) error {
 	// relay serves, so the first dashboard open meets the bands in place.
 	uiSrv.golensSyncLayout()
 
-	registry := metricsrelay.NewRegistry(metricsRegistrationTTL)
 	relayOpts := []metricsrelay.Option{}
 	if pool != nil {
 		relayOpts = append(relayOpts, metricsrelay.WithPool(pool))

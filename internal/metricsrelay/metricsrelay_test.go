@@ -1402,12 +1402,14 @@ func TestStagedManagedBase(t *testing.T) {
 	}
 }
 
-// TestRegistryViews pins the membership read the orchestration loop scans:
-// every unexpired registration's dash-readable face — worker, queue, the
-// staged wires, the per-wire pool markers, the consumer priority — in
-// worker-ascending order, with the lapsed registration left out and the
-// credentials staying behind (no upstream keys in any view). The managed
-// map is a copy: a caller mutating one view must not corrupt the registry.
+// TestRegistryViews pins the membership read the orchestration loop scans
+// and the keys screen's alias read rides: every unexpired registration's
+// dash-readable face — worker, queue, the staged wires, the per-wire pool
+// markers, the consumer priority, the worker-registered key_alias labels
+// (the D18 collision warning's source) — in worker-ascending order, with
+// the lapsed registration left out and the credentials staying behind (no
+// upstream keys in any view). The managed and alias maps are copies: a
+// caller mutating one view must not corrupt the registry.
 func TestRegistryViews(t *testing.T) {
 	reg := NewRegistry(time.Minute)
 	base := time.Now()
@@ -1422,7 +1424,8 @@ func TestRegistryViews(t *testing.T) {
 	base = base.Add(30 * time.Second)
 	reg.Register("w2", "q-nine", up, nil, nil, testToken,
 		WithManaged(map[string]string{"anthropic": ModePool, "openai": "team-b"}, 1))
-	reg.Register("w1", "q7", up, map[string]string{"anthropic": "sk-real"}, nil, testToken)
+	reg.Register("w1", "q7", up, map[string]string{"anthropic": "sk-real"},
+		map[string]string{"openai": "quota-o"}, testToken)
 	base = base.Add(45 * time.Second) // 75s after w3's registration, 45 after the rest
 
 	views := reg.Views()
@@ -1437,10 +1440,16 @@ func TestRegistryViews(t *testing.T) {
 		w1.Priority != 0 || len(w1.Managed) != 0 {
 		t.Errorf("w1 view = %+v, want the plain registration's face", w1)
 	}
+	if w1.Aliases["openai"] != "quota-o" || len(w1.Aliases) != 1 {
+		t.Errorf("w1 aliases = %v, want the registered label on its staged wire", w1.Aliases)
+	}
 	w2 := views[1]
 	if !slices.Equal(w2.Wires, []string{"anthropic", "openai"}) || w2.Queue != "q-nine" || w2.Priority != 1 ||
 		w2.Managed["anthropic"] != ModePool || w2.Managed["openai"] != "team-b" || len(w2.Managed) != 2 {
 		t.Errorf("w2 view = %+v, want both markers and the priority carried", w2)
+	}
+	if len(w2.Aliases) != 0 {
+		t.Errorf("w2 aliases = %v, want none registered", w2.Aliases)
 	}
 
 	// No credentials: the registered real key appears nowhere in the face.
@@ -1457,6 +1466,14 @@ func TestRegistryViews(t *testing.T) {
 	if again := reg.Views(); again[1].Managed["anthropic"] != ModePool {
 		t.Errorf("after a caller-side mutation the registry reads %q, want the stored marker intact",
 			again[1].Managed["anthropic"])
+	}
+
+	// The alias map is a copy the same way — the collision warning mutates
+	// nothing it read.
+	views[0].Aliases["openai"] = "corrupted"
+	if again := reg.Views(); again[0].Aliases["openai"] != "quota-o" {
+		t.Errorf("after a caller-side mutation the registry reads %q, want the stored label intact",
+			again[0].Aliases["openai"])
 	}
 }
 

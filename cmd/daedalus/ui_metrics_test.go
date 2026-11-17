@@ -1580,8 +1580,9 @@ func TestUIRunDetailRoundsPriceFromTheLedger(t *testing.T) {
 		}
 		// The rounds total is the ledger's whole priced window for the run
 		// — $3 + $2 + the $0.30 call on the history-less round 9 — never
-		// the CLI's 0.25 + 0.75.
-		if !strings.Contains(out, `colspan="6">Total cost</td><td class="mcell mono">$5.3000</td>`) {
+		// the CLI's 0.25 + 0.75. The total spans the usage table's seven
+		// figure columns (the serving-entry Key column included, D18).
+		if !strings.Contains(out, `colspan="7">Total cost</td><td class="mcell mono">$5.3000</td>`) {
 			t.Errorf("the rounds total is not the ledger's priced window:\n%s", out)
 		}
 		for _, banned := range []string{"0.2500", "0.7500", "1.0000"} {

@@ -73,6 +73,7 @@ details>summary::-webkit-details-marker{display:none}
    <a class="tab {{if eq .Nav "workers"}}on{{end}}" href="/workers">Workers</a>
    <a class="tab {{if eq .Nav "new"}}on{{end}}" href="/new">New Task</a>
    <a class="tab {{if eq .Nav "models"}}on{{end}}" href="/models">Models</a>
+   <a class="tab {{if eq .Nav "keys"}}on{{end}}" href="/keys">Keys</a>
    <a class="tab {{if eq .Nav "metrics"}}on{{end}}" href="/metrics">Metrics</a>
   </nav>
   <div class="ml-auto flex items-center gap-3 text-xs">
@@ -495,7 +496,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card overflow-x-auto mb-4">
  <table class="mtable w-full text-sm min-w-[640px]">
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-   <tr><th scope="col" class="p-3">Round</th><th scope="col">Role</th><th scope="col">Agent</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Duration</th><th scope="col">Cost USD</th></tr>
+   <tr><th scope="col" class="p-3">Round</th><th scope="col">Role</th><th scope="col">Agent</th><th scope="col" title="the serving pool entry the round's calls rode (D18) — the ledger fold's newest stamp">Key</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Duration</th><th scope="col">Cost USD</th></tr>
   </thead>
   <tbody>
   {{range .Usage}}
@@ -503,6 +504,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="mcell p-3 mono" data-th="Round">{{.Round}}</td>
     <td class="mcell" data-th="Role">{{.Role}}</td>
     <td class="mcell mono" data-th="Agent">{{if .Agent}}{{.Agent}}{{else}}-{{end}}</td>
+    <td class="mcell mono" data-th="Key">{{if .Alias}}{{.Alias}}{{else}}-{{end}}</td>
     {{if .NA}}
      <td colspan="4" class="mcell text-slate-500">n/a</td>
     {{else}}
@@ -510,11 +512,11 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     {{end}}
    </tr>
   {{else}}
-   <tr class="mcard"><td colspan="7" class="p-4 text-center text-slate-500">No captured usage for this run's agents.</td></tr>
+   <tr class="mcard"><td colspan="8" class="p-4 text-center text-slate-500">No captured usage for this run's agents.</td></tr>
   {{end}}
   </tbody>
   <tfoot class="border-t border-slate-200 dark:border-slate-800 font-semibold">
-   <tr class="mcard"><td class="mcell p-3" colspan="6">Total cost</td><td class="mcell mono">{{.TotalCost}}</td></tr>
+   <tr class="mcard"><td class="mcell p-3" colspan="7">Total cost</td><td class="mcell mono">{{.TotalCost}}</td></tr>
   </tfoot>
  </table>
 </div>
@@ -596,17 +598,18 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 {{template "foot"}}
 {{end}}
 
-{{define "usage_table"}}{{/* the replicated column set both usage tables render; .Head names the key column */}}
+{{define "usage_table"}}{{/* the replicated column set both usage tables render; .Head names the key column. Consumer stamps the consumer era the row's calls rode (D20): worker / seat / the unmanaged dash. */}}
 <div class="card overflow-x-auto mb-4">
- <table class="mtable w-full text-sm text-center min-w-[1180px]">
+ <table class="mtable w-full text-sm text-center min-w-[1240px]">
   <thead class="text-center text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-   <tr><th scope="col" class="p-3">{{.Head}}</th><th scope="col">Calls</th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Cache R</th><th scope="col">Cache W</th><th scope="col">Runs</th><th scope="col">Dev</th><th scope="col">Test</th><th scope="col">Review</th><th scope="col">Hit %</th><th scope="col">2xx</th><th scope="col">429</th><th scope="col">4xx</th><th scope="col">5xx</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">req/min</th><th scope="col">Last</th><th scope="col">Cost USD</th></tr>
+   <tr><th scope="col" class="p-3">{{.Head}}</th><th scope="col">Consumer</th><th scope="col">Calls</th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Cache R</th><th scope="col">Cache W</th><th scope="col">Runs</th><th scope="col">Dev</th><th scope="col">Test</th><th scope="col">Review</th><th scope="col">Hit %</th><th scope="col">2xx</th><th scope="col">429</th><th scope="col">4xx</th><th scope="col">5xx</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">req/min</th><th scope="col">Last</th><th scope="col">Cost USD</th></tr>
   </thead>
   <tbody>
   {{$h := .Head}}
   {{range .Rows}}
    <tr class="mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70">
     <td class="mcell p-3 mono" data-th="{{$h}}">{{if .Src}}otel-{{end}}{{.Key}}</td>
+    <td class="mcell" data-th="Consumer">{{if .Consumer}}{{.Consumer}}{{else}}—{{end}}</td>
     <td class="mcell" data-th="Calls">{{.Calls}}</td>
     <td class="mcell mono" data-th="In">{{tok .In}}</td>
     <td class="mcell mono" data-th="Out">{{tok .Out}}</td>
@@ -622,7 +625,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="mcell mono" data-th="Cost USD">{{if .Priced}}{{usd .Cost}}{{else}}—{{end}}</td>
    </tr>
   {{else}}
-   <tr class="mcard"><td colspan="20" class="p-4 text-center text-slate-500">Nothing relayed yet.</td></tr>
+   <tr class="mcard"><td colspan="21" class="p-4 text-center text-slate-500">Nothing relayed yet.</td></tr>
   {{end}}
   </tbody>
  </table>
@@ -781,17 +784,74 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
    <div class="font-medium mb-2">Relay-served calls by worker</div>
    {{if .Relay.Worker}}
    <table class="w-full text-sm">
-    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Worker</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Errors</th><th scope="col" class="font-medium pb-2">Last</th></tr></thead>
+    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Worker</th><th scope="col" class="font-medium pb-2">Consumer</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Errors</th><th scope="col" class="font-medium pb-2">Last</th></tr></thead>
     <tbody>
     {{range .Relay.Worker}}<tr class="border-t border-slate-200 dark:border-slate-800">
-      <td class="py-1 mono">{{.Worker}}</td><td>{{.Calls}}</td><td>{{.In}}</td><td>{{.Out}}</td><td>{{.Errors}}</td><td>{{.Last}}</td>
+      <td class="py-1 mono">{{.Worker}}</td><td class="text-xs">{{if .Consumer}}{{.Consumer}}{{else}}—{{end}}</td><td>{{.Calls}}</td><td>{{.In}}</td><td>{{.Out}}</td><td>{{.Errors}}</td><td>{{.Last}}</td>
     </tr>{{end}}
     </tbody>
    </table>
    {{else}}<p class="text-sm text-slate-500">No relayed calls recorded yet.</p>{{end}}
-   <p class="text-xs text-slate-500 mt-2">Only relay-served rounds appear here — a round dialing its CLI-default upstream directly never passes the relay. Per-round rows: <span class="mono">daedalus dash list</span>.</p>
+   <p class="text-xs text-slate-500 mt-2">Only relay-served rounds appear here — a round dialing its CLI-default upstream directly never passes the relay. Seats list beside the workers with their consumer type, never merged into them. Per-round rows: <span class="mono">daedalus dash list</span>.</p>
   </div>
  </div>
+ {{if .Managed}}
+ <div class="card p-4 mt-4">
+  <div class="font-medium mb-2">Managed keys</div>
+  {{if .Managed.Keys}}
+  <div class="overflow-x-auto">
+  <table class="w-full text-sm min-w-[640px]">
+   <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Key</th><th scope="col" class="font-medium pb-2">Status</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Cost USD</th><th scope="col" class="font-medium pb-2">Assigned workers</th></tr></thead>
+   <tbody>
+   {{range .Managed.Keys}}<tr class="border-t border-slate-200 dark:border-slate-800">
+     <td class="py-1 mono"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
+     <td><span class="badge {{.Badge}}">{{.Status}}</span></td>
+     <td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td><td class="mono">{{.Cost}}</td>
+     <td class="text-xs">{{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}{{$w}}{{end}}{{else}}<span class="text-slate-500">none assigned</span>{{end}}</td>
+   </tr>{{end}}
+   </tbody>
+  </table>
+  </div>
+  {{else}}<p class="text-sm text-slate-500">No keys enrolled.</p>{{end}}
+  <p class="text-xs text-slate-500 mt-2">The pool's per-entry fold over the relay ledger — every call an entry served, redirects included. A worker-registered key_alias colliding with an enrolled alias folds into its row until renamed.</p>
+ </div>
+ <div class="card p-4 mt-4">
+  <div class="font-medium mb-2">Seats</div>
+  {{if .Managed.Seats}}
+  <table class="w-full text-sm">
+   <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Seat</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Cost USD</th></tr></thead>
+   <tbody>
+   {{range .Managed.Seats}}<tr class="border-t border-slate-200 dark:border-slate-800">
+     <td class="py-1 mono"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?seat={{.Seat}}">{{.Seat}}</a></td>
+     <td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td><td class="mono">{{.Cost}}</td>
+   </tr>{{end}}
+   </tbody>
+  </table>
+  {{else}}<p class="text-sm text-slate-500">No seats configured.</p>{{end}}
+  {{if .Managed.SeatKeys}}
+  <div class="text-xs text-slate-500 mt-3 mb-1">By bound key</div>
+  <table class="w-full text-sm">
+   <tbody>
+   {{range .Managed.SeatKeys}}<tr class="border-t border-slate-200 dark:border-slate-800">
+     <td class="py-1 mono">{{.Seat}}</td><td class="mono text-slate-500">{{.Alias}}</td><td>{{.Calls}}</td>
+   </tr>{{end}}
+   </tbody>
+  </table>
+  {{end}}
+  {{if .Managed.SeatModels}}
+  <div class="text-xs text-slate-500 mt-3 mb-1">By model</div>
+  <table class="w-full text-sm">
+   <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Seat</th><th scope="col" class="font-medium pb-2">Model</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th></tr></thead>
+   <tbody>
+   {{range .Managed.SeatModels}}<tr class="border-t border-slate-200 dark:border-slate-800">
+     <td class="py-1 mono">{{.Seat}}</td><td class="mono">{{if .Model}}{{.Model}}{{else}}unknown{{end}}</td><td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td>
+   </tr>{{end}}
+   </tbody>
+  </table>
+  {{end}}
+  <p class="text-xs text-slate-500 mt-2">Seats sit beside — never inside — the worker bands: static one-key consumers on the relay's seat paths, attributed <span class="mono">seat:&lt;name&gt;</span>.</p>
+ </div>
+ {{end}}
  <div class="card p-4 mt-4 text-sm text-slate-500 flex items-center justify-between flex-wrap gap-3">
   <p class="m-0">These aggregates are the daemon's own folds over the relay ledger — the same records <span class="mono">daedalus dash list</span> pages through. The embedded golens-metrics dashboard charts the same ledger, fed per append, over at <span class="mono">/full-metrics</span>.</p>
   <a class="btn whitespace-nowrap" href="/full-metrics" hx-boost="false">Check full-metrics</a>
@@ -867,4 +927,269 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  </div>
 </div>
 {{end}}
+{{end}}
+
+{{define "page_keys"}}{{template "head" .Chrome.Title}}{{template "header" .Chrome}}
+<main class="mx-auto max-w-[103.7rem] px-4 py-6">
+ <h1 class="text-lg font-semibold mb-1">Keys</h1>
+ <p class="text-sm text-slate-500 mb-4">Managed key pool · desktop view · runtime state read in-process from the relay</p>
+ <div id="keys-flash" class="mb-3"></div>
+ {{if .Flash}}
+ <div class="card p-3 text-sm">
+  {{.Flash}}
+  {{if .Collision}}
+  <div class="mt-1 text-amber-700 dark:text-amber-400 text-xs">Alias collision: worker{{if gt (len .Collision) 1}}s{{end}} {{range $i, $w := .Collision}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}} register{{if eq (len .Collision) 1}}s{{end}} this alias as {{if eq (len .Collision) 1}}its{{else}}their{{end}} key_alias — ledger rows fold onto one name until the alias is renamed or the worker re-registers without it.</div>
+  {{end}}
+ </div>
+ {{end}}
+ <div hx-get="/keys/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+{{template "frag_keys" .View}}
+ </div>
+ <div id="key-test" class="mb-4"></div>
+ <div id="key-form-slot">{{template "frag_key_form" .KeyForm}}</div>
+ <div id="seat-form-slot" class="mt-4">{{template "frag_seat_form" .SeatForm}}</div>
+</main>
+{{template "foot"}}
+{{end}}
+
+{{define "frag_keys"}}{{/* the Keys tab's polled region: the entry table, the stopped-FIFO strip, and the seats table. The forms below stay outside it — a poll may never swap editable inputs. */}}
+{{if .NotWired}}
+<div class="card p-6 text-center text-sm text-slate-500">The managed key pool is not wired — it needs the sqlite metrics store (memory mode keeps no keys). Enroll keys here once the daemon persists its metrics.</div>
+{{else}}
+{{if .StoreErr}}<div class="card p-3 mb-3 text-sm text-red-600 dark:text-red-400">store read failed: {{.StoreErr}}</div>{{end}}
+{{if .Stops}}
+<div class="card p-3 mb-3 text-sm">
+ <div class="lbl mb-1">Stopped FIFO — unserved, stop order</div>
+ {{range .Stops}}
+ <div class="mono text-xs py-0.5"><span class="text-slate-500">{{.Wire}}</span> · {{.Worker}} · priority {{.Priority}} · <span class="text-amber-700 dark:text-amber-400">{{.Reason}}</span> · stopped {{.At}}</div>
+ {{end}}
+</div>
+{{end}}
+<div class="card overflow-x-auto mb-4">
+ <table class="w-full text-sm text-left min-w-[1360px]">
+  <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+   <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL host</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th><th scope="col">Actions</th></tr>
+  </thead>
+  <tbody>
+  {{range .Rows}}
+   <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+    <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
+    <td class="mono text-xs pt-3">{{.Wire}}</td>
+    <td class="mono text-xs pt-3">{{.Host}}</td>
+    <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.KeyMasked}}</td>
+    <td class="pt-3">{{.Tier}}</td>
+    <td class="mono text-xs pt-3">{{.CapWorkers}}</td>
+    <td class="mono text-xs pt-3">{{.CapRuns}}</td>
+    <td class="pt-3">{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
+    <td class="pt-3">
+     <span class="badge {{.Badge}}">{{.Status}}</span>
+     {{if .Note}}<div class="text-xs text-slate-500 mt-0.5">{{.Note}}</div>{{end}}
+     {{if .Probe}}<div class="text-xs text-slate-500">probe: {{.Probe}}</div>{{else if $.Degraded}}<div class="text-xs text-slate-500">probe: —</div>{{end}}
+    </td>
+    <td class="text-xs pt-3">
+     {{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}}{{else}}<span class="text-slate-500">no workers assigned</span>{{end}}
+     <div class="text-slate-500">{{if .Seats}}seats: {{range $i, $st := .Seats}}{{if $i}}, {{end}}<span class="mono">{{$st}}</span>{{end}}{{else}}no seats bound{{end}}</div>
+    </td>
+    <td class="text-xs pt-3">
+     {{if $.Degraded}}—{{else if gt .HoldCount 0}}<span class="text-amber-700 dark:text-amber-400">{{.HoldCount}} held</span><div class="text-slate-500">{{range $i, $c := .Holding}}{{if $i}}, {{end}}<span class="mono">{{$c}}</span>{{end}}</div>{{else}}<span class="text-slate-500">no holds</span>{{end}}
+    </td>
+    <td class="mono text-xs pt-3">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
+    <td class="p-3 whitespace-nowrap">
+     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/test" hx-target="#key-test" hx-swap="innerHTML">Test</button>
+     {{if .Dryable}}<button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>{{end}}
+     <button type="button" class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400" hx-post="/keys/{{pathseg .Alias}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button>
+    </td>
+   </tr>
+  {{else}}
+   <tr><td colspan="13" class="p-6 text-center text-slate-500">No keys enrolled — add the first one below.</td></tr>
+  {{end}}
+  </tbody>
+ </table>
+</div>
+<div class="mb-2 font-medium">Seats</div>
+<div class="card overflow-x-auto mb-4">
+ <table class="w-full text-sm text-left min-w-[860px]">
+  <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+   <tr><th scope="col" class="p-3">Seat</th><th scope="col">Secret</th><th scope="col">Bound key</th><th scope="col">Priority</th><th scope="col">Enabled</th><th scope="col">Calls</th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Cost USD</th><th scope="col">Actions</th></tr>
+  </thead>
+  <tbody>
+  {{range .Seats}}
+   <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40">
+    <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?seat={{.Name}}">{{.Name}}</a></td>
+    <td class="text-xs">{{if .HasSecret}}<span class="badge b-idle" title="a secret is saved — it is never rendered">set</span>{{else}}<span class="text-slate-500">none (open, loopback)</span>{{end}}</td>
+    <td class="mono text-xs">{{if .BoundAlias}}<a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.BoundAlias}}">{{.BoundAlias}}</a> <span class="badge b-idle">{{.BoundState}}</span>{{else}}-{{end}}</td>
+    <td>{{.Priority}}</td>
+    <td>{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
+    <td class="mono text-xs">{{.Calls}}</td>
+    <td class="mono text-xs">{{tok .In}}</td>
+    <td class="mono text-xs">{{tok .Out}}</td>
+    <td class="mono text-xs">{{.Cost}}</td>
+    <td class="p-3 whitespace-nowrap"><button type="button" class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400" hx-post="/seats/{{pathseg .Name}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button></td>
+   </tr>
+  {{else}}
+   <tr><td colspan="10" class="p-6 text-center text-slate-500">No seats — a seat is a named caller riding one bound key through <span class="mono">/seat/&lt;name&gt;/&lt;wire&gt;/…</span>.</td></tr>
+  {{end}}
+  </tbody>
+ </table>
+</div>
+{{if $.Degraded}}<p class="text-xs text-slate-500">Relay runtime state unavailable — the tables render from the store alone; holds, probes, and the stopped FIFO answer —.</p>{{end}}
+{{end}}
+{{end}}
+
+{{define "frag_key_form"}}{{/* the entry add/edit form. The key input is write-only — the material is never rendered back, only its mask in the placeholder. The edit submit carries the D18 confirm. */}}
+<div id="key-form" class="card p-5">
+ <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
+  <div class="font-medium">{{if .Editing}}Edit key <span class="mono">{{.Alias}}</span>{{else}}Add a pool key{{end}}</div>
+  {{if .Editing}}<a class="btn text-xs" href="/keys">New key instead</a>{{end}}
+ </div>
+ {{if .Collision}}
+ <div class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400 mb-3">Alias collision: worker{{if gt (len .Collision) 1}}s{{end}} {{range $i, $w := .Collision}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}} register{{if eq (len .Collision) 1}}s{{end}} this alias as {{if eq (len .Collision) 1}}its{{else}}their{{end}} key_alias — ledger rows fold onto one name until the alias is renamed or the worker re-registers without it.</div>
+ {{end}}
+ {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
+ <form hx-post="/keys" hx-target="#key-form" hx-swap="outerHTML"{{if .Editing}} hx-confirm="{{.SubmitConfirm}}"{{end}}>
+  <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+   <div>
+    <label class="lbl" for="kf-alias">Alias</label>
+    {{if .Editing}}<input type="hidden" name="alias" value="{{.Alias}}"><input id="kf-alias" class="inp mono" value="{{.Alias}}" disabled title="the alias is the entry's identity — delete and re-add to rename">{{else}}<input id="kf-alias" name="alias" class="inp mono" value="{{.Alias}}">{{end}}
+    {{if .Errors.alias}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.alias}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-wire">Wire</label>
+    <select id="kf-wire" name="wire" class="inp mono">
+     <option value="anthropic" {{if eq .Wire "anthropic"}}selected{{end}}>anthropic</option>
+     <option value="openai" {{if eq .Wire "openai"}}selected{{end}}>openai</option>
+    </select>
+    {{if .Errors.wire}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.wire}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-url">Upstream url</label>
+    <input id="kf-url" name="url" class="inp mono" placeholder="https://relay.example.net" value="{{.URL}}">
+    <p class="text-xs text-slate-500 mt-1">A bare origin — the request path comes from the staged relay path.</p>
+    {{if .Errors.url}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.url}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-key">API key</label>
+    <input id="kf-key" name="key" type="password" class="inp mono" placeholder="{{if .Editing}}saved ({{.KeyMasked}}) — retype to change{{else}}paste the key{{end}}" autocomplete="new-password">
+    <p class="text-xs text-slate-500 mt-1">Write-only: {{if .Editing}}re-submitted only when changed — blank keeps the saved key{{else}}stored once, never rendered back{{end}}.</p>
+    {{if .Errors.key}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.key}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-models">Models <span class="font-normal">(comma-separated — empty serves everything)</span></label>
+    <input id="kf-models" name="models" class="inp mono" placeholder="model-a, model-b" value="{{.Models}}">
+   </div>
+   <div>
+    <label class="lbl" for="kf-tier">Tier</label>
+    <select id="kf-tier" name="tier" class="inp mono">
+     <option value="1" {{if eq .Tier 1}}selected{{end}}>1</option>
+     <option value="2" {{if eq .Tier 2}}selected{{end}}>2</option>
+     <option value="3" {{if eq .Tier 3}}selected{{end}}>3</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Tier defaults: 4 / 2 / 1 workers and runs.</p>
+    {{if .Errors.tier}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.tier}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-mw">Max workers <span class="font-normal">(empty = tier default)</span></label>
+    <input id="kf-mw" name="max_workers" class="inp mono" inputmode="numeric" value="{{.MaxWorkers}}">
+    {{if .Errors.max_workers}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.max_workers}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-mr">Max runs <span class="font-normal">(empty = tier default)</span></label>
+    <input id="kf-mr" name="max_runs" class="inp mono" inputmode="numeric" value="{{.MaxRuns}}">
+    {{if .Errors.max_runs}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.max_runs}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-exp">Expiry <span class="font-normal">(empty = no expiration)</span></label>
+    <input id="kf-exp" name="expires" type="datetime-local" class="inp mono" value="{{.Expires}}">
+    <p class="text-xs text-slate-500 mt-1">Setting a future date or clearing it returns an expired key to the pool automatically — no probe, no re-enable.</p>
+    {{if .Errors.expires}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.expires}}</p>{{end}}
+   </div>
+   <div class="flex items-end pb-1">
+    <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" class="h-4 w-4"{{if .Enabled}} checked{{end}}> Enabled</label>
+   </div>
+  </div>
+  {{if and .Editing .DryKind}}
+  <div class="mt-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400 flex items-center gap-3 flex-wrap">
+   <span>Dry state: <span class="badge b-wait mono">{{.DryKind}}</span></span>
+   {{if .Expired}}
+   <span class="btn !px-2 !py-1 text-xs opacity-50 cursor-not-allowed" title="inert for an expired key — revival is the expiry edit: set a future date or clear it">Re-enable (inert — expired)</span>
+   {{else}}
+   <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>
+   {{end}}
+  </div>
+  {{end}}
+  <div class="mt-5 flex items-center gap-3">
+   <button type="submit" class="btn-p">{{if .Editing}}Save key{{else}}Add key{{end}}</button>
+   <span class="text-xs text-slate-500">Saving never interrupts a worker — a shrink rebalances on the pool's own cadence, excess workers sleeping at the gate.</span>
+  </div>
+ </form>
+</div>
+{{end}}
+
+{{define "frag_seat_form"}}{{/* the seat form (D20): priority defaults to 1 and only downgrades to 2 or 3; the bound-key selector offers live keys, keeping the current binding visible when it left the eligible set. */}}
+<div id="seat-form" class="card p-5">
+ <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
+  <div class="font-medium">{{if .Editing}}Edit seat <span class="mono">{{.Name}}</span>{{else}}Add a seat{{end}}</div>
+  {{if .Editing}}<a class="btn text-xs" href="/keys">New seat instead</a>{{end}}
+ </div>
+ {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
+ <form hx-post="/seats" hx-target="#seat-form" hx-swap="outerHTML">
+  <div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-4">
+   <div>
+    <label class="lbl" for="sf-name">Seat name</label>
+    {{if .Editing}}<input type="hidden" name="name" value="{{.Name}}"><input id="sf-name" class="inp mono" value="{{.Name}}" disabled title="the name is the seat's endpoint identity — delete and re-add to rename">{{else}}<input id="sf-name" name="name" class="inp mono" placeholder="ci-bot" value="{{.Name}}">{{end}}
+    {{if .Errors.name}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.name}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="sf-secret">Secret <span class="font-normal">(optional Bearer)</span></label>
+    <input id="sf-secret" name="secret" type="password" class="inp mono" placeholder="{{if .HasSecret}}saved — retype to change{{else}}unset: open on loopback{{end}}" autocomplete="new-password">
+    <p class="text-xs text-slate-500 mt-1">Write-only: blank keeps the saved secret; set, the endpoint demands it.</p>
+   </div>
+   <div>
+    <label class="lbl" for="sf-bound">Bound key <span class="font-normal">(one)</span></label>
+    {{if .Options}}
+    <select id="sf-bound" name="bound_alias" class="inp mono">
+     {{range .Options}}<option value="{{.Alias}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+    {{else}}
+    <select id="sf-bound" name="bound_alias" class="inp mono" disabled><option>no keys enrolled — add one above</option></select>
+    {{end}}
+    {{if .Errors.bound_alias}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.bound_alias}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="sf-priority">Priority</label>
+    <select id="sf-priority" name="priority" class="inp mono">
+     <option value="1" {{if eq .Priority 1}}selected{{end}}>1 (default)</option>
+     <option value="2" {{if eq .Priority 2}}selected{{end}}>2</option>
+     <option value="3" {{if eq .Priority 3}}selected{{end}}>3</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">1 preselected — downgradeable to 2 or 3; orders the throttle-gate hold queue.</p>
+    {{if .Errors.priority}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.priority}}</p>{{end}}
+   </div>
+   <div class="flex items-end pb-1">
+    <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" class="h-4 w-4"{{if .Enabled}} checked{{end}}> Enabled</label>
+   </div>
+  </div>
+  <div class="mt-5 flex items-center gap-3">
+   <button type="submit" class="btn-p">{{if .Editing}}Save seat{{else}}Add seat{{end}}</button>
+   <span class="text-xs text-slate-500">A seat shares nothing with the pool machinery — no assignments, no budgets, no revival FIFO; its traffic rides <span class="mono">/seat/&lt;name&gt;/&lt;wire&gt;/…</span>.</span>
+  </div>
+ </form>
+</div>
+{{end}}
+
+{{define "frag_key_test"}}{{/* the Test button's answer (D18): the probe's verdict plus the optional models listing. Diagnostic only — the standing dry state is the reprobe loop's to write. */}}
+{{if .Err}}
+<div class="card p-3 text-sm text-red-600 dark:text-red-400">probe of {{.Alias}} failed — {{.Err}}</div>
+{{else if .Live}}
+<div class="card p-3 text-sm">key accepted — status <span class="mono">{{.Status}}</span> at {{.At}}; url reachable, wire matches.
+ {{if .Models}}<div class="text-xs text-slate-500 mt-1">models listing: <span class="mono">{{range $i, $m := .Models}}{{if $i}}, {{end}}{{$m}}{{end}}</span></div>{{end}}
+ {{if .ModelsErr}}<div class="text-xs text-amber-700 dark:text-amber-400 mt-1">models listing unavailable: {{.ModelsErr}}</div>{{end}}
+</div>
+{{else}}
+<div class="card p-3 text-sm text-amber-700 dark:text-amber-400">key refused — status <span class="mono">{{.Status}}</span> at {{.At}}. Diagnostic only: the standing dry state is untouched — the reprobe loop owns it.</div>
+{{end}}
+{{end}}
+
+{{define "frag_flash"}}
+<div class="card p-3 text-sm">{{.}}</div>
 {{end}}
