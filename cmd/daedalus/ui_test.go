@@ -191,6 +191,9 @@ func TestUIHeaderChrome(t *testing.T) {
 			},
 			"tok": fmtTokens,
 			"usd": fmtUSD,
+			// the key/seat frags path-escape aliases into hx-post URLs —
+			// mirror newUIServer's funcmap (ui.go) or parsing panics.
+			"pathseg": url.PathEscape,
 		}).ParseFS(uiTemplateFS, "ui_templates.html"))
 		var out bytes.Buffer
 		if err := tpl.ExecuteTemplate(&out, "header", chrome); err != nil {
@@ -1883,11 +1886,12 @@ func TestUIMetricsPage(t *testing.T) {
 
 	out := h.get(t, "/metrics")
 	// Per-worker aggregates: w-a leads with 2 calls, 15 in, 26 out, 1
-	// error; w-b follows with 1 call, 7 in, 8 out, 0 errors.
-	if !strings.Contains(out, `>w-a</td><td>2</td><td>15</td><td>26</td><td>1</td>`) {
+	// error; w-b follows with 1 call, 7 in, 8 out, 0 errors. The consumer
+	// column (D20) reads the dash for these unmanaged rows.
+	if !strings.Contains(out, `>w-a</td><td class="text-xs">—</td><td>2</td><td>15</td><td>26</td><td>1</td>`) {
 		t.Errorf("metrics page lacks w-a's aggregate row:\n%s", out)
 	}
-	if !strings.Contains(out, `>w-b</td><td>1</td><td>7</td><td>8</td><td>0</td>`) {
+	if !strings.Contains(out, `>w-b</td><td class="text-xs">—</td><td>1</td><td>7</td><td>8</td><td>0</td>`) {
 		t.Errorf("metrics page lacks w-b's aggregate row:\n%s", out)
 	}
 	if i, j := strings.Index(out, ">w-a</td>"), strings.Index(out, ">w-b</td>"); !(i >= 0 && i < j) {
