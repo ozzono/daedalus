@@ -17,8 +17,11 @@ package metricsrelay
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -133,39 +136,57 @@ func (c *Captures) Get(task, role, round string) (CapturedRound, bool) {
 	return cr, found
 }
 
-// GetLatest returns the most recently stored capture for a given task,
-// searching across all rounds. ok is false when no capture exists for the task.
-// It first checks the in-memory map (iterating order backwards for the most
-// recent match), then falls back to the SQLite store when the map does not
-// have a record (e.g. after a daemon restart).
+// GetLatest returns the most recently stored capture for a task — the
+// in-flight face's lookup, scoped to the one task (the scrubbed workflow
+// id) and never a cross-run "latest". Insertion order is the recency order
+// (Put files a round's key when its first capture lands, last write wins
+// on the stored value), so the map path scans backwards; memory mode after
+// a daemon restart starts empty, and the sqlite table answers instead.
+// ok is false when the capture holds no record for the task; a failed
+// table read degrades to capture-absent, logged at the source like Get's.
 func (c *Captures) GetLatest(task string) (CapturedRound, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Search in-memory map: iterate order backwards for most recent match
 	for i := len(c.order) - 1; i >= 0; i-- {
-		k := c.order[i]
-		if k.task == task {
+		if k := c.order[i]; k.task == task {
 			if cr, ok := c.m[k]; ok {
 				return cr, true
 			}
 		}
 	}
-	// Fall back to SQLite store when the in-memory map does not have a record
-	if c.store != nil {
-		row := c.store.db.QueryRow(`SELECT at, prompt, response FROM relay_captures WHERE task = ? ORDER BY at DESC LIMIT 1`, task)
-		var cr CapturedRound
-		var at int64
-		var prompt, response string
-		if err := row.Scan(&at, &prompt, &response); err == nil {
-			cr = CapturedRound{
-				At:       time.Unix(0, at),
-				Prompt:   prompt,
-				Response: response,
-			}
-			return cr, true
-		}
+	if c.store == nil {
+		return CapturedRound{}, false
 	}
-	return CapturedRound{}, false
+	var at int64
+	var cr CapturedRound
+	err := c.store.db.QueryRow(`SELECT at, prompt, response FROM relay_captures
+		WHERE task = ? ORDER BY at DESC LIMIT 1`, task).Scan(&at, &cr.Prompt, &cr.Response)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("metricsrelay: latest capture read: %v", err)
+		}
+		return CapturedRound{}, false
+	}
+	cr.At = time.Unix(0, at)
+	return cr, true
+}
+
+// serveLatestCapture answers the newest capture for a task key — the
+// `-cot` live face's endpoint. 404 — not an error shape — is the
+// capture-absent case the caller degrades on.
+func (r *Relay) serveLatestCapture(w http.ResponseWriter, req *http.Request) {
+	task := req.URL.Query().Get("task")
+	if task == "" {
+		http.Error(w, "metricsrelay: task parameter required", http.StatusBadRequest)
+		return
+	}
+	cr, ok := r.captures.GetLatest(task)
+	if !ok {
+		http.Error(w, "metricsrelay: no capture for that task", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(cr)
 }
 
 // serveCapture answers one round's record for the -cot reader. 404 — not
@@ -175,25 +196,6 @@ func (r *Relay) serveCapture(w http.ResponseWriter, req *http.Request) {
 	cr, ok := r.captures.Get(q.Get("task"), q.Get("role"), q.Get("round"))
 	if !ok {
 		http.Error(w, "metricsrelay: no capture for that round", http.StatusNotFound)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(cr)
-}
-
-// serveLatestCapture answers the newest capture for a given task key,
-// selecting the newest record and falling back to SQLite when needed.
-// 404 — not an error shape — is the capture-absent case.
-func (r *Relay) serveLatestCapture(w http.ResponseWriter, req *http.Request) {
-	q := req.URL.Query()
-	task := q.Get("task")
-	if task == "" {
-		http.Error(w, "metricsrelay: task parameter required", http.StatusBadRequest)
-		return
-	}
-	cr, ok := r.captures.GetLatest(task)
-	if !ok {
-		http.Error(w, "metricsrelay: no capture for that task", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
