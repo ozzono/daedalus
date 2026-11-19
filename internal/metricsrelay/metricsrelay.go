@@ -617,6 +617,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.Write([]byte("{}"))
 	case req.URL.Path == "/capture" && req.Method == http.MethodGet:
 		r.serveCapture(w, req)
+	case req.URL.Path == "/capture/latest" && req.Method == http.MethodGet:
+		r.serveLatestCapture(w, req)
 	// The managed pool's surfaces (off entirely with no pool wired): the
 	// seat proxies beside the worker proxies, and the CRUD endpoints the
 	// keys screen's remote callers ride — loopback only, like everything

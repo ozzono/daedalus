@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/ozzono/daedalus/internal/config"
+	"github.com/ozzono/daedalus/internal/metricsrelay"
 	"github.com/ozzono/daedalus/internal/shrink"
 )
 
@@ -737,9 +738,9 @@ var cotProgressClient client.Client
 func SetCotProgressClient(c client.Client) { cotProgressClient = c }
 
 // cotProgressLoop advances the run workflow's LastActivityAt as this round's
-// transcript advances: every cotProgressInterval it stats the worktree's
-// newest claude/pi/codex transcript mtime and, when it moved past the
-// baseline, signals the workflow with the RFC3339 mtime as payload — one
+// transcript advances: every cotProgressInterval it stats the latest relay
+// capture for the run's task key and, when it moved past the baseline,
+// signals the workflow with the capture's at timestamp as payload — one
 // signal per advance, so bursts between two ticks land as a single stamp.
 // Baseline-first: the first read never signals, so a previous round's stale
 // transcript cannot pull the attribute backward below the round-start stamp.
@@ -751,7 +752,9 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 	logger := activityLogger(ctx)
 	ticker := time.NewTicker(cotProgressInterval)
 	defer ticker.Stop()
-	baseline, _ := NewestTranscriptMtime(worktree)
+	// Baseline is initially undefined so the first read always advances past it.
+	var baseline time.Time
+	baselineSet := false
 	for {
 		select {
 		case <-done:
@@ -759,15 +762,43 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			mt, ok := NewestTranscriptMtime(worktree)
-			if !ok || !mt.After(baseline) {
+			// Try to get the latest capture from the relay for this run's task key.
+			workflowID, runID := taskLogIdentity(ctx)
+			mt := time.Time{}
+			ok := false
+			if workflowID != "" {
+				taskID := ledgerTaskID(workflowID)
+				if root, e := metricsRelayEndpoint(); e == nil {
+					// metricsrelay endpoint not available; fall through to transcript mtime below.
+				} else {
+					resp, e := metricsHTTP.Get(root + "/capture/latest?task=" + url.QueryEscape(taskID))
+					if e == nil {
+						if resp.StatusCode == http.StatusOK {
+							var cr metricsrelay.CapturedRound
+							if json.NewDecoder(resp.Body).Decode(&cr) == nil && !cr.At.IsZero() {
+								mt = cr.At
+								ok = true
+							}
+						}
+						resp.Body.Close()
+					}
+				}
+			}
+			// Fall back to transcript mtime if no capture available.
+			if !ok {
+				mt, ok = NewestTranscriptMtime(worktree)
+			}
+			if !ok || (baselineSet && !mt.After(baseline)) {
 				continue
 			}
-			baseline = mt
+			if !baselineSet {
+				baselineSet = true
+			} else {
+				baseline = mt
+			}
 			if cotProgressClient == nil {
 				continue
 			}
-			workflowID, runID := taskLogIdentity(ctx)
 			if workflowID == "" {
 				continue
 			}
