@@ -703,14 +703,18 @@ func inlineCoT(text string) string {
 // scan already in hand parses (lastRoundStart); no new temporal calls.
 //
 // The contentful section's header carries its own freshness stamp, so a
-// mid-round dump no longer reads as stale: `last write` is the
-// transcript's mtime — the liveness signal, what the agent last produced
-// — and `activity` the run's LastActivityAt search attribute off the live
-// describe, the same decode the runs table uses. A claude/pi round now
+// mid-round dump no longer reads as stale: `last write` is the newest
+// relay capture's stamp when the relay holds one for this run's task —
+// the liveness signal, what the agent last produced via the relay — and
+// otherwise the transcript's mtime; `activity` is the run's
+// LastActivityAt search attribute off the live describe, the same decode
+// the runs table uses. The capture face is the attributed one: keyed to
+// this run's task alone, so another run's transcript in the shared
+// worktree can neither render here nor move the labels. A round now
 // advances the attribute mid-round itself (cot-progress stamps on
-// transcript writes, at most one poll interval behind last write), so
+// capture or transcript advances, at most one poll interval behind), so
 // both labels move with the round; they keep their halves apart as
-// transcript-write vs workflow-attribute. A describe failure, an old run
+// provider-write vs workflow-attribute. A describe failure, an old run
 // that never backfilled the attribute, or a nil client degrades the
 // activity half to "unknown", never a fabricated stamp and never a
 // failed dump.
@@ -742,6 +746,43 @@ func liveCotSectionWith(workflowID string, c client.Client) string {
 		}
 		return fmt.Sprintf("round in flight (stage=%s) since %s — CoT appears here when the round completes\n", stage, since)
 	}
+	// The activity half both faces carry: the run's LastActivityAt off
+	// the live describe — same decode the runs table uses, off the same
+	// empty-run-id latest-execution describe. A describe failure, an old
+	// run that never backfilled the attribute, or a nil client reads
+	// "unknown", never a fabricated stamp.
+	activityStamp := func() string {
+		if c == nil {
+			return "unknown"
+		}
+		if resp, derr := c.DescribeWorkflowExecution(context.Background(), workflowID, ""); derr == nil {
+			if vis := decodeRunVisibility(resp.GetWorkflowExecutionInfo().GetSearchAttributes(), converter.GetDefaultDataConverter()); !vis.LastAt.IsZero() {
+				return vis.LastAt.UTC().Format(time.RFC3339)
+			}
+		}
+		return "unknown"
+	}
+	var b strings.Builder
+	// Capture first, agent-agnostic: the relay's newest capture for THIS
+	// run's task key (the ledger's scrubbed workflow id) is the
+	// attributed in-flight material, so codex and opencode — no readable
+	// host transcript — render beside claude and pi. Response text only;
+	// the prompt stays reachable through the capture record itself
+	// (/capture). No capture, an unreachable relay, or a text-less record
+	// (a pure tool-call turn) degrades to the pre-capture faces below.
+	if root, ok := metricsRelayEndpoint(); ok {
+		if resp, err := metricsHTTP.Get(root + "/capture/latest?task=" + url.QueryEscape(ledgerTaskID(workflowID))); err == nil {
+			var cr metricsrelay.CapturedRound
+			derr := json.NewDecoder(resp.Body).Decode(&cr)
+			resp.Body.Close()
+			if derr == nil && resp.StatusCode == http.StatusOK && cr.Response != "" {
+				fmt.Fprintf(&b, "=== in-flight round (stage=%s, live, last write %s|activity %s) ===\n",
+					stage, cr.At.UTC().Format(time.RFC3339), activityStamp())
+				b.WriteString(cr.Response)
+				return b.String() + "\n"
+			}
+		}
+	}
 	if name != "claude" && name != "pi" {
 		return status()
 	}
@@ -749,25 +790,16 @@ func liveCotSectionWith(workflowID string, c client.Client) string {
 	if err != nil || !ok {
 		return status()
 	}
-	var b strings.Builder
-	activity := "unknown"
-	if c != nil {
-		if resp, derr := c.DescribeWorkflowExecution(context.Background(), workflowID, ""); derr == nil {
-			// Same decode the runs table uses, off the same empty-run-id
-			// latest-execution describe.
-			if vis := decodeRunVisibility(resp.GetWorkflowExecutionInfo().GetSearchAttributes(), converter.GetDefaultDataConverter()); !vis.LastAt.IsZero() {
-				activity = vis.LastAt.UTC().Format(time.RFC3339)
-			}
-		}
-	}
 	fmt.Fprintf(&b, "=== in-flight round (stage=%s, live, last write %s|activity %s) ===\n",
-		stage, tmod.UTC().Format(time.RFC3339), activity)
-	// ponytail: the transcript is picked by newest-wins freshness alone —
-	// the newest source is the live writer's except in the window before
-	// the in-flight round creates its own transcript, where the
-	// just-finished round's file (or another agent's just-finished
-	// session) can briefly read as live. Per-round session attribution
-	// is a maintainer decision, out of scope here.
+		stage, tmod.UTC().Format(time.RFC3339), activityStamp())
+	// ponytail: the capture-absent transcript face is still picked by
+	// newest-wins freshness alone — the newest source is the live
+	// writer's except in the window before the in-flight round creates
+	// its own transcript, where the just-finished round's file (or
+	// another agent's just-finished session) can briefly read as live.
+	// Per-round transcript session attribution is the unstamped
+	// maintainer decision; capture presence is the attribution the
+	// surface trusts.
 	cot, found := transcriptCoT(tpath, name)
 	if !found {
 		return status()

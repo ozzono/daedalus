@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/ozzono/daedalus/internal/config"
+	"github.com/ozzono/daedalus/internal/metricsrelay"
 	"github.com/ozzono/daedalus/internal/shrink"
 )
 
@@ -736,22 +738,30 @@ var cotProgressClient client.Client
 // cot-progress signal, ahead of activity registration.
 func SetCotProgressClient(c client.Client) { cotProgressClient = c }
 
-// cotProgressLoop advances the run workflow's LastActivityAt as this round's
-// transcript advances: every cotProgressInterval it stats the worktree's
-// newest claude/pi/codex transcript mtime and, when it moved past the
-// baseline, signals the workflow with the RFC3339 mtime as payload — one
-// signal per advance, so bursts between two ticks land as a single stamp.
-// Baseline-first: the first read never signals, so a previous round's stale
-// transcript cannot pull the attribute backward below the round-start stamp.
-// A failed send is logged and the loop carries on — a lost progress stamp
-// degrades column freshness, never the round — and outside a real activity
-// context the workflow identity lookup recovers the SDK panic into a no-op
-// send. Like heartbeatLoop, the loop exits when done closes or ctx ends.
+// cotProgressLoop advances the run workflow's LastActivityAt as this
+// round's activity advances: every cotProgressInterval it reads the run's
+// newest relay capture stamp — the round's own provider writes, keyed to
+// this run's task, so a concurrent run's transcript in the shared worktree
+// can advance nothing here — and, when the relay holds no capture for the
+// run (metrics off, an unkeyed or otel-staged round, the relay down), the
+// worktree's newest claude/pi/codex transcript mtime as before. When the
+// value moved past the baseline the workflow is signaled with the RFC3339
+// stamp as payload — one signal per advance, so bursts between two ticks
+// land as a single stamp. Baseline-first: the first read never signals, so
+// a previous round's stale capture or transcript cannot pull the attribute
+// backward below the round-start stamp. A failed send is logged and the
+// loop carries on — a lost progress stamp degrades column freshness, never
+// the round — and outside a real activity context the workflow identity
+// lookup recovers the SDK panic into a no-op send. Like heartbeatLoop, the
+// loop exits when done closes or ctx ends.
 func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{}) {
 	logger := activityLogger(ctx)
 	ticker := time.NewTicker(cotProgressInterval)
 	defer ticker.Stop()
 	baseline, _ := NewestTranscriptMtime(worktree)
+	if at, ok := latestCaptureAt(ctx); ok && at.After(baseline) {
+		baseline = at
+	}
 	for {
 		select {
 		case <-done:
@@ -759,7 +769,10 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			mt, ok := NewestTranscriptMtime(worktree)
+			mt, ok := latestCaptureAt(ctx)
+			if !ok {
+				mt, ok = NewestTranscriptMtime(worktree)
+			}
 			if !ok || !mt.After(baseline) {
 				continue
 			}
@@ -776,6 +789,60 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 			}
 		}
 	}
+}
+
+// latestCaptureAt reads the run's newest relay capture stamp: GET
+// /capture/latest for the run's task key (the scrubbed workflow id — the
+// same attribution the round's synthetic key stages, which the relay
+// files captures under). ok is false when the run carries no identity,
+// the worker staged no relay root (metrics off), the relay is
+// unreachable or answers anything but a record — every one of those
+// degrades the caller to the transcript mtime, never an error. The root
+// reads off the worker's own environ, the boot export the round staging
+// reads back (RelayPoolLivenessActivity's shape); the request rides the
+// loop's ctx, so an ended round cannot leave a dial behind.
+func latestCaptureAt(ctx context.Context) (time.Time, bool) {
+	workflowID, _ := taskLogIdentity(ctx)
+	if workflowID == "" {
+		return time.Time{}, false
+	}
+	var root string
+	for _, r := range []string{
+		envLookup(os.Environ(), config.MetricsRelayAnthropicEnv),
+		envLookup(os.Environ(), config.MetricsRelayOpenAIEnv),
+	} {
+		if r != "" {
+			root = r
+			break
+		}
+	}
+	if root == "" {
+		return time.Time{}, false
+	}
+	u, err := url.Parse(root)
+	if err != nil || u.Host == "" {
+		return time.Time{}, false
+	}
+	u.Path = "/capture/latest"
+	u.RawQuery = "task=" + url.QueryEscape(attributionScrub.Replace(workflowID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return time.Time{}, false
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return time.Time{}, false
+	}
+	var cr metricsrelay.CapturedRound
+	if json.NewDecoder(resp.Body).Decode(&cr) != nil || cr.At.IsZero() {
+		return time.Time{}, false
+	}
+	return cr.At, true
 }
 
 // foldersMountRoot is the worktree-relative folder each granted host folder
