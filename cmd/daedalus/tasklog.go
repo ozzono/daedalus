@@ -704,16 +704,17 @@ func inlineCoT(text string) string {
 //
 // The contentful section's header carries its own freshness stamp, so a
 // mid-round dump no longer reads as stale: `last write` is the
-// transcript's mtime — the liveness signal, what the agent last produced
-// — and `activity` the run's LastActivityAt search attribute off the live
-// describe, the same decode the runs table uses. A claude/pi round now
-// advances the attribute mid-round itself (cot-progress stamps on
-// transcript writes, at most one poll interval behind last write), so
-// both labels move with the round; they keep their halves apart as
-// transcript-write vs workflow-attribute. A describe failure, an old run
-// that never backfilled the attribute, or a nil client degrades the
-// activity half to "unknown", never a fabricated stamp and never a
-// failed dump.
+// capture's at timestamp — the liveness signal, what the agent last
+// produced via the relay — or, if no capture is available, the
+// transcript's mtime. `activity` the run's LastActivityAt search attribute
+// off the live describe, the same decode the runs table uses. A
+// claude/pi round now advances the attribute mid-round itself
+// (cot-progress stamps on transcript writes, at most one poll interval
+// behind last write), so both labels move with the round; they keep
+// their halves apart as transcript-write vs workflow-attribute. A
+// describe failure, an old run that never backfilled the attribute, or
+// a nil client degrades the activity half to "unknown", never a
+// fabricated stamp and never a failed dump.
 func liveCotSectionWith(workflowID string, c client.Client) string {
 	path, err := activities.TaskLogPath(workflowID)
 	if err != nil {
@@ -745,11 +746,45 @@ func liveCotSectionWith(workflowID string, c client.Client) string {
 	if name != "claude" && name != "pi" {
 		return status()
 	}
+	// Try to get the latest capture from the relay for this workflow's task,
+	// so that a different run's transcript cannot advance this run's timestamp.
+	var b strings.Builder
+	if root, ok := metricsRelayEndpoint(); ok {
+		resp, err := metricsHTTP.Get(root + "/capture/latest?task=" + url.QueryEscape(ledgerTaskID(workflowID)))
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var cr metricsrelay.CapturedRound
+				if json.NewDecoder(resp.Body).Decode(&cr) == nil && cr.Response != "" {
+					// Render the captured response text as the live CoT,
+					// with the capture's at timestamp as the freshness signal.
+					b.WriteString("source: relay\n")
+					if cr.Prompt != "" {
+						b.WriteString("--- prompt ---\n" + cr.Prompt + "\n")
+					}
+					b.WriteString("--- response ---\n" + cr.Response + "\n")
+					// Append the activity timestamp from the Temporal describe
+					// if available.
+					if c != nil {
+						if resp2, derr := c.DescribeWorkflowExecution(context.Background(), workflowID, ""); derr == nil {
+							if vis := decodeRunVisibility(resp2.GetWorkflowExecutionInfo().GetSearchAttributes(), converter.GetDefaultDataConverter()); !vis.LastAt.IsZero() {
+								b.WriteString(fmt.Sprintf("\nactivity: %s", vis.LastAt.UTC().Format(time.RFC3339)))
+							}
+						}
+					}
+					return b.String()
+				}
+			}
+		}
+		// Fall through: if we got here without a capture with content,
+		// fall back to transcript mtime + describe activity below.
+	}
+	// Fallback: use newest transcript mtime as the last-write signal,
+	// and Temporal describe for the activity timestamp.
 	tpath, _, tmod, ok, err := newestTranscript(worktree)
 	if err != nil || !ok {
 		return status()
 	}
-	var b strings.Builder
 	activity := "unknown"
 	if c != nil {
 		if resp, derr := c.DescribeWorkflowExecution(context.Background(), workflowID, ""); derr == nil {
@@ -762,6 +797,7 @@ func liveCotSectionWith(workflowID string, c client.Client) string {
 	}
 	fmt.Fprintf(&b, "=== in-flight round (stage=%s, live, last write %s|activity %s) ===\n",
 		stage, tmod.UTC().Format(time.RFC3339), activity)
+	return b.String()
 	// ponytail: the transcript is picked by newest-wins freshness alone —
 	// the newest source is the live writer's except in the window before
 	// the in-flight round creates its own transcript, where the
