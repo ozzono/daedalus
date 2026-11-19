@@ -417,6 +417,12 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 	if steer {
 		prompt = piEditSteer + "\n\n" + prompt
 	}
+	// Ownership claim, seeded before launch with the session id this round
+	// already knows it will run in: a resumed round attributes its
+	// transcript from the first write (the staging claim inside the round
+	// runner keeps the seed and refreshes the window per launch attempt; a
+	// fresh round correlates later — see RoundAttribution).
+	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
 	start := time.Now()
 	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
@@ -623,6 +629,9 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	if resume != "" && canResume {
 		runArgs = agentResumeArgs(agent, resume, agentArgs)
 	}
+	// Ownership claim, seeded with the resumed session id — same shape and
+	// reasoning as the implementing agent's rounds (see RoundAttribution).
+	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
 	start := time.Now()
 	res, err := runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
