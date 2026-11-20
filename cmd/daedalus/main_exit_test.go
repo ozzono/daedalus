@@ -188,9 +188,12 @@ func runMainWithin(t *testing.T, within time.Duration, dir string, args ...strin
 // instead of the hang stalling the suite to the package timeout while the
 // killed test binary leaves a reparented grandchild running (the class a
 // bypassed fail-fast exposed: the child dialed Temporal forever). A
-// sleeping `opencode` stub is the deterministic stuck child: `log --status`
-// consults the session list, so the child blocks in that read while the
-// stub's sleep counts far past any cap.
+// sleeping `opencode` stub is the deterministic stuck child: with the
+// round's ownership claim correlating a session, `log --status` consults
+// opencode's session list, so the child blocks in that read while the
+// stub's sleep counts far past any cap. (An unattributed round would
+// print "last update: unknown" and exit — the attribution gate is exactly
+// what routes the brief into the session list at all.)
 func TestRunMainWithinDeadline(t *testing.T) {
 	stubDir := t.TempDir()
 	pidFile := filepath.Join(t.TempDir(), "stub.pid")
@@ -205,18 +208,24 @@ func TestRunMainWithinDeadline(t *testing.T) {
 
 	// The brief only runs once the task log exists; the child resolves its
 	// own state home from the HOME above, so the probe's log lands there
-	// under an id no real run can hold, and is removed after.
+	// under an id no real run can hold, and is removed after. The round's
+	// ownership claim rides the same HOME: without a correlated session on
+	// record the brief answers "unknown" before any `opencode` call, and
+	// nothing would hang — the claim is what makes the session list the
+	// freshness read the deadline interrupts.
 	id := fmt.Sprintf("daedalus-hangprobe-%d", time.Now().UnixNano())
 	logDir := filepath.Join(home, ".local", "state", "daedalus")
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	logPath := filepath.Join(logDir, id+".log")
-	started := "=== 2026-10-07T09:00:00Z jailed claude round started: stage=dev worktree=/wt pgid=1 (run abcd1234) ===\n"
+	started := "=== 2026-10-07T09:00:00Z jailed opencode round started: stage=dev worktree=/wt pgid=1 (run abcd1234) ===\n"
 	if err := os.WriteFile(logPath, []byte(started), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(logPath) })
+	plantClaims(t, "/wt", claimFor("hangprobe", "opencode", "dev", "abcd1234ffffffff", "oc-hang",
+		time.Now().Add(-time.Minute)))
 
 	begin := time.Now()
 	stdout, stderr, _, hung := runMainWithin(t, 750*time.Millisecond, "", "log", id, "--status")

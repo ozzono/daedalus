@@ -17,8 +17,11 @@ package metricsrelay
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -131,6 +134,59 @@ func (c *Captures) Get(task, role, round string) (CapturedRound, bool) {
 	}
 	cr, found, _ := c.store.getCapture(task, role, round)
 	return cr, found
+}
+
+// GetLatest returns the most recently stored capture for a task — the
+// in-flight face's lookup, scoped to the one task (the scrubbed workflow
+// id) and never a cross-run "latest". Insertion order is the recency order
+// (Put files a round's key when its first capture lands, last write wins
+// on the stored value), so the map path scans backwards; memory mode after
+// a daemon restart starts empty, and the sqlite table answers instead.
+// ok is false when the capture holds no record for the task; a failed
+// table read degrades to capture-absent, logged at the source like Get's.
+func (c *Captures) GetLatest(task string) (CapturedRound, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := len(c.order) - 1; i >= 0; i-- {
+		if k := c.order[i]; k.task == task {
+			if cr, ok := c.m[k]; ok {
+				return cr, true
+			}
+		}
+	}
+	if c.store == nil {
+		return CapturedRound{}, false
+	}
+	var at int64
+	var cr CapturedRound
+	err := c.store.db.QueryRow(`SELECT at, prompt, response FROM relay_captures
+		WHERE task = ? ORDER BY at DESC LIMIT 1`, task).Scan(&at, &cr.Prompt, &cr.Response)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("metricsrelay: latest capture read: %v", err)
+		}
+		return CapturedRound{}, false
+	}
+	cr.At = time.Unix(0, at)
+	return cr, true
+}
+
+// serveLatestCapture answers the newest capture for a task key — the
+// `-cot` live face's endpoint. 404 — not an error shape — is the
+// capture-absent case the caller degrades on.
+func (r *Relay) serveLatestCapture(w http.ResponseWriter, req *http.Request) {
+	task := req.URL.Query().Get("task")
+	if task == "" {
+		http.Error(w, "metricsrelay: task parameter required", http.StatusBadRequest)
+		return
+	}
+	cr, ok := r.captures.GetLatest(task)
+	if !ok {
+		http.Error(w, "metricsrelay: no capture for that task", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(cr)
 }
 
 // serveCapture answers one round's record for the -cot reader. 404 — not

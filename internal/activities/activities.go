@@ -204,11 +204,11 @@ type ReviewInput struct {
 	// review, never a false halt.
 	BaseHead string
 	// FreshRetry marks the retry after a review round died on a provider
-	// api error (the workflow's quota-heartbeat retry): same semantics as
-	// AgentRunInput.FreshRetry. A pi reviewer round starts a NEW session —
-	// the review prompt is self-contained (focus, diff, and logs ride in
-	// it), so no hand-off seed is needed; the fresh session re-derives the
-	// review from the prompt. Every other agent ignores the flag.
+	// api error (the workflow's quota-heartbeat retry). Claude and pi
+	// reviewer rounds start a NEW session — the review prompt is
+	// self-contained (focus, diff, and logs ride in it), so no hand-off
+	// seed is needed; the fresh session re-derives the review from the
+	// prompt. Other agents ignore the flag.
 	FreshRetry bool
 }
 
@@ -417,6 +417,12 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 	if steer {
 		prompt = piEditSteer + "\n\n" + prompt
 	}
+	// Ownership claim, seeded before launch with the session id this round
+	// already knows it will run in: a resumed round attributes its
+	// transcript from the first write (the staging claim inside the round
+	// runner keeps the seed and refreshes the window per launch attempt; a
+	// fresh round correlates later — see RoundAttribution).
+	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
 	start := time.Now()
 	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
@@ -588,14 +594,12 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// from zero and never deliver a verdict.
 	_, canResume := agentResumeFlag(agent)
 	resume := input.SessionID
-	// Same api-error fresh-start as the agent rounds, pi only (see
-	// AgentRunInput.FreshRetry): the retried review must not re-enter the
-	// conversation the exhausted attempt died in. The review prompt is
-	// self-contained, so the fresh session needs no hand-off seed. Non-pi
-	// agents and non-retry rounds keep today's resume behavior untouched.
-	if input.FreshRetry && agent == "pi" {
+	// A retried Claude or pi review must not re-enter the conversation the
+	// exhausted attempt died in. The review prompt is self-contained, so
+	// the fresh session needs no hand-off seed.
+	if input.FreshRetry && (agent == "claude" || agent == "pi") {
 		resume = ""
-		activityLogger(ctx).Info("api-error retry: starting a fresh pi reviewer session instead of resuming",
+		activityLogger(ctx).Info("api-error retry: starting a fresh reviewer session instead of resuming",
 			"Role", string(input.Role))
 	} else if resume == "" && canResume && !input.FreshReview {
 		logger := activityLogger(ctx)
@@ -623,6 +627,9 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	if resume != "" && canResume {
 		runArgs = agentResumeArgs(agent, resume, agentArgs)
 	}
+	// Ownership claim, seeded with the resumed session id — same shape and
+	// reasoning as the implementing agent's rounds (see RoundAttribution).
+	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
 	start := time.Now()
 	res, err := runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {

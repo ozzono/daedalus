@@ -1466,26 +1466,23 @@ func TestUIRunCotBoxPollArm(t *testing.T) {
 		h.fake.wfHistory["run-live"] = cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
 			activities.AgentRunInput{Role: activities.RoleDev},
 			activities.AgentRunResult{Thinking: "finished reasoning", Text: "answer"})
-		// The round in flight: an unpaired started block, its transcript
-		// under the worktree it named.
+		// The round in flight: an unpaired started block, its ownership
+		// claim on record, and its transcript under the worktree it named —
+		// the claim is what lets the live face render the transcript at all
+		// (uncorrelated here, so the single transcript written since the
+		// claim's start is the bounded window the face reads). The window
+		// scan resolves claude's project dir under the redirected HOME, so
+		// the transcript seeds there, not through the cmd-level dir vars
+		// this face no longer reads.
+		t.Setenv("HOME", t.TempDir()) // the claim record resolves off the home
 		wt := t.TempDir()
 		writeTaskLogFile(t, "wf-live", startedLine(at.Format(time.RFC3339), wt))
-		claudeDir := t.TempDir()
-		resetC := claudeProjectsDir
-		t.Cleanup(func() { claudeProjectsDir = resetC })
-		claudeProjectsDir = func(string) (string, error) { return claudeDir, nil }
-		resetP := piSessionsDir
-		t.Cleanup(func() { piSessionsDir = resetP })
-		piSessionsDir = func(string) (string, error) { return t.TempDir(), nil }
+		plantClaims(t, wt, claimFor("ui-live", "claude", "dev", "abcd1234ffffffff", "",
+			at.Add(-time.Minute)))
 		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
-		entry := `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"live reasoning"},{"type":"text","text":"live answer"}]}}`
-		tpath := filepath.Join(claudeDir, "transcript.jsonl")
-		if err := os.WriteFile(tpath, []byte(entry+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(tpath, at, at); err != nil {
-			t.Fatal(err)
-		}
+		seedClaudeTranscript(t, wt, "sess-live",
+			`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"live reasoning"},{"type":"text","text":"live answer"}]}}`,
+			at)
 
 		out := h.get(t, "/runs/wf-live/cot")
 		for _, want := range []string{

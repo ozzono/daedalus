@@ -362,18 +362,36 @@ With --status, prints a short maintainer-facing brief instead: which agent
 round is running right now (dev, dev-review, test, test-review, or idle),
 when its transcript was last touched, and a one-line digest of the
 transcript's latest entry — the "looks stuck" check. It is computed from
-the task log and the agent transcripts on disk alone, so it works even
-while the worker or Temporal are down, and it is always scoped to the one
-workflow id given. A missing log prints the same not-started error either way.
-The transcript freshness and digest read claude's transcript dir, pi's
-session dir, and codex's rollout tree (the cwd recorded in each rollout
-file attributes it to this worktree), newest wins — a previous run's
-stale transcripts on one side never shadow the other agent's live
-session. opencode keeps no files: its freshness comes from one "opencode
-session list" call against its session database, printed as the newest
-updated stamp with no digest — the messages stay in the database. Aider keeps
-no addressable session state and shows "no transcripts yet"
-even while running; the task log itself is complete for every agent.
+the task log, the worktree's persisted round-ownership record, and the
+agent transcripts on disk alone, so it works even while the worker or
+Temporal are down, and it is always scoped to the one workflow id given.
+A missing log prints the same not-started error either way. Freshness is
+attributed, never newest-wins: each round claims its ownership before
+launch — its round id, run, agent, role, and start, persisted under
+~/.daedalus/sessions — and while that claim is on record, only the
+round's own material may date or digest the brief: the claimed session's
+transcript (claude's transcript dir, pi's session dir, codex's rollout
+tree), or, until a session id has correlated, the single unclaimed
+transcript written since the round started. A round with no claim, no
+correlated session, and no unambiguous window prints "last update:
+unknown"; a claimed session whose transcript has not landed yet prints
+"no transcripts yet" — with the claims on record, a concurrent run's or
+a previous run's transcript cannot pose as this round's: claimed
+sessions are excluded first, and a hit an uncorrelated same-agent
+sibling could own drops out rather than be guessed at. The documented
+exception is the lost-claim race: the record is one file written
+unsynchronized, so two runs staging same-agent rounds in one worktree
+can lose one claim — the loser's own faces still degrade to "unknown"
+or the status line, but the survivor's guards see no sibling claim to
+exclude and its brief can date and digest the claim-less sibling's
+transcript until the survivor's own transcript lands and the window
+turns ambiguous.
+opencode keeps no transcript files: its freshness comes from one
+"opencode session list" call against its session database, printed as the
+claimed session's updated stamp with no digest — the messages stay in the
+database. Aider keeps no addressable session state and shows
+"last update: unknown" even while running; the task log itself is complete
+for every agent.
 
 With -cot, prints the run's chain-of-thought logs instead of the task
 log: one complete section per jailed round (implementation and review),
@@ -410,21 +428,34 @@ mode keeps its "=== log tail:" footer naming the last log arrival and
 the run's state — run that mode when a verdict is what is needed.
 
 While a round is in flight, a live section follows the completed ones:
-the in-flight round's reasoning and assistant text, read from the agent's
-host-side transcript as the agent writes it — claude's and pi's, newest
-file wins. A round whose CoT the live view cannot follow yet — an agent
-whose host transcript the view does not read (aider, opencode, codex),
-or a claude/pi round with no transcript yet or none with assistant
-output in it — renders the same one agent-agnostic in-flight line
-instead: the round's stage and start, then that its CoT appears when the
-round completes; the line claims nothing about transcripts. Between
-rounds there is no live section — the newest
-transcript then belongs to the just-finished round, already rendered
-above. The live section never truncates, and it does not repeat
-a completed section — outside the brief window right after a round
-spawns, before the in-flight round's own transcript file appears, when
-the just-finished round's transcript is still the newest and can read as
-live.
+the in-flight round's response as the relay captured it — the newest
+capture recorded for this workflow id, rendered for every agent alike.
+With no capture yet, a claude or pi round whose transcript is
+attributable renders that transcript's thinking and text as the agent
+writes it: attributable means the round's claimed session's file, or the
+single unclaimed transcript written since the round started. Attribution
+comes from the round's persisted ownership claim, never a newest-file
+guess — with the claims on record, a transcript that cannot be tied to
+the round in flight (another run's session in the same worktree, an old
+run with no claim, an ambiguous window) renders nothing. The lost-claim
+race described above is the exception here too: in its sole-survivor
+gap the claim-less sibling's transcript can render as the round in
+flight until the survivor's own transcript lands. A round with neither
+a usable capture nor an attributable transcript carrying assistant
+output renders the same one agent-agnostic in-flight line instead: the
+round's stage and start, then that its CoT appears here when the round
+completes; the line claims nothing about transcripts. Between rounds
+there is no live section —
+no transcript renders outside the round that owns it, save the
+lost-claim gap above. Transcript rendering never truncates, and neither
+does the captured response: the live section writes the captured
+response text whole, whatever its length. The relay's 1 MiB cap and its
+inline truncation marker bound the captured prompt instead — the request
+side, which this face never renders (it stays reachable through the
+capture record, /capture). The capture is task-scoped: until the
+in-flight round's first capture lands, the newest capture for the task is
+the previous round's response, so the live section can open by repeating
+that completed section's material under the in-flight label.
 
 -c/--config is rejected for every log mode: the raw log and --status read
 the file by name alone, no config needed; -cot dials the resolved

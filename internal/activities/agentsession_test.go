@@ -1968,21 +1968,21 @@ func TestRunJailedAgentActivityFreshRetryIgnoredWithoutPi(t *testing.T) {
 	}
 }
 
-// TestRunJailedReviewerActivityFreshRetryPiStartsNewSession pins the
-// reviewer side of the api-error fresh start: a pi review retried after a
-// provider api error starts a NEW session — the dead conversation's id is
-// dropped — and, the review prompt being self-contained (focus, diff, and
-// logs ride in it), no fresh-session hand-off is appended. A non-pi
-// reviewer ignores the flag and keeps resuming.
-func TestRunJailedReviewerActivityFreshRetryPiStartsNewSession(t *testing.T) {
+// TestRunJailedReviewerActivityFreshRetryStartsNewSession pins the
+// reviewer side of the api-error fresh start: Claude and pi retries drop
+// the dead conversation's id. The self-contained review prompt needs no
+// fresh-session hand-off; a non-retry Claude review still resumes.
+func TestRunJailedReviewerActivityFreshRetryStartsNewSession(t *testing.T) {
 	for _, c := range []struct {
 		name       string
 		agent      string
+		role       SessionRole
 		freshRetry bool
 		wantResume bool
 	}{
-		{"pi reviewer drops the dead session", "pi", true, false},
-		{"claude reviewer ignores the flag", "claude", true, true},
+		{"pi reviewer drops the dead session", "pi", RoleDevReview, true, false},
+		{"test reviewer drops the dead Claude session", "claude", RoleTestReview, true, false},
+		{"ordinary Claude review resumes", "claude", RoleDevReview, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			scrubBugFilingEnv(t)
@@ -2004,7 +2004,7 @@ exit 0`)
 			res, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
 				WorktreePath: wt,
 				Focus:        "subtask 1 (add the adder)",
-				Role:         RoleDevReview,
+				Role:         c.role,
 				Agent:        c.agent,
 				SessionID:    "sess-rev-dead",
 				FreshRetry:   c.freshRetry,
@@ -2028,11 +2028,11 @@ exit 0`)
 			}
 			if c.wantResume {
 				if !contains(jail.Args, "--resume") || !contains(jail.Args, "sess-rev-dead") {
-					t.Errorf("%s review args %v should resume sess-rev-dead — FreshRetry is pi-only", c.agent, jail.Args)
+					t.Errorf("%s review args %v should resume sess-rev-dead when FreshRetry is false", c.agent, jail.Args)
 				}
 				return
 			}
-			if contains(jail.Args, "--session") || contains(jail.Args, "sess-rev-dead") {
+			if contains(jail.Args, "--resume") || contains(jail.Args, "--session") || contains(jail.Args, "sess-rev-dead") {
 				t.Errorf("fresh-retry review args %v must start a new session, not resume the dead conversation", jail.Args)
 			}
 			if strings.Contains(jail.Stdin, piFreshSessionHandoff) {

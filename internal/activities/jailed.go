@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/ozzono/daedalus/internal/config"
+	"github.com/ozzono/daedalus/internal/metricsrelay"
 	"github.com/ozzono/daedalus/internal/shrink"
 )
 
@@ -736,22 +738,62 @@ var cotProgressClient client.Client
 // cot-progress signal, ahead of activity registration.
 func SetCotProgressClient(c client.Client) { cotProgressClient = c }
 
-// cotProgressLoop advances the run workflow's LastActivityAt as this round's
-// transcript advances: every cotProgressInterval it stats the worktree's
-// newest claude/pi/codex transcript mtime and, when it moved past the
-// baseline, signals the workflow with the RFC3339 mtime as payload — one
-// signal per advance, so bursts between two ticks land as a single stamp.
-// Baseline-first: the first read never signals, so a previous round's stale
-// transcript cannot pull the attribute backward below the round-start stamp.
-// A failed send is logged and the loop carries on — a lost progress stamp
-// degrades column freshness, never the round — and outside a real activity
-// context the workflow identity lookup recovers the SDK panic into a no-op
-// send. Like heartbeatLoop, the loop exits when done closes or ctx ends.
+// ErrAgentUnattributed marks a jailed round refused by the attribution
+// preflight: the agent keeps host-side session state the freshness faces
+// read, and that state could not be snapshotted at staging — no session id
+// can be guaranteed for the round and its transcript window would be
+// unbounded, so per the round-attribution invariant it is rejected before
+// launch instead of running unattributed. The read failure is not
+// self-healing within the round (the same read backs every retry), so the
+// error surfaces as-is rather than buying a fresh-session retry.
+var ErrAgentUnattributed = errors.New("round attribution preflight failed")
+
+// roundTranscriptMtime resolves the running round's own transcript stamp:
+// the claimed session's transcript when one correlated (the session id is
+// the attribution invariant), else the single transcript written since the
+// round claimed its start — the bounded window. No claim, no correlated
+// session, and no unambiguous window all report not-ok: the loop then
+// advances only on the run-keyed capture, and another session's writes in
+// the shared directories advance nothing.
+func roundTranscriptMtime(ctx context.Context, worktree string) (time.Time, bool) {
+	claim, ok := roundAttributionByID(ctx, worktree)
+	if !ok {
+		return time.Time{}, false
+	}
+	if claim.SessionID != "" {
+		_, at, ok := SessionTranscriptFor(claim.Agent, worktree, claim.SessionID)
+		return at, ok
+	}
+	_, _, at, ok := WindowTranscriptFor(claim, worktree)
+	return at, ok
+}
+
+// cotProgressLoop advances the run workflow's LastActivityAt as this
+// round's activity advances: every cotProgressInterval it reads the run's
+// newest relay capture stamp — the round's own provider writes, keyed to
+// this run's task, so a concurrent run can advance nothing here — and the
+// round's OWN transcript stamp: the claimed session's file, else the single
+// transcript written since the round claimed its start. The newest-wins
+// transcript scan this loop once fell back to is gone: a different session
+// in the same worktree must never advance this run's timestamp, and only
+// attributed writes may. When the value moved past the baseline the
+// workflow is signaled with the RFC3339 stamp as payload — one signal per
+// advance, so bursts between two ticks land as a single stamp.
+// Baseline-first: the first read never signals, so a previous round's
+// stale capture or transcript cannot pull the attribute backward below the
+// round-start stamp. A failed send is logged and the loop carries on — a
+// lost progress stamp degrades column freshness, never the round — and
+// outside a real activity context the workflow identity lookup recovers
+// the SDK panic into a no-op send. Like heartbeatLoop, the loop exits when
+// done closes or ctx ends.
 func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{}) {
 	logger := activityLogger(ctx)
 	ticker := time.NewTicker(cotProgressInterval)
 	defer ticker.Stop()
-	baseline, _ := NewestTranscriptMtime(worktree)
+	baseline, _ := latestCaptureAt(ctx)
+	if at, ok := roundTranscriptMtime(ctx, worktree); ok && at.After(baseline) {
+		baseline = at
+	}
 	for {
 		select {
 		case <-done:
@@ -759,7 +801,10 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			mt, ok := NewestTranscriptMtime(worktree)
+			mt, ok := latestCaptureAt(ctx)
+			if at, tok := roundTranscriptMtime(ctx, worktree); tok && (!ok || at.After(mt)) {
+				mt, ok = at, true
+			}
 			if !ok || !mt.After(baseline) {
 				continue
 			}
@@ -776,6 +821,60 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 			}
 		}
 	}
+}
+
+// latestCaptureAt reads the run's newest relay capture stamp: GET
+// /capture/latest for the run's task key (the scrubbed workflow id — the
+// same attribution the round's synthetic key stages, which the relay
+// files captures under). ok is false when the run carries no identity,
+// the worker staged no relay root (metrics off), the relay is
+// unreachable or answers anything but a record — every one of those
+// degrades the caller to the transcript mtime, never an error. The root
+// reads off the worker's own environ, the boot export the round staging
+// reads back (RelayPoolLivenessActivity's shape); the request rides the
+// loop's ctx, so an ended round cannot leave a dial behind.
+func latestCaptureAt(ctx context.Context) (time.Time, bool) {
+	workflowID, _ := taskLogIdentity(ctx)
+	if workflowID == "" {
+		return time.Time{}, false
+	}
+	var root string
+	for _, r := range []string{
+		envLookup(os.Environ(), config.MetricsRelayAnthropicEnv),
+		envLookup(os.Environ(), config.MetricsRelayOpenAIEnv),
+	} {
+		if r != "" {
+			root = r
+			break
+		}
+	}
+	if root == "" {
+		return time.Time{}, false
+	}
+	u, err := url.Parse(root)
+	if err != nil || u.Host == "" {
+		return time.Time{}, false
+	}
+	u.Path = "/capture/latest"
+	u.RawQuery = "task=" + url.QueryEscape(attributionScrub.Replace(workflowID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return time.Time{}, false
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return time.Time{}, false
+	}
+	var cr metricsrelay.CapturedRound
+	if json.NewDecoder(resp.Body).Decode(&cr) != nil || cr.At.IsZero() {
+		return time.Time{}, false
+	}
+	return cr.At, true
 }
 
 // foldersMountRoot is the worktree-relative folder each granted host folder
@@ -1916,31 +2015,52 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// the new one (claude: its transcript dir; pi: its per-worktree session
 	// dir; codex: its rollout tree, arbitrated per worktree by the
 	// recorded cwd; opencode: its session database, listed by shelling out
-	// — aider creates nothing the watcher would find, so the claude
-	// snapshot stays harmless for it). If the source cannot be read,
-	// tracking stays off for the round (known stays nil) rather than risk
-	// recording an old session. The capture itself is the session state on
-	// disk — not anything the round printed: pi's json output carries
-	// the session id from its first line, but nothing a jailed round
-	// prints may decide anything (see the ErrAgentKilled wrap note below).
+	// — aider creates nothing the watcher would find, and hands's id rides
+	// its own stdout stream, so neither has a face to snapshot). The
+	// snapshot is taken for every round now, chained or one-shot: the
+	// round's ownership claim (claimRound) needs the same session-face
+	// scan the resume tracking needs, and the one-shot's empty role only
+	// keeps the per-role resume record out (the record funcs gate on the
+	// role), never the claim.
+	//
+	// The attribution preflight: a transcript-writing agent whose session
+	// face cannot be read cannot guarantee its round a session id — and
+	// with no bounded transcript window either, the freshness faces could
+	// only ever misattribute — so the round is refused before launch
+	// (ErrAgentUnattributed). opencode is exempt by construction: it keeps
+	// no stat-able transcript at all, so there is no source a failed list
+	// could leave unattributed — its faces degrade to the status line (or
+	// the run-keyed capture) instead.
 	var known map[string]bool
 	idsFn, recordFn, watchFn := transcriptIDs, recordNewTranscript, watchTranscripts
-	// hands has no transcript face for the watchers: its session id rides
-	// its own stdout stream (the started event), recorded straight from the
-	// captured output after the wait below — no snapshot, no watcher.
-	if role != "" && selected != "hands" {
-		switch selected {
-		case "pi":
-			idsFn, recordFn, watchFn = piTranscriptIDs, recordNewPiTranscript, watchPiTranscripts
-		case "opencode":
-			idsFn, recordFn, watchFn = opencodeTranscriptIDs, recordNewOpencodeTranscript, watchOpencodeTranscripts
-		case "codex":
-			idsFn, recordFn, watchFn = codexTranscriptIDs, recordNewCodexTranscript, watchCodexTranscripts
+	switch selected {
+	case "pi":
+		idsFn, recordFn, watchFn = piTranscriptIDs, recordNewPiTranscript, watchPiTranscripts
+	case "opencode":
+		idsFn, recordFn, watchFn = opencodeTranscriptIDs, recordNewOpencodeTranscript, watchOpencodeTranscripts
+	case "codex":
+		idsFn, recordFn, watchFn = codexTranscriptIDs, recordNewCodexTranscript, watchCodexTranscripts
+	case "hands", "aider":
+		idsFn, recordFn, watchFn = nil, nil, nil
+	}
+	if idsFn != nil {
+		ids, ok := idsFn(worktreePath)
+		if !ok && selected != "opencode" {
+			return jailResult{}, fmt.Errorf("%w: %s round refused before launch: %s keeps session state this worktree's freshness faces read, and it could not be snapshotted — no session id can be guaranteed and the transcript window would be unbounded; fix the agent state dir's readability or pick another agent",
+				ErrAgentUnattributed, selected, selected)
 		}
-		if ids, ok := idsFn(worktreePath); ok {
+		if ok {
 			known = ids
 		}
 	}
+	// The ownership claim rides the snapshot: the round's unique id, run,
+	// agent, role, and launch instant, persisted before spawn so every
+	// freshness face can attribute the round's transcript (see
+	// RoundAttribution). The capture itself is the session state on disk —
+	// not anything the round printed: pi's json output carries the session
+	// id from its first line, but nothing a jailed round prints may decide
+	// anything (see the ErrAgentKilled wrap note below).
+	claimRound(ctx, worktreePath, selected, role, "")
 	var stdout, stderr bytes.Buffer
 	// pi rounds tee their stream through the loop watcher: the buffer keeps
 	// its collection role, and the watcher reads the same bytes as they
@@ -1996,9 +2116,15 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// model turn, so even a round killed at its first provider failure
 	// leaves a resumable session behind — exactly the death a fix-round
 	// resume recovers from.
-	if selected == "hands" && role != "" {
+	if selected == "hands" {
 		if id, ok := handsSessionID(res.Stdout); ok {
-			recordSession(ctx, worktreePath, role, id)
+			if role != "" {
+				recordSession(ctx, worktreePath, role, id)
+			}
+			// The claim takes the id for every hands round: the session id
+			// is the attribution invariant, and hands's stream carries it
+			// whether or not the round chains a role.
+			recordClaimSession(ctx, worktreePath, id)
 		}
 	}
 	// Task-log round-exit block: the full output, captured before
