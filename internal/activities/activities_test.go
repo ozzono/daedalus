@@ -2146,10 +2146,19 @@ exit 0`)
 // TestRunJailedReviewerActivityAgentOverride pins the reviewer-side -cli
 // plumbing: ReviewInput.Agent picks the jailed CLI for the review round too,
 // over the worker's DAEDALUS_AGENT.
+//
+// The opencode round's attribution bookkeeping shells out to `opencode
+// session list` — the pre-launch snapshot, watcher ticks while the round
+// runs, and the post-round sweep — so neither the call count nor the
+// ai-jail index is stable: the total depends on host timing. The jail call
+// is asserted by identification (its --worktree argv), and the attribution
+// polling is pinned on its deterministic legs (the snapshot and the sweep)
+// rather than an exact total.
 func TestRunJailedReviewerActivityAgentOverride(t *testing.T) {
 	scrubBugFilingEnv(t)
 	ocMount := opencodeTestEnv(t)
 	log := newStubLog(t)
+	fakeOpencodeList(t, "[]") // the attribution list: hermetic, empty, instant
 	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
 exit 0`)
 	stubBin(t, "ai-jail", `printf 'Looks good.\nAPPROVED\n'; exit 0`)
@@ -2164,12 +2173,26 @@ exit 0`)
 	}
 
 	calls := readCalls(t, log)
-	if len(calls) != 7 {
-		t.Fatalf("%d subprocess calls, want 7 (diff digest's add/diff HEAD/reset, then the prompt diff's add/diff HEAD/reset, then ai-jail)", len(calls))
+	jail := -1
+	lists := 0
+	for i, call := range calls {
+		if len(call.Args) > 0 && call.Args[0] == "--worktree" {
+			if jail >= 0 {
+				t.Fatalf("ai-jail called twice: %v and %v", calls[jail].Args, call.Args)
+			}
+			jail = i
+			continue
+		}
+		if len(call.Args) >= 2 && call.Args[0] == "session" && call.Args[1] == "list" {
+			lists++
+		}
 	}
-	assertArgs(t, calls[6].Args, slices.Concat(
+	if jail < 0 {
+		t.Fatalf("no ai-jail call among %d subprocess calls: %v", len(calls), calls)
+	}
+	assertArgs(t, calls[jail].Args, slices.Concat(
 		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
-		roundEnvRiders(calls[6].Env),
+		roundEnvRiders(calls[jail].Env),
 		[]string{"--mask",
 			".claude/settings.json",
 			"--mask",
@@ -2183,6 +2206,13 @@ exit 0`)
 			"--auto",
 			"--standalone"},
 	), "review jail")
+	// The attribution polling's deterministic legs: the pre-launch snapshot
+	// and the post-round sweep each consult the session list exactly once;
+	// the 2s watcher ticks between them land only as host timing allows,
+	// which is why no exact total is pinned.
+	if lists < 2 {
+		t.Errorf("%d `opencode session list` calls, want at least the snapshot and the post-round sweep", lists)
+	}
 }
 
 // TestRunJailedReviewerActivityThinking pins the reviewer CoT capture: a
