@@ -703,14 +703,18 @@ func inlineCoT(text string) string {
 // scan already in hand parses (lastRoundStart); no new temporal calls.
 //
 // The contentful section's header carries its own freshness stamp, so a
-// mid-round dump no longer reads as stale: `last write` is the
-// transcript's mtime — the liveness signal, what the agent last produced
-// — and `activity` the run's LastActivityAt search attribute off the live
-// describe, the same decode the runs table uses. A claude/pi round now
+// mid-round dump no longer reads as stale: `last write` is the newest
+// relay capture's stamp when the relay holds one for this run's task —
+// the liveness signal, what the agent last produced via the relay — and
+// otherwise the transcript's mtime; `activity` is the run's
+// LastActivityAt search attribute off the live describe, the same decode
+// the runs table uses. The capture face is the attributed one: keyed to
+// this run's task alone, so another run's transcript in the shared
+// worktree can neither render here nor move the labels. A round now
 // advances the attribute mid-round itself (cot-progress stamps on
-// transcript writes, at most one poll interval behind last write), so
+// capture or transcript advances, at most one poll interval behind), so
 // both labels move with the round; they keep their halves apart as
-// transcript-write vs workflow-attribute. A describe failure, an old run
+// provider-write vs workflow-attribute. A describe failure, an old run
 // that never backfilled the attribute, or a nil client degrades the
 // activity half to "unknown", never a fabricated stamp and never a
 // failed dump.
@@ -728,6 +732,7 @@ func liveCotSectionWith(workflowID string, c client.Client) string {
 	if !running {
 		return ""
 	}
+	role := stage // the claim match keys the claim's own role spelling
 	if stage == "" {
 		stage = "unknown"
 	}
@@ -742,33 +747,76 @@ func liveCotSectionWith(workflowID string, c client.Client) string {
 		}
 		return fmt.Sprintf("round in flight (stage=%s) since %s — CoT appears here when the round completes\n", stage, since)
 	}
-	if name != "claude" && name != "pi" {
-		return status()
-	}
-	tpath, _, tmod, ok, err := newestTranscript(worktree)
-	if err != nil || !ok {
-		return status()
+	// The activity half both faces carry: the run's LastActivityAt off
+	// the live describe — same decode the runs table uses, off the same
+	// empty-run-id latest-execution describe. A describe failure, an old
+	// run that never backfilled the attribute, or a nil client reads
+	// "unknown", never a fabricated stamp.
+	activityStamp := func() string {
+		if c == nil {
+			return "unknown"
+		}
+		if resp, derr := c.DescribeWorkflowExecution(context.Background(), workflowID, ""); derr == nil {
+			if vis := decodeRunVisibility(resp.GetWorkflowExecutionInfo().GetSearchAttributes(), converter.GetDefaultDataConverter()); !vis.LastAt.IsZero() {
+				return vis.LastAt.UTC().Format(time.RFC3339)
+			}
+		}
+		return "unknown"
 	}
 	var b strings.Builder
-	activity := "unknown"
-	if c != nil {
-		if resp, derr := c.DescribeWorkflowExecution(context.Background(), workflowID, ""); derr == nil {
-			// Same decode the runs table uses, off the same empty-run-id
-			// latest-execution describe.
-			if vis := decodeRunVisibility(resp.GetWorkflowExecutionInfo().GetSearchAttributes(), converter.GetDefaultDataConverter()); !vis.LastAt.IsZero() {
-				activity = vis.LastAt.UTC().Format(time.RFC3339)
+	// Capture first, agent-agnostic: the relay's newest capture for THIS
+	// run's task key (the ledger's scrubbed workflow id) is the
+	// attributed in-flight material, so codex and opencode — no readable
+	// host transcript — render beside claude and pi. Response text only;
+	// the prompt stays reachable through the capture record itself
+	// (/capture). No capture, an unreachable relay, or a text-less record
+	// (a pure tool-call turn) degrades to the pre-capture faces below.
+	if root, ok := metricsRelayEndpoint(); ok {
+		if resp, err := metricsHTTP.Get(root + "/capture/latest?task=" + url.QueryEscape(ledgerTaskID(workflowID))); err == nil {
+			var cr metricsrelay.CapturedRound
+			derr := json.NewDecoder(resp.Body).Decode(&cr)
+			resp.Body.Close()
+			if derr == nil && resp.StatusCode == http.StatusOK && cr.Response != "" {
+				fmt.Fprintf(&b, "=== in-flight round (stage=%s, live, last write %s|activity %s) ===\n",
+					stage, cr.At.UTC().Format(time.RFC3339), activityStamp())
+				b.WriteString(cr.Response)
+				return b.String() + "\n"
 			}
 		}
 	}
+	if name != "claude" && name != "pi" {
+		return status()
+	}
+	// The ownership gate: a transcript renders only when it is known to
+	// belong to the round in flight — the claimed session's file, else the
+	// single transcript written since the round claimed its start (the
+	// bounded window). The newest-wins scan this face once fell back to is
+	// gone: another run's session in the same worktree must neither render
+	// here nor read as this round's liveness, and a round with no
+	// persisted claim — an old run, a lost record — renders the status
+	// line, never a guess.
+	claim, claimed := activities.RoundAttributionFor(worktree, lastRoundRun(log), name, role)
+	var tpath, tagent string
+	var tmod time.Time
+	if claimed {
+		if claim.SessionID != "" {
+			if p, m, ok := activities.SessionTranscriptFor(name, worktree, claim.SessionID); ok {
+				tpath, tmod = p, m
+			}
+		} else if p, a, m, ok := activities.WindowTranscriptFor(claim, worktree); ok {
+			tpath, tagent, tmod = p, a, m
+		}
+	}
+	renderAgent := name
+	if tagent != "" {
+		renderAgent = tagent
+	}
+	if tpath == "" || (renderAgent != "claude" && renderAgent != "pi") {
+		return status()
+	}
 	fmt.Fprintf(&b, "=== in-flight round (stage=%s, live, last write %s|activity %s) ===\n",
-		stage, tmod.UTC().Format(time.RFC3339), activity)
-	// ponytail: the transcript is picked by newest-wins freshness alone —
-	// the newest source is the live writer's except in the window before
-	// the in-flight round creates its own transcript, where the
-	// just-finished round's file (or another agent's just-finished
-	// session) can briefly read as live. Per-round session attribution
-	// is a maintainer decision, out of scope here.
-	cot, found := transcriptCoT(tpath, name)
+		stage, tmod.UTC().Format(time.RFC3339), activityStamp())
+	cot, found := transcriptCoT(tpath, renderAgent)
 	if !found {
 		return status()
 	}
@@ -849,7 +897,17 @@ func transcriptCoT(path, agent string) (cot string, found bool) {
 // log alone: which agent round is running right now, when its transcript
 // was last touched, and a one-line digest of the transcript's latest entry
 // — the "looks stuck" check, computed from files so it works while the
-// worker or Temporal are down.
+// worker or Temporal are down. The freshness line follows the same
+// attribution the live CoT face holds: the round in flight's OWN session —
+// the claimed session's transcript when one correlated, the single
+// transcript written since the round claimed its start only for a claim no
+// session has correlated into yet. A known id that misses prints
+// no-transcripts-yet, never the window: past a known id a fresh window hit
+// could only be another session's, and the faces must not disagree. The
+// newest-wins scan this brief once read is gone: another run's session in
+// the same directories must neither date nor digest this round, so a round
+// with no persisted claim, no correlated session, and no unambiguous
+// window prints unknown rather than a foreign stamp.
 func taskStatusBrief(log string) {
 	agent, worktree := runningRound(log)
 	fmt.Printf("current agent: %s\n", agent)
@@ -863,16 +921,34 @@ func taskStatusBrief(log string) {
 		}
 		return
 	}
-	path, agent, mtime, ok, err := newestTranscript(worktree)
-	if err != nil {
+	name, stage, _, _ := lastRoundState(log)
+	var path string
+	var mtime time.Time
+	attributed, seeded := false, false
+	if claim, claimed := activities.RoundAttributionFor(worktree, lastRoundRun(log), name, stage); claimed {
+		if claim.SessionID != "" {
+			seeded = true
+			path, mtime, attributed = activities.SessionTranscriptFor(name, worktree, claim.SessionID)
+		} else {
+			// The window is for uncorrelated claims only. Once the round's
+			// own session id is known, a miss means the transcript has not
+			// landed (or was pruned) — windowing past a known id could only
+			// return a foreign fresh pick and would disagree with the live
+			// -cot face, which holds the same line.
+			path, _, mtime, attributed = activities.WindowTranscriptFor(claim, worktree)
+		}
+	}
+	if !attributed {
+		if seeded {
+			// The round owns a session whose transcript has not landed yet
+			// (or was pruned) — a state worth naming, not an unknown.
+			fmt.Println("last update: no transcripts yet")
+			return
+		}
 		fmt.Println("last update: unknown")
 		return
 	}
-	if !ok {
-		fmt.Println("last update: no transcripts yet")
-		return
-	}
-	if agent == "opencode" {
+	if path == "" {
 		// opencode keeps no transcript files: freshness is its session
 		// database's updated stamp, and the brief has no body to digest.
 		fmt.Printf("last update: %s\n", mtime.UTC().Format(time.RFC3339))
@@ -917,6 +993,28 @@ func runningRound(log string) (agent, worktree string) {
 		stage = "unknown"
 	}
 	return stage, worktree
+}
+
+// lastRoundRun returns the run-id prefix the newest round-start header
+// carries — the key the live faces match the round's persisted ownership
+// claim with (activities.RoundAttributionFor), so a concurrent run's claim
+// in the same worktree can never be mistaken for this run's round. ""
+// when the log carries no started round.
+func lastRoundRun(log string) string {
+	var run string
+	for line := range strings.SplitSeq(log, "\n") {
+		if !strings.HasPrefix(line, "=== ") {
+			continue
+		}
+		header := strings.TrimSuffix(strings.TrimPrefix(line, "=== "), " ===")
+		_, rest, _ := strings.Cut(header, " ") // first field is the timestamp
+		event, tail, _ := strings.Cut(rest, " (run ")
+		if !strings.HasPrefix(event, "jailed ") || !strings.Contains(event, " round started: ") {
+			continue
+		}
+		run, _, _ = strings.Cut(tail, ")")
+	}
+	return run
 }
 
 // lastRoundState is runningRound's walk over the task log, keeping more of
@@ -989,6 +1087,13 @@ func roundStarts(log string) int {
 // body to digest. ok is false when no source holds a transcript. err —
 // returned alone, without a path — means claude's dir could not even be
 // located, which --status degrades to its "last update: unknown" line.
+//
+// ponytail: no production caller remains — the --status and live -cot
+// faces moved to round-attributed lookups (activities.RoundAttributionFor
+// with SessionTranscriptFor / WindowTranscriptFor), because a newest-wins
+// pick across these directories cannot tell this run's transcript from
+// another session's in a shared worktree. The scan stays as the pinned
+// baseline the attributed lookups supersede.
 func newestTranscript(worktree string) (path, agent string, mtime time.Time, ok bool, err error) {
 	cdir, err := claudeProjectsDir(worktree)
 	if err != nil {

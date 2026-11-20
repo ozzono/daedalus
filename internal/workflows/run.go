@@ -1004,7 +1004,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	freshFallback := false
 	// Same api-error latch as the agent rounds (runAgent): once an
 	// exhausted review has been retried, every further attempt runs fresh
-	// (ReviewInput.FreshRetry — pi only) — a fresh attempt that dies
+	// (ReviewInput.FreshRetry — Claude and pi) — a fresh attempt that dies
 	// records no session id back, so *opts.session still names the dead
 	// conversation.
 	freshRetry := false
