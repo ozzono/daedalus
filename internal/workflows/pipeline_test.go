@@ -1212,18 +1212,19 @@ func TestFeatureDevWorkflowTestLoopFeedback(t *testing.T) {
 	rec := &agentRecorder{env: env}
 	rec.record()
 
-	// Code approves immediately; first test review fails on both axes
-	// (failing tests AND requested changes), second approves.
+	// Code approves immediately; the suite is red on the tester's first
+	// round, and no review rides a red round — the fix prompt is the
+	// failing logs alone, and the green round after the fix is the first
+	// test review, which approves.
 	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
-		{Approved: true},
-		{Approved: false, Comments: "cover the error path"},
 		{Approved: true},
 	}}
 	rev.record()
 
 	_, suiteRec := stubTestPhase(env)
 	// The green first entry is the preflight gate's baseline; the test
-	// loop's red round follows it.
+	// loop's red round follows it, and the post-fix round falls back to
+	// green.
 	suiteRec.script = []suiteStep{
 		{result: activities.TestResult{Passed: true, Logs: "ok"}},
 		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBoom\nboom"}},
@@ -1248,14 +1249,17 @@ func TestFeatureDevWorkflowTestLoopFeedback(t *testing.T) {
 		!strings.Contains(fixPrompt, "Fix the tests so they pass.") {
 		t.Errorf("test-fix prompt %q should carry the failing test output", fixPrompt)
 	}
-	if !strings.Contains(fixPrompt, "Test review feedback") ||
-		!strings.Contains(fixPrompt, "cover the error path") ||
-		!strings.Contains(fixPrompt, "Address the review comments") {
-		t.Errorf("test-fix prompt %q should carry the test review comments", fixPrompt)
+	if strings.Contains(fixPrompt, "Test review feedback") {
+		t.Errorf("test-fix prompt %q should carry the failing logs alone — no review rides a red suite round", fixPrompt)
 	}
-	// The reviewer's first phase-2 round must have seen the failing output.
-	if rev.inputs[1].TestLogs != "--- FAIL: TestBoom\nboom" {
-		t.Errorf("first test review logs = %q, want the failing output", rev.inputs[1].TestLogs)
+	// A red suite round dispatches no test review: the reviewer's two
+	// calls are the phase-1 code review and the post-fix green round's
+	// test review, which approves on the way to finalize.
+	if len(rev.inputs) != 2 {
+		t.Fatalf("reviewer ran %d times, want 2 (code, green test review — a red suite round dispatches no test review)", len(rev.inputs))
+	}
+	if logs := rev.inputs[1].TestLogs; logs != "ok" {
+		t.Errorf("test review logs = %q, want the green round's logs — the failing output never reaches a reviewer", logs)
 	}
 	env.AssertExpectations(t)
 }
@@ -1263,9 +1267,10 @@ func TestFeatureDevWorkflowTestLoopFeedback(t *testing.T) {
 // TestFeatureDevWorkflowTestOutputDumpRelay pins the dump relay end to end:
 // the config-resolved dir rides the pipeline input into every suite
 // activity call (never worker env), a dumped round's Logs gain one line
-// naming the file wherever they travel — the fix prompt and the test
-// review — and a round with no dump (off, or the write failed) travels
-// byte-identical to before.
+// naming the file wherever they travel — a red round's logs reach the
+// tester's fix prompt, since no review rides a red round — and a round
+// with no dump (off, or the write failed) travels byte-identical to
+// before.
 func TestFeatureDevWorkflowTestOutputDumpRelay(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -1320,17 +1325,15 @@ func TestFeatureDevWorkflowTestOutputDumpRelay(t *testing.T) {
 	if !strings.Contains(fixPrompt, "full suite output: "+dumpPath) {
 		t.Errorf("test-fix prompt should name the dumped record %s: %q", dumpPath, fixPrompt)
 	}
-	// ...and into the reviewer round that saw the failing output.
-	if !strings.Contains(rev.inputs[1].TestLogs, "full suite output: "+dumpPath) {
-		t.Errorf("test review logs should name the dumped record: %q", rev.inputs[1].TestLogs)
+	// ...and no further: the red round dispatches no reviewer at all, so
+	// the dumped record reaches the tester through the fix prompt alone.
+	// The only test review is the green fix round's — its undumped logs
+	// travel to it byte-identical to the pre-toggle shape, no relay line.
+	if len(rev.inputs) != 2 {
+		t.Fatalf("reviewer ran %d times, want 2 (code, green test review — a red round dispatches no review)", len(rev.inputs))
 	}
-	// A round with no dump adds nothing: the fix round's green Logs reach
-	// the second test review byte-identical to the pre-toggle shape.
-	if len(rev.inputs) != 3 {
-		t.Fatalf("reviewer ran %d times, want 3 (code, red test review, green test review)", len(rev.inputs))
-	}
-	if rev.inputs[2].TestLogs != "ok" {
-		t.Errorf("second test review logs = %q, want the undumped round's logs with no relay line", rev.inputs[2].TestLogs)
+	if rev.inputs[1].TestLogs != "ok" {
+		t.Errorf("green test review logs = %q, want the undumped round's logs with no relay line", rev.inputs[1].TestLogs)
 	}
 	env.AssertExpectations(t)
 }
@@ -3461,11 +3464,13 @@ func TestFeatureDevWorkflowTestsSlotWaitRetries(t *testing.T) {
 // the heartbeat streak. The gate's discovery stays green; the phase-2
 // discovery exhausts once (streak = 1 — its re-queue is not a completed
 // round and does not reset), and the red suite round — the next completed
-// round — is then what clears the streak. The very next call, the test
-// review, exhausts: with the reset it gets a full five heartbeats (six
-// attempts before parking); a stale streak would park one attempt earlier.
-// Routing through the test review, not a fix round, matters: a successful
-// review resets the streak itself and would mask the suite round's reset.
+// round — is then what clears the streak. A red suite round dispatches no
+// review: the logs-only fix round and the green re-run follow, and the
+// stage that exhausts is the green round's test review. With the reset it
+// gets a full five heartbeats (six attempts before parking); a stale
+// streak would park one attempt earlier. Routing through the test review,
+// not a reviewer call beside the red round, matters: a successful review
+// resets the streak itself and would mask the suite round's reset.
 func TestFeatureDevWorkflowQuotaHeartbeatResetsOnRedSuite(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -3516,13 +3521,13 @@ func TestFeatureDevWorkflowQuotaHeartbeatResetsOnRedSuite(t *testing.T) {
 		}
 	}
 	// One approving code review plus six exhausted test-review attempts
-	// (initial plus five heartbeat retries): the full budget only a reset
-	// streak grants.
+	// (initial plus five heartbeat retries) at the green round's review:
+	// the full budget only a reset streak grants.
 	if reviewCalls != 7 {
 		t.Errorf("review calls = %d, want 7 — a red-but-completed suite round must reset the heartbeat budget", reviewCalls)
 	}
-	if len(agentRec.inputs) != 2 || len(disc.agents) != 3 || len(suiteRec.runs) != 2 {
-		t.Errorf("agent ran %d times, discovery %d, suite %d — want 2, 3, 2 (implement, tests; gate, exhausted phase-2 discovery, its retry; green baseline, red round)",
+	if len(agentRec.inputs) != 3 || len(disc.agents) != 4 || len(suiteRec.runs) != 3 {
+		t.Errorf("agent ran %d times, discovery %d, suite %d — want 3, 4, 3 (implement, tests, tests-fix; gate, exhausted phase-2 discovery, its retry, the fix round's own discovery; green baseline, red round, green round)",
 			len(agentRec.inputs), len(disc.agents), len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)

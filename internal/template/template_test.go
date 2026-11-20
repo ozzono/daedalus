@@ -187,7 +187,8 @@ func TestBugDirPolicy(t *testing.T) {
 
 func TestTestsFix(t *testing.T) {
 	const failed = "Tests failed with output:\n\n--- FAIL: TestBoom\n\n" +
-		"Fix the tests so they pass. Find the root cause first: if the tests assert implementation details or are otherwise wrong, fix the tests; if the code is wrong, that fix is an implementation change this test-scoped round cannot make — say so in your reply instead of forcing the test green, and the reviewer can trigger a rebuild. Never make a test pass by removing, skipping, obfuscating, or tweaking it: test changes follow code changes — a test changes only because the behavior it verifies legitimately changed, never to force a pass. Full-suite testing belongs to the pipeline's gate and the maintainer: verify only that the tests in the packages or files this round's change touched pass; failures elsewhere in the suite are not yours — report them in your reply instead of chasing them. Git writes are forbidden in this sandbox — edit files and leave the changes in the working tree; the pipeline commits approved work. Stay scoped: change only what the failure demands; anything else already differing in the worktree — sandbox or tooling artifacts such as .ai-jail — is unrelated, leave it untouched and ignore it."
+		"Fix the tests so they pass. Find the root cause first: if the tests assert implementation details or are otherwise wrong, fix the tests; if the code is wrong, that fix is an implementation change this test-scoped round cannot make — say so in your reply instead of forcing the test green, and the reviewer can trigger a rebuild. Never make a test pass by removing, skipping, obfuscating, or tweaking it: test changes follow code changes — a test changes only because the behavior it verifies legitimately changed, never to force a pass. Full-suite testing belongs to the pipeline's gate and the maintainer: verify only that the tests in the packages or files this round's change touched pass; failures elsewhere in the suite are not yours — report them in your reply instead of chasing them. Git writes are forbidden in this sandbox — edit files and leave the changes in the working tree; the pipeline commits approved work. Stay scoped: change only what the failure demands; anything else already differing in the worktree — sandbox or tooling artifacts such as .ai-jail — is unrelated, leave it untouched and ignore it.\n\n" +
+		"When the failure is implementation-caused and no test change can fix it, end your reply with **TEST-ESCALATION HANDOFF**."
 	const review = "Test review feedback:\n\ncover the error path\n\n" +
 		"Address the review comments. Changes stay test-scoped: touch only test code; if a comment seems to require an implementation change, say so in your reply instead of making it. Never make a test pass by removing, skipping, obfuscating, or tweaking it: test changes follow code changes — a test changes only because the behavior it verifies legitimately changed, never to force a pass. Git writes are forbidden in this sandbox — edit files and leave the changes in the working tree; the pipeline commits approved work. Stay scoped: address only the comments about the tests; anything else already differing in the worktree — sandbox or tooling artifacts such as .ai-jail — is unrelated, leave it untouched and ignore it. Keep it lazy and minimal: the fewest tests that genuinely verify the behavior the comments name — no redundant or speculative tests, no over-mocking. Full-suite testing belongs to the pipeline's gate and the maintainer: judge and verify only the test packages and files the change touched."
 
@@ -788,6 +789,45 @@ func TestReviewClaimDiff(t *testing.T) {
 	}
 	if !strings.Contains(plain, "Do not search the worktree") || strings.Contains(plain, "by design, not by failure") {
 		t.Errorf("Review (plain) = %q, want the blind-collection guard and no claim framing", plain)
+	}
+}
+
+// TestReviewPlanDiff pins the plan-review framing: a plan review's empty
+// diff is the phase order's design, so the prompt carries the
+// plan-verification contract — repository inspection in scope, the phase
+// rule (judge the plan, write no code), the plan-shaped verdict contract,
+// NEEDS_MAINTAINER never for the emptiness — and the blind-collection guard
+// stays out of it. Neither framing leaks into the other, and the scope
+// clause speaks of the plan, not a diff above that does not exist.
+func TestReviewPlanDiff(t *testing.T) {
+	got, err := Review("the plan for this run. The task:\n\nship the widget\n\nThe plan:\n\nSub-task 1: build the widget.", "", "", false, "", "", Plan{})
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	for _, want := range []string{
+		"NO DIFF — by design, not by failure",
+		"Verifying the plan against the repository is this review's job",
+		"this is the plan-review phase, so you write no code, change no files, and judge the plan only",
+		"APPROVED when the plan is sound for the task",
+		"CHANGES_REQUESTED names the plan's defects precisely",
+		"NEEDS_MAINTAINER stays reserved for a task that cannot be completed as stated at all",
+		"the plan in the focus above",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Review = %q, want it to contain %q", got, want)
+		}
+	}
+	for _, ban := range []string{
+		"Do not search the worktree",
+		"the collection failed and the verdict is NEEDS_MAINTAINER, naming the empty diff",
+		"Your scope is the diff above",
+		// The claim framing is its own branch: a plan review must never
+		// inherit the hand-off confirmation's contract.
+		"Verifying the claim against the repository is this review's job",
+	} {
+		if strings.Contains(got, ban) {
+			t.Errorf("Review = %q, the plan framing must not carry %q", got, ban)
+		}
 	}
 }
 

@@ -175,6 +175,17 @@ func TestLoadOverridesRejects(t *testing.T) {
 			want: "(with a diff handoff attached)",
 		},
 		{
+			// The plan-review branch's guard, same shape: the plan-review
+			// startup render is the one shape where .PlanReview is true, so
+			// a broken reference behind a surviving {{if .PlanReview}} —
+			// invisible to the zero-value and handoff renders — fails the
+			// start instead of killing the first slim plan review mid-run.
+			name: "broken access behind the plan-review guard",
+			files: map[string]string{"review.md": "{{if .PlanReview}}{{.PlanReview.Nope}}{{end}} " +
+				"APPROVED CHANGES_REQUESTED NEEDS_MAINTAINER REBUILD"},
+			want: "(in the plan-review framing)",
+		},
+		{
 			// Whole-word matching: DISAPPROVED contains APPROVED as a
 			// substring, and the source-level contains-check this guard once
 			// used took it as vouching for the verdict.
@@ -517,7 +528,7 @@ func TestPromptSpecs(t *testing.T) {
 	}
 	wantReview := []string{
 		"AcceptanceCriteria", "AgentReply", "BugDir", "ClaimReview", "Diff",
-		"Focus", "Handoff", "JailSpec", "ReproInScope", "SkillInstructions",
+		"Focus", "Handoff", "JailSpec", "PlanReview", "ReproInScope", "SkillInstructions",
 		"TestLogs", "TestsInScope", "TouchesJail",
 	}
 	if !slices.Equal(byName["review"].Fields, wantReview) {

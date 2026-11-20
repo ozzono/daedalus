@@ -1418,3 +1418,156 @@ exit 1`)
 		t.Errorf("artifact label %q must never say \"api exhausted\"", appErr.Error())
 	}
 }
+
+// TestHandsRoundCarriesPerRoundExtraArgs pins the per-round argv extras'
+// transport (AgentRunInput.ExtraArgs — the slim planner's pinned
+// `--skip-tool-check` contract): a fresh hands round appends them behind
+// the headless set and ahead of the sampler flags, every other CLI drops
+// them (an unknown flag would fail the round at launch), and a resumed
+// hands round keeps its precomposed `hands resume` argv — the activity
+// clears the extras whenever the round resumes a recorded session.
+func TestHandsRoundCarriesPerRoundExtraArgs(t *testing.T) {
+	t.Run("a fresh hands round appends the extras after the headless set", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		fakeHome(t)
+		t.Setenv("DAEDALUS_AGENT", "hands")
+		t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
+		t.Setenv("OPENAI_API_KEY", "sk-local")
+		t.Setenv("OPENAI_MODEL", "glm-selfhost")
+		t.Setenv("OPENAI_API_BASE", "https://selfhost.example/v1")
+		wt := gitRepo(t)
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		assertArgs(t, calls[0].Args[len(calls[0].Args)-6:], []string{
+			"--", "hands", "round", "--format", "json", "--skip-tool-check",
+		}, "fresh hands argv tail")
+	})
+
+	t.Run("the extras land ahead of the sampler flags", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		fakeHome(t)
+		t.Setenv("DAEDALUS_AGENT", "hands")
+		t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
+		t.Setenv("OPENAI_API_KEY", "sk-local")
+		t.Setenv("OPENAI_MODEL", "glm-selfhost")
+		t.Setenv("OPENAI_API_BASE", "https://selfhost.example/v1")
+		installSlimSampler(t, config.SlimConfig{Enabled: true}.ResolvedSampler())
+		wt := gitRepo(t)
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		assertArgs(t, calls[0].Args[len(calls[0].Args)-14:], []string{
+			"--", "hands", "round", "--format", "json",
+			"--skip-tool-check",
+			"--sampler", "temperature=0.7",
+			"--sampler", "min_p=0.05",
+			"--sampler", "repetition_penalty=1.1",
+			"--sampler", "no_repeat_ngram_size=20",
+		}, "fresh hands argv tail")
+	})
+
+	t.Run("a non-hands CLI drops the extras", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		t.Setenv("DAEDALUS_AGENT", "claude")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if contains(calls[0].Args, "--skip-tool-check") {
+			t.Errorf("claude argv %v carries the hands-only extras — an unknown flag would fail the round at launch", calls[0].Args)
+		}
+	})
+
+	t.Run("a resumed hands round keeps its argv clean", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		fakeHome(t)
+		t.Setenv("DAEDALUS_AGENT", "hands")
+		t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
+		t.Setenv("OPENAI_API_KEY", "sk-local")
+		t.Setenv("OPENAI_MODEL", "glm-selfhost")
+		t.Setenv("OPENAI_API_BASE", "https://selfhost.example/v1")
+		wt := gitRepo(t)
+		stubBin(t, "hands", "exit 0")
+		log := newStubLog(t)
+		// Round one mints its session, then dies to a signal — the recorded
+		// session the retry resumes.
+		stubBin(t, "ai-jail",
+			`printf '%s\n' '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"sess-xa-1"}}' '{"round_id":"r-1","seq":1,"kind":"usage","payload":{"input_tokens":10,"output_tokens":2,"cost_dollars":0.01}}'`+"\nkill -9 $$")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+			Role:         RoleDev,
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); !errors.Is(err, ErrAgentKilled) {
+			t.Fatalf("first round error = %v, want ErrAgentKilled", err)
+		}
+		if id, stale := recordedAgentSession(context.Background(), "hands", wt, RoleDev); id != "sess-xa-1" || stale {
+			t.Fatalf("recorded session = %q (stale=%v), want sess-xa-1 live", id, stale)
+		}
+
+		// Round two: the retry resumes the recorded session — the extras
+		// must not ride the precomposed `hands resume` argv.
+		stubBin(t, "ai-jail",
+			`printf '%s\n' '{"round_id":"r-2","seq":0,"kind":"started","payload":{"session":"sess-xa-2"}}' '{"round_id":"r-2","seq":1,"kind":"delivered","payload":{"payload":{"summary":"resumed","files_changed":[]}}}' '{"round_id":"r-2","seq":2,"kind":"usage","payload":{"input_tokens":10,"output_tokens":2,"cost_dollars":0.01}}'; exit 0`)
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+			Role:         RoleDev,
+			RetryAttempt: true,
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); err != nil {
+			t.Fatalf("retry round: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 2 {
+			t.Fatalf("ai-jail called %d times, want 2 (killed fresh round, resumed retry)", len(calls))
+		}
+		assertArgs(t, calls[0].Args[len(calls[0].Args)-6:], []string{
+			"--", "hands", "round", "--format", "json", "--skip-tool-check",
+		}, "killed fresh round argv tail")
+		if contains(calls[1].Args, "--skip-tool-check") {
+			t.Errorf("resumed hands argv %v carries the extras — the precomposed `hands resume` surface is not the verified receiver", calls[1].Args)
+		}
+		assertArgs(t, calls[1].Args[len(calls[1].Args)-6:], []string{
+			"--", "hands", "resume", "sess-xa-1", "--format", "json",
+		}, "resumed argv tail")
+	})
+}

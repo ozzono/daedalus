@@ -52,7 +52,13 @@ type jailResult struct {
 // tool call, which is only safe inside the jail. A removed agent
 // (recorded on an in-flight workflow the binary predates) errors — never
 // a silent fallback that would run the round on a different CLI and drop
-// its recorded session.
+// its recorded session. The returned triple is the CLI's fixed contract:
+// every caller re-derives it (agentResumeArgs composes resumes from it,
+// the jailed-round builder re-derives the headless set), so per-round
+// argv extras never ride through here — they travel as an explicit
+// extraArgs parameter on runJailedRoundFolders, appended behind the
+// headless set for the one CLI whose contract pins them (hands — see
+// runJailedRoundFolders).
 func jailedAgentCLI(agent string) (selected string, headless, output []string, err error) {
 	if agent == "" {
 		agent = os.Getenv("DAEDALUS_AGENT")
@@ -949,10 +955,13 @@ func FolderMounts(worktreePath string, folders []string) ([]FolderMount, error) 
 // the note is what makes brief-mandated bookkeeping (a shared done-index,
 // retiring the brief itself) executable inside the jail. The agent's working
 // directory is the worktree root, so the worktree-relative mountpoint is the
-// addressable path.
+// addressable path. The note also fences the grant's role: the mounts are
+// for the brief-mandated bookkeeping alone — project source belongs at the
+// worktree-root target_files paths, and anything else written through these
+// mounts never reaches the branch.
 func folderMountNote(mounts []FolderMount) string {
 	var b strings.Builder
-	b.WriteString("\n\nGRANTED HOST FOLDERS — read-write mounts inside this sandbox; edits through these paths land directly on the host and never appear in this worktree's git tree:\n")
+	b.WriteString("\n\nGRANTED HOST FOLDERS — read-write mounts inside this sandbox; edits through these paths land directly on the host and never appear in this worktree's git tree. These mounts exist only for the brief-mandated bookkeeping the task names (a shared done-index, retiring the brief itself); project source belongs at the worktree-root target_files paths — anything else placed through these mounts never reaches the branch, and work delivered there is work not delivered:\n")
 	for _, m := range mounts {
 		fmt.Fprintf(&b, "- %s — host %s\n",
 			filepath.Join(foldersMountRoot, filepath.Base(m.Source)), m.Source)
@@ -992,20 +1001,22 @@ func runJailed(ctx context.Context, agent, worktreePath, prompt string, agentArg
 // An empty role — discovery, and every direct caller that does not chain —
 // skips the tracking.
 func runJailedKind(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedKindFolders(ctx, role, agent, worktreePath, prompt, nil, agentArgs...)
+	return runJailedKindFolders(ctx, role, agent, worktreePath, prompt, nil, nil, agentArgs...)
 }
 
 // runJailedKindFolders is runJailedKind with the run's granted host folders
 // (AgentRunInput.Folders); nil for every caller but the implementing agent —
 // reviewer rounds carry no grants by design. (Split from runJailedKind so
 // that function's and runJailedRound's existing signatures — and the tests
-// pinning them — stay untouched.)
-func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, folders []string, agentArgs ...string) (jailResult, error) {
+// pinning them — stay untouched.) extraArgs are the round's per-round argv
+// flags (AgentRunInput.ExtraArgs; see runJailedRoundFolders); nil for every
+// caller but the implementing agent's slim-plan round.
+func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, agentArgs ...string) (jailResult, error) {
 	env, side := selectProvider()
 	if env == nil {
 		return jailResult{}, fmt.Errorf("%w: primary and fallback providers are both in dry holds", ErrAPIExhausted)
 	}
-	res, err := runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, folders, agentArgs...)
+	res, err := runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, folders, extraArgs, agentArgs...)
 	if err == nil || !errors.Is(err, ErrAPIExhausted) {
 		return res, err
 	}
@@ -1032,7 +1043,7 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 			return res, err
 		}
 		logger.Info("failing round over to fallback provider", "side", otherSide)
-		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, agentArgs...)
+		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, extraArgs, agentArgs...)
 		if err2 == nil {
 			return res2, nil
 		}
@@ -1393,13 +1404,17 @@ func roundEnvCarries(env []string, name string) bool {
 // the conversation id is on record for retry resume within seconds of the
 // session starting, before any ceiling can land.
 func runJailedRound(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, nil, agentArgs...)
+	return runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, nil, nil, agentArgs...)
 }
 
 // runJailedRoundFolders is runJailedRound with the run's granted host
 // folders (AgentRunInput.Folders); nil mounts nothing (see
-// runJailedKindFolders for the split).
-func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, agentArgs ...string) (jailResult, error) {
+// runJailedKindFolders for the split). extraArgs are per-round argv flags
+// appended behind the headless set when the resolved CLI is hands — the
+// slim planner's pinned `--skip-tool-check` contract is the one consumer —
+// and dropped for every other CLI, whose argv carries no such flags (see
+// AgentRunInput.ExtraArgs). nil keeps the argv byte-identical.
+func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, agentArgs ...string) (jailResult, error) {
 	// Reviewer rounds dial the config's own reviewer chain when one is
 	// configured (see reviewerEnv); dev rounds dial the dev section's (see
 	// devEnv); every other role keeps the serving provider's environment
@@ -1888,6 +1903,18 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		}
 	}
 	args = append(args, headless...)
+	// Per-round argv extras (AgentRunInput.ExtraArgs) land behind the
+	// headless set, and for hands only — the resolved CLI is known here
+	// (DAEDALUS_AGENT included), so a run without a -cli override still
+	// reaches its hands contract. Every other CLI drops them: the flags are
+	// hands's own (`--skip-tool-check`), and an unknown flag would kill the
+	// round at execve. Resumed hands rounds keep the precomposed
+	// `hands resume` argv alone (the caller passes no extras for those),
+	// so this append fires on the fresh `hands round` shape — the surface
+	// the pinned contract was verified on.
+	if selected == "hands" {
+		args = append(args, extraArgs...)
+	}
 	// The slim sampler knobs stage as repeatable `--sampler k=v` flags on
 	// the fresh `hands round` shape — the subcommand the flags belong to
 	// (ruling D1's transport) — rendered by slimSamplerFlags from the

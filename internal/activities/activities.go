@@ -90,6 +90,16 @@ type AgentRunInput struct {
 	// Attempt counter cannot: every agent-round schedule carries a
 	// single-attempt retry policy, so the counter never leaves 1).
 	RetryAttempt bool
+	// ExtraArgs are per-round argv flags appended behind the headless set
+	// of the resolved CLI when that CLI is hands (runJailedRoundFolders —
+	// the resolved agent is known there, DAEDALUS_AGENT included). Any
+	// other CLI drops them: the flags are hands's own (`--skip-tool-check`),
+	// and an unknown flag would fail the round at launch. Resumed rounds
+	// never carry them — the precomposed `hands resume` argv is a different
+	// flag surface, so a resume keeps its existing composition byte for
+	// byte. ExtraArgs are per-activity and set by the flow that needs them;
+	// the default zero value means no extra flags.
+	ExtraArgs []string
 }
 
 // AgentRunResult carries the agent's visible text and chain of thought into
@@ -191,6 +201,15 @@ type ReviewInput struct {
 	// contract (template.Claim); without it every hand-off confirmation
 	// would park the run as a failed collection.
 	ClaimReview bool
+	// PlanReview marks the slim flow's plan-review round: the review
+	// target is the plan carried in Focus (task plus plan text), written
+	// before any implementation exists, so the diff is empty by the
+	// pipeline's phase order. The reviewer prompt swaps the NO-DIFF
+	// paragraph — which would route every plan round to NEEDS_MAINTAINER —
+	// for the plan-verification contract (template.Plan), stating the
+	// phase's own rule: judge the plan, write no code. Without it the
+	// stock contract reads the empty diff as a failed collection.
+	PlanReview bool
 	// BaseHead is the sha the worktree's branch started from, recorded at
 	// creation (WorktreeOutput.BaseHead). It is the empty-diff detector's
 	// anchor: a review whose collected diff is empty is blind — never
@@ -423,8 +442,16 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 	// runner keeps the seed and refreshes the window per launch attempt; a
 	// fresh round correlates later — see RoundAttribution).
 	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
+	// Per-round argv extras ride fresh launches only: a resumed round's
+	// precomposed argv is a different flag surface (agentResumeArgs), and
+	// the extras' pinned contract was verified on the fresh shape — the
+	// broken-resume retry below launches fresh, so it restores them.
+	extras := input.ExtraArgs
+	if resume != "" && canResume {
+		extras = nil
+	}
 	start := time.Now()
-	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, runArgs...)
+	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, extras, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
 		// The resumed session died anyway — a missing, pruned, or corrupt
 		// transcript the pre-flight check missed, or a conversation claude
@@ -436,7 +463,7 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 		activityLogger(ctx).Warn("Resumed agent session is broken; retrying the round with a fresh session", "SessionID", resume, "Error", err)
 		// The retry launches fresh (no resume flag), so it needs the mounts
 		// note the resumed first launch skipped.
-		res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+foldersNote, input.Folders, agentArgs...)
+		res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+foldersNote, input.Folders, input.ExtraArgs, agentArgs...)
 	}
 	if err != nil {
 		// The taxonomy kind rides as typed detail data (see typedAPIError):
@@ -557,6 +584,9 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		}
 		if input.ClaimReview {
 			extras = append(extras, template.Claim{})
+		}
+		if input.PlanReview {
+			extras = append(extras, template.Plan{})
 		}
 		if handoff != nil {
 			extras = append(extras, handoff)

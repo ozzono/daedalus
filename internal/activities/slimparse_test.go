@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ozzono/daedalus/internal/config"
 )
@@ -274,4 +275,72 @@ func TestSlimParseSalvageActivity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSalvageBudget pins the salvage call's budget resolution: the
+// configured value rides verbatim, and an input that predates the field —
+// zero, or anything negative — takes the default, so a replayed run's
+// workflow-side fallback (the same zero → default both ends of the seam
+// apply) and the activity agree on one budget.
+func TestSalvageBudget(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{"zero takes the default", 0, config.DefaultSlimParseSalvageTimeout},
+		{"negative takes the default", -time.Minute, config.DefaultSlimParseSalvageTimeout},
+		{"an explicit value rides verbatim", 45 * time.Minute, 45 * time.Minute},
+		{"the unlimited sentinel rides verbatim", config.UnlimitedTimeout, config.UnlimitedTimeout},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := salvageBudget(c.timeout); got != c.want {
+				t.Errorf("salvageBudget(%v) = %v, want %v", c.timeout, got, c.want)
+			}
+		})
+	}
+}
+
+// TestSlimParseSalvageTimeoutDeadline pins the Timeout field's one job: it
+// is the parsing-AI HTTP request's deadline, so a configured budget bounds
+// exactly the call — a slow seat inside the budget answers, the same slow
+// seat outside it fails the salvage open (OK=false, nil error), and the
+// workflow schedules the activity on the same value it carries on the
+// input.
+func TestSlimParseSalvageTimeoutDeadline(t *testing.T) {
+	clearSalvageEnv(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(completionBody("late but good")))
+	}))
+	t.Cleanup(slow.Close)
+	t.Setenv(config.SlimParserModelEnv, "parser")
+	t.Setenv("OPENAI_API_BASE", slow.URL)
+
+	t.Run("a seat inside the budget answers", func(t *testing.T) {
+		out, err := SlimParseSalvageActivity(context.Background(), SlimParseSalvageInput{
+			Prompt:  "transcribe",
+			Timeout: 10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("SlimParseSalvageActivity: %v", err)
+		}
+		if !out.OK || out.Text != "late but good" {
+			t.Errorf("output = %+v, want OK with the slow seat's reply", out)
+		}
+	})
+
+	t.Run("a seat outside the budget fails the salvage open", func(t *testing.T) {
+		out, err := SlimParseSalvageActivity(context.Background(), SlimParseSalvageInput{
+			Prompt:  "transcribe",
+			Timeout: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("error = %v, want nil — a timed-out seat is fail-open like every unusable answer", err)
+		}
+		if out.OK || out.Text != "" {
+			t.Errorf("output = %+v, want the zero output", out)
+		}
+	})
 }

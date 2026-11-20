@@ -114,7 +114,7 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 			testerReply = fixResult
 		} else {
 			// Red suite: skip reviewer, logs-only fix round.
-			if run.IsTestEscalationHandoff(testerReply.Text) {
+			if template.IsTestEscalationHandoff(testerReply.Text) {
 				reply, restart, rerr := run.rebuildRound("", false)
 				if !restart {
 					return "", rerr

@@ -385,9 +385,9 @@ func TestFeatureDevWorkflowTestPhaseSkillReviews(t *testing.T) {
 
 // TestFeatureDevWorkflowRedSuiteSkipsSkillReviews pins the phase-2 gate's
 // order: the skill reviews extend an already-green, already-approved phase —
-// a red suite with the default reviewer's approval runs the tests-fix round
-// and no skill reviewer sees the red run; the skill's first look is the
-// post-fix green suite.
+// a red suite dispatches no review at all (the tests-fix round runs on the
+// red logs alone), and the skill's first look is the post-fix green suite,
+// behind the default test review.
 func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -397,10 +397,9 @@ func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 	rev := &reviewerRecorder{env: env, script: []reviewStep{
 		{result: activities.ReviewResult{Approved: true}}, // default code review
 		{result: activities.ReviewResult{Approved: true}}, // the entry's code review
-		// The default test review approves, but the suite is red: the gate
-		// is green AND approved, so a fix round runs before any skill looks
-		// at anything.
-		{result: activities.ReviewResult{Approved: true}},
+		// No review rides the red suite round: the gate is red, so the
+		// tests-fix round runs on the red logs alone, and the first test
+		// review sees the post-fix green execution.
 		{result: activities.ReviewResult{Approved: true}},                        // default test review of the green run
 		{result: activities.ReviewResult{Approved: true, SessionID: "suite-s1"}}, // the entry's suite review
 	}}
@@ -429,16 +428,16 @@ func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 		t.Errorf("workflow result = %q, want the preserved branch name", branch)
 	}
 
-	if len(rev.inputs) != 5 {
-		t.Fatalf("reviewer ran %d times, want 5 (code + entry code + red test + green test + entry test)", len(rev.inputs))
+	if len(rev.inputs) != 4 {
+		t.Fatalf("reviewer ran %d times, want 4 (code + entry code + green test + entry test — the red round dispatches no review)", len(rev.inputs))
 	}
-	wantEntries := []string{"", "/suite", "", "", "/suite"}
+	wantEntries := []string{"", "/suite", "", "/suite"}
 	for i, want := range wantEntries {
 		if got := rev.inputs[i].SkillEntry; got != want {
 			t.Errorf("review %d SkillEntry = %q, want %q (the skill only reviews the green run)", i, got, want)
 		}
 	}
-	for _, i := range []int{3, 4} {
+	for _, i := range []int{2, 3} {
 		if got := rev.inputs[i].TestLogs; got != "ok" {
 			t.Errorf("review %d logs = %q, want the post-fix green execution — the red run reached no reviewer but the fix loop", i, got)
 		}

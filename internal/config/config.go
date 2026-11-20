@@ -73,6 +73,13 @@ const (
 	// bound work that has burned the full 15 minutes in practice, and a
 	// timed-out cleanup risks losing the aborted-work snapshot.
 	DefaultCleanupTimeout = 30 * time.Minute
+	// DefaultSlimParseSalvageTimeout bounds one parse-salvage parsing-AI
+	// call (config slim.parse_salvage_timeout) when unset: the call
+	// transcribes a whole stranded plan into a subtask queue — thousands
+	// of completion tokens on the small self-hosted hardware the slim flow
+	// targets — so the default gives a slow seat room without letting a
+	// wedged one hold the run.
+	DefaultSlimParseSalvageTimeout = 30 * time.Minute
 	// UnlimitedTimeout is the ceiling an explicit 0 round timeout resolves
 	// to. Temporal has no unlimited StartToCloseTimeout: a zero is rejected
 	// outright server-side (BadScheduleActivityAttributes, "a valid
@@ -1007,6 +1014,26 @@ type SlimConfig struct {
 	// existed: text-encoded tool calls from text-emitting models stay inert
 	// (pi executes only native tool_calls).
 	ParserModel string `yaml:"parser_model"`
+	// SlimParseSalvageTimeout is the timeout for the parse-salvage
+	// activity — the Temporal activity StartToCloseTimeout and, carried on
+	// the activity input, the parsing-AI HTTP request deadline, so the
+	// outer window is the configured budget rather than a truncation of
+	// it. A Go duration string ("30m", "0s", etc.). Default 30m when
+	// unset; explicit 0s means unlimited, resolved to the UnlimitedTimeout
+	// sentinel at Load like the round timeouts. Negative values are a
+	// config load error. It is a ceiling on the parse salvage HTTP call,
+	// not a model window — hence not context_tokens — and matches the
+	// round-timeout precedent: the resolved value rides the workflow
+	// input (PipelineInput.SlimParseSalvageTimeout) at run start, the
+	// channel the other activity ceilings travel on, not an env var.
+	SlimParseSalvageTimeout *time.Duration `yaml:"parse_salvage_timeout,omitempty"`
+	// DisablePlanReview opts the slim flow out of its plan-review loop:
+	// when true, the draft plan proceeds straight to the parse round and
+	// no reviewer round judges it. Nil (the key absent) or false keeps
+	// the review — the planner's draft is judged and iterated until an
+	// approval or the loop's park. The resolved value rides the workflow
+	// input (PipelineInput.DisablePlanReview) at run start.
+	DisablePlanReview *bool `yaml:"disable_plan_review,omitempty"`
 	// MaxInputTokens is the slim input gate's ceiling: a `daedalus run` that
 	// resolves to the slim flow refuses to start when its task input — the
 	// shrunken text (internal/shrink) the run would embed in every round
@@ -1073,6 +1100,22 @@ func (s SlimConfig) MaxInputTokensOrDefault() int {
 		return s.MaxInputTokens
 	}
 	return DefaultSlimMaxInputTokens
+}
+
+// SlimParseSalvageTimeoutOrDefault returns the configured slim parse
+// salvage timeout, defaulting to DefaultSlimParseSalvageTimeout when
+// unset. An explicit 0s resolves to UnlimitedTimeout (the round runs
+// unbounded under operator supervision only) — the same resolution
+// applyDefaults performs for the round timeouts, kept here so a raw,
+// defaults-unapplied section resolves the same way.
+func (s SlimConfig) SlimParseSalvageTimeoutOrDefault() time.Duration {
+	if s.SlimParseSalvageTimeout != nil {
+		if *s.SlimParseSalvageTimeout == 0 {
+			return UnlimitedTimeout
+		}
+		return *s.SlimParseSalvageTimeout
+	}
+	return DefaultSlimParseSalvageTimeout
 }
 
 // The slim-default sampler knobs: the four dials the verbatim-repetition
@@ -1210,6 +1253,14 @@ func (s *SlimConfig) UnmarshalYAML(value *yaml.Node) error {
 			}
 		case "parser_model":
 			if err := val.Decode(&s.ParserModel); err != nil {
+				return err
+			}
+		case "parse_salvage_timeout":
+			if err := val.Decode(&s.SlimParseSalvageTimeout); err != nil {
+				return err
+			}
+		case "disable_plan_review":
+			if err := val.Decode(&s.DisablePlanReview); err != nil {
 				return err
 			}
 		case "max_input_tokens":
@@ -1746,9 +1797,61 @@ func metricsRenderOf(m MetricsConfig) metricsRender {
 	return r
 }
 
+// slimRender mirrors SlimConfig for the render: the parse salvage timeout
+// rides *durationValue so it prints loadable ("30m0s", "0s" — never a
+// nanosecond int, which yaml.v3 refuses to decode back into a duration;
+// see durationValue). The nil stays nil — an unset key renders absent, so
+// an explicit 0 renders as its own "0s", distinct from unset.
+type slimRender struct {
+	Enabled                 bool           `yaml:"enabled"`
+	ParserModel             string         `yaml:"parser_model"`
+	SlimParseSalvageTimeout *durationValue `yaml:"parse_salvage_timeout,omitempty"`
+	DisablePlanReview       *bool          `yaml:"disable_plan_review,omitempty"`
+	MaxInputTokens          int            `yaml:"max_input_tokens"`
+	Temperature             *float64       `yaml:"temperature,omitempty"`
+	TopP                    *float64       `yaml:"top_p,omitempty"`
+	TopK                    *int           `yaml:"top_k,omitempty"`
+	MinP                    *float64       `yaml:"min_p,omitempty"`
+	Seed                    *int           `yaml:"seed,omitempty"`
+	FrequencyPenalty        *float64       `yaml:"frequency_penalty,omitempty"`
+	PresencePenalty         *float64       `yaml:"presence_penalty,omitempty"`
+	RepetitionPenalty       *float64       `yaml:"repetition_penalty,omitempty"`
+	RepetitionContextSize   *int           `yaml:"repetition_context_size,omitempty"`
+	NoRepeatNgramSize       *int           `yaml:"no_repeat_ngram_size,omitempty"`
+	NgramWindow             *int           `yaml:"ngram_window,omitempty"`
+	XTCProbability          *float64       `yaml:"xtc_probability,omitempty"`
+	XTCThreshold            *float64       `yaml:"xtc_threshold,omitempty"`
+}
+
+// slimRenderOf projects a SlimConfig onto its render shape — the parse
+// salvage timeout through durationValue, everything else verbatim.
+func slimRenderOf(s SlimConfig) slimRender {
+	return slimRender{
+		Enabled:                 s.Enabled,
+		ParserModel:             s.ParserModel,
+		SlimParseSalvageTimeout: timeoutRender(s.SlimParseSalvageTimeout),
+		DisablePlanReview:       s.DisablePlanReview,
+		MaxInputTokens:          s.MaxInputTokens,
+		Temperature:             s.Temperature,
+		TopP:                    s.TopP,
+		TopK:                    s.TopK,
+		MinP:                    s.MinP,
+		Seed:                    s.Seed,
+		FrequencyPenalty:        s.FrequencyPenalty,
+		PresencePenalty:         s.PresencePenalty,
+		RepetitionPenalty:       s.RepetitionPenalty,
+		RepetitionContextSize:   s.RepetitionContextSize,
+		NoRepeatNgramSize:       s.NoRepeatNgramSize,
+		NgramWindow:             s.NgramWindow,
+		XTCProbability:          s.XTCProbability,
+		XTCThreshold:            s.XTCThreshold,
+	}
+}
+
 // renderConfig mirrors Config field-for-field so a re-marshal prints every
 // field in struct order with the durations carried by durationValue; the
-// nested sections marshal as themselves. The round timeouts ride *durationValue
+// duration-bearing nested sections project through their render shapes
+// (metricsRender, slimRender). The round timeouts ride *durationValue
 // (the omitempty family): a nil — the key was absent — renders absent, so an
 // explicit 0 ("0s", unlimited) stays distinct from unset on the round-trip.
 type renderConfig struct {
@@ -1765,7 +1868,7 @@ type renderConfig struct {
 	MaxConcurrentTests     int                 `yaml:"max_concurrent_tests"`
 	SharedTestQueue        *bool               `yaml:"shared_test_queue,omitempty"`
 	Priority               int                 `yaml:"priority"`
-	Slim                   SlimConfig          `yaml:"slim"`
+	Slim                   slimRender          `yaml:"slim"`
 	Mid                    bool                `yaml:"mid"`
 	Temporal               TemporalConfig      `yaml:"temporal"`
 	Anthropic              AnthropicConfig     `yaml:"anthropic"`
@@ -1809,7 +1912,7 @@ func (c Config) RenderYAML() (string, error) {
 		MaxConcurrentTests:     c.MaxConcurrentTests,
 		SharedTestQueue:        c.SharedTestQueue,
 		Priority:               c.Priority,
-		Slim:                   c.Slim,
+		Slim:                   slimRenderOf(c.Slim),
 		Mid:                    c.Mid,
 		Temporal:               c.Temporal,
 		Anthropic:              c.Anthropic,
@@ -2615,6 +2718,13 @@ func (c Config) validate(path string) error {
 	if c.Slim.MaxInputTokens < 0 {
 		return fmt.Errorf("config %s: slim.max_input_tokens: must not be negative", path)
 	}
+	// The parse salvage timeout rides the round timeouts' contract: an
+	// explicit negative is a load error naming the key (an unset key and
+	// an explicit 0 are the defaults' and the sentinel's business, both
+	// resolved by applyDefaults).
+	if c.Slim.SlimParseSalvageTimeout != nil && *c.Slim.SlimParseSalvageTimeout < 0 {
+		return fmt.Errorf("config %s: slim.parse_salvage_timeout: must not be negative", path)
+	}
 	// The slim sampler floats join the openai section's finite check (same
 	// rationale: NaN/Inf pass every comparison against zero and cannot travel
 	// as a plain scalar --sampler token — the stage would emit "NaN", which
@@ -3011,6 +3121,15 @@ func (c *Config) applyDefaults() {
 		c.CleanupTimeout = durationPtr(DefaultCleanupTimeout)
 	} else if *c.CleanupTimeout == 0 {
 		c.CleanupTimeout = durationPtr(UnlimitedTimeout)
+	}
+	// The slim parse salvage timeout joins the round timeouts' third
+	// state: nil takes the default, an explicit 0 resolves to the
+	// UnlimitedTimeout sentinel (the activity schedules on it, and
+	// Temporal rejects a zero StartToCloseTimeout outright).
+	if c.Slim.SlimParseSalvageTimeout == nil {
+		c.Slim.SlimParseSalvageTimeout = durationPtr(DefaultSlimParseSalvageTimeout)
+	} else if *c.Slim.SlimParseSalvageTimeout == 0 {
+		c.Slim.SlimParseSalvageTimeout = durationPtr(UnlimitedTimeout)
 	}
 	if c.MaxConcurrentAgentRuns == 0 {
 		c.MaxConcurrentAgentRuns = DefaultMaxConcurrentAgentRuns

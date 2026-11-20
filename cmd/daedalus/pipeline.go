@@ -751,9 +751,16 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool)
 		AgentRunTimeout: *cfg.AgentRunTimeout,
 		ReviewTimeout:   *cfg.ReviewTimeout,
 		CleanupTimeout:  *cfg.CleanupTimeout,
-		SharedTestQueue: sharedTestQueueInput(cfg),
-		TestOutputDir:   cfg.TestOutputDir(),
-		BaseBranch:      base,
+		// The slim parse salvage's ceiling, resolved like the round
+		// timeouts above.
+		SlimParseSalvageTimeout: cfg.Slim.SlimParseSalvageTimeoutOrDefault(),
+		// The continued run keeps the aborted attempt's plan-review policy,
+		// frozen at start like the fields above; a pre-field attempt's nil
+		// keeps the review.
+		DisablePlanReview: prev.DisablePlanReview,
+		SharedTestQueue:   sharedTestQueueInput(cfg),
+		TestOutputDir:     cfg.TestOutputDir(),
+		BaseBranch:        base,
 		// The skip-key, threaded down the chain: this attempt's own green
 		// native-suite evidence (the preflight pass, or a green round
 		// after it), or the recorded flag of an earlier link — the skip

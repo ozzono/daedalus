@@ -769,14 +769,82 @@ func TestContinuePipelineSkipPreflightThreading(t *testing.T) {
 			t.Errorf("dispatched round timeouts = %v/%v/%v/%v, want Load's defaults — the continue seam resolves the config like start, never dispatching zero ceilings",
 				got.TestTimeout, got.AgentRunTimeout, got.ReviewTimeout, got.CleanupTimeout)
 		}
+		if got.SlimParseSalvageTimeout != config.DefaultSlimParseSalvageTimeout {
+			t.Errorf("dispatched parse salvage timeout = %v, want the default %v — the continue seam resolves the config like start, never dispatching a zero ceiling",
+				got.SlimParseSalvageTimeout, config.DefaultSlimParseSalvageTimeout)
+		}
 	})
 
 	t.Run("an explicit 0s restarts under the unlimited sentinel", func(t *testing.T) {
-		got := continueRun(t, false, "tests_timeout: 0s\nagent_run_timeout: 0s\nreview_timeout: 0s\ncleanup_timeout: 0s\n")
+		got := continueRun(t, false, "tests_timeout: 0s\nagent_run_timeout: 0s\nreview_timeout: 0s\ncleanup_timeout: 0s\nslim:\n  parse_salvage_timeout: 0s\n")
 		if got.TestTimeout != config.UnlimitedTimeout || got.AgentRunTimeout != config.UnlimitedTimeout ||
 			got.ReviewTimeout != config.UnlimitedTimeout || got.CleanupTimeout != config.UnlimitedTimeout {
 			t.Errorf("dispatched round timeouts = %v/%v/%v/%v, want the UnlimitedTimeout sentinel for every explicit 0s",
 				got.TestTimeout, got.AgentRunTimeout, got.ReviewTimeout, got.CleanupTimeout)
+		}
+		if got.SlimParseSalvageTimeout != config.UnlimitedTimeout {
+			t.Errorf("dispatched parse salvage timeout = %v, want the UnlimitedTimeout sentinel for the explicit 0s", got.SlimParseSalvageTimeout)
+		}
+	})
+
+	t.Run("a continue never re-consults the config's plan-review policy", func(t *testing.T) {
+		got := continueRun(t, false, "slim:\n  parse_salvage_timeout: 45m\n  disable_plan_review: true\n")
+		if got.SlimParseSalvageTimeout != 45*time.Minute {
+			t.Errorf("dispatched parse salvage timeout = %v, want the explicit 45m — the ceiling resolves from the config like start", got.SlimParseSalvageTimeout)
+		}
+		if got.DisablePlanReview != nil {
+			t.Errorf("dispatched DisablePlanReview = %v, want nil — the policy is frozen at the prior run's start, never re-consulted from the config", *got.DisablePlanReview)
+		}
+	})
+}
+
+// TestContinuePipelinePlanReviewPolicyThreading pins the plan-review
+// policy's frozen-at-start carry: the restarted run keeps the aborted
+// attempt's recorded DisablePlanReview — the chain answers "who judged the
+// plan?" consistently across its restarts — while a plain prior (every
+// pre-field chain) restarts with it unset, and the config's own policy is
+// never consulted for a prior that carries the field.
+func TestContinuePipelinePlanReviewPolicyThreading(t *testing.T) {
+	repo := initGitRepo(t)
+	git := func(args ...string) {
+		t.Helper()
+		full := append([]string{"-C", repo, "-c", "user.email=test@example.com", "-c", "user.name=test"}, args...)
+		if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("commit", "--allow-empty", "--quiet", "-m", "seed")
+	git("branch", "aborted/issue-42")
+
+	continueWith := func(t *testing.T, prior workflows.PipelineInput) workflows.PipelineInput {
+		t.Helper()
+		prior.RepoPath = repo
+		prior.BaseBranch = "aborted/issue-42"
+		fake := &continueFrontend{histories: map[string][]*historypb.HistoryEvent{"wf": {startedInputEvent(t, prior)}}}
+		cfg := serveContinueFakeConfig(t, fake, "")
+		captureStdout(t, func() {
+			if err := continuePipeline(cfg, "wf", "carry on", true); err != nil {
+				t.Fatalf("continuePipeline: %v", err)
+			}
+		})
+		if len(fake.starts) != 1 {
+			t.Fatalf("continue issued %d starts, want 1", len(fake.starts))
+		}
+		return dispatchedInput(t, fake.starts[0])
+	}
+
+	t.Run("the recorded opt-out rides the restart", func(t *testing.T) {
+		skip := true
+		got := continueWith(t, workflows.PipelineInput{IssueID: "42", Prompt: "implement the feature", DisablePlanReview: &skip})
+		if got.DisablePlanReview == nil || !*got.DisablePlanReview {
+			t.Errorf("dispatched DisablePlanReview = %v, want the aborted attempt's recorded true", got.DisablePlanReview)
+		}
+	})
+
+	t.Run("a plain prior continues with the review", func(t *testing.T) {
+		got := continueWith(t, workflows.PipelineInput{IssueID: "42", Prompt: "implement the feature"})
+		if got.DisablePlanReview != nil {
+			t.Errorf("dispatched DisablePlanReview = %v, want nil — a pre-field prior keeps the review", *got.DisablePlanReview)
 		}
 	})
 }

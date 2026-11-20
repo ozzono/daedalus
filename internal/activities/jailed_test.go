@@ -1332,6 +1332,17 @@ func TestRunJailedAgentActivityFolderGrants(t *testing.T) {
 		if !strings.HasPrefix(calls[0].Stdin, "fix the bug") {
 			t.Errorf("prompt %q does not start with the round's own prompt", calls[0].Stdin)
 		}
+		// The note fences the grant's role: the mounts are for the
+		// brief-mandated bookkeeping alone — work delivered through them
+		// never reaches the branch.
+		for _, want := range []string{
+			"These mounts exist only for the brief-mandated bookkeeping",
+			"anything else placed through these mounts never reaches the branch",
+		} {
+			if !strings.Contains(calls[0].Stdin, want) {
+				t.Errorf("prompt %q does not fence the mounts' role (%q)", calls[0].Stdin, want)
+			}
+		}
 	})
 
 	t.Run("no grants mounts nothing", func(t *testing.T) {

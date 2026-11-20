@@ -12,20 +12,19 @@ import (
 	"github.com/ozzono/daedalus/internal/config"
 )
 
-// slimParseSalvageTimeout bounds one parsing-AI transcription call. The
-// call transcribes a whole stranded plan into a subtask queue — thousands
-// of completion tokens on exactly the small self-hosted hardware the slim
-// flow targets — so the bound gives a slow seat room without letting a
-// wedged one hold the run: a slower seat fails the salvage and the kill
-// parks as before. One call per run, never retried.
-const slimParseSalvageTimeout = 10 * time.Minute
-
 // SlimParseSalvageInput carries the complete transcription prompt —
 // template.SlimParse over the captured stranded prose, built workflow-side:
 // the workflow owns the payload contract and validates the reply with its
-// own parse machinery, so this activity is the dial alone.
+// own parse machinery, so this activity is the dial alone. Timeout is the
+// parsed seat's call budget (config slim.parse_salvage_timeout, resolved
+// onto the workflow input at start like the round timeouts): it is both
+// this HTTP request's deadline and the scheduling activity's
+// StartToCloseTimeout, so the outer window is the configured budget rather
+// than a truncation of it. Zero — a pre-field replay — takes
+// config.DefaultSlimParseSalvageTimeout.
 type SlimParseSalvageInput struct {
-	Prompt string
+	Prompt  string
+	Timeout time.Duration
 }
 
 // SlimParseSalvageOutput is the parsing seat's reply. OK reports that the
@@ -35,6 +34,17 @@ type SlimParseSalvageInput struct {
 type SlimParseSalvageOutput struct {
 	OK   bool
 	Text string
+}
+
+// salvageBudget resolves the salvage call's budget: the configured value,
+// or the default when the input predates it (zero). An explicit unlimited
+// config resolves to the UnlimitedTimeout sentinel, which a context
+// deadline tolerates as the effectively-never bound it is.
+func salvageBudget(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return config.DefaultSlimParseSalvageTimeout
+	}
+	return timeout
 }
 
 // SlimParseSalvageActivity dials the slim parse seat — the parser model
@@ -67,7 +77,7 @@ func SlimParseSalvageActivity(ctx context.Context, in SlimParseSalvageInput) (Sl
 	if err != nil { // unreachable: map of marshalable values
 		return SlimParseSalvageOutput{}, nil
 	}
-	callCtx, cancel := context.WithTimeout(ctx, slimParseSalvageTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, salvageBudget(in.Timeout))
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost,
 		strings.TrimSuffix(base, "/")+"/chat/completions", bytes.NewReader(reqBody))
