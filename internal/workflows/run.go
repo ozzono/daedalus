@@ -182,6 +182,11 @@ type pipelineRun struct {
 	// deterministically — the counter rides recorded verdicts, like every
 	// workflow-local counter here.
 	testRebuilds int
+	// consecutiveRedRounds counts consecutive red suite rounds. monotonic:
+	// never resets when failures drop. parks the run after
+	// maxTestPhaseRebuilds red rounds, with the last failure inventory
+	// in the park reason.
+	consecutiveRedRounds int
 	// verdictlessReviews counts consecutive review rounds that completed
 	// without any verdict marker (see maxVerdictlessReviews). Only a
 	// review carrying a real verdict resets it.

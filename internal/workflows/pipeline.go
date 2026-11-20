@@ -874,75 +874,85 @@ testPhase:
 		if err != nil {
 			return "", err
 		}
-		verdict, err := reviewSuite(result, -1)
-		if err != nil {
-			return "", fmt.Errorf("test review: %w", err)
-		}
-		if verdict.NeedsMaintainer {
-			run.logger.Info("Test review halted the run for maintainer input")
-			return "", run.park(fmt.Sprintf("test review halted the run — the task cannot be completed as stated: %s",
-				verdict.Comments))
-		}
-		if verdict.Rebuild {
-			restart, rerr := rebuildRound(verdict.Comments)
-			if !restart {
-				return "", rerr
+
+		if result.Passed {
+			run.consecutiveRedRounds = 0
+			verdict, err := reviewSuite(result, -1)
+			if err != nil {
+				return "", fmt.Errorf("test review: %w", err)
 			}
-			continue
-		}
-		if result.Passed && verdict.Approved {
-			for i, entry := range run.input.ReviewSkillList {
-				label := skillLabel(i, entry)
-				for first := true; ; first = false {
-					if !first {
-						// A fix round moved the tree: this skill's next
-						// round reviews a fresh suite execution.
-						result, err = suiteRound()
+			if verdict.NeedsMaintainer {
+				run.logger.Info("Test review halted the run for maintainer input")
+				return "", run.park(fmt.Sprintf("test review halted the run — the task cannot be completed as stated: %s",
+					verdict.Comments))
+			}
+			if verdict.Rebuild {
+				restart, rerr := rebuildRound(verdict.Comments)
+				if !restart {
+					return "", rerr
+				}
+				continue
+			}
+			if result.Passed && verdict.Approved {
+				for i, entry := range run.input.ReviewSkillList {
+					label := skillLabel(i, entry)
+					for first := true; ; first = false {
+						if !first {
+							result, err = suiteRound()
+							if err != nil {
+								return "", err
+							}
+						}
+						verdict, err := reviewSuite(result, i)
 						if err != nil {
+							return "", fmt.Errorf("test skill review %s: %w", label, err)
+						}
+						if verdict.NeedsMaintainer {
+							run.logger.Info("Skill test review halted the run for maintainer input")
+							return "", run.park(fmt.Sprintf("skill test review (%s) halted the run — the task cannot be completed as stated: %s",
+								label, verdict.Comments))
+						}
+						if verdict.Rebuild {
+							restart, rerr := rebuildRound(verdict.Comments)
+							if !restart {
+								return "", rerr
+							}
+							continue testPhase
+						}
+						if result.Passed && verdict.Approved {
+							run.logger.Info("Skill test review approved", "Skill", label)
+							break
+						}
+						if err := testFixRound(result, verdict); err != nil {
 							return "", err
 						}
 					}
-					verdict, err := reviewSuite(result, i)
-					if err != nil {
-						return "", fmt.Errorf("test skill review %s: %w", label, err)
-					}
-					if verdict.NeedsMaintainer {
-						run.logger.Info("Skill test review halted the run for maintainer input")
-						return "", run.park(fmt.Sprintf("skill test review (%s) halted the run — the task cannot be completed as stated: %s",
-							label, verdict.Comments))
-					}
-					if verdict.Rebuild {
-						restart, rerr := rebuildRound(verdict.Comments)
-						if !restart {
-							return "", rerr
-						}
-						continue testPhase
-					}
-					if result.Passed && verdict.Approved {
-						run.logger.Info("Skill test review approved", "Skill", label)
-						break
-					}
-					if err := testFixRound(result, verdict); err != nil {
-						return "", err
-					}
 				}
+				if run.suiteGate && run.suiteStale() {
+					run.logger.Info("Suite stale at approval (agent rounds ran after the last suite execution); re-entering the test phase")
+					continue testPhase
+				}
+				return run.finalize()
 			}
-			// Terminal freshness gate (approve side): agent rounds ran
-			// after the last suite execution — the reviews above approved a
-			// tree no suite has seen in its final shape. Approving anyway
-			// would be the incident this gate closes (a run reaching its
-			// terminal state with the final code never validated), so the
-			// run re-enters the test phase instead: a fresh suite
-			// execution, the default reviewer first. One re-entry, no loop —
-			// the suite run at the top of the phase postdates every edit,
-			// so a coincident green-plus-approval closes the run.
-			if run.suiteGate && run.suiteStale() {
-				run.logger.Info("Suite stale at approval (agent rounds ran after the last suite execution); re-entering the test phase")
-				continue testPhase
-			}
-			return run.finalize()
 		}
-		if err := testFixRound(result, verdict); err != nil {
+
+		// Red result: skip reviewer, send logs-only to tester, then loop.
+		if run.IsTestEscalationHandoff(testerReply.Text) {
+			reply, restart, rerr := run.rebuildRound("", touchesJail)
+			if !restart {
+				return "", rerr
+			}
+			testerReply = reply
+			continue
+		}
+
+		run.consecutiveRedRounds++
+		if run.consecutiveRedRounds >= maxTestPhaseRebuilds {
+			return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
+				maxTestPhaseRebuilds, result.Logs))
+		}
+
+		if err := testFixRound(result, activities.ReviewResult{}); err != nil {
 			return "", err
 		}
 	}
