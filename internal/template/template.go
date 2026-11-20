@@ -167,22 +167,28 @@ func LoadOverrides(dir, baseDir string) error {
 		// still fail at render time — a nested access (.Handoff.Path) or
 		// one a guard no longer shields (the override stripped the
 		// {{if}}) errors only here, never again mid-round. review renders
-		// three shapes: the zero value (the framing every non-handoff
+		// four shapes: the zero value (the framing every non-handoff
 		// round actually renders), a non-nil Handoff (the guarded branch
 		// of the embedded shape — an override with a broken access behind
 		// a surviving {{if .Handoff}} fails here instead of on the first
-		// oversized diff), and the test-review framing the verdict check
-		// below reads. Both extra shapes carry SkillInstructions too, so
-		// the skill-review branch's guard is exercised in the same renders
-		// — a broken reference behind a surviving {{if .SkillInstructions}}
-		// fails the start instead of killing the first configured skill
-		// round mid-flight.
+		// oversized diff), the plan-review framing (the slim flow's
+		// {{else if .PlanReview}} branch — an override broken only inside
+		// it fails the start instead of killing the first slim plan
+		// review mid-run), and the test-review framing the verdict check
+		// below reads. The Handoff and plan-review shapes carry
+		// SkillInstructions too, so the skill-review branch's guard is
+		// exercised in the same renders — a broken reference behind a
+		// surviving {{if .SkillInstructions}} fails the start instead of
+		// killing the first configured skill round mid-flight.
 		if _, err := renderOverride(ov, representativeData[name]); err != nil {
 			return fmt.Errorf("prompt overrides: %s: %w", path, err)
 		}
 		if name == "review" {
 			if _, err := renderOverride(ov, reviewData{Handoff: &DiffHandoff{}, SkillInstructions: "skill instructions"}); err != nil {
 				return fmt.Errorf("prompt overrides: %s (with a diff handoff attached): %w", path, err)
+			}
+			if _, err := renderOverride(ov, reviewData{PlanReview: true, SkillInstructions: "skill instructions"}); err != nil {
+				return fmt.Errorf("prompt overrides: %s (in the plan-review framing): %w", path, err)
 			}
 			// The wholesale-replacement guard runs against the test-review
 			// framing, the one shape that renders all four words: REBUILD
@@ -618,10 +624,11 @@ type DiffHandoff struct {
 }
 
 // ReviewExtra is one optional attachment to a reviewer prompt. The
-// interface is sealed by its unexported method to this package's four
+// interface is sealed by its unexported method to this package's five
 // concrete kinds: Jail (the jail carve-out), *DiffHandoff (the
 // oversized-diff file handoff), Skill (one skill review's resolved
-// instructions), and Claim (the test-only hand-off confirmation).
+// instructions), Claim (the test-only hand-off confirmation), and Plan
+// (the slim flow's plan review).
 type ReviewExtra interface{ reviewExtra() }
 
 func (Jail) reviewExtra() {}
@@ -650,14 +657,26 @@ type Claim struct{}
 
 func (Claim) reviewExtra() {}
 
+// Plan is the slim flow's plan-review attachment: the review target is the
+// plan in the focus, written before any implementation exists, so the
+// empty diff is the phase order's design — the template swaps the NO-DIFF
+// paragraph (which would route every plan round to NEEDS_MAINTAINER) for
+// the plan-verification contract, states the phase's own rule (judge the
+// plan, write no code), and keeps repository inspection in scope for
+// verifying the plan's premises.
+type Plan struct{}
+
+func (Plan) reviewExtra() {}
+
 // reviewExtras splits a review builder's optional attachments into their
 // parts. At most one of each kind is meaningful; the last one wins. Claim
-// has no payload, so its presence travels as a bool.
-func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool) {
+// and Plan have no payload, so their presence travels as bools.
+func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool, bool) {
 	var j Jail
 	var h *DiffHandoff
 	var s Skill
 	claim := false
+	plan := false
 	for _, e := range extra {
 		switch v := e.(type) {
 		case Jail:
@@ -668,9 +687,11 @@ func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool) {
 			s = v
 		case Claim:
 			claim = true
+		case Plan:
+			plan = true
 		}
 	}
-	return j, h, s, claim
+	return j, h, s, claim, plan
 }
 
 // reviewData is the shared data of review.md. AcceptanceCriteria, when
@@ -689,6 +710,10 @@ type reviewData struct {
 	// diff is by design, and the NO-DIFF paragraph gives way to the
 	// claim-verification contract (see Claim).
 	ClaimReview bool
+	// PlanReview marks the slim flow's plan-review round: the empty diff
+	// is the phase order's design, and the NO-DIFF paragraph gives way to
+	// the plan-verification contract (see Plan).
+	PlanReview bool
 }
 
 // review renders the shared reviewer template for all framings.
@@ -718,7 +743,7 @@ func review(d reviewData) (string, error) {
 // handoff (see DiffHandoff), and a Skill adds the skill-review section (see
 // Skill). They trail as variadic so existing callers stay valid.
 func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, claim := reviewExtras(extra)
+	jail, handoff, skill, claim, plan := reviewExtras(extra)
 	return review(reviewData{
 		Focus:             focus,
 		Diff:              diff,
@@ -731,6 +756,7 @@ func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir 
 		Handoff:           handoff,
 		SkillInstructions: skill.Instructions,
 		ClaimReview:       claim,
+		PlanReview:        plan,
 	})
 }
 
@@ -740,7 +766,7 @@ func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir 
 // REBUILD verdict exists in this framing. The trailing extras are Review's
 // (jail carve-out, diff file handoff, skill section).
 func ReviewRepro(focus, diff, testLogs, agentReply, bugDir string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, _ := reviewExtras(extra)
+	jail, handoff, skill, _, _ := reviewExtras(extra)
 	return review(reviewData{
 		Focus:             focus,
 		Diff:              diff,
@@ -766,7 +792,7 @@ func ReviewRepro(focus, diff, testLogs, agentReply, bugDir string, extra ...Revi
 // testLogs), and no REBUILD verdict. The trailing extras are Review's
 // (jail carve-out, diff file handoff, skill section).
 func SlimReview(focus, diff, testLogs, agentReply, bugDir string, criteria []string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, _ := reviewExtras(extra)
+	jail, handoff, skill, _, _ := reviewExtras(extra)
 	return review(reviewData{
 		Focus:              focus,
 		Diff:               diff,

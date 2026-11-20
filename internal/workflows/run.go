@@ -39,7 +39,11 @@ func FlowScope(flow string) string {
 }
 
 // reviewerKey identifies the reviewer a standing verdict belongs to: the
-// review role plus the skill entry (empty for the default reviewer).
+// review role plus the skill entry (empty for the default reviewer), and
+// the plan-review flag — the slim flow's plan round shares the dev-review
+// role and empty skill with every sub-task review, and its verdict (and
+// empty-worktree digest) must never carry into, or be carried by, an
+// implementation review's machinery.
 // Several reviewers share one SessionRole when review_skill_list is
 // non-empty — the default reviewer and every skill all pass RoleDevReview
 // or RoleTestReview — and a standing verdict must answer only rounds by
@@ -47,6 +51,7 @@ func FlowScope(flow string) string {
 type reviewerKey struct {
 	role  activities.SessionRole
 	skill string
+	plan  bool
 }
 
 // pipelineRun carries one pipeline run's shared machinery: the activity
@@ -822,6 +827,7 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			SessionID:    *session,
 			Role:         role,
 			Folders:      r.input.Folders,
+			ExtraArgs:    r.input.ExtraArgs,
 			FreshRetry:   freshRetry,
 			RetryAttempt: retryAttempt,
 		}).Get(r.ctx, &result)
@@ -986,7 +992,12 @@ type reviewOpts struct {
 	session      *string
 	touchesJail  bool
 	claimReview  bool
-	skill        string
+	// planReview marks the slim flow's plan-review round: the focus
+	// carries the task plus the plan under judgment, the diff is empty
+	// by the phase order, and the reviewer prompt swaps the NO-DIFF
+	// contract for the plan-verification one (ReviewInput.PlanReview).
+	planReview bool
+	skill      string
 }
 
 // review asks the reviewer for a verdict on the worktree's current state,
@@ -1003,8 +1014,10 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	focus, role, session := opts.focus, opts.role, opts.session
 	// The standing verdict is keyed by reviewer, not role alone: a skill
 	// entry and the default reviewer share the role, and only the verdict's
-	// own author may carry or repeat it.
-	key := reviewerKey{role: opts.role, skill: opts.skill}
+	// own author may carry or repeat it. The plan-review round is its own
+	// reviewer here too (reviewerKey.plan) — its standing verdict and
+	// empty-worktree digest never answer a sub-task review's round.
+	key := reviewerKey{role: opts.role, skill: opts.skill, plan: opts.planReview}
 	// Same lost-session fallback as the agent rounds: one fresh retry.
 	freshFallback := false
 	// Same api-error latch as the agent rounds (runAgent): once an
@@ -1024,8 +1037,12 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	// with the unchanged-state re-prompt, and the identical-verdict cap
 	// counts the carried repeat (it is the not-acting park this loop
 	// terminates on; unchanged diffs never feed the verdictless strike
-	// budget at all).
-	if r.swiftProbe && !opts.claimReview && r.lastVerdictBody[key] != "" {
+	// budget at all). Plan reviews are excluded outright: their rounds
+	// iterate on the plan text, which never touches the worktree, so an
+	// unchanged digest is the normal state between a draft plan and its
+	// revision — carrying the draft's verdict over the revised plan would
+	// skip the re-review the loop exists for.
+	if r.swiftProbe && !opts.claimReview && !opts.planReview && r.lastVerdictBody[key] != "" {
 		var digest string
 		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity,
 			r.worktree.WorktreePath).Get(r.ctx, &digest); err != nil {
@@ -1071,6 +1088,9 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// endpoint and keeps the pi edit guardrail excluded.
 			FreshReview: r.freshReviews,
 			ClaimReview: opts.claimReview,
+			// The slim flow's plan-review round: the plan-verification
+			// framing (ReviewInput.PlanReview).
+			PlanReview: opts.planReview,
 			// Slim's per-sub-task acceptance criteria; nil elsewhere.
 			AcceptanceCriteria: r.reviewCriteria,
 			// The skill-review round's entry, if any; empty elsewhere.

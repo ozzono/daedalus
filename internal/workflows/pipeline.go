@@ -184,6 +184,32 @@ type PipelineInput struct {
 	// the empty FallbackBranch refuses, replay-safe in the loud direction
 	// like every zero-value fallback here.
 	Dependency config.DependencyConfig
+	// SlimParseSalvageTimeout bounds the slim parse-salvage activity —
+	// both its Temporal StartToCloseTimeout and, carried on the activity
+	// input, the parsing-AI HTTP request deadline, so the outer window is
+	// the configured budget rather than a truncation of it (config slim.
+	// parse_salvage_timeout, resolved at start like the round timeouts).
+	// Zero — a run whose input predates the field, replayed by a newer
+	// worker — falls back to config.DefaultSlimParseSalvageTimeout; an
+	// explicit config 0 resolved to UnlimitedTimeout at Load, the same
+	// sentinel the round timeouts travel on.
+	SlimParseSalvageTimeout time.Duration
+	// DisablePlanReview, when true, skips the plan→review loop and sends
+	// the draft plan directly to the parse round. Nil or false — a run
+	// whose input predates the field, or the default — keeps the review.
+	// Set via config slim.disable_plan_review; a continued run keeps the
+	// aborted attempt's recorded value, frozen at start like the policy
+	// fields.
+	DisablePlanReview *bool
+	// ExtraArgs are the per-round argv flags forwarded verbatim to
+	// AgentRunInput.ExtraArgs on every agent-round dispatch (runAgent).
+	// They live on the input only as the slim-plan round's carrier: set
+	// solely around that one round (the slim planner's pinned
+	// --skip-tool-check hands contract) and cleared immediately after
+	// runAgent returns, so the re-ask, the parse, every slim-step, and
+	// every fix round launch with their existing argv. Nil — the default
+	// — means no extra flags, replay-safe like every other input field.
+	ExtraArgs []string
 }
 
 // maxConsecutiveTimeouts caps how many timed-out rounds in a row the
@@ -937,7 +963,7 @@ testPhase:
 		}
 
 		// Red result: skip reviewer, send logs-only to tester, then loop.
-		if run.IsTestEscalationHandoff(testerReply.Text) {
+		if template.IsTestEscalationHandoff(testerReply.Text) {
 			reply, restart, rerr := run.rebuildRound("", touchesJail)
 			if !restart {
 				return "", rerr

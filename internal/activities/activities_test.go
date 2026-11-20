@@ -2167,6 +2167,60 @@ exit 0`)
 	}
 }
 
+// TestRunJailedReviewerActivityPlanReview pins the plan-review framing's
+// ride from ReviewInput to the rendered reviewer prompt: PlanReview true
+// swaps the blind-collection NO-DIFF contract for the plan-verification
+// one (repository inspection in scope, the judge-the-plan phase rule, the
+// plan-shaped verdict contract) — without it, an empty-diff plan round
+// would render the failed-collection guard and park every plan review.
+func TestRunJailedReviewerActivityPlanReview(t *testing.T) {
+	log := newStubLog(t)
+	stubBin(t, "git", `exit 0`)
+	stubBin(t, "ai-jail", `printf 'The plan is sound.\nAPPROVED\n'; exit 0`)
+
+	res, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+		WorktreePath: t.TempDir(),
+		Focus:        "the plan for this run. The task:\n\nship the widget\n\nThe plan:\n\nSub-task 1: build the widget.",
+		Role:         RoleDevReview,
+		PlanReview:   true,
+	})
+	if err != nil {
+		t.Fatalf("RunJailedReviewerActivity: %v", err)
+	}
+	if !res.Approved {
+		t.Errorf("Approved = false (comments %q), want the plan review to run and approve", res.Comments)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) == 0 {
+		t.Fatal("no subprocess calls recorded, want the jailed reviewer round")
+	}
+	jailed := calls[len(calls)-1]
+	if jailed.Args[0] != "--worktree" {
+		t.Fatalf("last call args %v, want the ai-jail round", jailed.Args)
+	}
+	for _, want := range []string{
+		"NO DIFF — by design, not by failure",
+		"Verifying the plan against the repository is this review's job",
+		"this is the plan-review phase, so you write no code, change no files, and judge the plan only",
+		"the plan for this run",
+		"Sub-task 1: build the widget.",
+	} {
+		if !strings.Contains(jailed.Stdin, want) {
+			t.Errorf("reviewer prompt should carry the plan-verification framing and the plan itself (%q)", want)
+		}
+	}
+	for _, ban := range []string{
+		"Do not search the worktree",
+		"the collection failed and the verdict is NEEDS_MAINTAINER, naming the empty diff",
+		"Verifying the claim against the repository is this review's job",
+	} {
+		if strings.Contains(jailed.Stdin, ban) {
+			t.Errorf("reviewer prompt must not carry %q", ban)
+		}
+	}
+}
+
 // TestRunJailedReviewerActivityAgentOverride pins the reviewer-side -cli
 // plumbing: ReviewInput.Agent picks the jailed CLI for the review round too,
 // over the worker's DAEDALUS_AGENT.

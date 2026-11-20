@@ -401,13 +401,21 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		AgentRunTimeout: *cfg.AgentRunTimeout,
 		ReviewTimeout:   *cfg.ReviewTimeout,
 		CleanupTimeout:  *cfg.CleanupTimeout,
-		SharedTestQueue: SharedTestQueue(cfg),
-		TestOutputDir:   cfg.TestOutputDir(),
-		Folders:         mountFolders,
-		DependsOn:       req.Depends,
-		Dependency:      cfg.Dependency,
-		ReviewSkillList: cfg.ReviewSkillList,
-		SkipPreflight:   req.SkipPreflight,
+		// The slim parse salvage's ceiling, resolved by the same Load
+		// pass; rides the workflow input like the round timeouts (the
+		// activity's own StartToCloseTimeout and its HTTP deadline both
+		// derive from it).
+		SlimParseSalvageTimeout: cfg.Slim.SlimParseSalvageTimeoutOrDefault(),
+		// The slim plan-review opt-out, resolved at start like the
+		// timeouts; nil (key absent) keeps the review.
+		DisablePlanReview: cfg.Slim.DisablePlanReview,
+		SharedTestQueue:   SharedTestQueue(cfg),
+		TestOutputDir:     cfg.TestOutputDir(),
+		Folders:           mountFolders,
+		DependsOn:         req.Depends,
+		Dependency:        cfg.Dependency,
+		ReviewSkillList:   cfg.ReviewSkillList,
+		SkipPreflight:     req.SkipPreflight,
 	})
 	if err != nil {
 		return Run{}, fmt.Errorf("start workflow: %w", err)

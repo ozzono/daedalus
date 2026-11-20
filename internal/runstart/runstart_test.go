@@ -623,12 +623,19 @@ func TestStartDispatch(t *testing.T) {
 			t.Errorf("dispatched round timeouts = %v/%v/%v/%v, want Load's defaults — an unset key dispatches the default ceiling, never zero",
 				in.TestTimeout, in.AgentRunTimeout, in.ReviewTimeout, in.CleanupTimeout)
 		}
+		if in.SlimParseSalvageTimeout != config.DefaultSlimParseSalvageTimeout {
+			t.Errorf("dispatched parse salvage timeout = %v, want the default %v — an unset key dispatches the default ceiling, never zero",
+				in.SlimParseSalvageTimeout, config.DefaultSlimParseSalvageTimeout)
+		}
+		if in.DisablePlanReview != nil {
+			t.Errorf("dispatched DisablePlanReview = %v, want nil (the key absent keeps the plan review)", *in.DisablePlanReview)
+		}
 	})
 
 	t.Run("an explicit 0s dispatches the unlimited sentinel", func(t *testing.T) {
 		repo := gitRepo(t, "main")
 		fake := &fakeFrontend{}
-		cfg := startFakeConfig(t, fake, "tests_timeout: 0s\nagent_run_timeout: 0s\nreview_timeout: 0s\ncleanup_timeout: 0s\n")
+		cfg := startFakeConfig(t, fake, "tests_timeout: 0s\nagent_run_timeout: 0s\nreview_timeout: 0s\ncleanup_timeout: 0s\nslim:\n  parse_salvage_timeout: 0s\n")
 
 		if _, err := Start(cfg, valid(repo)); err != nil {
 			t.Fatalf("Start: %v", err)
@@ -638,6 +645,26 @@ func TestStartDispatch(t *testing.T) {
 			in.ReviewTimeout != config.UnlimitedTimeout || in.CleanupTimeout != config.UnlimitedTimeout {
 			t.Errorf("dispatched round timeouts = %v/%v/%v/%v, want the UnlimitedTimeout sentinel for every explicit 0s",
 				in.TestTimeout, in.AgentRunTimeout, in.ReviewTimeout, in.CleanupTimeout)
+		}
+		if in.SlimParseSalvageTimeout != config.UnlimitedTimeout {
+			t.Errorf("dispatched parse salvage timeout = %v, want the UnlimitedTimeout sentinel for the explicit 0s", in.SlimParseSalvageTimeout)
+		}
+	})
+
+	t.Run("an explicit salvage ceiling and plan-review opt-out dispatch verbatim", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		fake := &fakeFrontend{}
+		cfg := startFakeConfig(t, fake, "slim:\n  parse_salvage_timeout: 45m\n  disable_plan_review: true\n")
+
+		if _, err := Start(cfg, valid(repo)); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if in.SlimParseSalvageTimeout != 45*time.Minute {
+			t.Errorf("dispatched parse salvage timeout = %v, want the explicit 45m", in.SlimParseSalvageTimeout)
+		}
+		if in.DisablePlanReview == nil || !*in.DisablePlanReview {
+			t.Errorf("dispatched DisablePlanReview = %v, want true", in.DisablePlanReview)
 		}
 	})
 }

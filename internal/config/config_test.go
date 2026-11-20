@@ -357,6 +357,92 @@ func TestLoadSlimMaxInputTokens(t *testing.T) {
 	}
 }
 
+// TestLoadSlimParseSalvageTimeout pins the parse-salvage ceiling end to
+// end: unset resolves to DefaultSlimParseSalvageTimeout (both the
+// Load-applied default and the raw section's OrDefault), an explicit value
+// loads verbatim, an explicit 0s resolves to the UnlimitedTimeout sentinel
+// on both paths (the round-timeout precedent), a negative value fails the
+// load naming the key, and the strict decode still rejects a typo'd key.
+// The disable_plan_review opt-out decodes as its *bool verbatim — nil (the
+// key absent), true, and false all carry through Load untouched.
+func TestLoadSlimParseSalvageTimeout(t *testing.T) {
+	if DefaultSlimParseSalvageTimeout != 30*time.Minute {
+		t.Errorf("DefaultSlimParseSalvageTimeout = %d, want the documented 30m", DefaultSlimParseSalvageTimeout)
+	}
+
+	cfg, err := Load(writeConfig(t, ""))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Slim.SlimParseSalvageTimeout == nil || *cfg.Slim.SlimParseSalvageTimeout != DefaultSlimParseSalvageTimeout {
+		t.Errorf("slim SlimParseSalvageTimeout = %v, want the Load-applied default %v", cfg.Slim.SlimParseSalvageTimeout, DefaultSlimParseSalvageTimeout)
+	}
+	if got := cfg.Slim.SlimParseSalvageTimeoutOrDefault(); got != DefaultSlimParseSalvageTimeout {
+		t.Errorf("SlimParseSalvageTimeoutOrDefault() = %v, want %v", got, DefaultSlimParseSalvageTimeout)
+	}
+	// A raw, defaults-unapplied section resolves the same way — the helper
+	// is the seam runstart and the CLI read.
+	if got := (SlimConfig{}).SlimParseSalvageTimeoutOrDefault(); got != DefaultSlimParseSalvageTimeout {
+		t.Errorf("SlimConfig{}.SlimParseSalvageTimeoutOrDefault() = %v, want the default", got)
+	}
+	if cfg.Slim.DisablePlanReview != nil {
+		t.Errorf("slim DisablePlanReview = %v, want nil (the key absent keeps the review)", *cfg.Slim.DisablePlanReview)
+	}
+
+	cfg, err = Load(writeConfig(t, "slim:\n  parse_salvage_timeout: 45m\n  disable_plan_review: true\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Slim.SlimParseSalvageTimeout == nil || *cfg.Slim.SlimParseSalvageTimeout != 45*time.Minute {
+		t.Errorf("slim SlimParseSalvageTimeout = %v, want the explicit 45m", cfg.Slim.SlimParseSalvageTimeout)
+	}
+	if cfg.Slim.DisablePlanReview == nil || !*cfg.Slim.DisablePlanReview {
+		t.Errorf("slim DisablePlanReview = %v, want true", cfg.Slim.DisablePlanReview)
+	}
+
+	// An explicit 0s is the unlimited sentinel, on the Load path...
+	cfg, err = Load(writeConfig(t, "slim:\n  parse_salvage_timeout: 0s\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Slim.SlimParseSalvageTimeout == nil || *cfg.Slim.SlimParseSalvageTimeout != UnlimitedTimeout {
+		t.Errorf("slim SlimParseSalvageTimeout = %v, want the UnlimitedTimeout sentinel", cfg.Slim.SlimParseSalvageTimeout)
+	}
+	// ...and on the raw section's OrDefault, whose 0-resolution the
+	// defaults-unapplied caller relies on.
+	zero := 0 * time.Second
+	if got := (SlimConfig{SlimParseSalvageTimeout: &zero}).SlimParseSalvageTimeoutOrDefault(); got != UnlimitedTimeout {
+		t.Errorf("SlimParseSalvageTimeoutOrDefault() with an explicit 0 = %v, want the UnlimitedTimeout sentinel", got)
+	}
+	if got := (SlimConfig{SlimParseSalvageTimeout: &zero}).SlimParseSalvageTimeoutOrDefault(); got != cfg.Slim.SlimParseSalvageTimeoutOrDefault() {
+		t.Errorf("raw-section OrDefault = %v, want Load's resolution %v", got, cfg.Slim.SlimParseSalvageTimeoutOrDefault())
+	}
+
+	// An explicit false is not nil: it states the review stays on.
+	cfg, err = Load(writeConfig(t, "slim:\n  disable_plan_review: false\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Slim.DisablePlanReview == nil || *cfg.Slim.DisablePlanReview {
+		t.Errorf("slim DisablePlanReview = %v, want an explicit false", cfg.Slim.DisablePlanReview)
+	}
+
+	_, err = Load(writeConfig(t, "slim:\n  parse_salvage_timeout: -1s\n"))
+	if err == nil || !strings.Contains(err.Error(), "slim.parse_salvage_timeout") || !strings.Contains(err.Error(), "must not be negative") {
+		t.Errorf("Load(negative parse_salvage_timeout) error = %v, want the slim.parse_salvage_timeout rejection", err)
+	}
+
+	_, err = Load(writeConfig(t, "slim:\n  parse_salvage_timeot: 5m\n"))
+	if err == nil || !strings.Contains(err.Error(), "field parse_salvage_timeot not found") {
+		t.Errorf("Load(typo'd parse_salvage_timeot) error = %v, want the field-not-found rejection", err)
+	}
+
+	_, err = Load(writeConfig(t, "slim:\n  disable_plan_revew: true\n"))
+	if err == nil || !strings.Contains(err.Error(), "field disable_plan_revew not found") {
+		t.Errorf("Load(typo'd disable_plan_revew) error = %v, want the field-not-found rejection", err)
+	}
+}
+
 // TestLoadSlimSamplerKnobs pins the slim sampler knob surface end to end.
 // SlimSamplerNames is the hands `--sampler` schema verbatim — the single
 // list the strict unmarshal, SamplerArgs, and the jailed-round builder's
@@ -2192,6 +2278,110 @@ func TestRenderYAMLZeroRoundTimeouts(t *testing.T) {
 		if got == nil || *got != UnlimitedTimeout {
 			t.Errorf("Load(render) %s = %v, want the sentinel (the rendered 0s loads unlimited)", name, got)
 		}
+	}
+}
+
+// TestRenderYAMLSlimParseSalvage pins the slim section's render contract
+// for the two new keys: the parse salvage timeout rides the durationValue
+// family — unset renders absent, an explicit 0 renders as its own loadable
+// "0s" (never the sentinel's duration string, never a nanosecond int) —
+// and disable_plan_review renders only when the key was set. The render
+// round-trips byte for byte, and Load resolves the rendered file back to
+// the values the operator ran.
+func TestRenderYAMLSlimParseSalvage(t *testing.T) {
+	raw, err := LoadRaw(writeConfig(t, ""))
+	if err != nil {
+		t.Fatalf("LoadRaw(empty): %v", err)
+	}
+	out, err := raw.RenderYAML()
+	if err != nil {
+		t.Fatalf("RenderYAML: %v", err)
+	}
+	for _, key := range []string{"parse_salvage_timeout", "disable_plan_review"} {
+		if strings.Contains(out, key) {
+			t.Errorf("RenderYAML(empty) printed the unset %s — an absent key renders absent:\n%s", key, out)
+		}
+	}
+	if leaked := UnlimitedTimeout.String(); strings.Contains(out, leaked) {
+		t.Errorf("RenderYAML(empty) leaked the sentinel %q:\n%s", leaked, out)
+	}
+
+	// The explicit-0 and explicit-value renders: each present key renders,
+	// the output parses back to itself byte for byte, and a Load of the
+	// rendered file resolves the values the render displayed.
+	for _, c := range []struct {
+		name     string
+		cfgYAML  string
+		want     string
+		notWant  string
+		resolves func(t *testing.T, cfg Config)
+	}{
+		{
+			name:    "an explicit 0s renders its own unlimited marker",
+			cfgYAML: "slim:\n  parse_salvage_timeout: 0s\n",
+			want:    "parse_salvage_timeout: 0s",
+			notWant: UnlimitedTimeout.String(),
+			resolves: func(t *testing.T, cfg Config) {
+				if cfg.Slim.SlimParseSalvageTimeout == nil || *cfg.Slim.SlimParseSalvageTimeout != UnlimitedTimeout {
+					t.Errorf("Load(render) SlimParseSalvageTimeout = %v, want the sentinel", cfg.Slim.SlimParseSalvageTimeout)
+				}
+			},
+		},
+		{
+			name:    "an explicit value renders loadable",
+			cfgYAML: "slim:\n  parse_salvage_timeout: 45m\n",
+			want:    "parse_salvage_timeout: 45m0s",
+			resolves: func(t *testing.T, cfg Config) {
+				if cfg.Slim.SlimParseSalvageTimeout == nil || *cfg.Slim.SlimParseSalvageTimeout != 45*time.Minute {
+					t.Errorf("Load(render) SlimParseSalvageTimeout = %v, want 45m", cfg.Slim.SlimParseSalvageTimeout)
+				}
+			},
+		},
+		{
+			name:    "an explicit opt-out renders verbatim",
+			cfgYAML: "slim:\n  disable_plan_review: true\n",
+			want:    "disable_plan_review: true",
+			resolves: func(t *testing.T, cfg Config) {
+				if cfg.Slim.DisablePlanReview == nil || !*cfg.Slim.DisablePlanReview {
+					t.Errorf("Load(render) DisablePlanReview = %v, want true", cfg.Slim.DisablePlanReview)
+				}
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw, err := LoadRaw(writeConfig(t, c.cfgYAML))
+			if err != nil {
+				t.Fatalf("LoadRaw: %v", err)
+			}
+			out, err := raw.RenderYAML()
+			if err != nil {
+				t.Fatalf("RenderYAML: %v", err)
+			}
+			if !strings.Contains(out, c.want) {
+				t.Errorf("RenderYAML output is missing %q:\n%s", c.want, out)
+			}
+			if c.notWant != "" && strings.Contains(out, c.notWant) {
+				t.Errorf("RenderYAML output leaked %q:\n%s", c.notWant, out)
+			}
+
+			back, err := LoadRaw(writeConfig(t, out))
+			if err != nil {
+				t.Fatalf("parse RenderYAML output: %v\n%s", err, out)
+			}
+			roundTrip, err := back.RenderYAML()
+			if err != nil {
+				t.Fatalf("RenderYAML round-trip: %v", err)
+			}
+			if roundTrip != out {
+				t.Errorf("RenderYAML round-trip =\n%s\nwant\n%s", roundTrip, out)
+			}
+
+			resolved, err := Load(writeConfig(t, out))
+			if err != nil {
+				t.Fatalf("Load(RenderYAML output): %v\n%s", err, out)
+			}
+			c.resolves(t, resolved)
+		})
 	}
 }
 
