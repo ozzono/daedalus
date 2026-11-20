@@ -1719,7 +1719,7 @@ func TestRunJailedAgentActivityResumeOtherAgents(t *testing.T) {
 			[]string{"--mask", ".claude/settings.json", "--mask", ".claude/settings.local.json",
 				"--mask", homeClaudeMask(t)},
 			ocMount,
-			[]string{"--", "opencode", "run", "-s", "sess-7", "--auto", "--standalone"},
+			[]string{"--", "opencode", "run", "-s", "sess-7", "--auto"},
 		), "ai-jail")
 	})
 
@@ -1886,7 +1886,7 @@ func TestRunJailedAgentActivityOpenCode(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			"--standalone"},
+			},
 	), "ai-jail")
 	if calls[0].Stdin != "fix the bug" {
 		t.Errorf("ai-jail stdin = %q, want the prompt", calls[0].Stdin)
@@ -1931,7 +1931,7 @@ func TestRunJailedAgentActivityAgentOverride(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			"--standalone"},
+			},
 	), "ai-jail")
 }
 
@@ -2228,7 +2228,7 @@ exit 0`)
 			"opencode",
 			"run",
 			"--auto",
-			"--standalone"},
+			},
 	), "review jail")
 	// The attribution polling's deterministic legs: the pre-launch snapshot
 	// and the post-round sweep each consult the session list exactly once;
@@ -3174,7 +3174,7 @@ func TestNativeTestsAIDiscoveryAgentOverride(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			"--standalone"},
+			},
 	), "discovery jail")
 }
 

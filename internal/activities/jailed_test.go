@@ -1650,7 +1650,7 @@ func TestAgentResumeArgs(t *testing.T) {
 		{"pi", "pi", "sess-2", []string{"-p"},
 			[]string{"--session", "sess-2", "-p"}},
 		{"opencode", "opencode", "oc-3", nil,
-			[]string{"run", "-s", "oc-3", "--auto", "--standalone"}},
+			[]string{"run", "-s", "oc-3", "--auto"}},
 		{"codex", "codex", "cx-4", nil,
 			[]string{"exec", "resume", "cx-4", "-", "--dangerously-bypass-approvals-and-sandbox"}},
 		{"hands", "hands", "h-5", nil,
