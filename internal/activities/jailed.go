@@ -64,14 +64,11 @@ func jailedAgentCLI(agent string) (selected string, headless, output []string, e
 		// opencode reads the prompt from piped stdin; --auto approves
 		// everything not explicitly denied. Plain text
 		// mode, so Thinking stays empty; capturing it means parsing
-		// opencode's --format json event stream. --standalone keeps the
-		// round off opencode's shared background server (its 2.x default):
-		// that server cannot persist across a one-shot jail, and the client
-		// hangs at "Starting background server..." (ai-jail 2.2.1's release
-		// note, issue 137) — the flag runs a private server for this
-		// invocation instead (verified present on the host opencode
-		// 2.0.25's run subcommand).
-		return "opencode", []string{"run", "--auto", "--standalone"}, nil, nil
+		// opencode's --format json event stream. The run subcommand supports
+		// --auto and -m; --standalone is not supported in OpenCode 1.19.5
+		// (verified on the worker host) and would cause the process to exit
+		// before agent work begins.
+		return "opencode", []string{"run", "--auto"}, nil, nil
 	case "pi":
 		// -p is pi's print mode: one prompt (piped stdin is merged into it,
 		// matching the transport below), response printed, exit. pi has no

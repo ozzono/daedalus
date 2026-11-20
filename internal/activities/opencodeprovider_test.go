@@ -498,7 +498,6 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 				"opencode",
 				"run",
 				"--auto",
-				"--standalone",
 				"-m",
 				opencodeProviderID + "/glm-selfhost"},
 		), "ai-jail")
@@ -555,7 +554,7 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 				"--mask",
 				homeClaudeMask(t)},
 			ocMount,
-			[]string{"--", "opencode", "run", "--auto", "--standalone"},
+			[]string{"--", "opencode", "run", "--auto"},
 		), "ai-jail")
 	})
 
@@ -608,7 +607,6 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 				"-s",
 				"oc-1",
 				"--auto",
-				"--standalone",
 				"-m",
 				opencodeProviderID + "/glm-selfhost"},
 		), "ai-jail")
