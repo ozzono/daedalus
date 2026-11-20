@@ -556,6 +556,32 @@ func IsTestOnlyHandoff(reply string) bool {
 	return false
 }
 
+// EscalationHandoff is the machine marker a tester ends its reply with
+// when the failure is implementation-caused and no test change can fix it:
+// the exact last non-empty line, the same shape as the reviewer verdict
+// protocol — a marker mentioned anywhere else in the reply is not a
+// hand-off.
+const EscalationHandoff = "TEST-ESCALATION HANDOFF"
+
+// IsTestEscalationHandoff reports whether reply ends with the EscalationHandoff
+// line — the tester session's structured "this failure needs a rebuild, not
+// a test change". The line is compared decoration-tolerant: surrounding
+// markdown bold/italics and whitespace are stripped before the match, because
+// a tester that emits the emphasized form ("**TEST-ESCALATION HANDOFF**")
+// means the hand-off, and a parse that misses it keeps the red round looping
+// back to the tester instead of routing through the rebuild cycle.
+func IsTestEscalationHandoff(reply string) bool {
+	lines := strings.Split(strings.TrimSpace(reply), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		return strings.ReplaceAll(line, "*", "") == EscalationHandoff
+	}
+	return false
+}
+
 // TestsFix feeds phase-2 (tests ↔ test review) failures back to the agent:
 // the failing test output, the test-review comments, or both. bugDir is the
 // configured out-of-scope-bug filing folder; empty drops the bug policy from
