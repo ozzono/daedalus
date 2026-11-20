@@ -413,6 +413,11 @@ exit 0`,
 			wt := t.TempDir()
 			rec := installCotProgressRecorder(t, 10*time.Millisecond)
 			stubBin(t, "ai-jail", c.stub)
+			// The opencode attribution snapshot fails its list: opencode is
+			// exempt, so the round launches without a host `opencode` binary
+			// answering the snapshot — its answer could never move the signal
+			// count, but a slow one would stall the round's staging.
+			stubBin(t, "opencode", "exit 1")
 
 			// The worktree holds no transcript at round start: the loop's
 			// baseline is the zero time, so the file written mid-round is

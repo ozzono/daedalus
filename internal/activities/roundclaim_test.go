@@ -1010,6 +1010,11 @@ func TestRunJailedAgentActivityAttributionPreflight(t *testing.T) {
 		fakeHome(t)
 		wt := t.TempDir()
 		log := newStubLog(t)
+		// Pre-create the log so a round that fails before spawn — never
+		// invoking ai-jail, hence never appending — parses as zero calls.
+		if err := os.WriteFile(log, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		stubBin(t, "ai-jail", `echo "the refused round must never launch" >&2; exit 1`)
 		// The claude project dir cannot be listed: a file stands where the
 		// transcript dir belongs — deterministic under any uid, unlike a
@@ -1037,10 +1042,16 @@ func TestRunJailedAgentActivityAttributionPreflight(t *testing.T) {
 		if brokenResume(err) {
 			t.Error("the preflight refusal classified as broken-resume; a fresh start would only re-fail it")
 		}
-		// The refusal lands before the claim write: the record carries no
-		// claim for the refused round.
-		if st, _ := readSessionState(wt); len(st.Rounds) != 0 {
-			t.Errorf("the refused round left %d claim(s) on record, want none", len(st.Rounds))
+		// The refusal lands inside the round runner, after the caller's
+		// pre-launch claim seed (RoundAttribution): the record keeps
+		// exactly that seeded claim, and it carries no session id —
+		// nothing the refused round could have attributed.
+		st, _ := readSessionState(wt)
+		if len(st.Rounds) != 1 {
+			t.Fatalf("the refused round left %d claim(s) on record, want the one caller-seeded claim", len(st.Rounds))
+		}
+		if st.Rounds[0].SessionID != "" {
+			t.Errorf("the refused round claimed session %q, want none", st.Rounds[0].SessionID)
 		}
 		for _, call := range readCalls(t, log) {
 			if len(call.Args) > 0 && call.Args[0] == "--worktree" {

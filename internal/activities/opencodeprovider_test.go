@@ -459,6 +459,11 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 		wt := gitRepo(t)
 		log := newStubLog(t)
 		stubBin(t, "ai-jail", "exit 0")
+		// The attribution preflight's session list fails: opencode is exempt
+		// by construction, so the round launches. The stub is silent, not
+		// stubBin — the snapshot's own call would otherwise log into the
+		// count pinned at one launch.
+		silentBin(t, "opencode", "exit 1")
 
 		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 			WorktreePath: wt,
@@ -521,6 +526,11 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 		t.Setenv("DAEDALUS_AGENT", "opencode")
 		log := newStubLog(t)
 		stubBin(t, "ai-jail", "exit 0")
+		// The attribution preflight's session list fails: opencode is exempt
+		// by construction, so the round launches. The stub is silent, not
+		// stubBin — the snapshot's own call would otherwise log into the
+		// count pinned at one launch.
+		silentBin(t, "opencode", "exit 1")
 
 		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 			WorktreePath: gitRepo(t),
@@ -560,6 +570,11 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 		wt := gitRepo(t)
 		log := newStubLog(t)
 		stubBin(t, "ai-jail", "exit 0")
+		// The attribution preflight's session list fails: opencode is exempt
+		// by construction, so the round launches. The stub is silent, not
+		// stubBin — the snapshot's own call would otherwise log into the
+		// count pinned at one launch.
+		silentBin(t, "opencode", "exit 1")
 
 		if _, err := runJailedRound(context.Background(), os.Environ(), "", "opencode", wt, "fix the bug",
 			agentResumeArgs("opencode", "oc-1", nil)...); err != nil {

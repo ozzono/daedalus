@@ -70,6 +70,11 @@ func scrubBugFilingEnv(t *testing.T) {
 // stages its own copy at startup and every $STUB_LOG reference — preamble
 // and body alike — resolves without any ambient passthrough. The bake
 // happens at creation time, so stubBin must be called after newStubLog.
+//
+// For a command production runs outside the stubbed round — the
+// attribution preflight's `opencode session list`, shelled before any
+// launch — its invocations must stay out of the logged count: use
+// silentBin.
 func stubBin(t *testing.T, name, body string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -100,6 +105,25 @@ echo "ENV:AIDER_WEAK_MODEL=$AIDER_WEAK_MODEL" >> "$STUB_LOG"
 echo "ENV:AIDER_EDITOR_MODEL=$AIDER_EDITOR_MODEL" >> "$STUB_LOG"
 env | sed 's/^/ENV:/' >> "$STUB_LOG"
 ` + body + "\n"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub %s: %v", name, err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// silentBin installs an executable shell script named name earlier on PATH
+// that runs body and logs nothing. stubBin's preamble appends a
+// "=== CALL ===" block to $STUB_LOG on every invocation — including a
+// command the code under test runs outside the stubbed round, like the
+// attribution preflight's session list — which would land in a log whose
+// count a test pins at the round's launches alone. A host binary can never
+// pollute that log either way: the path is baked into the stub's script
+// text, so only stub-installed scripts know it.
+func silentBin(t *testing.T, name, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" + body + "\n"
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("write stub %s: %v", name, err)
