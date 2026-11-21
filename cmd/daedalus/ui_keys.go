@@ -1,0 +1,1248 @@
+// The dashboard's Keys tab (D21): the managed key pool's operational view —
+// the entry table with its identity, status, consumer, queue, and usage
+// columns, the add/edit form with the D18 controls (test probe, consumed
+// delete, dry re-enable, alias-collision warning), and the seats section
+// (D20) with its form. Everything reads the pool in-process: the persistent
+// half through the store handle, the runtime half (hold queues, probe
+// journal, stopped FIFO) through the pool object — so a pool that is not
+// wired degrades to the store alone, "—" in every runtime cell, and memory
+// mode (no store at all) renders the not-wired face. The same file builds
+// the /metrics tab's managed-keys fold with its parallel Seats section
+// (D10/D20): per-entry and per-seat folds over the relay ledger, never
+// merged into the worker bands.
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ozzono/daedalus/internal/metricsrelay"
+)
+
+// keyEditConfirm is the edit submit's confirm text (D18): the operator
+// hears the edit's real semantics before it lands — no worker-side
+// interruption, the rebalance face of a shrink, and where excess workers
+// wait.
+const keyEditConfirm = "Save this edit? No worker is interrupted — a tier or max-workers/max-runs shrink rebalances placements, and excess workers sleep at the throttle gate until a slot frees."
+
+// uiKeysView is the Keys tab's polled body: the entry table, the seats
+// table, and the pool's unserved stopped-FIFO in stop order (D16).
+type uiKeysView struct {
+	Rows  []uiKeyRow
+	Stops []uiStopRow
+	Seats []uiSeatRow
+	// NotWired is memory mode: no store, no pool — nothing to render.
+	NotWired bool
+	// Degraded is the relay-down face: the store renders the entries, and
+	// every runtime cell answers "—" rather than an invented zero.
+	Degraded bool
+	StoreErr string
+}
+
+// uiKeyRow is one entry's display-ready row. Runtime faces (holds, probe)
+// stay empty when degraded; the template renders the dash for them.
+type uiKeyRow struct {
+	Alias         string
+	Wire          string
+	Host          string
+	KeyMasked     string
+	Tier          int
+	CapWorkers    string
+	CapRuns       string
+	Enabled       bool
+	Status        string
+	Badge         string
+	Note          string
+	Probe         string
+	Workers       []string
+	Seats         []string
+	HoldCount     int
+	Holding       []string
+	Calls         int64
+	In, Out       int64
+	Cost          string
+	Dryable       bool
+	DeleteConfirm string
+}
+
+// uiSeatRow is one seat's display-ready row (D20).
+type uiSeatRow struct {
+	Name          string
+	HasSecret     bool
+	BoundAlias    string
+	BoundState    string
+	Priority      int
+	Enabled       bool
+	Calls         int64
+	In, Out       int64
+	Cost          string
+	DeleteConfirm string
+}
+
+// uiStopRow is one unserved stopped-FIFO entry, in stop order.
+type uiStopRow struct {
+	Wire     string
+	Worker   string
+	Reason   string
+	Priority int
+	At       string
+}
+
+// keyUsageFold is one consumer's ledger fold: calls, tokens, and the
+// render-time cost of the priced models (Priced gates the cost cell — an
+// unpriced consumer renders the dash, never a zero).
+type keyUsageFold struct {
+	Calls   int64
+	In, Out int64
+	priced  bool
+	cost    float64
+}
+
+// cost renders the fold's cost cell: fmtUSD when any call carried a priced
+// model, the dash otherwise.
+func (u keyUsageFold) renderCost() string {
+	if !u.priced {
+		return "—"
+	}
+	return fmtUSD(u.cost)
+}
+
+// keysView folds the store, the ledger, and the pool's runtime faces into
+// the Keys tab's body. Store failures degrade loudly (the error note); a
+// missing pool degrades per cell; empty consumer and queue cells render
+// explicit empty states.
+func (s *uiServer) keysView() uiKeysView {
+	if s.mstore == nil {
+		return uiKeysView{NotWired: true}
+	}
+	now := time.Now()
+	v := uiKeysView{Degraded: s.pool == nil}
+	keys, err := s.mstore.Keys()
+	if err != nil {
+		v.StoreErr = err.Error()
+		return v
+	}
+	workersByAlias := map[string][]string{}
+	if asg, err := s.mstore.Assignments(); err != nil {
+		log.Printf("dash: read assignments for the keys view: %v", err)
+	} else {
+		for _, a := range asg {
+			workersByAlias[a.Alias] = append(workersByAlias[a.Alias], a.Worker)
+		}
+	}
+	seatsByAlias := map[string][]string{}
+	var seatRows []metricsrelay.Seat
+	if rows, err := s.mstore.Seats(); err != nil {
+		log.Printf("dash: read seats for the keys view: %v", err)
+	} else {
+		seatRows = rows
+		for _, st := range rows {
+			seatsByAlias[st.BoundAlias] = append(seatsByAlias[st.BoundAlias], st.Name)
+		}
+	}
+	// Runtime overlay: the pool's own face. Degraded, the maps stay empty
+	// and every runtime cell answers the dash.
+	holding := map[string][]string{}
+	probe := map[string]metricsrelay.ProbeResult{}
+	if s.pool != nil {
+		for _, ks := range s.pool.Snapshot() {
+			holding[ks.Alias] = ks.Holding
+			if ks.LastProbe != nil {
+				probe[ks.Alias] = *ks.LastProbe
+			}
+		}
+		for _, st := range s.pool.Stops() {
+			v.Stops = append(v.Stops, uiStopRow{
+				Wire:     st.Wire,
+				Worker:   st.Worker,
+				Reason:   st.Reason,
+				Priority: st.Priority,
+				At:       relTime(st.At, now),
+			})
+		}
+	}
+	entries := s.ledgerEntries()
+	prices := s.currentPrices()
+	usage := foldKeyUsage(entries, prices)
+	seatUsage := foldSeatUsage(entries, prices)
+	for i := range keys {
+		k := &keys[i]
+		workers := workersByAlias[k.Alias]
+		bound := seatsByAlias[k.Alias]
+		status, badge := keyStatusOf(k, now)
+		row := uiKeyRow{
+			Alias:         k.Alias,
+			Wire:          k.Wire,
+			Host:          urlHost(k.URL),
+			KeyMasked:     metricsrelay.MaskKey(k.Key),
+			Tier:          k.Tier,
+			CapWorkers:    capCell(k.MaxWorkers, metricsrelay.EffectiveMaxWorkers(*k)),
+			CapRuns:       capCell(k.MaxRuns, metricsrelay.EffectiveMaxRuns(*k)),
+			Enabled:       k.Enabled,
+			Status:        status,
+			Badge:         badge,
+			Note:          keyStatusNote(k, now),
+			Workers:       workers,
+			Seats:         bound,
+			HoldCount:     len(holding[k.Alias]),
+			Holding:       holding[k.Alias],
+			Dryable:       k.DryKind != "" && !k.Expired(now),
+			Cost:          "—", // no ledger fold yet — explicit empty, never blank
+			DeleteConfirm: keyDeleteConfirm(k.Alias, workers, bound),
+		}
+		if pr, ok := probe[k.Alias]; ok {
+			verdict := "refused"
+			if pr.Live {
+				verdict = "live"
+			}
+			row.Probe = fmt.Sprintf("%s · status %d · %s", verdict, pr.Status, relTime(pr.At, now))
+		}
+		if u, ok := usage[k.Alias]; ok {
+			row.Calls, row.In, row.Out, row.Cost = u.Calls, u.In, u.Out, u.renderCost()
+		}
+		v.Rows = append(v.Rows, row)
+	}
+	for _, st := range seatRows {
+		row := uiSeatRow{
+			Name:          st.Name,
+			HasSecret:     st.Secret != "",
+			BoundAlias:    st.BoundAlias,
+			Priority:      st.Priority,
+			Enabled:       st.Enabled,
+			Cost:          "—", // no ledger fold yet — explicit empty, never blank
+			DeleteConfirm: "Delete seat " + st.Name + "? Its /seat/" + st.Name + "/… endpoint answers not-found from the next request.",
+		}
+		if bk, found, err := s.mstore.Key(st.BoundAlias); err != nil {
+			row.BoundState = "unreadable"
+		} else if !found {
+			row.BoundState = "deleted"
+		} else {
+			row.BoundState, _ = keyStatusOf(&bk, now)
+		}
+		if u, ok := seatUsage[st.Name]; ok {
+			row.Calls, row.In, row.Out, row.Cost = u.Calls, u.In, u.Out, u.renderCost()
+		}
+		v.Seats = append(v.Seats, row)
+	}
+	return v
+}
+
+// keyStatusOf names an entry's pool face: expired first (D23 — an expired
+// entry is dry-permanent-like everywhere), then the dry kinds, then the
+// pool toggle.
+func keyStatusOf(k *metricsrelay.ManagedKey, now time.Time) (status, badge string) {
+	switch {
+	case k.Expired(now):
+		return "expired", "b-fail"
+	case k.DryKind == metricsrelay.DryPermanent:
+		return "permanent-dry", "b-fail"
+	case k.DryKind != "":
+		return "dry (" + k.DryKind + ")", "b-wait"
+	case !k.Enabled:
+		return "disabled", "b-idle"
+	default:
+		return "live", "b-run"
+	}
+}
+
+// keyStatusNote is the status cell's second line: dried-at plus the
+// humanized expected refill, the permanent face, or the expiry wording —
+// exactly the D21/D23 faces.
+func keyStatusNote(k *metricsrelay.ManagedKey, now time.Time) string {
+	switch {
+	case k.Expired(now):
+		return "expired " + k.ExpiresAt.Local().Format("2006-01-02 15:04") + " — set to the future or clear to revive"
+	case k.DryKind == metricsrelay.DryPermanent:
+		if !k.DrySince.IsZero() {
+			return "dried " + relTime(k.DrySince, now) + " — manual re-enable only"
+		}
+		return "manual re-enable only"
+	case k.DryKind != "":
+		note := ""
+		if !k.DrySince.IsZero() {
+			note = "dried " + relTime(k.DrySince, now) + " · "
+		}
+		if now.Before(k.DryUntil) {
+			return note + "refill " + humanizeIn(k.DryUntil.Sub(now))
+		}
+		return note + "reprobe pending"
+	case k.ExpiresAt != nil:
+		return "expires " + k.ExpiresAt.Local().Format("2006-01-02 15:04")
+	}
+	return ""
+}
+
+// humanizeIn renders a wait until a stated boundary the way the status
+// cell reads: "in 12m", "in 3h", "in 5d".
+func humanizeIn(d time.Duration) string {
+	switch {
+	case d <= 0:
+		return "now"
+	case d < time.Minute:
+		return fmt.Sprintf("in %ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("in %dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("in %dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("in %dd", int(d.Hours()/24))
+	}
+}
+
+// capCell renders an effective cap: the override shown plain, the tier
+// default noted when inherited (D12/D21).
+func capCell(override, effective int) string {
+	if override > 0 {
+		return strconv.Itoa(effective)
+	}
+	return strconv.Itoa(effective) + " (tier default)"
+}
+
+// urlHost renders an entry's bare origin as its host — the identity
+// column's endpoint face.
+func urlHost(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return raw
+}
+
+// keyDeleteConfirm is the delete button's confirm text (D18): the consumers
+// named, the mid-work stop stated, the cascade declared.
+func keyDeleteConfirm(alias string, workers, seats []string) string {
+	var b strings.Builder
+	b.WriteString("Delete key ")
+	b.WriteString(alias)
+	b.WriteString("?")
+	if len(workers) > 0 {
+		b.WriteString(" Assigned workers: ")
+		b.WriteString(strings.Join(workers, ", "))
+		b.WriteString(".")
+	}
+	if len(seats) > 0 {
+		b.WriteString(" Bound seats: ")
+		b.WriteString(strings.Join(seats, ", "))
+		b.WriteString(".")
+	}
+	if len(workers) == 0 && len(seats) == 0 {
+		b.WriteString(" Nothing consumes it.")
+	}
+	b.WriteString(" The key_assignments cascade and in-flight rounds die loud pool-config at their next request.")
+	return b.String()
+}
+
+// foldKeyUsage folds the ledger per pool entry alias — managed rows stamp
+// the serving entry, redirected ones included. A worker-registered
+// key_alias colliding with an enrolled alias folds into the same row until
+// renamed: the D10 caveat the collision warning exists for.
+func foldKeyUsage(entries []metricsrelay.Entry, prices map[string]modelPrice) map[string]keyUsageFold {
+	out := map[string]keyUsageFold{}
+	for _, e := range entries {
+		if e.Alias == "" {
+			continue
+		}
+		u := out[e.Alias]
+		u.Calls++
+		u.In += inputTokensTotal(e)
+		u.Out += e.OutputTokens
+		if p, ok := prices[e.Model]; ok {
+			u.priced = true
+			u.cost += entryCost(e, p)
+		}
+		out[e.Alias] = u
+	}
+	return out
+}
+
+// foldSeatUsage folds the ledger per seat (D20): seat rows carry the
+// seat:<name> pseudo-worker and the seat consumer type.
+func foldSeatUsage(entries []metricsrelay.Entry, prices map[string]modelPrice) map[string]keyUsageFold {
+	out := map[string]keyUsageFold{}
+	for _, e := range entries {
+		if e.ConsumerType != metricsrelay.ConsumerSeat {
+			continue
+		}
+		name, ok := strings.CutPrefix(e.Worker, "seat:")
+		if !ok || name == "" {
+			continue
+		}
+		u := out[name]
+		u.Calls++
+		u.In += inputTokensTotal(e)
+		u.Out += e.OutputTokens
+		if p, ok := prices[e.Model]; ok {
+			u.priced = true
+			u.cost += entryCost(e, p)
+		}
+		out[name] = u
+	}
+	return out
+}
+
+// uiKeyForm is the entry add/edit form's state, carried whole through a
+// failed submit so the operator's input never clears (the price-editor
+// posture: a server-rendered form re-rendered with the errors inline).
+// The key material itself is never carried back out — only its mask, as
+// the password input's placeholder.
+type uiKeyForm struct {
+	Editing    bool
+	Alias      string
+	Wire       string
+	URL        string
+	KeyMasked  string
+	Models     string
+	Tier       int
+	MaxWorkers string
+	MaxRuns    string
+	Expires    string
+	Enabled    bool
+	DryKind    string
+	Expired    bool
+	// SubmitConfirm is the edit submit's hx-confirm text (D18) — empty on
+	// a create, where no confirm is due.
+	SubmitConfirm string
+	Errors        map[string]string
+	Err           string
+	Collision     []string
+}
+
+// uiBoundKeyOption is one bound-key selector row: eligible entries, the
+// seat's current binding kept visible even when it left the eligible set
+// (disabled, expired, or its key deleted) so the operator sees what the
+// seat rides today and why it should move.
+type uiBoundKeyOption struct {
+	Alias    string
+	Label    string
+	Selected bool
+}
+
+// uiSeatForm is the seat form's state (D20): name, optional write-only
+// secret, the one bound key, priority default 1 downgradeable to 2/3, and
+// the enabled toggle.
+type uiSeatForm struct {
+	Editing    bool
+	Name       string
+	HasSecret  bool
+	BoundAlias string
+	Priority   int
+	Enabled    bool
+	Options    []uiBoundKeyOption
+	Errors     map[string]string
+	Err        string
+}
+
+// uiKeyTest is the Test button's result fragment (D18): the probe's
+// verdict plus the optional models listing.
+type uiKeyTest struct {
+	Alias     string
+	Live      bool
+	Status    int
+	Err       string
+	Models    []string
+	ModelsErr string
+	At        string
+}
+
+// keysPageData is the Keys tab page's whole payload: the polled view, the
+// two forms (rendered outside the polled region — a poll may never swap
+// editable inputs), and the post-save flash with its collision banner.
+type keysPageData struct {
+	Chrome    uiChrome
+	View      uiKeysView
+	KeyForm   uiKeyForm
+	SeatForm  uiSeatForm
+	Flash     string
+	Collision []string
+}
+
+func (s *uiServer) pageKeys(w http.ResponseWriter, req *http.Request) {
+	s.render(w, http.StatusOK, "page_keys", s.keysPageData(req))
+}
+
+// fragKeys is the Keys tab's polled region: the tables and the FIFO strip
+// alone.
+func (s *uiServer) fragKeys(w http.ResponseWriter, req *http.Request) {
+	s.renderFrag(w, req, "frag_keys", s.keysView())
+}
+
+func (s *uiServer) keysPageData(req *http.Request) keysPageData {
+	d := keysPageData{
+		Chrome:   uiChromeFor("keys", "daedalus — keys"),
+		View:     s.keysView(),
+		KeyForm:  s.keyFormFor(req.URL.Query().Get("edit")),
+		SeatForm: s.seatFormFor(req.URL.Query().Get("seat")),
+	}
+	if saved := req.URL.Query().Get("saved"); saved != "" {
+		d.Flash = "saved key " + saved + "."
+		if k, found, err := s.mstoreKey(saved); err == nil && found {
+			d.Collision = s.aliasCollision(saved, k.Wire)
+		}
+	}
+	if saved := req.URL.Query().Get("seatSaved"); saved != "" {
+		d.Flash = "saved seat " + saved + "."
+	}
+	return d
+}
+
+// mstoreKey is the nil-safe store read the flash path uses.
+func (s *uiServer) mstoreKey(alias string) (metricsrelay.ManagedKey, bool, error) {
+	if s.mstore == nil {
+		return metricsrelay.ManagedKey{}, false, nil
+	}
+	return s.mstore.Key(alias)
+}
+
+// aliasCollision names the workers whose registered key_alias equals the
+// alias (D18) — the collision warning's source. Empty means no collision.
+func (s *uiServer) aliasCollision(alias, wire string) []string {
+	if s.registry == nil || alias == "" {
+		return nil
+	}
+	var workers []string
+	for _, v := range s.registry.Views() {
+		if v.Aliases[wire] == alias {
+			workers = append(workers, v.Worker)
+		}
+	}
+	sort.Strings(workers)
+	return workers
+}
+
+// keyFormFor builds the form state for one alias ("" = the blank create
+// form). The form renders outside the polled region, so its values are
+// read once per page render, never per poll.
+func (s *uiServer) keyFormFor(alias string) uiKeyForm {
+	form := uiKeyForm{
+		Wire:    metricsrelay.WireAnthropic,
+		Tier:    1,
+		Enabled: true,
+		Errors:  map[string]string{},
+	}
+	if alias == "" || s.mstore == nil {
+		return form
+	}
+	k, found, err := s.mstore.Key(alias)
+	if err != nil || !found {
+		return form
+	}
+	form.Editing = true
+	form.Alias = k.Alias
+	form.Wire = k.Wire
+	form.URL = k.URL
+	form.KeyMasked = metricsrelay.MaskKey(k.Key)
+	form.Models = strings.Join(k.Models, ", ")
+	form.Tier = k.Tier
+	if k.MaxWorkers > 0 {
+		form.MaxWorkers = strconv.Itoa(k.MaxWorkers)
+	}
+	if k.MaxRuns > 0 {
+		form.MaxRuns = strconv.Itoa(k.MaxRuns)
+	}
+	if k.ExpiresAt != nil {
+		form.Expires = k.ExpiresAt.Local().Format("2006-01-02T15:04")
+	}
+	form.Enabled = k.Enabled
+	form.DryKind = k.DryKind
+	form.Expired = k.Expired(time.Now())
+	form.SubmitConfirm = keyEditConfirm
+	// The disable half of the D20 micro-gap ⑤: the same confirm names the
+	// seats a disabled (or deleted) key leaves to the redirect.
+	if seats, err := s.mstore.SeatsBoundTo(k.Alias); err == nil && len(seats) > 0 {
+		form.SubmitConfirm += " Bound seats " + strings.Join(seats, ", ") + " ride the pool's redirect while the key is out."
+	}
+	form.Collision = s.aliasCollision(k.Alias, k.Wire)
+	return form
+}
+
+// seatFormFor builds the seat form's state for one name ("" = the blank
+// create form, priority 1 preselected).
+func (s *uiServer) seatFormFor(name string) uiSeatForm {
+	form := uiSeatForm{
+		Priority: 1,
+		Enabled:  true,
+		Errors:   map[string]string{},
+		Options:  s.seatOptions(""),
+	}
+	if name == "" || s.mstore == nil {
+		return form
+	}
+	st, found, err := s.mstore.Seat(name)
+	if err != nil || !found {
+		return form
+	}
+	form.Editing = true
+	form.Name = st.Name
+	form.HasSecret = st.Secret != ""
+	form.BoundAlias = st.BoundAlias
+	form.Priority = st.Priority
+	form.Enabled = st.Enabled
+	form.Options = s.seatOptions(st.BoundAlias)
+	return form
+}
+
+// seatOptions lists the bound-key selector's rows: enabled, non-expired
+// entries (the re-bind block, D20 micro-gap ⑤), plus the seat's current
+// binding kept visible when it no longer qualifies — labeled with why.
+func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
+	if s.mstore == nil {
+		return nil
+	}
+	keys, err := s.mstore.Keys()
+	if err != nil {
+		return nil
+	}
+	now := time.Now()
+	opts := make([]uiBoundKeyOption, 0, len(keys))
+	haveCurrent := false
+	for i := range keys {
+		k := &keys[i]
+		if k.Alias == current {
+			haveCurrent = true
+		}
+		eligible := k.Enabled && !k.Expired(now)
+		if !eligible && k.Alias != current {
+			continue // the re-bind block: not offered for a new binding
+		}
+		label := k.Alias + " · " + k.Wire
+		if !eligible {
+			switch {
+			case k.Expired(now):
+				label += " · expired — current binding"
+			default:
+				label += " · disabled — current binding"
+			}
+		}
+		opts = append(opts, uiBoundKeyOption{Alias: k.Alias, Label: label, Selected: k.Alias == current})
+	}
+	if current != "" && !haveCurrent {
+		// The binding names a deleted key: kept visible so the operator
+		// sees the seat is riding a ghost and picks a live key.
+		opts = append(opts, uiBoundKeyOption{Alias: current, Label: current + " · deleted — pick another key", Selected: true})
+	}
+	sort.Slice(opts, func(i, j int) bool { return opts[i].Label < opts[j].Label })
+	return opts
+}
+
+// saveKey upserts the submitted entry (create, or an edit that preserves
+// the enrollment age, the live dry state, and the last-used stamp — the
+// dry re-enable is the dry state's only writer). The key field is
+// write-only: blank on an edit keeps the stored material, and the
+// submitted material never rides the re-rendered form. The expiry field
+// is the D23 revival: clearing or future-dating returns an expired entry
+// to the pool with no probe and no re-enable — the store write is the
+// whole mechanism, eligibility reads the row fresh.
+func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
+	fail := func(form uiKeyForm) {
+		if req.Header.Get("HX-Request") != "" {
+			s.render(w, http.StatusOK, "frag_key_form", form)
+			return
+		}
+		// The page path rides keysPageData so the seat form keeps its
+		// preselected priority and its bound-key options; only the key
+		// form is the failed submit's re-render.
+		d := s.keysPageData(req)
+		d.KeyForm = form
+		s.render(w, http.StatusOK, "page_keys", d)
+	}
+	if s.mstore == nil {
+		form := uiKeyForm{Errors: map[string]string{}}
+		form.Err = "the managed pool is not wired — the keys screen needs the sqlite metrics store"
+		fail(form)
+		return
+	}
+	if err := req.ParseForm(); err != nil {
+		form := uiKeyForm{Errors: map[string]string{}}
+		form.Err = "read form: " + err.Error()
+		fail(form)
+		return
+	}
+	alias := strings.TrimSpace(req.FormValue("alias"))
+	stored, found, err := s.mstore.Key(alias)
+	if err != nil || !found {
+		stored, found = metricsrelay.ManagedKey{}, false
+	}
+	form := uiKeyForm{
+		Editing:    found,
+		Alias:      alias,
+		Wire:       req.FormValue("wire"),
+		URL:        strings.TrimSpace(req.FormValue("url")),
+		Models:     req.FormValue("models"),
+		MaxWorkers: strings.TrimSpace(req.FormValue("max_workers")),
+		MaxRuns:    strings.TrimSpace(req.FormValue("max_runs")),
+		Expires:    strings.TrimSpace(req.FormValue("expires")),
+		Enabled:    req.FormValue("enabled") != "",
+		Errors:     map[string]string{},
+	}
+	if found {
+		form.KeyMasked = metricsrelay.MaskKey(stored.Key)
+		form.DryKind = stored.DryKind
+		form.Expired = stored.Expired(time.Now())
+		form.SubmitConfirm = keyEditConfirm
+	}
+	if t, err := strconv.Atoi(strings.TrimSpace(req.FormValue("tier"))); err == nil {
+		form.Tier = t // the re-render keeps the operator's pick
+	}
+	k, errs := keyFromForm(form, req.FormValue("key"), req.FormValue("tier"), stored, found)
+	form.Errors = errs
+	if len(errs) > 0 {
+		fail(form)
+		return
+	}
+	if err := s.mstore.PutKey(k); err != nil {
+		form.Err = err.Error()
+		fail(form)
+		return
+	}
+	s.golensSyncLayout()
+	s.seeOtherKeys(w, req, "/keys?saved="+url.QueryEscape(k.Alias))
+}
+
+// keyFromForm validates the submitted fields — the inline-error set — and
+// builds the entry. found selects the edit semantics: a blank key keeps
+// the stored material; the enrollment age rides the store's conflict
+// clause, and the live dry state and the last-used stamp are carried from
+// the stored row (PutKey takes those columns from the written struct, so
+// a fresh struct would wipe them — reviving a dry entry and dropping the
+// pool's LRU stamp; the dry re-enable is the dry state's only writer);
+// the pool toggle and the expiry take the form's values.
+func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrelay.ManagedKey, found bool) (metricsrelay.ManagedKey, map[string]string) {
+	errs := map[string]string{}
+	k := metricsrelay.ManagedKey{
+		Alias:     form.Alias,
+		Wire:      form.Wire,
+		URL:       form.URL,
+		Models:    splitModels(form.Models),
+		UpdatedAt: time.Now(),
+	}
+	if k.Alias == "" {
+		errs["alias"] = "an alias is required."
+	} else if strings.ContainsAny(k.Alias, "/\x00") {
+		errs["alias"] = "the alias may not contain '/'."
+	}
+	switch k.Wire {
+	case metricsrelay.WireAnthropic, metricsrelay.WireOpenAI:
+	default:
+		errs["wire"] = "pick a wire."
+	}
+	if u, err := url.Parse(k.URL); err != nil || u.Scheme == "" || u.Host == "" {
+		errs["url"] = "the upstream url needs a scheme and a host."
+	} else if u.Path != "" && u.Path != "/" {
+		errs["url"] = "entries are bare origins (scheme://host) — the request path comes from the staged relay path."
+	}
+	// Write-only key: re-submitted only on change — blank on an edit keeps
+	// the stored material; a create needs it.
+	if keyMaterial != "" {
+		k.Key = keyMaterial
+	} else if found {
+		k.Key = stored.Key
+	} else {
+		errs["key"] = "paste the key material — it is stored once and never rendered back."
+	}
+	tier, err := strconv.Atoi(strings.TrimSpace(tierStr))
+	if err != nil || tier < 1 || tier > 3 {
+		errs["tier"] = "the tier is 1, 2, or 3."
+	} else {
+		k.Tier = tier
+	}
+	if mw, err := parseOptInt(form.MaxWorkers); err != nil {
+		errs["max_workers"] = "max workers is a whole number, empty for the tier default."
+	} else {
+		k.MaxWorkers = mw
+	}
+	if mr, err := parseOptInt(form.MaxRuns); err != nil {
+		errs["max_runs"] = "max runs is a whole number, empty for the tier default."
+	} else {
+		k.MaxRuns = mr
+	}
+	// The optional expiry: empty clears it (itself the D23 revival — the
+	// eligibility checks read the row fresh, so the next request finds the
+	// entry back in the pool, no probe, no re-enable).
+	if form.Expires != "" {
+		exp, err := parseExpiry(form.Expires)
+		if err != nil {
+			errs["expires"] = "the expiry is a date or date-time."
+		} else {
+			k.ExpiresAt = exp
+		}
+	}
+	if found {
+		k.DryKind, k.DryUntil, k.DrySince = stored.DryKind, stored.DryUntil, stored.DrySince
+		k.LastUsed = stored.LastUsed
+	}
+	k.Enabled = form.Enabled
+	return k, errs
+}
+
+// parseOptInt reads an optional non-negative integer: empty is 0 (the
+// tier default), anything unparsable or negative errors.
+func parseOptInt(s string) (int, error) {
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%q is not a whole number", s)
+	}
+	return n, nil
+}
+
+// parseExpiry reads the expiry input: datetime-local's minute form, its
+// seconds form, or a bare date (midnight local).
+func parseExpiry(s string) (*time.Time, error) {
+	for _, layout := range []string{"2006-01-02T15:04", "2006-01-02T15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return &t, nil
+		}
+	}
+	return nil, fmt.Errorf("%q is not a date", s)
+}
+
+// deleteKey performs the confirmed delete (D18): the assignments cascade
+// — the rounds riding them die loud pool-config at their next request —
+// and the bound seats, named by the confirm, ride the pool's redirect
+// from their next request on. The confirm is the gate; the handler
+// executes what it named.
+func (s *uiServer) deleteKey(w http.ResponseWriter, req *http.Request) {
+	alias := req.PathValue("alias")
+	flash := func(msg string) {
+		s.render(w, http.StatusOK, "frag_flash", msg)
+	}
+	if s.mstore == nil {
+		flash("the managed pool is not wired")
+		return
+	}
+	_, found, err := s.mstore.Key(alias)
+	if err != nil {
+		flash("read key: " + err.Error())
+		return
+	}
+	if !found {
+		flash("no such key " + alias)
+		return
+	}
+	var workers []string
+	if asg, err := s.mstore.Assignments(); err == nil {
+		for _, a := range asg {
+			if a.Alias == alias {
+				workers = append(workers, a.Worker)
+			}
+		}
+	}
+	seats, err := s.mstore.SeatsBoundTo(alias)
+	if err != nil {
+		flash("read seat bindings: " + err.Error())
+		return
+	}
+	if err := s.mstore.DeleteAliasAssignments(alias); err != nil {
+		flash("cascade assignments: " + err.Error())
+		return
+	}
+	if err := s.mstore.DeleteKey(alias); err != nil {
+		flash("delete key: " + err.Error())
+		return
+	}
+	s.golensSyncLayout()
+	msg := "deleted " + alias + " — key_assignments cascaded; in-flight rounds die loud pool-config at their next request."
+	if len(workers) > 0 {
+		msg += " Formerly assigned: " + strings.Join(workers, ", ") + "."
+	}
+	if len(seats) > 0 {
+		msg += " Seats " + strings.Join(seats, ", ") + " ride the pool's redirect from their next request."
+	}
+	flash(msg)
+}
+
+// testKey runs the probe machinery on demand (D18): key acceptance, url
+// reachability, wire match, and the optional models listing. Diagnostic
+// only — the standing dry state is the reprobe loop's to write.
+func (s *uiServer) testKey(w http.ResponseWriter, req *http.Request) {
+	alias := req.PathValue("alias")
+	if s.pool == nil {
+		s.render(w, http.StatusOK, "frag_key_test", uiKeyTest{Alias: alias, Err: "the managed pool is not wired"})
+		return
+	}
+	rep, err := s.pool.ProbeKey(alias)
+	out := uiKeyTest{
+		Alias:     alias,
+		Live:      rep.Live,
+		Status:    rep.Status,
+		Err:       rep.Err,
+		Models:    rep.Models,
+		ModelsErr: rep.ModelsErr,
+		At:        rep.At.Format("15:04:05"),
+	}
+	if err != nil {
+		out.Err = err.Error()
+	}
+	s.render(w, http.StatusOK, "frag_key_test", out)
+}
+
+// reenableKey is the dry re-enable (D18/D23): clears the dry state and
+// enables — inert for an expired entry, whose revival is the expiry edit
+// alone.
+func (s *uiServer) reenableKey(w http.ResponseWriter, req *http.Request) {
+	alias := req.PathValue("alias")
+	flash := func(msg string) {
+		s.render(w, http.StatusOK, "frag_flash", msg)
+	}
+	if s.mstore == nil {
+		flash("the managed pool is not wired")
+		return
+	}
+	k, found, err := s.mstore.Key(alias)
+	if err != nil {
+		flash("read key: " + err.Error())
+		return
+	}
+	if !found {
+		flash("no such key " + alias)
+		return
+	}
+	if k.Expired(time.Now()) {
+		flash("re-enable is inert for " + alias + " — the key is expired; set the expiry to the future or clear it to revive")
+		return
+	}
+	k.DryKind, k.DryUntil, k.DrySince = "", time.Time{}, time.Time{}
+	k.Enabled = true
+	k.UpdatedAt = time.Now()
+	if err := s.mstore.PutKey(k); err != nil {
+		flash("re-enable: " + err.Error())
+		return
+	}
+	flash("re-enabled " + alias + " — the relay's reprobe and the orchestration loop take it from here")
+}
+
+// saveSeat upserts the seat (D20): the one bound key, the priority
+// (default 1, downgradeable to 2 or 3), the optional write-only secret —
+// blank on an edit keeps the stored one. Re-binding is blocked at the UI:
+// a seat may not take a disabled or expired key, though a standing
+// binding to one stays visible and saveable until the operator moves it.
+func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
+	fail := func(form uiSeatForm) {
+		if req.Header.Get("HX-Request") != "" {
+			s.render(w, http.StatusOK, "frag_seat_form", form)
+			return
+		}
+		s.render(w, http.StatusOK, "page_keys", keysPageData{
+			Chrome: uiChromeFor("keys", "daedalus — keys"), View: s.keysView(), SeatForm: form,
+		})
+	}
+	if s.mstore == nil {
+		form := uiSeatForm{Errors: map[string]string{}, Priority: 1}
+		form.Err = "the managed pool is not wired — the seats section needs the sqlite metrics store"
+		fail(form)
+		return
+	}
+	if err := req.ParseForm(); err != nil {
+		form := uiSeatForm{Errors: map[string]string{}, Priority: 1}
+		form.Err = "read form: " + err.Error()
+		fail(form)
+		return
+	}
+	name := strings.TrimSpace(req.FormValue("name"))
+	stored, found, err := s.mstore.Seat(name)
+	if err != nil || !found {
+		stored, found = metricsrelay.Seat{}, false
+	}
+	form := uiSeatForm{
+		Editing:    found,
+		Name:       name,
+		HasSecret:  found && stored.Secret != "",
+		BoundAlias: strings.TrimSpace(req.FormValue("bound_alias")),
+		Priority:   1,
+		Enabled:    req.FormValue("enabled") != "",
+		Errors:     map[string]string{},
+		Options:    s.seatOptions(strings.TrimSpace(req.FormValue("bound_alias"))),
+	}
+	if prio, err := strconv.Atoi(strings.TrimSpace(req.FormValue("priority"))); err != nil || prio < 1 || prio > 3 {
+		form.Errors["priority"] = "the priority is 1, 2, or 3 — 1 is the default."
+	} else {
+		form.Priority = prio
+	}
+	if form.Name == "" {
+		form.Errors["name"] = "a seat name is required."
+	} else if strings.ContainsAny(form.Name, "/\x00") {
+		form.Errors["name"] = "the seat name may not contain '/'."
+	}
+	boundKey, boundFound, err := s.mstore.Key(form.BoundAlias)
+	switch {
+	case form.BoundAlias == "":
+		form.Errors["bound_alias"] = "pick the key this seat rides — enroll a key first."
+	case err != nil:
+		form.Errors["bound_alias"] = "read key: " + err.Error()
+	case !boundFound:
+		form.Errors["bound_alias"] = "seat " + form.Name + " cannot bind unknown key " + form.BoundAlias + "."
+	case !boundKey.Enabled || boundKey.Expired(time.Now()):
+		// The re-bind block (D20 micro-gap ⑤): a new binding may not take
+		// a disabled or expired key. The seat's own standing binding is
+		// the exception — it stays saveable until moved.
+		if !(found && stored.BoundAlias == form.BoundAlias) {
+			form.Errors["bound_alias"] = "key " + form.BoundAlias + " is " + boundKeyStatusWord(&boundKey, time.Now()) + " — seats bind live keys only."
+		}
+	}
+	if len(form.Errors) > 0 {
+		fail(form)
+		return
+	}
+	st := metricsrelay.Seat{
+		Name:       form.Name,
+		Secret:     req.FormValue("secret"),
+		BoundAlias: form.BoundAlias,
+		Priority:   form.Priority,
+		Enabled:    form.Enabled,
+		UpdatedAt:  time.Now(),
+	}
+	if found {
+		st.CreatedAt = stored.CreatedAt
+		if st.Secret == "" {
+			st.Secret = stored.Secret // write-only: blank keeps the stored secret
+		}
+	}
+	if err := s.mstore.PutSeat(st); err != nil {
+		form.Err = err.Error()
+		fail(form)
+		return
+	}
+	s.golensSyncLayout()
+	s.seeOtherKeys(w, req, "/keys?seatSaved="+url.QueryEscape(st.Name))
+}
+
+// boundKeyStatusWord names a key's disqualifying state for the seat form's
+// re-bind error.
+func boundKeyStatusWord(k *metricsrelay.ManagedKey, now time.Time) string {
+	switch {
+	case k.Expired(now):
+		return "expired"
+	case !k.Enabled:
+		return "disabled"
+	default:
+		return "live"
+	}
+}
+
+// deleteSeat removes the seat binding; its endpoint answers not-found from
+// the next request (the confirm says so).
+func (s *uiServer) deleteSeat(w http.ResponseWriter, req *http.Request) {
+	name := req.PathValue("name")
+	flash := func(msg string) {
+		s.render(w, http.StatusOK, "frag_flash", msg)
+	}
+	if s.mstore == nil {
+		flash("the managed pool is not wired")
+		return
+	}
+	_, found, err := s.mstore.Seat(name)
+	if err != nil {
+		flash("read seat: " + err.Error())
+		return
+	}
+	if !found {
+		flash("no such seat " + name)
+		return
+	}
+	if err := s.mstore.DeleteSeat(name); err != nil {
+		flash("delete seat: " + err.Error())
+		return
+	}
+	s.golensSyncLayout()
+	flash("deleted seat " + name + " — its endpoint answers not-found from the next request")
+}
+
+// uiManagedKeyRow is one entry's managed-fold row (/metrics): usage,
+// dry-state, and the workers assigned to it.
+type uiManagedKeyRow struct {
+	Alias   string
+	Status  string
+	Badge   string
+	Calls   int64
+	In, Out int64
+	Cost    string
+	Workers []string
+}
+
+// uiSeatFoldRow / uiSeatKeyRow / uiSeatModelRow are the Seats section's
+// three folds: per-seat usage, the per-bound-key distribution, and the
+// per-model breakdown (D20).
+type uiSeatFoldRow struct {
+	Seat    string
+	Calls   int64
+	In, Out int64
+	Cost    string
+}
+type uiSeatKeyRow struct {
+	Seat  string
+	Alias string
+	Calls int64
+}
+type uiSeatModelRow struct {
+	Seat    string
+	Model   string
+	Calls   int64
+	In, Out int64
+}
+
+// uiManagedFold is the /metrics tab's managed block: the managed-keys fold
+// and its parallel Seats section. Nil when no store is wired (memory
+// mode) or nothing is enrolled — the fold is purely additive.
+type uiManagedFold struct {
+	Keys       []uiManagedKeyRow
+	Seats      []uiSeatFoldRow
+	SeatKeys   []uiSeatKeyRow
+	SeatModels []uiSeatModelRow
+}
+
+// managedFold builds the /metrics managed block: one ledger pass folds the
+// per-entry rows (every entry's traffic, seats included), and the seat
+// rows, per-bound-key distribution, and per-model breakdown fold beside
+// them — parallel surfaces, never merged into the worker bands (D10/D20).
+func (s *uiServer) managedFold() *uiManagedFold {
+	if s.mstore == nil {
+		return nil
+	}
+	keys, err := s.mstore.Keys()
+	if err != nil {
+		log.Printf("dash: read keys for the managed fold: %v", err)
+		return nil
+	}
+	seats, err := s.mstore.Seats()
+	if err != nil {
+		log.Printf("dash: read seats for the managed fold: %v", err)
+		return nil
+	}
+	if len(keys) == 0 && len(seats) == 0 {
+		return nil
+	}
+	now := time.Now()
+	prices := s.currentPrices()
+	f := &uiManagedFold{}
+	aliasSet := map[string]bool{}
+	for i := range keys {
+		k := &keys[i]
+		aliasSet[k.Alias] = true
+		status, badge := keyStatusOf(k, now)
+		f.Keys = append(f.Keys, uiManagedKeyRow{Alias: k.Alias, Status: status, Badge: badge, Cost: "—"})
+	}
+	if asg, err := s.mstore.Assignments(); err == nil {
+		byAlias := map[string][]string{}
+		for _, a := range asg {
+			byAlias[a.Alias] = append(byAlias[a.Alias], a.Worker)
+		}
+		for i := range f.Keys {
+			f.Keys[i].Workers = byAlias[f.Keys[i].Alias]
+		}
+	}
+	seatFold := map[string]keyUsageFold{}
+	keyFold := map[string]*keyUsageFold{}
+	seatKeyFold := map[uiSeatKeyRow]int64{}
+	seatModelFold := map[uiSeatModelRow]*keyUsageFold{}
+	for _, e := range s.ledgerEntries() {
+		if aliasSet[e.Alias] {
+			ku := keyFold[e.Alias]
+			if ku == nil {
+				ku = &keyUsageFold{}
+				keyFold[e.Alias] = ku
+			}
+			ku.Calls++
+			ku.In += inputTokensTotal(e)
+			ku.Out += e.OutputTokens
+			if p, ok := prices[e.Model]; ok {
+				ku.priced = true
+				ku.cost += entryCost(e, p)
+			}
+		}
+		if e.ConsumerType != metricsrelay.ConsumerSeat {
+			continue
+		}
+		seat, ok := strings.CutPrefix(e.Worker, "seat:")
+		if !ok || seat == "" {
+			continue
+		}
+		u := seatFold[seat]
+		u.Calls++
+		u.In += inputTokensTotal(e)
+		u.Out += e.OutputTokens
+		if p, ok := prices[e.Model]; ok {
+			u.priced = true
+			u.cost += entryCost(e, p)
+		}
+		seatFold[seat] = u
+		sk := uiSeatKeyRow{Seat: seat, Alias: e.Alias}
+		seatKeyFold[sk]++
+		sm := uiSeatModelRow{Seat: seat, Model: e.Model}
+		mu := seatModelFold[sm]
+		if mu == nil {
+			mu = &keyUsageFold{}
+			seatModelFold[sm] = mu
+		}
+		mu.Calls++
+		mu.In += inputTokensTotal(e)
+		mu.Out += e.OutputTokens
+	}
+	for i := range f.Keys {
+		if u := keyFold[f.Keys[i].Alias]; u != nil {
+			f.Keys[i].Calls, f.Keys[i].In, f.Keys[i].Out, f.Keys[i].Cost = u.Calls, u.In, u.Out, u.renderCost()
+		}
+	}
+	for _, st := range seats {
+		f.Seats = append(f.Seats, uiSeatFoldRow{
+			Seat:  st.Name,
+			Calls: seatFold[st.Name].Calls,
+			In:    seatFold[st.Name].In,
+			Out:   seatFold[st.Name].Out,
+			Cost:  seatFold[st.Name].renderCost(),
+		})
+	}
+	for sk, calls := range seatKeyFold {
+		f.SeatKeys = append(f.SeatKeys, uiSeatKeyRow{Seat: sk.Seat, Alias: sk.Alias, Calls: calls})
+	}
+	for sm, u := range seatModelFold {
+		f.SeatModels = append(f.SeatModels, uiSeatModelRow{Seat: sm.Seat, Model: sm.Model, Calls: u.Calls, In: u.In, Out: u.Out})
+	}
+	sort.Slice(f.SeatKeys, func(i, j int) bool {
+		if f.SeatKeys[i].Seat != f.SeatKeys[j].Seat {
+			return f.SeatKeys[i].Seat < f.SeatKeys[j].Seat
+		}
+		if f.SeatKeys[i].Calls != f.SeatKeys[j].Calls {
+			return f.SeatKeys[i].Calls > f.SeatKeys[j].Calls
+		}
+		return f.SeatKeys[i].Alias < f.SeatKeys[j].Alias
+	})
+	sort.Slice(f.SeatModels, func(i, j int) bool {
+		if f.SeatModels[i].Seat != f.SeatModels[j].Seat {
+			return f.SeatModels[i].Seat < f.SeatModels[j].Seat
+		}
+		if f.SeatModels[i].Calls != f.SeatModels[j].Calls {
+			return f.SeatModels[i].Calls > f.SeatModels[j].Calls
+		}
+		return f.SeatModels[i].Model < f.SeatModels[j].Model
+	})
+	return f
+}
+
+// splitModels splits a comma- or newline-separated models list.
+func splitModels(s string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '\n' }) {
+		if m := strings.TrimSpace(part); m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// seeOtherKeys answers the save redirect both ways: htmx swaps via
+// HX-Redirect, a plain form post follows the 303.
+func (s *uiServer) seeOtherKeys(w http.ResponseWriter, req *http.Request, loc string) {
+	if req.Header.Get("HX-Request") != "" {
+		w.Header().Set("HX-Redirect", loc)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, req, loc, http.StatusSeeOther)
+}
