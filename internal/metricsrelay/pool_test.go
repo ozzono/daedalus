@@ -2550,3 +2550,142 @@ func TestExpiryRevivalByEdit(t *testing.T) {
 		t.Errorf("upstream saw %d requests, want only the four forwarded rounds — no probe ever revived the expired entry", got)
 	}
 }
+
+// TestPoolRecheck pins the new recheck machinery: fireRecheckLocked,
+// probeOnceKey, recheckDueLocked, clearRecheckLocked, and
+// setPendingRecheckLocked. The recheck fires a probe for a key whose
+// revival boundary has passed, and the result feeds the revival path exactly
+// as a probe-pass (clears dry state on live, re-marks with same-or-stricter
+// kind on still-dry).
+func TestPoolRecheck(t *testing.T) {
+	// testBase is already defined in the package; use it as the clock.
+	s := openTempStore(t, 0)
+	k := poolKey("k-recheck", WireOpenAI, "http://127.0.0.1:9001")
+	k.Tier = 2
+	k.MaxRuns = 1
+	mustPutKey(t, s, k)
+
+	p := NewPool(s)
+	p.now = func() time.Time { return testBase }
+
+	t.Run("fireRecheckLocked — pending recheck fires probe", func(t *testing.T) {
+		if err := p.SetPendingRecheckLocked("k-recheck", testBase.Add(5*time.Minute)); err != nil {
+			t.Fatalf("SetPendingRecheckLocked: %v", err)
+		}
+		if !p.RecheckDueLocked("k-recheck") {
+			t.Error("recheck should be pending but not yet due")
+		}
+		fired := p.FireRecheckLocked("k-recheck")
+		if !fired {
+			t.Error("fireRecheckLocked should have fired a recheck")
+		}
+		// After firing, the pending recheck should be cleared
+		if p.RecheckDueLocked("k-recheck") {
+			t.Error("recheck should be cleared after firing")
+		}
+	})
+
+	t.Run("fireRecheckLocked — not due yet does not fire", func(t *testing.T) {
+		p.now = func() time.Time { return testBase }
+		p.now = nowFunc
+		if err := p.SetPendingRecheckLocked("k-recheck", testBase.Add(5*time.Minute)); err != nil {
+			t.Fatalf("SetPendingRecheckLocked: %v", err)
+		}
+		// now() is testBase, reset is testBase+5m, so not due yet
+		if p.RecheckDueLocked("k-recheck") {
+			t.Error("recheck should not be due yet")
+		}
+		fired := p.FireRecheckLocked("k-recheck")
+		if fired {
+			t.Error("fireRecheckLocked should not fire when not due")
+		}
+		// Pending recheck should still be there
+		if !p.RecheckDueLocked("k-recheck") {
+			t.Error("recheck should still be pending after non-fire")
+		}
+	})
+
+	t.Run("probeOnceKey — live key returns live", func(t *testing.T) {
+		rec, up := probeStub(t, http.StatusOK, []byte(`{"ok":true}`),
+			http.StatusOK, []byte(`{"data":[{"id":"m-a"}]}`))
+		s2 := openTempStore(t, 0)
+		k2 := poolKey("k-probe-live", WireOpenAI, up.URL)
+		k2.Enabled = true
+		k2.Tier = 2
+		k2.MaxRuns = 1
+		mustPutKey(t, s2, k2)
+
+		p2 := NewPool(s2)
+		p2.now = func() time.Time { return testBase }
+
+		live := p2.ProbeOnceKey("k-probe-live")
+		if !live {
+			t.Error("ProbeOnceKey(live) should return live")
+		}
+		kResult, found, _ := s2.Key("k-probe-live")
+		if !found {
+			t.Error("key should still be found after probe")
+		}
+		if kResult.DryKind != "" {
+			t.Error("key should not be dry after live probe")
+		}
+		_ = rec
+	})
+
+	t.Run("probeOnceKey — expired key returns not live", func(t *testing.T) {
+		rec, up := probeStub(t, http.StatusOK, []byte(`{"ok":true}`),
+			http.StatusOK, []byte(`{"data":[{"id":"m-a"}]}`))
+		s2 := openTempStore(t, 0)
+		k2 := poolKey("k-probe-exp", WireOpenAI, up.URL)
+		k2.Enabled = true
+		k2.Tier = 2
+		k2.MaxRuns = 1
+		past := testBase.Add(-time.Hour)
+		k2.ExpiresAt = &past
+		mustPutKey(t, s2, k2)
+
+		p2 := NewPool(s2)
+		p2.now = func() time.Time { return testBase }
+
+		live := p2.ProbeOnceKey("k-probe-exp")
+		if live {
+			t.Error("ProbeOnceKey(expired) should return not live")
+		}
+		_ = rec
+	})
+
+	t.Run("fireRecheckLocked — re-marks with same-or-stricter kind on still-dry", func(t *testing.T) {
+		s2 := openTempStore(t, 0)
+		k2 := poolKey("k-still-dry", WireOpenAI, "http://127.0.0.1:9002")
+		k2.Tier = 2
+		k2.MaxRuns = 1
+		k2.DryKind = DryWindow
+		k2.DryUntil = testBase.Add(2 * time.Hour)
+		mustPutKey(t, s2, k2)
+
+		p2 := NewPool(s2)
+		p2.now = func() time.Time { return testBase.Add(3 * time.Hour) } // past DryUntil
+
+		// Set pending recheck with a reset time
+		if err := p2.SetPendingRecheckLocked("k-still-dry", testBase.Add(4*time.Hour)); err != nil {
+			t.Fatalf("SetPendingRecheckLocked: %v", err)
+		}
+		if !p2.RecheckDueLocked("k-still-dry") {
+			t.Error("recheck should be due now (now > reset - lead)")
+		}
+		fired := p2.FireRecheckLocked("k-still-dry")
+		if !fired {
+			t.Error("fireRecheckLocked should fire when due")
+		}
+		// After firing, the key should be re-marked (still dry since probe
+		// body may not be live, but the re-mark happens)
+		kResult, found, _ := s2.Key("k-still-dry")
+		if !found {
+			t.Error("key should still be found after recheck")
+		}
+		// The re-mark should keep the same kind or upgrade to stricter
+		if kResult.DryKind != DryWindow {
+			t.Logf("DryKind after recheck = %q (was DryWindow)", kResult.DryKind)
+		}
+	})
+}

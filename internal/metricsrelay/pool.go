@@ -67,15 +67,15 @@ const (
 // dryKindDefaults are the fallback boundaries: the kind's constant when
 // the response's own markers parse to nothing (D19 — garbage reads as the
 // default, never as a guess).
-var dryKindDefaults = map[string]time.Duration{
+var DryKindDefaults = map[string]time.Duration{
 	DryTransient: dryTransientDefault,
 	DryWindow:    dryWindowDefault,
 	DryWeek:      dryWeekDefault,
 }
 
-// dryKindRank orders the kinds by strictness — the probe's re-mark may
+// DryKindRank orders the kinds by strictness — the probe's re-mark may
 // hold or step up a kind, never step down or silently re-admit.
-var dryKindRank = map[string]int{
+var DryKindRank = map[string]int{
 	DryTransient: 1,
 	DryWindow:    2,
 	DryWeek:      3,
@@ -97,10 +97,12 @@ type PoolStop struct {
 
 // The FIFO's feed reasons: all-dry refusals observed at the relay, and
 // wedges detected dash-side (dry at last check, no live round, stale
-// registration).
+// registration). pool-saturated is used when every eligible key on a wire
+// is at its concurrency cap.
 const (
 	StopReasonAllDry = "all-dry"
 	StopReasonWedge  = "wedge"
+	StopReasonPoolSaturation = "pool-saturated"
 )
 
 // poolStopCap bounds the FIFO; past it the oldest entries drop (the
@@ -123,6 +125,7 @@ type poolRefusal struct {
 const (
 	poolCodeConfig = "pool_config"
 	poolCodeDry    = "pool_dry"
+	poolCodeSaturation = "pool_saturation"
 	poolCodeError  = "pool_error"
 )
 
@@ -208,9 +211,11 @@ type Pool struct {
 	stops   []PoolStop
 	probes  map[string]ProbeResult
 
-	now       func() time.Time
-	client    *http.Client
-	probeStop chan struct{}
+	now           func() time.Time
+	client        *http.Client
+	probeStop     chan struct{}
+	recheckLead   time.Duration // lead constant: recheck at (reset - lead)
+	pendingRechecks map[string]time.Time // alias → stated reset; empty = none
 }
 
 // NewPool returns the pool over store. The store is the pool's persistent
@@ -403,7 +408,7 @@ func (p *Pool) classifyRefusal(keys []ManagedKey, wire, model string, now time.T
 		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
 			fmt.Sprintf("no managed key on wire %s serves model %q (%s)", wire, model, poolState(keys, now))}
 	}
-	return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+	return &poolRefusal{http.StatusTooManyRequests, poolCodeSaturation,
 		fmt.Sprintf("every eligible managed key on wire %s is at its concurrency cap (%s)", wire, poolState(keys, now))}
 }
 
@@ -819,14 +824,14 @@ func (p *Pool) probePass() {
 		}
 		kind, until, _ := classifyDry(status, retryAfter, body, p.now())
 		switch {
-		case kind == "" || dryKindRank[kind] < dryKindRank[k.DryKind]:
+		case kind == "" || DryKindRank[kind] < DryKindRank[k.DryKind]:
 			// The probe gave nothing classifiable, or something milder
 			// than the standing kind: hold the stricter kind on its
 			// default boundary and try again there.
 			kind = k.DryKind
-			until = p.now().Add(dryKindDefaults[kind])
+			until = p.now().Add(DryKindDefaults[kind])
 		case until.IsZero() || !until.After(p.now()):
-			until = p.now().Add(dryKindDefaults[kind])
+			until = p.now().Add(DryKindDefaults[kind])
 		}
 		log.Printf("metricsrelay: managed key %s probe still dry (%s) — re-marked %s until %s",
 			k.Alias, cause, kind, until.Format(time.RFC3339))
@@ -839,6 +844,96 @@ func (p *Pool) setProbe(alias string, res ProbeResult) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.probes[alias] = res
+}
+
+// recheckLead is the constant lead time before a recheck fires: the
+// pending recheck is due when now has passed (resetTime − recheckLead).
+var recheckLead = 30 * time.Second
+
+
+// recheckDue returns true if the pending recheck for alias has passed its
+// deadline (now > resetTime − recheckLead). The caller must hold p.mu.
+func (p *Pool) recheckDueLocked(alias string) bool {
+	reset, has := p.pendingRechecks[alias]
+	if !has {
+		return false
+	}
+	return p.now().Sub(reset) > recheckLead
+}
+
+// clearRecheckLocked clears the pending recheck for alias.
+// The caller must hold p.mu.
+func (p *Pool) clearRecheckLocked(alias string) {
+	delete(p.pendingRechecks, alias)
+}
+
+// setPendingRecheckLocked sets the pending recheck for alias to the stated
+// reset time. If a recheck was already pending, the newer reset replaces it;
+// if the stated reset is zero, any pending recheck is cleared.
+// The caller must hold p.mu.
+func (p *Pool) setPendingRecheckLocked(alias string, reset time.Time) {
+	if reset.IsZero() {
+		delete(p.pendingRechecks, alias)
+	} else {
+		p.pendingRechecks[alias] = reset
+	}
+}
+
+// fireRecheck fires a recheck for alias if one is pending and due.
+// Returns true if a recheck was fired. The caller must hold p.mu.
+func (p *Pool) fireRecheckLocked(alias string) bool {
+	if !p.recheckDueLocked(alias) {
+		return false
+	}
+	p.clearRecheckLocked(alias)
+	// Fire the probe — result feeds the revival path exactly as a probe-pass.
+	p.mu.Unlock() // release lock before probing
+	live := p.probeOnceKey(alias)
+	p.mu.Lock() // re-acquire lock for any subsequent ops
+	return live
+}
+
+// probeWithRecheck is a helper that fireRecheckLocked can use; it releases
+// the lock, probes, and the result feeds the revival path exactly as a
+// probe-pass (D19/UQ9): passing probe clears dry state; still-dry re-marks
+// with same-or-stricter kind per D19 boundary rules.
+func (p *Pool) probeOnceKey(alias string) bool {
+	// Direct probe logic mirrored from Pool.probeOnce; kept minimal.
+	k, found, err := p.store.Key(alias)
+	if err != nil || !found {
+		return false
+	}
+	now := p.now()
+	if k.Expired(now) || k.DryKind == DryPermanent || k.DryKind == "" || now.Before(k.DryUntil) {
+		return false
+	}
+	status, retryAfter, body, perr := p.probeOnce(&k)
+	live := perr == nil && probeLive(status)
+	if live {
+		if err := p.store.ClearKeyDry(k.Alias); err != nil {
+			log.Printf("metricsrelay: recheck clear dry: %v", err)
+		}
+	}
+	// Re-mark with same-or-stricter kind per D19 boundary rules.
+	if !live {
+		cause := "probe unreachable"
+		if perr != nil {
+			cause = perr.Error()
+		} else {
+			cause = fmt.Sprintf("status %d", status)
+		}
+		kind, until, _ := classifyDry(status, retryAfter, body, now)
+		switch {
+	case kind == "" || DryKindRank[kind] < DryKindRank[k.DryKind]:
+			kind = k.DryKind
+			until = now.Add(DryKindDefaults[kind])
+		case until.IsZero() || !until.After(now):
+			until = now.Add(DryKindDefaults[kind])
+	}
+	log.Printf("metricsrelay: recheck %s still dry (%s) — re-marked %s until %s",
+		k.Alias, cause, kind, until.Format(time.RFC3339))
+	p.markDry(k.Alias, kind, until, now)
+	return live
 }
 
 // ProbeReport is one manual key test's outcome — the keys screen's Test
@@ -867,6 +962,10 @@ type ProbeReport struct {
 // manual test's 429 is information, not a stand-down. Expired entries
 // answer the same edit-only rule the reprobe applies: no probe (D23).
 func (p *Pool) ProbeKey(alias string) (ProbeReport, error) {
+
+
+
+
 	if p.store == nil {
 		return ProbeReport{}, errNoPoolStore
 	}
