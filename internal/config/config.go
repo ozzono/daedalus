@@ -2523,6 +2523,11 @@ func RoundEnvVars() []string {
 		"http_proxy", "https_proxy", "no_proxy",
 		"SSL_CERT_FILE", "SSL_CERT_DIR",
 		"GOPROXY", "GONOPROXY", "GOPRIVATE", "GOINSECURE", "GOSUMDB", "GOFLAGS", "GOTOOLCHAIN",
+		// Conscious vouch (ai-jail 3.4.0 stamp): GOMODCACHE is correct
+		// only while the worker-env value matches ai-jail's mounted
+		// default ($HOME/go/pkg/mod); ponytail: a custom path would
+		// point the jail at an unmounted location.
+		"GOMODCACHE",
 	)
 }
 
