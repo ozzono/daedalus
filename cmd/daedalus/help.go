@@ -818,7 +818,10 @@ CONFIGURATION REFERENCE
                         of its own (the pool entries own both — setting
                         them together is a load error), and the pool needs
                         the metrics relay enabled (also a load error).
-                        top-level priority orders this deployment's waits
+                        top-level priority orders this deployment's waits;
+                        per-entry quota fields (format, subscription,
+                        window) are set per entry on the dash's keys
+                        screen, not in this config
   provider.heartbeat    Which request "worker status" spends to learn the
                         backend is alive — a property of the backend behind
                         url, not of the wire rounds speak: openai (GET
