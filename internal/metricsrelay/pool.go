@@ -732,6 +732,11 @@ func maskKey(key string) string {
 	return key[:3] + "…" + key[len(key)-4:]
 }
 
+// MaskKey is the exported face of the one mask rule — the dash's
+// store-only keys view masks through it rather than re-deriving a second
+// display rule for key material.
+func MaskKey(key string) string { return maskKey(key) }
+
 // beginProbes starts the reprobe loop (D19/D25): the relay owns the dry
 // state, so the relay re-probes entries at their revival boundaries.
 // Idempotent; the relay starts it when a pool is wired and stops it at
@@ -834,6 +839,113 @@ func (p *Pool) setProbe(alias string, res ProbeResult) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.probes[alias] = res
+}
+
+// ProbeReport is one manual key test's outcome — the keys screen's Test
+// button reads it (D18). Status/Live/Err carry the minimal request's three
+// faces: url reachability (a transport error names the dial), key
+// acceptance and quota admission (Live — the same verdict probeLive gives
+// the reprobe loop), and wire match (the request dials the entry wire's own
+// provider path, so a wire misconfigured for the endpoint fails visibly).
+// Models is the best-effort models listing off the provider's /v1/models;
+// ModelsErr carries that face's failure (optional — its absence says
+// nothing about the key).
+type ProbeReport struct {
+	At        time.Time `json:"at"`
+	Status    int       `json:"status"`
+	Live      bool      `json:"live"`
+	Err       string    `json:"err,omitempty"`
+	Models    []string  `json:"models,omitempty"`
+	ModelsErr string    `json:"models_err,omitempty"`
+}
+
+// ProbeKey runs the probe machinery against one enrolled entry on demand —
+// the keys screen's Test button. Diagnostic only: the verdict is reported
+// and journaled (the entry's LastProbe face updates through the same
+// setProbe the reprobe loop writes) but never classified into a dry mark —
+// the D19 dry state is the reprobe loop's and the tee's to write, and a
+// manual test's 429 is information, not a stand-down. Expired entries
+// answer the same edit-only rule the reprobe applies: no probe (D23).
+func (p *Pool) ProbeKey(alias string) (ProbeReport, error) {
+	if p.store == nil {
+		return ProbeReport{}, errNoPoolStore
+	}
+	k, found, err := p.store.Key(alias)
+	if err != nil {
+		return ProbeReport{}, err
+	}
+	if !found {
+		return ProbeReport{}, fmt.Errorf("metricsrelay: no such key %q", alias)
+	}
+	now := p.now()
+	rep := ProbeReport{At: now}
+	if k.Expired(now) {
+		return rep, fmt.Errorf("metricsrelay: key %q is expired — revival is the expiry edit, not a probe", alias)
+	}
+	status, _, _, perr := p.probeOnce(&k)
+	if perr != nil {
+		rep.Err = perr.Error()
+	} else {
+		rep.Status = status
+		rep.Live = probeLive(status)
+	}
+	// Journaled like the reprobe loop's verdicts: status 0 is the face a
+	// probe that never reached an HTTP answer carries (an unreachable url
+	// is an answer about the url).
+	p.setProbe(alias, ProbeResult{At: now, Status: rep.Status, Live: rep.Live})
+	// The optional models listing: one credential GET at the provider's
+	// models endpoint — both wires serve the same shape. Failure is the
+	// listing's own face, never the verdict's.
+	if mu, merr := url.Parse(k.URL); merr == nil && mu.Scheme != "" && mu.Host != "" {
+		req, merr := http.NewRequest(http.MethodGet, mu.Scheme+"://"+mu.Host+"/v1/models", nil)
+		if merr == nil {
+			setCredential(req.Header, k.Wire, k.Key)
+			if k.Wire == WireAnthropic {
+				// Same version header probeOnce sends: without it the API
+				// answers 400 before auth is consulted and the listing
+				// never works on this wire.
+				req.Header.Set("anthropic-version", "2023-06-01")
+			}
+			resp, merr := p.client.Do(req)
+			if merr != nil {
+				rep.ModelsErr = merr.Error()
+			} else {
+				defer resp.Body.Close()
+				b, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				if rerr != nil || resp.StatusCode != http.StatusOK {
+					rep.ModelsErr = fmt.Sprintf("status %d", resp.StatusCode)
+					if rerr != nil {
+						rep.ModelsErr = rerr.Error()
+					}
+				} else if models, perr := parseModelsList(b); perr != nil {
+					rep.ModelsErr = perr.Error()
+				} else {
+					rep.Models = models
+				}
+			}
+		}
+	}
+	return rep, nil
+}
+
+// parseModelsList reads a provider models listing: {"data":[{"id":…}, …]} —
+// the one shape both wires return. A body that is not that shape errors.
+func parseModelsList(body []byte) ([]string, error) {
+	var doc struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(doc.Data))
+	for _, m := range doc.Data {
+		if m.ID != "" {
+			out = append(out, m.ID)
+		}
+	}
+	return out, nil
 }
 
 // probeLive reads a probe response as "the key can serve": anything the

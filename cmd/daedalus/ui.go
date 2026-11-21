@@ -1,13 +1,17 @@
 // The dashboard UI (htmx-ui pt2): the views the metrics daemon serves on
 // its LAN listener (metrics.port) — Workers (the `/` landing), Runs,
 // Run detail, New Task, the metrics view (the relay ledger's aggregates
-// plus the live session counts), and the Models tab — the price table
-// plus the usage surfaces (ui_metrics.go). Everything is
+// plus the live session counts), the Models tab — the price table
+// plus the usage surfaces (ui_metrics.go) — and the Keys tab (ui_keys.go),
+// the managed key pool's operational view with its seats section. Everything is
 // read-only except the New-Task submit — which goes through
 // internal/runstart, the exact path `daedalus run` submits through, so
-// the form can never drift from the CLI's gates (Q4 = C) — and the
+// the form can never drift from the CLI's gates (Q4 = C) — the
 // Models price save, which writes the model_prices table of the shared
-// metrics db (ui_metrics.go's priceStore). All views read
+// metrics db (ui_metrics.go's priceStore) — and the Keys tab's pool
+// writes (ui_keys.go): the key and seat upserts and the delete and
+// re-enable row actions, which write the managed pool's store tables
+// (managed_keys, seats, key_assignments). All views read
 // the same walks the CLI reads: Workers and Runs ride the Temporal
 // visibility list `list` uses (one shared status derivation,
 // runDisplayStatus), Run detail's usage table reads the same history
@@ -90,6 +94,17 @@ type uiServer struct {
 	ledger     *metricsrelay.Ledger
 	golens     *golens.Registry
 	priceStore *priceStore
+	// The managed key pool's in-process faces (D21): the pool object for
+	// the runtime state (in-flight counters, hold queues, probe journal,
+	// stopped FIFO), the store handle for the persistent half, and the
+	// relay registry for the workers' registered aliases (the D18
+	// collision warning's source). All nil in memory mode — the keys
+	// screen renders its not-wired face; a store without a pool (the
+	// degraded wiring) renders the entries from the store alone with "—"
+	// in every runtime cell.
+	pool     *metricsrelay.Pool
+	mstore   *metricsrelay.Store
+	registry *metricsrelay.Registry
 
 	mu     sync.Mutex
 	cl     client.Client
@@ -115,6 +130,11 @@ func newUIServer(cfg config.Config, ledger *metricsrelay.Ledger, gl *golens.Regi
 		// tok and usd are the usage tables' token and cost formatters.
 		"tok": fmtTokens,
 		"usd": fmtUSD,
+		// pathseg escapes one alias/name for a hx-post path segment:
+		// PathEscape, not urlquery — the query form maps a space to '+',
+		// which the mux's segment unescape leaves literal, while PathEscape
+		// round-trips through PathValue exactly.
+		"pathseg": url.PathEscape,
 	}).ParseFS(uiTemplateFS, "ui_templates.html"))
 	return &uiServer{cfg: cfg, tpl: tpl, ledger: ledger, golens: gl, priceStore: pstore,
 		inputs: map[string]workflows.PipelineInput{},
@@ -218,6 +238,18 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("GET /new", s.pageNew)
 	mux.HandleFunc("GET /new/agents", s.fragAgents)
 	mux.HandleFunc("POST /new", s.submitNew)
+	// The Keys tab (D21): the entry table and its polled body, the
+	// add/edit form, the D18 controls (test, delete, re-enable), and the
+	// seats section (D20). The forms post through htmx and re-render
+	// themselves on a field error; the buttons answer flash fragments.
+	mux.HandleFunc("GET /keys", s.pageKeys)
+	mux.HandleFunc("GET /keys/body", s.fragKeys)
+	mux.HandleFunc("POST /keys", s.saveKey)
+	mux.HandleFunc("POST /keys/{alias}/delete", s.deleteKey)
+	mux.HandleFunc("POST /keys/{alias}/test", s.testKey)
+	mux.HandleFunc("POST /keys/{alias}/reenable", s.reenableKey)
+	mux.HandleFunc("POST /seats", s.saveSeat)
+	mux.HandleFunc("POST /seats/{name}/delete", s.deleteSeat)
 	// The Models tab: the price form (GET), its upsert-only save
 	// (POST, a redirect back to the form), the polled body fragment
 	// the header countdown re-fetches — the read-only surfaces below the
@@ -782,11 +814,14 @@ func (s *uiServer) runsView(w http.ResponseWriter, req *http.Request, tpl string
 // uiUsage is one usage-table row — the per-round figures `daedalus worker
 // report` aggregates, here raw per the no-truncation stance (the sums are
 // GoLens's charts' job). NA renders the literal `n/a` for agents without
-// capture.
+// capture. Alias is the serving pool entry the round's provider calls rode
+// (D18 — the ledger fold's newest stamp for the round), "-" when the run
+// has no managed attribution.
 type uiUsage struct {
 	Round    int
 	Role     string
 	Agent    string
+	Alias    string
 	In       int64
 	Out      int64
 	Duration string
@@ -1023,15 +1058,20 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 	at := map[int64]time.Time{}
 	roundN := 0
 	prices := s.currentPrices()
+	ledger := s.ledgerEntries()
 	var roundCosts map[string]float64
 	if len(prices) > 0 {
-		roundCosts = roundLedgerCosts(s.ledgerEntries(), prices, ledgerTaskID(workflowID))
+		roundCosts = roundLedgerCosts(ledger, prices, ledgerTaskID(workflowID))
 	}
+	// The serving-entry column's fold: one ledger read prices the rounds
+	// and names the key each rode (D18).
+	roundAliases := roundLedgerAliases(ledger, ledgerTaskID(workflowID))
 
-	addRound := func(role, agent, outcome, badge string, span time.Duration, u uiUsage) {
+	addRound := func(role, agent, actID, outcome, badge string, span time.Duration, u uiUsage) {
 		roundN++
 		u.Round = roundN
 		u.Role, u.Agent = role, agent
+		u.Alias = roundAliases[actID]
 		d.Nodes = append(d.Nodes, uiNode{Kind: "round", Role: role, Agent: agent, Outcome: outcome, Badge: badge, Duration: dur(span)})
 		d.Usage = append(d.Usage, u)
 	}
@@ -1070,7 +1110,7 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 						u.Cost = roundCostCell(roundCosts, sc.actID)
 					}
 				}
-				addRound(roundRole(sc.role), sc.agent, "ok", "b-run", span, u)
+				addRound(roundRole(sc.role), sc.agent, sc.actID, "ok", "b-run", span, u)
 			case "RunJailedReviewerActivity":
 				u := uiUsage{NA: true}
 				outcome, badge := "ok", "b-run"
@@ -1085,7 +1125,7 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 						d.ReviewBody = r.Comments
 					}
 				}
-				addRound("review", sc.agent, outcome, badge, span, u)
+				addRound("review", sc.agent, sc.actID, outcome, badge, span, u)
 			case "RunTestSuiteActivity", "RunNativeTestsActivity":
 				tn := uiNode{Kind: "test", Role: "suite", Outcome: "failed", Badge: "b-fail", Duration: dur(span)}
 				if len(ps) > 0 {
@@ -1114,9 +1154,9 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 			span := ev.GetEventTime().AsTime().Sub(at[a.GetScheduledEventId()])
 			switch sc.name {
 			case "RunJailedAgentActivity", "RunJailedClaudeActivity":
-				addRound(roundRole(sc.role), sc.agent, "failed", "b-fail", span, uiUsage{NA: true})
+				addRound(roundRole(sc.role), sc.agent, sc.actID, "failed", "b-fail", span, uiUsage{NA: true})
 			case "RunJailedReviewerActivity":
-				addRound("review", sc.agent, "failed", "b-fail", span, uiUsage{NA: true})
+				addRound("review", sc.agent, sc.actID, "failed", "b-fail", span, uiUsage{NA: true})
 			case "RunTestSuiteActivity", "RunNativeTestsActivity":
 				d.Nodes = append(d.Nodes, uiNode{Kind: "test", Role: "suite", Outcome: "failed", Badge: "b-fail", Duration: dur(span)})
 			}
@@ -1389,13 +1429,15 @@ type uiQueueSessions struct {
 }
 
 // uiMetricsView is the metrics tab's data: the headline counters, the
-// per-queue live session counts, and the walk-error face — one build
-// shared by the page shell and its polled body, so the two can never
-// disagree.
+// per-queue live session counts, the walk-error face, and — when a pool is
+// wired — the managed-keys fold with its parallel Seats section (D10/D20).
+// One build shared by the page shell and its polled body, so the two can
+// never disagree.
 type uiMetricsView struct {
 	Relay    relayTotals
 	Sessions []uiQueueSessions
 	WalkErr  string
+	Managed  *uiManagedFold
 }
 
 // metricsView walks the host once and folds that walk into the view.
@@ -1423,6 +1465,7 @@ func (s *uiServer) metricsView() uiMetricsView {
 		Relay:    foldRelayTotals(s.ledgerEntries(), now),
 		Sessions: sessions,
 		WalkErr:  snap.WalkErr,
+		Managed:  s.managedFold(),
 	}
 }
 

@@ -12,8 +12,11 @@
 // The dashboard is sectioned: a Global band over the six deployment-wide
 // metrics, a per-worker band for the config-known worker (with a nested
 // Runs drop target), a Model prices band when the price table has
-// entries, and a Key aliases band when the provider section configures a
-// key_alias. A golens metric is one series per name — labels are
+// entries, a Key aliases band when the provider section configures a
+// key_alias, a Managed keys band over the pool's enrolled entries, and a
+// Seats band over the seats — the last two purely additive beside the
+// bands the non-pooled vocabulary already carries (D10/D20). A golens
+// metric is one series per name — labels are
 // last-seen display metadata, not dimensions — so every slice is its own
 // child metric name (the module's own RED-middleware pattern,
 // http_requests_total_<class>): the bounded config vocabularies register
@@ -81,6 +84,8 @@ const (
 	golensSectionWorker  = "daedalus-worker-"
 	golensSectionPrices  = "daedalus-model-prices"
 	golensSectionAliases = "daedalus-key-aliases"
+	golensSectionManaged = "daedalus-managed-keys"
+	golensSectionSeats   = "daedalus-seats"
 )
 
 var (
@@ -106,12 +111,23 @@ var golensSlices = []struct{ kind, label string }{
 
 // workerMetricName / aliasMetricName / modelCostMetricName build the
 // child metric names. The alias and cost stems differ from the worker
-// shape so a worker and an alias sharing a name can never collide.
+// shape so a worker and an alias sharing a name can never collide. The
+// seat stems differ from all three — a seat is parallel to worker bands
+// everywhere (D20), its metrics included. The seat-model stem carries its
+// own marker: ponytail — the seat/model join inside it has the same
+// underscore-boundary blind spot golensRunStem solves for worker/task
+// (seat "a_b" + model "c" vs seat "a" + model "b_c" merge); seat names and
+// model ids sharing underscores is rare enough that the length-header
+// machinery is not worth it until a real deployment hits it.
 func workerMetricName(kind, worker string) string { return "daedalus_" + kind + "_" + worker }
 func aliasMetricName(kind, alias string) string {
 	return "daedalus_alias_" + kind + "_" + alias
 }
 func modelCostMetricName(model string) string { return "daedalus_model_cost_total_" + model }
+func seatMetricName(kind, seat string) string { return "daedalus_seat_" + kind + "_" + seat }
+func seatModelMetricName(kind, seat, model string) string {
+	return "daedalus_seat_model_" + kind + "_" + seat + "_" + model
+}
 
 // golensRunStem builds the run metric stem for a worker and task. Both
 // fields carry underscores by design (worker ids permit them; task values
@@ -260,6 +276,30 @@ func (s *uiServer) feedGolensEntry(e metricsrelay.Entry) {
 		reg.Record(aliasMetricName(golensKRead, e.Alias), float64(e.CacheReadTokens))
 		reg.Record(aliasMetricName(golensKWrite, e.Alias), float64(e.CacheWriteTokens))
 		reg.Record(aliasMetricName(golensKRequests, e.Alias), 1)
+	}
+	// Seat traffic (D20): per-seat and per-seat-model children ride the
+	// same append. The seat's rows carry the seat:<name> pseudo-worker and
+	// the seat consumer type; a model-less call (the failures) feeds the
+	// per-seat children but no per-seat-model slice — nothing to break
+	// down. Names outside the sync's vocabulary auto-register label-less
+	// into All Metrics, the graceful face noted above; a seat or a model
+	// added later takes its panels at the next sync (the keys screen's
+	// saves re-run it).
+	if e.ConsumerType == metricsrelay.ConsumerSeat {
+		if seat, ok := strings.CutPrefix(e.Worker, "seat:"); ok && seat != "" {
+			reg.Record(seatMetricName(golensKIn, seat), float64(in))
+			reg.Record(seatMetricName(golensKOut, seat), float64(e.OutputTokens))
+			reg.Record(seatMetricName(golensKRead, seat), float64(e.CacheReadTokens))
+			reg.Record(seatMetricName(golensKWrite, seat), float64(e.CacheWriteTokens))
+			reg.Record(seatMetricName(golensKRequests, seat), 1)
+			if e.Model != "" {
+				reg.Record(seatModelMetricName(golensKIn, seat, e.Model), float64(in))
+				reg.Record(seatModelMetricName(golensKOut, seat, e.Model), float64(e.OutputTokens))
+				reg.Record(seatModelMetricName(golensKRead, seat, e.Model), float64(e.CacheReadTokens))
+				reg.Record(seatModelMetricName(golensKWrite, seat, e.Model), float64(e.CacheWriteTokens))
+				reg.Record(seatModelMetricName(golensKRequests, seat, e.Model), 1)
+			}
+		}
 	}
 	if e.Task != "" && e.Worker != "" {
 		stem := golensRunStem(e.Worker, e.Task)
@@ -556,6 +596,91 @@ func (s *uiServer) golensSyncLayout() {
 			panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
 		}
 		sections = append(sections, golens.DashboardSection{ID: golensSectionPrices, Name: "Model prices", Items: items})
+	}
+	// The managed pool's sections (D10/D20), purely additive: the
+	// non-pooled key_alias band above is untouched, and the pool's
+	// vocabulary reuses the per-alias child registration — the feed
+	// already stamps those names for managed rows. An alias present in
+	// both vocabularies (the D18 collision) places once, in the band it
+	// reached first: a panel referenced twice would fail the PUT
+	// validator, and the keys screen's collision warning is the face that
+	// names the fold.
+	if s.mstore != nil {
+		placed := make(map[string]bool, len(panels))
+		for _, p := range panels {
+			placed[p.ID] = true
+		}
+		if keys, err := s.mstore.Keys(); err != nil {
+			fmt.Printf("metrics: read managed keys for the layout: %v\n", err)
+		} else if len(keys) > 0 {
+			items := make([]string, 0, len(keys)*(len(golensSlices)-1))
+			for _, k := range keys {
+				for _, sl := range golensSlices[:len(golensSlices)-1] {
+					name := aliasMetricName(sl.kind, k.Alias)
+					register(name, sl.label+" — key alias "+k.Alias, nil)
+					if !placed[name] {
+						placed[name] = true
+						items = append(items, name)
+						panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+					}
+				}
+			}
+			if len(items) > 0 {
+				sections = append(sections, golens.DashboardSection{ID: golensSectionManaged, Name: "Managed keys", Items: items})
+			}
+		}
+		if seats, err := s.mstore.Seats(); err != nil {
+			fmt.Printf("metrics: read seats for the layout: %v\n", err)
+		} else if len(seats) > 0 {
+			items := make([]string, 0, len(seats)*len(golensSlices))
+			for _, st := range seats {
+				for _, sl := range golensSlices[:len(golensSlices)-1] {
+					name := seatMetricName(sl.kind, st.Name)
+					register(name, sl.label+" — seat "+st.Name, nil)
+					if !placed[name] {
+						placed[name] = true
+						items = append(items, name)
+						panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+					}
+				}
+			}
+			// The per-seat-model slices: the (seat, model) pairs the
+			// ledger's seat rows actually carried — the model vocabulary
+			// is the traffic's, not the config's, so an unseen pair has
+			// nothing to place yet (its feed records land in All Metrics
+			// until a sync picks the pair up).
+			pairs := map[string]bool{}
+			for _, e := range s.ledgerEntries() {
+				if e.ConsumerType != metricsrelay.ConsumerSeat || e.Model == "" {
+					continue
+				}
+				seat, ok := strings.CutPrefix(e.Worker, "seat:")
+				if !ok || seat == "" {
+					continue
+				}
+				pairs[seat+"\x00"+e.Model] = true
+			}
+			pairKeys := make([]string, 0, len(pairs))
+			for joined := range pairs {
+				pairKeys = append(pairKeys, joined)
+			}
+			sort.Strings(pairKeys)
+			for _, joined := range pairKeys {
+				seat, model, _ := strings.Cut(joined, "\x00")
+				for _, sl := range golensSlices[:len(golensSlices)-1] {
+					name := seatModelMetricName(sl.kind, seat, model)
+					register(name, sl.label+" — seat "+seat+", model "+model, nil)
+					if !placed[name] {
+						placed[name] = true
+						items = append(items, name)
+						panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+					}
+				}
+			}
+			if len(items) > 0 {
+				sections = append(sections, golens.DashboardSection{ID: golensSectionSeats, Name: "Seats", Items: items})
+			}
+		}
 	}
 	cur, err := golensConfigDoc(reg, http.MethodGet, nil)
 	if err != nil {

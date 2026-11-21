@@ -480,13 +480,17 @@ func (r *Registry) Live() int {
 
 // RegistrationView is one live registration's dash-readable face — the
 // orchestration loop's membership read (which workers are on the pool,
-// on which wires, at what consumer priority, polling which queue). No
-// credentials: upstreams, keys, and the restoration token stay behind.
+// on which wires, at what consumer priority, polling which queue) and the
+// keys screen's alias read (the worker-registered key_alias labels, the
+// D18 alias-collision warning's source). No credentials: upstreams, keys,
+// and the restoration token stay behind — aliases are metadata about the
+// credential, exactly as the ledger stamps carry them.
 type RegistrationView struct {
 	Worker   string
 	Queue    string
 	Wires    []string
 	Managed  map[string]string
+	Aliases  map[string]string
 	Priority int
 }
 
@@ -510,11 +514,16 @@ func (r *Registry) Views() []RegistrationView {
 		for wire, marker := range reg.Managed {
 			managed[wire] = marker
 		}
+		aliases := make(map[string]string, len(reg.Aliases))
+		for wire, alias := range reg.Aliases {
+			aliases[wire] = alias
+		}
 		views = append(views, RegistrationView{
 			Worker:   name,
 			Queue:    reg.Queue,
 			Wires:    wires,
 			Managed:  managed,
+			Aliases:  aliases,
 			Priority: reg.Priority,
 		})
 	}
