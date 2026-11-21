@@ -1489,7 +1489,10 @@ func TestServeCheckNow(t *testing.T) {
 	defer up.Close()
 
 	s := openTempStore(t, 0)
-	now := testBase
+	// The check-now handler reads the wall clock, so the boundaries below
+	// are stamped against time.Now — a testBase-relative stamp would sit
+	// weeks in the handler's future and never probe.
+	now := time.Now()
 
 	// A live key — should not be probed
 	kLive := poolKey("k-live", WireOpenAI, up.URL)
@@ -1515,9 +1518,7 @@ func TestServeCheckNow(t *testing.T) {
 	kExp.ExpiresAt = &expiredAt
 	mustPutKey(t, s, kExp)
 
-	registry := NewRegistry(time.Minute)
-	ledger := &Ledger{}
-	r, root := startPooledRelay(t, s, ledger, registry)
+	_, _, _, _, root := startPooledRelay(t, s)
 
 	// Gate the stub to only answer on /v1/messages (probe path)
 	rec = &recorder{}
@@ -1561,11 +1562,18 @@ func TestServeCheckNow(t *testing.T) {
 // reads the coding-plan quota-limit endpoint, parses the limits triple, and
 // persists the updated quota state back to the store.
 func TestPlanQuotaCheck(t *testing.T) {
-	rec := &recorder{}
 	up := simpleUpstream(t, http.StatusOK, []byte(`{"limits":[{"type":"TOKENS_LIMIT","percentage":42},{"type":"TIME_LIMIT","percentage":0},{"type":"CREDIT_LIMIT","resets_at":"2026-01-15T12:00:00Z"}]}`))
 	defer up.Close()
 
 	s := openTempStore(t, 0)
+	ledger := &Ledger{}
+	registry := NewRegistry(time.Minute)
+	r, err := Start(0, ledger, registry, WithPool(NewPool(s)))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { r.Close() })
+
 	k := poolKey("k-quota", WireOpenAI, up.URL)
 	k.Subscription = true
 	k.QuotaFormat = "plan-quota"
@@ -1575,7 +1583,7 @@ func TestPlanQuotaCheck(t *testing.T) {
 	// depend on dry state — it only checks the quota fields.
 	mustPutKey(t, s, k)
 
-	if err := planQuotaCheck(&k); err != nil {
+	if err := r.planQuotaCheck(&k); err != nil {
 		t.Fatalf("planQuotaCheck: %v", err)
 	}
 
@@ -1587,7 +1595,7 @@ func TestPlanQuotaCheck(t *testing.T) {
 		t.Errorf("QuotaFormat = %q, want %q", k.QuotaFormat, "plan-quota")
 	}
 	if k.QuotaUsedPercentage != 42 {
-		t.Errorf("QuotaUsedPercentage = %f, want %f (42%)", k.QuotaUsedPercentage, 42)
+		t.Errorf("QuotaUsedPercentage = %f, want %f (42%%)", k.QuotaUsedPercentage, 42.0)
 	}
 	if k.QuotaWindowType != "24h" {
 		t.Errorf("QuotaWindowType = %q, want %q", k.QuotaWindowType, "24h")
@@ -1603,7 +1611,7 @@ func TestPlanQuotaCheck(t *testing.T) {
 		t.Fatalf("re-read key: %v, found %v", err, found)
 	}
 	if got.QuotaUsedPercentage != 42 {
-		t.Errorf("re-read QuotaUsedPercentage = %f, want %f", got.QuotaUsedPercentage, 42)
+		t.Errorf("re-read QuotaUsedPercentage = %f, want %f", got.QuotaUsedPercentage, 42.0)
 	}
 	if got.QuotaWindowType != "24h" {
 		t.Errorf("re-read QuotaWindowType = %q, want %q", got.QuotaWindowType, "24h")
@@ -1616,7 +1624,7 @@ func TestPlanQuotaCheck(t *testing.T) {
 	k2 := poolKey("k-no-sub", WireOpenAI, up.URL)
 	k2.QuotaFormat = "plan-quota"
 	mustPutKey(t, s, k2)
-	if err := planQuotaCheck(&k2); err != nil {
+	if err := r.planQuotaCheck(&k2); err != nil {
 		t.Fatalf("planQuotaCheck (no subscription) = %v, want nil", err)
 	}
 	if k2.QuotaUsedPercentage != -1 {
@@ -1627,7 +1635,7 @@ func TestPlanQuotaCheck(t *testing.T) {
 	k3 := poolKey("k-no-fmt", WireOpenAI, up.URL)
 	k3.Subscription = true
 	mustPutKey(t, s, k3)
-	if err := planQuotaCheck(&k3); err != nil {
+	if err := r.planQuotaCheck(&k3); err != nil {
 		t.Fatalf("planQuotaCheck (no format) = %v, want nil", err)
 	}
 	if k3.QuotaUsedPercentage != -1 {
@@ -1639,24 +1647,13 @@ func TestPlanQuotaCheck(t *testing.T) {
 	k4.Subscription = true
 	k4.QuotaFormat = "plan-quota"
 	mustPutKey(t, s, k4)
-	if err := planQuotaCheck(&k4); err == nil {
+	if err := r.planQuotaCheck(&k4); err == nil {
 		t.Error("planQuotaCheck with bad URL should return an error")
 	} else {
-if !strings.Contains(err.Error(), "invalid key URL") {
+		if !strings.Contains(err.Error(), "invalid key URL") {
 			t.Errorf("planQuotaCheck error = %v, want 'invalid key URL'", err)
 		}
 	}
-}
-// stubUpstream records every request and answers status with body — the
-// one stub every managed-path test starts from.
-func stubUpstream(rec *recorder, status int, body []byte) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		rec.add(r, b)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		w.Write(body)
-	}))
 }
 
 // TestManagedProxyWithoutPoolAnswersPoolError pins memory mode's loud

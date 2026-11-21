@@ -48,30 +48,32 @@ type uiKeysView struct {
 // uiKeyRow is one entry's display-ready row. Runtime faces (holds, probe)
 // stay empty when degraded; the template renders the dash for them.
 type uiKeyRow struct {
-	Alias             string
-	Wire              string
-	Host              string
-	KeyMasked         string
-	Tier              int
-	CapWorkers        string
-	CapRuns           string
-	Enabled           bool
-	Status            string
-	Badge             string
-	Note              string
-	Probe             string
-	Workers           []string
-	Seats             []string
-	HoldCount         int
-	Holding           []string
-	Calls             int64
-	In, Out           int64
-	Cost              string
-	Dryable           bool
-	DeleteConfirm     string
-	QuotaWindowType   string // "" = unlimited / no declared window
-	QuotaUsedPercent  string // "—" when unknown, else "NN%""
-	QuotaReset        string // humanized reset timestamp or "—"
+	Alias            string
+	Wire             string
+	Host             string
+	KeyMasked        string
+	Tier             int
+	CapWorkers       string
+	CapRuns          string
+	Enabled          bool
+	Status           string
+	Badge            string
+	Note             string
+	Probe            string
+	Workers          []string
+	Seats            []string
+	HoldCount        int
+	Holding          []string
+	Calls            int64
+	In, Out          int64
+	Cost             string
+	Dryable          bool
+	DryKind          string
+	Expired          bool
+	DeleteConfirm    string
+	QuotaWindowType  string // "" = unlimited / no declared window
+	QuotaUsedPercent string // "—" when unknown, else "NN%""
+	QuotaReset       string // humanized reset timestamp or "—"
 }
 
 // uiSeatRow is one seat's display-ready row (D20).
@@ -180,24 +182,32 @@ func (s *uiServer) keysView() uiKeysView {
 		bound := seatsByAlias[k.Alias]
 		status, badge := keyStatusOf(k, now)
 		row := uiKeyRow{
-			Alias:         k.Alias,
-			Wire:          k.Wire,
-			Host:          urlHost(k.URL),
-			KeyMasked:     metricsrelay.MaskKey(k.Key),
-			Tier:          k.Tier,
-			CapWorkers:    capCell(k.MaxWorkers, metricsrelay.EffectiveMaxWorkers(*k)),
-			CapRuns:       capCell(k.MaxRuns, metricsrelay.EffectiveMaxRuns(*k)),
-			Enabled:       k.Enabled,
-			Status:        status,
-			Badge:         badge,
-			Note:          keyStatusNote(k, now),
-			Workers:       workers,
-			Seats:         bound,
-			HoldCount:     len(holding[k.Alias]),
-			Holding:       holding[k.Alias],
-			Dryable:       k.DryKind != "" && !k.Expired(now),
-			Cost:          "—", // no ledger fold yet — explicit empty, never blank
-			DeleteConfirm: keyDeleteConfirm(k.Alias, workers, bound),
+			Alias:      k.Alias,
+			Wire:       k.Wire,
+			Host:       urlHost(k.URL),
+			KeyMasked:  metricsrelay.MaskKey(k.Key),
+			Tier:       k.Tier,
+			CapWorkers: capCell(k.MaxWorkers, metricsrelay.EffectiveMaxWorkers(*k)),
+			CapRuns:    capCell(k.MaxRuns, metricsrelay.EffectiveMaxRuns(*k)),
+			Enabled:    k.Enabled,
+			Status:     status,
+			Badge:      badge,
+			Note:       keyStatusNote(k, now),
+			Workers:    workers,
+			Seats:      bound,
+			HoldCount:  len(holding[k.Alias]),
+			Holding:    holding[k.Alias],
+			Dryable:    k.DryKind != "" && !k.Expired(now),
+			DryKind:    k.DryKind,
+			Expired:    k.Expired(now),
+			Cost:       "—", // no ledger fold yet — explicit empty, never blank
+			// Quota triple (Scope 4 item 7): window, used percentage, and
+			// the humanized reset — "—" in every unknown face, per the
+			// degradation idiom.
+			QuotaWindowType:  k.QuotaWindowType,
+			QuotaUsedPercent: quotaPctCell(k.QuotaUsedPercentage),
+			QuotaReset:       quotaResetCell(k.QuotaResetTimestamp, now),
+			DeleteConfirm:    keyDeleteConfirm(k.Alias, workers, bound),
 		}
 		if pr, ok := probe[k.Alias]; ok {
 			verdict := "refused"
@@ -296,6 +306,27 @@ func humanizeIn(d time.Duration) string {
 	default:
 		return fmt.Sprintf("in %dd", int(d.Hours()/24))
 	}
+}
+
+// quotaPctCell renders the triple's used percentage: "—" while unknown
+// (the -1 unknown face — 0 is a real, fully-unspent answer).
+func quotaPctCell(pct float64) string {
+	if pct < 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%.0f%%", pct)
+}
+
+// quotaResetCell renders the triple's stated reset, humanized against
+// now; "—" when absent (the triple's nullable face).
+func quotaResetCell(t, now time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	if now.Before(t) {
+		return "refill " + humanizeIn(t.Sub(now))
+	}
+	return relTime(t, now)
 }
 
 // capCell renders an effective cap: the override shown plain, the tier
@@ -404,9 +435,15 @@ type uiKeyForm struct {
 	MaxWorkers string
 	MaxRuns    string
 	Expires    string
-	Enabled    bool
-	DryKind    string
-	Expired    bool
+	// Quota entry surface (Scope 4 item 7): the declared format (empty =
+	// off), the subscription gate, and the declared window — rendered,
+	// submitted, and preserved across a failed submit with the rest.
+	QuotaFormat  string
+	Subscription bool
+	QuotaWindow  string
+	Enabled      bool
+	DryKind      string
+	Expired      bool
 	// SubmitConfirm is the edit submit's hx-confirm text (D18) — empty on
 	// a create, where no confirm is due.
 	SubmitConfirm string
@@ -550,6 +587,9 @@ func (s *uiServer) keyFormFor(alias string) uiKeyForm {
 	if k.ExpiresAt != nil {
 		form.Expires = k.ExpiresAt.Local().Format("2006-01-02T15:04")
 	}
+	form.QuotaFormat = k.QuotaFormat
+	form.Subscription = k.Subscription
+	form.QuotaWindow = k.QuotaWindow
 	form.Enabled = k.Enabled
 	form.DryKind = k.DryKind
 	form.Expired = k.Expired(time.Now())
@@ -671,16 +711,19 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		stored, found = metricsrelay.ManagedKey{}, false
 	}
 	form := uiKeyForm{
-		Editing:    found,
-		Alias:      alias,
-		Wire:       req.FormValue("wire"),
-		URL:        strings.TrimSpace(req.FormValue("url")),
-		Models:     req.FormValue("models"),
-		MaxWorkers: strings.TrimSpace(req.FormValue("max_workers")),
-		MaxRuns:    strings.TrimSpace(req.FormValue("max_runs")),
-		Expires:    strings.TrimSpace(req.FormValue("expires")),
-		Enabled:    req.FormValue("enabled") != "",
-		Errors:     map[string]string{},
+		Editing:      found,
+		Alias:        alias,
+		Wire:         req.FormValue("wire"),
+		URL:          strings.TrimSpace(req.FormValue("url")),
+		Models:       req.FormValue("models"),
+		MaxWorkers:   strings.TrimSpace(req.FormValue("max_workers")),
+		MaxRuns:      strings.TrimSpace(req.FormValue("max_runs")),
+		Expires:      strings.TrimSpace(req.FormValue("expires")),
+		QuotaFormat:  strings.TrimSpace(req.FormValue("quota_format")),
+		Subscription: req.FormValue("subscription") != "",
+		QuotaWindow:  strings.TrimSpace(req.FormValue("quota_window")),
+		Enabled:      req.FormValue("enabled") != "",
+		Errors:       map[string]string{},
 	}
 	if found {
 		form.KeyMasked = metricsrelay.MaskKey(stored.Key)
@@ -701,6 +744,20 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		form.Err = err.Error()
 		fail(form)
 		return
+	}
+	// QA1 (stamped A): a save that newly sets both gated fields fires the
+	// initial quota check; unchanged gated fields fire nothing. The check
+	// persists only the quota triple (SetKeyQuotaState), so it cannot
+	// revert dry state — and on a create the seeded unknown percentage
+	// keeps the "—" until a check states a real value. A failed initial
+	// check is
+	// a refresh miss the next trigger retries — logged, never a failed
+	// save.
+	if s.pool != nil && k.Subscription && k.QuotaFormat != "" &&
+		!(stored.Subscription && stored.QuotaFormat != "") {
+		if err := s.pool.PlanQuotaCheck(&k); err != nil {
+			log.Printf("dash: initial quota check %s: %v", k.Alias, err)
+		}
 	}
 	s.golensSyncLayout()
 	s.seeOtherKeys(w, req, "/keys?saved="+url.QueryEscape(k.Alias))
@@ -774,10 +831,38 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 			k.ExpiresAt = exp
 		}
 	}
+	// The quota entry fields (Scope 4 item 7): the format enum's unknown
+	// member is a loud form error, never a silent skip; the window enum
+	// likewise. An entry gated on subscription without a format (or vice
+	// versa) saves fine — the check gate demands both, per the stamped
+	// mechanism.
+	switch form.QuotaFormat {
+	case "", "plan-quota":
+	default:
+		errs["quota_format"] = "the quota format is plan-quota, or empty for off."
+	}
+	switch form.QuotaWindow {
+	case "", "5h", "weekly", "24h":
+	default:
+		errs["quota_window"] = "the quota window is 5h, weekly, or 24h — empty for none."
+	}
 	if found {
 		k.DryKind, k.DryUntil, k.DrySince = stored.DryKind, stored.DryUntil, stored.DrySince
 		k.LastUsed = stored.LastUsed
+		// The observed quota triple rides the stored row (PutKey writes
+		// the whole row): an edit must not wipe checks' and header
+		// observation's values with zero faces.
+		k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp = stored.QuotaWindowType, stored.QuotaUsedPercentage, stored.QuotaResetTimestamp
+	} else {
+		// A create seeds the triple's unknown face: the zero percentage
+		// would persist as a real, fully-unspent 0% — absent fields are
+		// never guessed (UQ7), the dash degrades to "—" until a check or
+		// header observation states a real value.
+		k.QuotaUsedPercentage = -1
 	}
+	k.QuotaFormat = form.QuotaFormat
+	k.Subscription = form.Subscription
+	k.QuotaWindow = form.QuotaWindow
 	k.Enabled = form.Enabled
 	return k, errs
 }
@@ -927,8 +1012,8 @@ func (s *uiServer) reenableKey(w http.ResponseWriter, req *http.Request) {
 // saveSeat upserts the seat (D20): the one bound key, the priority
 // (default 1, downgradeable to 2 or 3), the optional write-only secret —
 // blank on an edit keeps the stored one. Re-binding is blocked at the UI:
- // a seat may not take a disabled or expired key, though a standing
- // binding to one stays visible and saveable until the operator moves it.
+// a seat may not take a disabled or expired key, though a standing
+// binding to one stays visible and saveable until the operator moves it.
 func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 	// Preserve the page's ?edit=/?seat= query params so the failure render
 	// does not reset both forms to create mode. The form POST may strip
