@@ -502,7 +502,7 @@ func TestTestOnlyWorkflowRebuildLiftsScopeCheckAtFinalize(t *testing.T) {
 	}
 	var branch string
 	if err := env.GetWorkflowResult(&branch); err != nil {
-		t.Fatalf("workflow result: %v", branch)
+		t.Fatalf("workflow result: %v", err)
 	}
 	if branch != "daedalus/test-only-issue-42-1" {
 		t.Errorf("workflow result = %q, want the preserved branch name", branch)
@@ -512,7 +512,7 @@ func TestTestOnlyWorkflowRebuildLiftsScopeCheckAtFinalize(t *testing.T) {
 
 // TestTestOnlyWorkflowRedSuiteSkipsReview pins the red half of the loop:
 // a red suite round engages no reviewer — the failure logs alone ride the
-// tester fix prompt (the coverage relay rides too, red rounds included) —
+// tester fix prompt —
 // and the green round after the fix is the first review, whose approval
 // finalizes through the intact test-path scope check.
 func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
