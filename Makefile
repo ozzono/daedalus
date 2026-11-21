@@ -6,10 +6,10 @@ build:
 	go build -ldflags "-X github.com/ozzono/daedalus/internal/version.ldflagsVersion=$$(git describe --tags --abbrev=0 2>/dev/null)" ./cmd/daedalus
 
 test:
-	go test ./...
+	go test ./... -v
 
 test-coverage:
-	go test -coverprofile=coverage.out ./...
+	go test -coverprofile=coverage.out ./... -v
 	go tool cover -func=coverage.out
 	@echo "coverage.out written; run 'go tool cover -html=coverage.out' for a browser view"
 
