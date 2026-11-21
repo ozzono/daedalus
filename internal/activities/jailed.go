@@ -2790,8 +2790,11 @@ func apiIntegrationError(agent, out string) error {
 var secretKeyPattern = regexp.MustCompile(`(?i)\bsk-(?:ant-|proj-)?[a-z0-9_-]{12,}`)
 
 // secretBearerPattern matches a bearer-token authorization value: the
-// scheme word plus the token that follows it.
-var secretBearerPattern = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}`)
+// scheme word plus the token that follows it. The separator is same-line
+// whitespace only — [ \t], never \s — so a "bearer" at a line's end cannot
+// reach across the newline and mask the next line's first token (redaction
+// never crosses a line boundary).
+var secretBearerPattern = regexp.MustCompile(`(?i)\bbearer[ \t]+[a-z0-9._~+/=-]{8,}`)
 
 // secretHeaderPattern matches a credential-bearing header, variable, or
 // assignment name (x-api-key:, authorization:, api_key=, … — variable-name
@@ -2799,8 +2802,11 @@ var secretBearerPattern = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}
 // covered) through the rest of its line — the shape a rendered environment
 // or request dump quotes. End-of-line reach keeps multi-token values
 // (Authorization: Basic dXNlcjpwYXNzd29yZA==) from leaking past the first
-// token.
-var secretHeaderPattern = regexp.MustCompile(`(?i)([a-z0-9_-]*(?:x-api-key|api-key|api_key|authorization|auth-token|access-token|auth_token|access_token))(\s*[:=]\s*)\S.*`)
+// token. The separator is same-line whitespace only — [ \t], never \s, on
+// either side of [: =] — so a credential name at a line's end cannot reach
+// across the newline and mask the line that follows (redaction never
+// crosses a line boundary).
+var secretHeaderPattern = regexp.MustCompile(`(?i)([a-z0-9_-]*(?:x-api-key|api-key|api_key|authorization|auth-token|access-token|auth_token|access_token))([ \t]*[:=][ \t]*)\S.*`)
 
 // secretURLUserPattern matches credentials embedded in an endpoint URL's
 // userinfo position (https://key@host — the shape a relay endpoint or
@@ -2815,7 +2821,9 @@ var secretURLUserPattern = regexp.MustCompile(`(?i)\b(https?://)([^\s/@]+)@`)
 // reason, workflow failure, or logging context includes an API key, auth
 // token, or other credential value; endpoint context renders without
 // embedded credentials. Matched on credential shapes, never free text, so
-// the redaction cannot mangle an ordinary diagnostic; applied where a
+// the redaction cannot mangle an ordinary diagnostic, and every match is
+// line-bounded (the separators are [ \t], never \s — a match never
+// crosses a newline); applied where a
 // round's provider response or captured output is rendered into an error
 // (apiReportError, apiIntegrationError, the plain-text failure wraps).
 func redactSecrets(s string) string {
