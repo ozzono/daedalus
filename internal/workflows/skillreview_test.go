@@ -459,6 +459,99 @@ func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestFeatureDevWorkflowRedSuiteInSkillChainSkipsReviews pins the red path
+// inside the skill chain: a fresh suite execution that a skill's fix round
+// turned red engages no reviewer — not the skill's, not the default's — and
+// no swift-probe dispatch (a probe rides a review round, and no review
+// round runs). The tester gets the red logs alone, and the skill's next
+// look is the post-fix green suite.
+func TestFeatureDevWorkflowRedSuiteInSkillChainSkipsReviews(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+	rec := &agentRecorder{env: env, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{result: activities.ReviewResult{Approved: true}},                                        // default code review
+		{result: activities.ReviewResult{Approved: true}},                                        // /one's phase-1 code review (the skill chain runs before the test phase too)
+		{result: activities.ReviewResult{Approved: true}},                                        // default test review
+		{result: activities.ReviewResult{Approved: false, Comments: "assert the boundary case"}}, // /one's first look requests a fix
+		{result: activities.ReviewResult{Approved: true}},                                        // /one's second look approves the post-fix green run
+	}}
+	rev.record()
+	_, suiteRec := stubTestPhase(env)
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "baseline"}},
+		{result: activities.TestResult{Passed: true, Logs: "phase2"}},
+		// The fix round turned the suite red; the post-red round falls
+		// back to green "ok".
+		{result: activities.TestResult{Passed: false, Logs: "FAIL: TestBoundary"}},
+	}
+	probe := probeRecorderFor(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	in := baseInput()
+	in.ReviewSkillList = []string{"/one"}
+	env.ExecuteWorkflow(FeatureDevWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "daedalus/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+
+	// Five reviewer rounds: code, /one's phase-1 code review, default test,
+	// /one's fix request, /one's approval. The red round between the last
+	// two dispatched no review.
+	if len(rev.inputs) != 5 {
+		t.Fatalf("reviewer ran %d times, want 5 (code + /one's phase-1 code review + default test + /one x2 — the red round dispatches no review)", len(rev.inputs))
+	}
+	wantEntries := []string{"", "/one", "", "/one", "/one"}
+	for i, want := range wantEntries {
+		if got := rev.inputs[i].SkillEntry; got != want {
+			t.Errorf("review %d SkillEntry = %q, want %q", i, got, want)
+		}
+	}
+	if got := rev.inputs[3].TestLogs; got != "phase2" {
+		t.Errorf("/one's first look logs = %q, want the collected result its fix round followed", got)
+	}
+	if got := rev.inputs[4].TestLogs; got != "ok" {
+		t.Errorf("/one's second look logs = %q, want the post-red green execution — the red run reached no reviewer but the fix loop", got)
+	}
+	// The red round's logs rode the tester conversation alone, with no
+	// review comments attached — the previous verdict's comments are a
+	// reviewer round's cargo, and no reviewer round ran.
+	if len(rec.inputs) != 4 {
+		t.Fatalf("agent ran %d times, want 4 (implement, tests, /one's fix, the red round's fix)", len(rec.inputs))
+	}
+	redFix := rec.inputs[3].Prompt
+	if !strings.Contains(redFix, "FAIL: TestBoundary") {
+		t.Errorf("red-round fix prompt %q should carry the red suite output", redFix)
+	}
+	if strings.Contains(redFix, "Test review feedback") || strings.Contains(redFix, "assert the boundary case") {
+		t.Errorf("red-round fix prompt %q should carry the failing logs alone — no review rode the red round", redFix)
+	}
+	if got := rec.inputs[3].SessionID; got != "test-s1" {
+		t.Errorf("red-round fix SessionID = %q, want the tester session", got)
+	}
+	if len(suiteRec.runs) != 4 {
+		t.Errorf("suite ran %d times, want 4 (baseline, phase 2, the red round, post-red)", len(suiteRec.runs))
+	}
+	// Exactly one swift probe: /one's approval round probes its standing
+	// fix-request verdict. A probe on the red round would mean a reviewer
+	// engaged there after all.
+	if len(probe.probes) != 1 {
+		t.Errorf("swift probe dispatched %d times, want 1 (/one's approval round only — red rounds dispatch no probe)", len(probe.probes))
+	}
+	env.AssertExpectations(t)
+}
+
 // TestFeatureDevWorkflowTestSkillFixesAdvanceForward pins the phase-2 skill
 // chain's direction: a fix round advances — a later skill's changes move the
 // tree and that skill re-reviews a fresh suite, but an earlier skill's

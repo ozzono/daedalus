@@ -409,6 +409,72 @@ func TestAPIReportErrorFaces(t *testing.T) {
 	if strings.Contains(integration.Error(), ErrAPIExhausted.Error()) {
 		t.Errorf("integration label %q must never carry the exhaustion text — the exhaustion family's workflow-side match is a text match", integration.Error())
 	}
+
+	// The auth/config face is the pool-config pattern taken to the
+	// credential refusal: a typed wrapper that joins no family — no
+	// ErrAPIExhausted membership, hence no failover, no dry-hold, no
+	// quota heartbeat — naming the category, its non-retriability, and
+	// the next diagnostic action, with the provider's evidence preserved
+	// and any credential shape it quoted masked (the payload is
+	// provider-issued text that may echo the request's own credentials).
+	// Its label never wears the exhaustion wording the workflow's text
+	// match would act on, and never says credits: a credential refusal is
+	// not a capacity state.
+	authConfig := apiReportError(APIAuthConfig, "claude",
+		"Failed to authenticate. API Error: 401 Missing Authentication header with key sk-longfixturedeadbeef42")
+	if errors.Is(authConfig, ErrAPIExhausted) {
+		t.Errorf("auth/config face %v must wrap nothing — a credential refusal joins no provider remediation family", authConfig)
+	}
+	if errors.Is(authConfig, ErrAgentIntegration) {
+		t.Errorf("auth/config face %v must carry no ErrAgentIntegration — a provider credential refusal is not a local integration death", authConfig)
+	}
+	var authTyped *APIError
+	if !errors.As(authConfig, &authTyped) || authTyped.Kind != APIAuthConfig {
+		t.Errorf("auth/config face %v must carry its kind (APIAuthConfig) on the typed face — the workflow parks on it", authConfig)
+	}
+	for _, want := range []string{
+		"agent api authentication/configuration rejected",
+		"non-retriable",
+		"claude round was refused by the provider",
+		"fix the provider credentials/endpoint configuration",
+		"no retry, failover, or quota wait answers a credential refusal",
+		"Failed to authenticate. API Error: 401 Missing Authentication header",
+	} {
+		if !strings.Contains(authConfig.Error(), want) {
+			t.Errorf("auth/config label %q should contain %q", authConfig.Error(), want)
+		}
+	}
+	if strings.Contains(authConfig.Error(), "sk-longfixturedeadbeef42") {
+		t.Errorf("auth/config label %q must never carry a credential value — the echoed key renders masked", authConfig.Error())
+	}
+	if !strings.Contains(authConfig.Error(), "sk-***REDACTED***") {
+		t.Errorf("auth/config label %q should mask the echoed key while keeping the diagnostic", authConfig.Error())
+	}
+	// The behavior statement may name the quota wait only to refuse it;
+	// the exhaustion wording itself must never appear.
+	for _, forbidden := range []string{"exhaust", "credit balance"} {
+		if strings.Contains(authConfig.Error(), forbidden) {
+			t.Errorf("auth/config label %q must never speak the capacity vocabulary (%q) — the fix is the wire's configuration, not a wait", authConfig.Error(), forbidden)
+		}
+	}
+
+	// The integration face redacts too: the captured output is rendered
+	// into the park reason and Temporal failure, so a credential shape an
+	// agent echoed beside its transport death renders masked while the
+	// transport diagnostic survives.
+	integrationWithSecret := apiIntegrationError("codex",
+		"env dump: ANTHROPIC_API_KEY=sk-longfixturedeadbeef42\nrmcp: http request failed\nTransport channel closed")
+	if strings.Contains(integrationWithSecret.Error(), "sk-longfixturedeadbeef42") {
+		t.Errorf("integration label %q must never carry a credential value", integrationWithSecret.Error())
+	}
+	for _, want := range []string{
+		"ANTHROPIC_API_KEY=***REDACTED***",
+		"Transport channel closed",
+	} {
+		if !strings.Contains(integrationWithSecret.Error(), want) {
+			t.Errorf("integration label %q should contain %q — masked value, preserved diagnostic", integrationWithSecret.Error(), want)
+		}
+	}
 }
 
 // TestAPIErrorKindReads pins the kind reader: a kind-bearing error answers
@@ -429,6 +495,8 @@ func TestAPIErrorKindReads(t *testing.T) {
 		{"typed artifact through a wrap", fmt.Errorf("review run: %w", artifact), APIGenerationArtifact, true},
 		{"typed integration face", apiIntegrationError("codex", "Transport channel closed"), APIIntegrationSetup, true},
 		{"typed integration through a wrap", fmt.Errorf("stage implement: %w", apiIntegrationError("codex", "Transport channel closed")), APIIntegrationSetup, true},
+		{"typed auth/config face", apiReportError(APIAuthConfig, "claude", "401 Missing Authentication header"), APIAuthConfig, true},
+		{"typed auth/config through a wrap", fmt.Errorf("review run: %w", apiReportError(APIAuthConfig, "claude", "401 Missing Authentication header")), APIAuthConfig, true},
 		{"the bare family sentinel", ErrAPIExhausted, APIExhausted, true},
 		{"family wrap without a typed face", fmt.Errorf("%w: 429 usage limit reached", ErrAPIExhausted), APIExhausted, true},
 		{"the loop kill rides the family", fmt.Errorf("%w: pi round repeated the identical tool call %d times: %w", ErrAgentLoop, toolLoopThreshold, ErrAPIExhausted), APIExhausted, true},
@@ -481,6 +549,7 @@ func TestTypedAPIErrorRidesKindDetail(t *testing.T) {
 		{"artifact face", apiReportError(APIGenerationArtifact, "hands", artifactReport), APIGenerationArtifact},
 		{"exhausted face", fmt.Errorf("%w: hands round died on an api error: 429 usage limit reached", ErrAPIExhausted), APIExhausted},
 		{"integration face", apiIntegrationError("codex", "rmcp: http request failed\nTransport channel closed"), APIIntegrationSetup},
+		{"auth/config face", apiReportError(APIAuthConfig, "claude", "Failed to authenticate. API Error: 401 Missing Authentication header"), APIAuthConfig},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			kindErr := typedAPIError(c.err)
@@ -503,6 +572,46 @@ func TestTypedAPIErrorRidesKindDetail(t *testing.T) {
 			}
 			if got != c.want {
 				t.Errorf("detail kind = %d, want %d", got, c.want)
+			}
+		})
+	}
+}
+
+// TestRedactSecrets pins the credential-shape mask: key literals (sk-,
+// sk-ant-, sk-proj- bodies of 12+ characters, any casing), bearer values,
+// credential-named headers/variables/assignments through the rest of their
+// line (multi-token values included), and userinfo in endpoint URLs all
+// render masked; a short fixture word, a prose mention of a header without
+// a value, an endpoint without embedded credentials, and the lines around
+// a masked line all render untouched — the redaction is keyed to shapes,
+// never free text, so it cannot mangle an ordinary diagnostic.
+func TestRedactSecrets(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"sk key literal", "bad key sk-longfixturedeadbeef42 refused", "bad key sk-***REDACTED*** refused"},
+		{"sk-ant key, mixed-case body", "sk-ant-api03-AbcDefGhiJkl123", "sk-***REDACTED***"},
+		{"sk-proj key", "sk-proj-totallysecrettoken99", "sk-***REDACTED***"},
+		{"bearer value", "auth: Bearer tokensecretabc123", "auth: bearer ***REDACTED***"},
+		{"short fixture key survives", "staged sk-test for the dry run", "staged sk-test for the dry run"},
+		{"short fixture key with prefix survives", "sk-ant alone is a prefix, not a key", "sk-ant alone is a prefix, not a key"},
+		{"short bearer token survives", "bearer short", "bearer short"},
+		{"header without a value survives", "the authorization header was missing", "the authorization header was missing"},
+		{"x-api-key header", "x-api-key: sk-longfixturedeadbeef42", "x-api-key: ***REDACTED***"},
+		{"variable-name assignment", "ANTHROPIC_API_KEY=sk-longfixturedeadbeef42", "ANTHROPIC_API_KEY=***REDACTED***"},
+		{"spaces around the assignment", "OPENAI_API_KEY = sk-longfixturedeadbeef42", "OPENAI_API_KEY = ***REDACTED***"},
+		{"end-of-line reach keeps multi-token values", "Authorization: Basic dXNlcjpwYXNzd29yZA== and trailing prose", "Authorization: ***REDACTED***"},
+		{"userinfo in endpoint url", "dial https://keylongsecret99@relay.example/v1 failed", "dial https://***REDACTED***@relay.example/v1 failed"},
+		{"endpoint without userinfo survives", "connection refused against https://relay.example/v1: dial tcp", "connection refused against https://relay.example/v1: dial tcp"},
+		{"mask stops at the line end", "ANTHROPIC_API_KEY=sk-longfixturedeadbeef42\nkept line", "ANTHROPIC_API_KEY=***REDACTED***\nkept line"},
+		{"empty string", "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := redactSecrets(c.in); got != c.want {
+				t.Errorf("redactSecrets(%q) = %q, want %q", c.in, got, c.want)
 			}
 		})
 	}
@@ -3337,6 +3446,50 @@ func TestCodexRoundIntegrationClassification(t *testing.T) {
 		}
 		if errors.Is(err, ErrAgentIntegration) {
 			t.Errorf("error = %v must carry no ErrAgentIntegration membership — the final line names the provider, not the integration", err)
+		}
+	})
+
+	t.Run("captured integration diagnostics render redacted", func(t *testing.T) {
+		_, err := stage(t, "printf 'env dump: ANTHROPIC_API_KEY=sk-longfixturedeadbeef42\nworked on the task\nrmcp: http request failed\nTransport channel closed\n'; exit 0")
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Fatalf("error = %v, want ErrAgentIntegration", err)
+		}
+		if strings.Contains(err.Error(), "sk-longfixturedeadbeef42") {
+			t.Errorf("rendered integration face carries a credential value: %q", err.Error())
+		}
+		for _, want := range []string{
+			"ANTHROPIC_API_KEY=***REDACTED***",
+			"Transport channel closed",
+			"worked on the task",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("rendered integration face %q should contain %q — credential masked, diagnostics preserved", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("a plain-text 401 rejection classifies nothing", func(t *testing.T) {
+		// The auth/config category is a structured-report verdict: the
+		// recorded 401 rode a claude result event. Plain output that merely
+		// quotes a rejection line has no structured report behind it, so
+		// like every unstructured text it mints no category — the round
+		// stays the ordinary bounded failure it was, its evidence carried
+		// verbatim (credentials masked). No exhaustion: a credential
+		// refusal is not a capacity state, and "401" is in no marker set.
+		_, err := stage(t, "printf 'Failed to authenticate. API Error: 401 Missing Authentication header\n'; exit 4")
+		if err == nil {
+			t.Fatal("runJailed = nil error, want the ordinary failure")
+		}
+		for _, family := range []error{ErrAPIExhausted, ErrAgentIntegration} {
+			if errors.Is(err, family) {
+				t.Errorf("error = %v must carry no %v membership — a quoted rejection line classifies nothing on the plain-text path", err, family)
+			}
+		}
+		if kind, ok := apiErrorKind(err); ok {
+			t.Errorf("apiErrorKind = (%d, true), want no kind — ambiguous text never mints a category", kind)
+		}
+		if !strings.Contains(err.Error(), "401 Missing Authentication header") {
+			t.Errorf("error %q should keep the evidence verbatim", err)
 		}
 	})
 }

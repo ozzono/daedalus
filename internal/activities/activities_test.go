@@ -903,6 +903,90 @@ func TestRunJailedClaudeAPIErrorResultRescued(t *testing.T) {
 	}
 }
 
+// TestRunJailedClaudeAuthConfigResultParked pins the recorded incident's
+// face: a claude round whose structured result quotes the provider's 401
+// "Missing Authentication header" refusal classifies as the auth/config
+// kind — the category, the provider's evidence, and the next diagnostic
+// action ride the boundary — never the exhaustion rescue whose five
+// hourly heartbeats once taught an operator to fix the wrong layer. A
+// credential refusal carries no family text: the workflow's text-match
+// fallback must stay deaf to it.
+func TestRunJailedClaudeAuthConfigResultParked(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","terminal_reason":"api_error","result":"Failed to authenticate. API Error: 401 Missing Authentication header"}'; exit 1`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	typedKindRide(t, err, APIAuthConfig)
+	for _, want := range []string{
+		"authentication/configuration rejected",
+		"non-retriable",
+		"401 Missing Authentication header",
+		"fix the provider credentials/endpoint configuration",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should contain %q — the category, its behavior, and the next diagnostic action ride the boundary", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("auth/config label %q must never carry the family text — the workflow's exhaustion text match would claim it", err.Error())
+	}
+	if strings.Contains(err.Error(), "exhaust") {
+		t.Errorf("auth/config label %q must never wear the exhaustion wording", err)
+	}
+}
+
+// TestRunJailedClaudeQuotaResultStaysExhausted pins the boundary the
+// auth/config face must not swallow: a claude round whose structured
+// result quotes a genuine quota/rate-limit response keeps the exhaustion
+// face — the bounded five-heartbeat retry is quota's remediation, and a
+// 429 line carries no rejection signature.
+func TestRunJailedClaudeQuotaResultStaysExhausted(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","terminal_reason":"api_error","result":"API Error: 429 rate limit exceeded, retry later"}'; exit 1`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	typedKindRide(t, err, APIExhausted)
+	if !strings.Contains(err.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("quota face %q must keep the family wrap text the workflow's rescue routes on", err)
+	}
+	if strings.Contains(err.Error(), "authentication/configuration rejected") {
+		t.Errorf("quota face %q must never wear the auth/config wording", err)
+	}
+}
+
+// TestRunJailedPiAuthConfigCleanExitParked pins pi's auth/config face:
+// pi folds a credential refusal into a message_end with stopReason
+// "error" and still exits 0 — the standing error's errorMessage carries
+// the rejection signature, so the round classifies as the auth/config
+// kind, not exhaustion.
+func TestRunJailedPiAuthConfigCleanExitParked(t *testing.T) {
+	scrubBugFilingEnv(t)
+	fakeHome(t)
+	t.Setenv("DAEDALUS_AGENT", "pi")
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"message_end","message":{"stopReason":"error","errorMessage":"invalid api key: the serving wire refused the credentials"}}'; exit 0`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	typedKindRide(t, err, APIAuthConfig)
+	if !strings.Contains(err.Error(), "invalid api key") {
+		t.Errorf("error %q should keep pi's rejection evidence", err)
+	}
+	if strings.Contains(err.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("auth/config label %q must never carry the family text", err.Error())
+	}
+}
+
 // TestRunJailedKilledAPIErrorResultNotForged pins the ranking: a signaled
 // death outranks even the structured api_error report, exactly as it
 // outranks the output-text markers — a killed round that printed an
@@ -1049,17 +1133,140 @@ func TestRunJailedGenuineFailureNotRescued(t *testing.T) {
 	}
 }
 
+// TestRunJailedFailureOutputNeverCarriesCredentialValue pins the redaction
+// on every plain-text failure wrap: a round's captured output is the one
+// place an agent could have echoed the request's own credentials (an
+// environment dump quoting ANTHROPIC_API_KEY, a provider error quoting a
+// bearer token, an endpoint with the key in its userinfo), so no rendered
+// error carries a credential value — each sentinel shape renders masked,
+// the surrounding diagnostic survives verbatim, and a short fixture word
+// like "sk-test" is not a credential shape and stays untouched.
+func TestRunJailedFailureOutputNeverCarriesCredentialValue(t *testing.T) {
+	const sentinelKey = "sk-longfixturedeadbeef42"
+	const sentinelBearer = "Bearer tokensecretabc123"
+	const sentinelHeader = "ANTHROPIC_API_KEY=" + sentinelKey
+	const sentinelURL = "https://keylongsecret99@relay.example/v1"
+	out := "diagnostic evidence kept: 401 Missing Authentication header\n" +
+		sentinelKey + "\n" + sentinelBearer + "\n" + sentinelHeader + "\n" +
+		sentinelURL + "\nand sk-test is not a credential shape\n"
+
+	cases := []struct {
+		name     string
+		agent    string
+		cleanEnv bool
+		body     string
+		wantKind APIErrorKind
+	}{
+		{"exhausted text wrap", "claude", false,
+			"printf 'credit balance too low\n" + out + "' >&2; exit 1", APIExhausted},
+		{"generic failure wrap", "claude", false,
+			"printf '" + out + "' >&2; exit 1", 0},
+		{"clean-exit exhaustion wrap", "opencode", true,
+			// The clean-exit classification reads the final non-empty line
+			// only, so the round must end on its marker — the sentinels ride
+			// the output body the wrap redacts.
+			"printf '" + out + "litellm.ratelimiterror: 429\n'; exit 0", APIExhausted},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			scrubBugFilingEnv(t)
+			if c.cleanEnv {
+				fakeHome(t)
+				t.Setenv("DAEDALUS_AGENT", c.agent)
+			}
+			newStubLog(t)
+			stubBin(t, "ai-jail", c.body)
+
+			_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+				WorktreePath: t.TempDir(),
+				Prompt:       "do things",
+			})
+			if c.wantKind == 0 {
+				if err == nil {
+					t.Fatal("want error from the failing round")
+				}
+			} else {
+				typedKindRide(t, err, c.wantKind)
+			}
+			msg := err.Error()
+			for _, secret := range []string{sentinelKey, sentinelBearer, "tokensecretabc123", sentinelHeader, sentinelURL, "keylongsecret99"} {
+				if strings.Contains(msg, secret) {
+					t.Errorf("rendered error carries the credential sentinel %q: %q", secret, msg)
+				}
+			}
+			for _, want := range []string{
+				"sk-***REDACTED***",
+				"bearer ***REDACTED***",
+				"ANTHROPIC_API_KEY=***REDACTED***",
+				"https://***REDACTED***@relay.example/v1",
+				"401 Missing Authentication header",
+				"sk-test is not a credential shape",
+			} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("rendered error %q should contain %q — the diagnostic survives, only the credential value is masked", msg, want)
+				}
+			}
+		})
+	}
+}
+
+// TestRunJailedUnverifiedCliFacesClassifyNothing pins the follow-up's
+// classification rule: neither the unrecognized_model warning that rides
+// around healthy rounds nor a dead-session message ("No conversation found
+// with session ID") is provider evidence — no marker set matches them, so
+// a round carrying one stays the ordinary bounded failure it was: no quota
+// recovery, no auth/config park, no integration verdict. The stale-session
+// shape in particular never reached a model request; the fresh-start
+// fallback owns it (brokenResume pins its classification).
+func TestRunJailedUnverifiedCliFacesClassifyNothing(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+	}{
+		{"unrecognized_model warning", `[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"sdk"}`},
+		{"stale-session message", "No conversation found with session ID: da1bd429-dd6d-4b82-8551-dd28cab95072"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			scrubBugFilingEnv(t)
+			newStubLog(t)
+			stubBin(t, "ai-jail", "printf '"+c.line+"\nround failed for its own reasons\n' >&2; exit 1")
+
+			_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+				WorktreePath: t.TempDir(),
+				Prompt:       "do things",
+			})
+			if err == nil {
+				t.Fatal("want error from the failing round")
+			}
+			for _, family := range []error{ErrAPIExhausted, ErrAgentIntegration} {
+				if errors.Is(err, family) {
+					t.Errorf("unverified CLI face must not classify as %v: %v", family, err)
+				}
+			}
+			if !strings.Contains(err.Error(), c.line) {
+				t.Errorf("error %q should carry the evidence verbatim — the classification is nothing, the diagnostic stays", err)
+			}
+		})
+	}
+}
+
 // TestAgentAPIErrorClassify pins agentAPIError's classification table:
 // only a structured report decides — pi's last message_end (an error still
 // standing at stream end, its errorMessage or a shape fallback), the
 // claude result event, hands's last failed event (retriable, or any class
-// whose reason carries a transient provider serving signature) — and chat
-// text or unstructured agents never do. Each report also carries its
-// taxonomy kind beside the text: a retriable hands event whose reason is a
-// model-output artifact (the incomplete_tool_call family,
-// generationArtifactReason) is the generation-artifact kind; every other
-// report — retriable otherwise, the transient rider, pi, claude — is
-// exhaustion (their remediation is the family's); no report is kind 0.
+// whose reason carries a transient provider serving signature or an
+// authentication/configuration rejection signature) — and chat text or
+// unstructured agents never do. Each report also carries its taxonomy kind
+// beside the text: a retriable hands event whose reason is a model-output
+// artifact (the incomplete_tool_call family, generationArtifactReason) is
+// the generation-artifact kind; a report whose text carries an
+// authentication/configuration rejection signature (authConfigRejection —
+// the recorded 401 "Missing Authentication header") is the auth/config
+// kind, retriable or cross-class alike, on all three structured faces;
+// every other report — retriable otherwise, the transient rider, pi,
+// claude — is exhaustion (their remediation is the family's); no report is
+// kind 0.
 func TestAgentAPIErrorClassify(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1147,6 +1354,48 @@ func TestAgentAPIErrorClassify(t *testing.T) {
 			"provider transient (declared no-delivery): 429 rate limited", APIExhausted},
 		{"hands 409 without the unload phrase keeps its class", "hands",
 			`{"kind":"failed","payload":{"class":"terminal","reason":"409 conflicting session write"}}`, "", 0},
+		// The auth/config faces: a rejection signature in a structured
+		// report is the auth/config kind — never exhaustion, whose hourly
+		// crawl once absorbed the recorded 401 and sent an operator fixing
+		// the wrong layer. Matched on the status word and the rejection
+		// vocabulary only, so quota lines (429, credit balance) keep the
+		// exhaustion face and a 401 inside a larger number is not a word.
+		{"claude 401 result is the auth/config face", "claude",
+			`{"type":"result","terminal_reason":"api_error","result":"Failed to authenticate. API Error: 401 Missing Authentication header"}`,
+			"terminal_reason api_error: Failed to authenticate. API Error: 401 Missing Authentication header", APIAuthConfig},
+		{"claude invalid-key result is the auth/config face", "claude",
+			`{"type":"result","terminal_reason":"api_error","result":"invalid api key provided"}`,
+			"terminal_reason api_error: invalid api key provided", APIAuthConfig},
+		{"claude 429 result stays exhaustion", "claude",
+			`{"type":"result","terminal_reason":"api_error","result":"API Error: 429 rate limit exceeded"}`,
+			"terminal_reason api_error: API Error: 429 rate limit exceeded", APIExhausted},
+		{"claude 401 inside a larger number stays exhaustion", "claude",
+			`{"type":"result","terminal_reason":"api_error","result":"request 4012 was rejected"}`,
+			"terminal_reason api_error: request 4012 was rejected", APIExhausted},
+		{"pi 401 errorMessage is the auth/config face", "pi",
+			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"Failed to authenticate. API Error: 401 Missing Authentication header"}}`,
+			"Failed to authenticate. API Error: 401 Missing Authentication header", APIAuthConfig},
+		{"pi 429 errorMessage stays exhaustion", "pi",
+			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"provider 429 rate limited"}}`,
+			"provider 429 rate limited", APIExhausted},
+		{"hands retriable auth rejection keeps its report shape", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"401 Missing Authentication header"}}`,
+			"class retriable: 401 Missing Authentication header", APIAuthConfig},
+		{"hands cross-class auth rejection reclassifies", "hands",
+			`{"kind":"failed","payload":{"class":"terminal","reason":"authentication_error: the wire's key was refused"}}`,
+			"provider auth/config rejection (declared terminal): authentication_error: the wire's key was refused", APIAuthConfig},
+		{"hands classless auth rejection reclassifies as none", "hands",
+			`{"kind":"failed","payload":{"reason":"missing authentication header"}}`,
+			"provider auth/config rejection (declared none): missing authentication header", APIAuthConfig},
+		{"hands 401 inside a larger number keeps its class", "hands",
+			`{"kind":"failed","payload":{"class":"terminal","reason":"request 4012 rejected"}}`, "", 0},
+		// The recorded healthy-shape warning: the unrecognized_model line
+		// rides around healthy and failed rounds alike — a CLI warning is
+		// never an authoritative terminal verdict, so it classifies nothing
+		// (no model change, no dry-hold, no quota recovery).
+		{"claude unrecognized_model warning beside a healthy result classifies nothing", "claude",
+			`[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"sdk"}` + "\n" +
+				`{"type":"result","result":"done"}`, "", 0},
 		{"hands a code inside a larger number is not a status", "hands",
 			`{"kind":"failed","payload":{"class":"terminal","reason":"error 4290 sub-codes"}}`, "", 0},
 		// The retriable branch decides first: a retriable event whose
@@ -1214,6 +1463,50 @@ func TestTransientProviderReason(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			if got := transientProviderReason(c.reason); got != c.want {
 				t.Errorf("transientProviderReason(%q) = %v, want %v", c.reason, got, c.want)
+			}
+		})
+	}
+}
+
+// TestAuthConfigRejection pins the credential-rejection vocabulary the
+// auth/config reclassification reads: the 401 status word as a bare word
+// (by definition a credential/configuration refusal, never a capacity
+// state) and the rejection phrases, any casing; a code inside a larger
+// number is not a word; quota and transient codes carry no rejection
+// evidence, so their rounds keep their own categories; an unverified CLI
+// warning (the unrecognized_model line that rides around healthy rounds)
+// and a dead-session message are not rejection evidence; and ambiguous
+// text stays out — the category parks the run for the operator, so a false
+// park would bench a healthy provider under a wrong label.
+func TestAuthConfigRejection(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		want   bool
+	}{
+		{"the recorded 401 face", "Failed to authenticate. API Error: 401 Missing Authentication header", true},
+		{"bare 401 status word", "401", true},
+		{"missing authentication phrase", "missing authentication header", true},
+		{"invalid api key, spaced", "invalid api key provided", true},
+		{"invalid_api_key, underscored", "invalid_api_key: refused", true},
+		{"invalid x-api-key", "invalid x-api-key header", true},
+		{"authentication error, spaced", "authentication error: bad credentials", true},
+		{"authentication_error, underscored", "authentication_error", true},
+		{"unauthorized, any casing", "Unauthorized", true},
+		{"a code inside a larger number is not a word", "error 4012 sub-codes", false},
+		{"429 quota carries no rejection evidence", "429 too many requests", false},
+		{"credit balance carries no rejection evidence", "credit balance too low", false},
+		{"503 transient carries no rejection evidence", "503 upstream unavailable", false},
+		{"409 conflict carries no rejection evidence", "409 conflicting session write", false},
+		{"an unverified CLI warning is not rejection evidence", `[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"sdk"}`, false},
+		{"a dead-session message is not rejection evidence", "No conversation found with session ID: da1bd429", false},
+		{"plain task failure stays out", "tests failed: 3 broken", false},
+		{"empty reason stays out", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := authConfigRejection(c.reason); got != c.want {
+				t.Errorf("authConfigRejection(%q) = %v, want %v", c.reason, got, c.want)
 			}
 		})
 	}
@@ -1886,7 +2179,7 @@ func TestRunJailedAgentActivityOpenCode(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			},
+		},
 	), "ai-jail")
 	if calls[0].Stdin != "fix the bug" {
 		t.Errorf("ai-jail stdin = %q, want the prompt", calls[0].Stdin)
@@ -1931,7 +2224,7 @@ func TestRunJailedAgentActivityAgentOverride(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			},
+		},
 	), "ai-jail")
 }
 
@@ -2282,7 +2575,7 @@ exit 0`)
 			"opencode",
 			"run",
 			"--auto",
-			},
+		},
 	), "review jail")
 	// The attribution polling's deterministic legs: the pre-launch snapshot
 	// and the post-round sweep each consult the session list exactly once;
@@ -3228,7 +3521,7 @@ func TestNativeTestsAIDiscoveryAgentOverride(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			},
+		},
 	), "discovery jail")
 }
 

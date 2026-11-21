@@ -113,9 +113,13 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 			}
 			testerReply = fixResult
 		} else {
-			// Red suite: skip reviewer, logs-only fix round.
+			// Red suite: skip reviewer, logs-only fix round. A marked
+			// tester reply — the escalation marker — routes through the
+			// same rebuildRound a reviewer REBUILD does, the tester's
+			// escalation report riding as the finding, sharing the
+			// maxTestPhaseRebuilds cap.
 			if template.IsTestEscalationHandoff(testerReply.Text) {
-				reply, restart, rerr := run.rebuildRound("", false)
+				reply, restart, rerr := run.rebuildRound(testerReply.Text, false)
 				if !restart {
 					return "", rerr
 				}
@@ -124,9 +128,9 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 			}
 
 			run.consecutiveRedRounds++
-			if run.consecutiveRedRounds >= maxTestPhaseRebuilds {
+			if run.consecutiveRedRounds >= maxConsecutiveRedRounds {
 				return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
-					maxTestPhaseRebuilds, result.Logs))
+					maxConsecutiveRedRounds, result.Logs))
 			}
 
 			testFix := testFixPrompt(result, activities.ReviewResult{})

@@ -1338,6 +1338,245 @@ func TestFeatureDevWorkflowTestOutputDumpRelay(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestFeatureDevWorkflowTesterEscalationRebuilds pins the tester's side of
+// the rebuild route: a red suite round whose tester reply ends in the
+// escalation marker — "this failure is implementation-caused; no test
+// change can fix it" — skips the logs-only fix loop and routes through the
+// same rebuildRound a reviewer REBUILD does. The tester's escalation report
+// rides as the rebuild finding (an empty finding would send the dev in
+// blind), the rebuilt state passes the code review before the test loop
+// resumes, and the resumed test review sees the rebuild round's reply —
+// never the marked tester's.
+func TestFeatureDevWorkflowTesterEscalationRebuilds(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output", SessionID: "dev-s1"}},
+		{result: activities.AgentRunResult{Text: "the failure is implementation-caused: the handler drops the error path\n" + template.EscalationHandoff, SessionID: "test-s1"}},
+	}, result: activities.AgentRunResult{Text: "rebuilt the handler", SessionID: "dev-s1"}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline; the phase-2 round is red and escalates; the
+	// post-rebuild round falls back to green.
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBoom"}},
+	}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "daedalus/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	// Agent rounds: implement, tests, rebuild — the escalation replaced the
+	// logs-only tests-fix round a plain red round would have run.
+	if len(rec.inputs) != 3 {
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, rebuild)", len(rec.inputs))
+	}
+	rebuild := rec.inputs[2]
+	if got := rebuild.Role; got != activities.RoleDev {
+		t.Errorf("escalation round Role = %q, want %q (the rebuild is the test phase's one dev-code path)", got, activities.RoleDev)
+	}
+	if rebuild.SessionID != "dev-s1" {
+		t.Errorf("escalation round SessionID = %q, want the dev session resumed", rebuild.SessionID)
+	}
+	if !strings.Contains(rebuild.Prompt, "the handler drops the error path") {
+		t.Errorf("rebuild prompt %q should carry the tester's escalation report as the finding", rebuild.Prompt)
+	}
+	// Reviewer rounds: phase-1 code review, the rebuild's code review, the
+	// resumed test review — the red suite round itself dispatched no review.
+	if len(rev.inputs) != 3 {
+		t.Fatalf("reviewer ran %d times, want 3 (code, post-rebuild code, test)", len(rev.inputs))
+	}
+	if got := rev.inputs[1].Role; got != activities.RoleDevReview {
+		t.Errorf("post-rebuild review Role = %q, want %q (the rebuilt code is reviewed before the test loop resumes)", got, activities.RoleDevReview)
+	}
+	if got := rev.inputs[2].Role; got != activities.RoleTestReview {
+		t.Errorf("final review Role = %q, want %q", got, activities.RoleTestReview)
+	}
+	if got := rev.inputs[2].AgentReply; got != "rebuilt the handler" {
+		t.Errorf("final review AgentReply = %q, want the rebuild round's reply — the marked tester's reply describes a change the reviewer is not looking at", got)
+	}
+	if len(suiteRec.runs) != 3 {
+		t.Errorf("suite ran %d times, want 3 (baseline, the red round, post-rebuild)", len(suiteRec.runs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowRedStreakCapParks pins the red path's one bound:
+// the eighth consecutive red suite round parks the run for a maintainer
+// restart instead of looping on the tester forever — the reviewer-side
+// churn caps (identical verdicts, verdictless reviews) cannot bound a loop
+// no reviewer is part of. The count is raw and consecutive: every red
+// round here fails differently (the tester's fix rounds visibly move the
+// failure), and none of that progress resets the streak — a green round is
+// the only reset. The park carries the last round's failure inventory; the
+// attempt's work is preserved (cleanup, no finalize).
+func TestFeatureDevWorkflowRedStreakCapParks(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline, then eight red rounds whose failures
+	// differ round to round — diff progress between reds must not buy the
+	// loop another life.
+	script := []suiteStep{{result: activities.TestResult{Passed: true, Logs: "ok"}}}
+	for i := 1; i <= 8; i++ {
+		script = append(script, suiteStep{result: activities.TestResult{
+			Passed: false,
+			Logs:   fmt.Sprintf("--- FAIL: TestFlaky (round %d)", i),
+		}})
+	}
+	suiteRec.script = script
+
+	var cleanupCount int
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { cleanupCount++ }).
+		Return(nil).Once()
+
+	// If the cap regresses, the repeating stubs would feed this loop
+	// forever — bound the test so the regression fails fast instead of
+	// hanging until the go-test timeout.
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want workflow error from the red-streak cap parking the run")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"test phase exceeded 8 consecutive red rounds",
+		"last failure inventory:",
+		"--- FAIL: TestFlaky (round 8)",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	// Agent rounds: implement, tests, and one logs-only fix per red round
+	// except the last — the park precedes the eighth fix.
+	if len(rec.inputs) != 9 {
+		t.Errorf("agent ran %d times, want 9 (implement + tests + 7 tests-fix; none after the park)", len(rec.inputs))
+	}
+	// The only reviewer round is the phase-1 code review: eight red rounds
+	// dispatched no review at all.
+	if len(rev.inputs) != 1 {
+		t.Errorf("reviewer ran %d times, want 1 (code review only — red rounds engage no reviewer)", len(rev.inputs))
+	}
+	if len(suiteRec.runs) != 9 {
+		t.Errorf("suite ran %d times, want 9 (baseline + 8 red rounds)", len(suiteRec.runs))
+	}
+	if cleanupCount != 1 {
+		t.Errorf("cleanup ran %d times, want 1 (the attempt's work is preserved for continue)", cleanupCount)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowGreenFixRoundsStayOffRedPath pins the red path's
+// boundary: it is red-suite-only. A green suite whose test review keeps
+// requesting changes loops through ordinary fix rounds — and none of that
+// counts toward the red-streak cap (eight green fix-request rounds do not
+// park), and a tester reply still carrying the escalation marker from its
+// round engages no rebuild on a green round: the suite passed, so the
+// escalation claim is moot and only the reviewer's comments ride.
+func TestFeatureDevWorkflowGreenFixRoundsStayOffRedPath(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output", SessionID: "dev-s1"}},
+		// The tester's opener reply still carries the escalation marker —
+		// a stale claim the green suite outranks.
+		{result: activities.AgentRunResult{Text: "wrote the covering test\n" + template.EscalationHandoff, SessionID: "test-s1"}},
+	}, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
+	rec.record()
+	// Phase-1 code review approves; eight test reviews request changes
+	// (each differently worded — a repeated body would trip the
+	// identical-verdict cap this test is not about); the ninth approves.
+	script := []reviewStep{{result: activities.ReviewResult{Approved: true}}}
+	for i := 1; i <= 8; i++ {
+		script = append(script, reviewStep{result: activities.ReviewResult{
+			Approved: false,
+			Comments: fmt.Sprintf("cover case %d", i),
+		}})
+	}
+	script = append(script, reviewStep{result: activities.ReviewResult{Approved: true}})
+	rev := &reviewerRecorder{env: env, script: script, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline; every loop round falls back to green.
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+	}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v (green fix-request rounds must never route the red path)", err)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "daedalus/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	// Agent rounds: implement, tests, eight tests-fix — the eighth green
+	// fix-request round did not park the run, and no rebuild round exists.
+	if len(rec.inputs) != 10 {
+		t.Fatalf("agent ran %d times, want 10 (implement, tests, 8 tests-fix)", len(rec.inputs))
+	}
+	for i, in := range rec.inputs[2:] {
+		if got := in.Role; got != activities.RoleTest {
+			t.Errorf("fix round %d Role = %q, want %q (a green round never routes the rebuild path)", i+2, got, activities.RoleTest)
+		}
+	}
+	fixPrompt := rec.inputs[2].Prompt
+	if !strings.Contains(fixPrompt, "Test review feedback") || !strings.Contains(fixPrompt, "cover case 1") {
+		t.Errorf("test-fix prompt %q should carry the reviewer's comments", fixPrompt)
+	}
+	if strings.Contains(fixPrompt, "Tests failed with output:") {
+		t.Errorf("test-fix prompt %q should carry no failure logs (the suite was green)", fixPrompt)
+	}
+	// Reviewer rounds: code + eight fix-request reviews + the approving one.
+	if len(rev.inputs) != 10 {
+		t.Fatalf("reviewer ran %d times, want 10 (code + 8 fix requests + approve)", len(rev.inputs))
+	}
+	env.AssertExpectations(t)
+}
+
 func TestFeatureDevWorkflowReviewerErrorFails(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -2684,6 +2923,24 @@ var errIntegrationStub error = temporal.NewApplicationError(
 	"agent local integration failed (not a provider error): codex round lost a local integration (mcp/hook/ai-memory): rmcp: http request failed for http://127.0.0.1:45921/mcp\nTransport channel closed",
 	"", activities.APIIntegrationSetup)
 
+// errAuthConfigStub is the auth/config face on the same typed channel: the
+// activities' authentication/configuration label as the message — the
+// recorded 401 "Missing Authentication header" refusal with its category,
+// behavior, and next diagnostic action (and no capacity wording) — with the
+// auth/config kind as the detail data. The error is the emitter's rendered
+// contract (credentials already redacted by redactSecrets at the source).
+var errAuthConfigStub error = temporal.NewApplicationError(
+	"agent api authentication/configuration rejected (non-retriable): claude round was refused by the provider (fix the provider credentials/endpoint configuration for this agent — no retry, failover, or quota wait answers a credential refusal): terminal_reason api_error: Failed to authenticate. API Error: 401 Missing Authentication header",
+	"", activities.APIAuthConfig)
+
+// errStaleSessionStub is the recorded test-review failure the FreshRetry
+// fix answers: a resumed round that never reached a model request and died
+// on claude's dead-session message. No marker set matches it — it must
+// answer no agent API kind and no exhaustion text, staying the ordinary
+// bounded failure (with its own fresh-start fallback) it is.
+var errStaleSessionStub = fmt.Errorf(
+	"run jailed: ai-jail agent run: exit status 1: No conversation found with session ID: da1bd429-dd6d-4b82-8551-dd28cab95072")
+
 // TestAPIErrorKindDecode pins the workflow-side kind reader: the kind
 // arrives as typed detail data on the application error and is decoded
 // against the known set — anything else (an unlisted value, no detail data
@@ -2701,6 +2958,7 @@ func TestAPIErrorKindDecode(t *testing.T) {
 		{"exhausted kind", errTypedExhaustedStub, activities.APIExhausted, true},
 		{"pool-config kind", errPoolConfigStub, activities.APIPoolConfig, true},
 		{"integration kind", errIntegrationStub, activities.APIIntegrationSetup, true},
+		{"auth-config kind", errAuthConfigStub, activities.APIAuthConfig, true},
 		{"an unlisted detail value carries no kind", temporal.NewApplicationError("mystery", "", activities.APIErrorKind(99)), 0, false},
 		{"a zero detail value carries no kind", temporal.NewApplicationError("unset", "", activities.APIErrorKind(0)), 0, false},
 		{"no detail data carries no kind", temporal.NewApplicationError("plain application error", ""), 0, false},
@@ -2733,7 +2991,9 @@ func TestIsAgentAPIError(t *testing.T) {
 		{"typed exhausted kind", errTypedExhaustedStub, true},
 		{"typed pool-config kind", errPoolConfigStub, true},
 		{"typed integration kind", errIntegrationStub, true},
+		{"typed auth-config kind", errAuthConfigStub, true},
 		{"pre-kind exhaustion text", errQuotaStub, true},
+		{"stale-session round failure", errStaleSessionStub, false},
 		{"stuck round", errStuckStub, false},
 		{"killed round", errKilledStub, false},
 		{"slot wait", errSlotStub, false},
@@ -2998,6 +3258,17 @@ func TestIsAPIExhaustionExcludesIntegrationFace(t *testing.T) {
 	}
 }
 
+// TestIsAPIExhaustionExcludesAuthConfigFace pins the same text-match
+// boundary for the auth/config face: the credential-refusal label
+// deliberately never carries the exhaustion text — a 401 is a
+// configuration state no quota wait answers, and a text match routing it
+// into the hourly heartbeat is exactly the recorded mis-diagnosis.
+func TestIsAPIExhaustionExcludesAuthConfigFace(t *testing.T) {
+	if isAPIExhaustion(errAuthConfigStub) {
+		t.Errorf("isAPIExhaustion(%v) = true, want false — the auth/config label never speaks the exhaustion wording", errAuthConfigStub)
+	}
+}
+
 // TestFeatureDevWorkflowIntegrationParksFast pins the integration face's
 // routing: a round that lost a local integration (its MCP transport, a
 // hook, the jailed ai-memory command) is the operator's host to fix, not a
@@ -3041,6 +3312,102 @@ func TestFeatureDevWorkflowIntegrationParksFast(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("agent calls = %d, want 1 — a dead integration is answered once, never retried", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowAuthConfigParksFast pins the auth/config face's
+// routing: a round refused on its credentials or endpoint configuration is
+// the operator's wire to fix — the run parks in one step (no hourly
+// heartbeat, no short re-run, no failover dispatch) with the category, the
+// provider's evidence, and the next diagnostic action carried verbatim,
+// and the park never wears the exhaustion wording whose hourly crawl once
+// absorbed the recorded 401. The cancel 10 minutes in is the heartbeat
+// discriminator, same as the integration site's.
+func TestFeatureDevWorkflowAuthConfigParksFast(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(activities.AgentRunResult{}, errAuthConfigStub)
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked on the auth/config rejection")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent api authentication/configuration rejected",
+		`stage "implement"`,
+		"401 Missing Authentication header",
+		"fix the provider credentials/endpoint configuration for this stage's agent",
+		"no retry or quota wait is scheduled",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "still exhausted") {
+		t.Errorf("auth/config park %q must never wear the exhaustion wording", err)
+	}
+	if calls != 1 {
+		t.Errorf("agent calls = %d, want 1 — a credential refusal is answered once, never retried, never failed over, never waited out", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowReviewerAuthConfigParksFast pins the same routing
+// on the review call site: a reviewer round refused on its credentials
+// parks the run in one step — the review path routes through the same
+// backoff dispatch, and no quota wait, failover, or re-run answers a
+// credential refusal there either.
+func TestFeatureDevWorkflowReviewerAuthConfigParksFast(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	var reviewCalls int
+	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+		Return(func(ctx context.Context, in activities.ReviewInput) (activities.ReviewResult, error) {
+			reviewCalls++
+			return activities.ReviewResult{}, errAuthConfigStub
+		})
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked on the reviewer's auth/config rejection")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent api authentication/configuration rejected",
+		`stage "review"`,
+		"401 Missing Authentication header",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if reviewCalls != 1 {
+		t.Errorf("review calls = %d, want 1 — a credential refusal is answered once on the review path too", reviewCalls)
 	}
 	env.AssertExpectations(t)
 }
