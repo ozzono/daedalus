@@ -582,9 +582,10 @@ func TestTypedAPIErrorRidesKindDetail(t *testing.T) {
 // credential-named headers/variables/assignments through the rest of their
 // line (multi-token values included), and userinfo in endpoint URLs all
 // render masked; a short fixture word, a prose mention of a header without
-// a value, an endpoint without embedded credentials, and the lines around
-// a masked line all render untouched — the redaction is keyed to shapes,
-// never free text, so it cannot mangle an ordinary diagnostic.
+// a value, an endpoint without embedded credentials, the lines around
+// a masked line, and separators spanning a newline all render untouched —
+// the redaction is keyed to shapes, never free text, and never crosses a
+// line boundary, so it cannot mangle an ordinary diagnostic.
 func TestRedactSecrets(t *testing.T) {
 	cases := []struct {
 		name string
@@ -606,6 +607,9 @@ func TestRedactSecrets(t *testing.T) {
 		{"userinfo in endpoint url", "dial https://keylongsecret99@relay.example/v1 failed", "dial https://***REDACTED***@relay.example/v1 failed"},
 		{"endpoint without userinfo survives", "connection refused against https://relay.example/v1: dial tcp", "connection refused against https://relay.example/v1: dial tcp"},
 		{"mask stops at the line end", "ANTHROPIC_API_KEY=sk-longfixturedeadbeef42\nkept line", "ANTHROPIC_API_KEY=***REDACTED***\nkept line"},
+		{"bearer separator cannot cross a newline", "bearer\ntokensecret99", "bearer\ntokensecret99"},
+		{"header separator cannot cross a newline", "authorization\n: dXNlcjpwYXNzd29yZA==", "authorization\n: dXNlcjpwYXNzd29yZA=="},
+		{"header value on the next line still masks its key shape", "x-api-key\n: sk-longfixturedeadbeef42", "x-api-key\n: sk-***REDACTED***"},
 		{"empty string", "", ""},
 	}
 	for _, c := range cases {
