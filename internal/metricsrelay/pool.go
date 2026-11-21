@@ -933,6 +933,7 @@ func (p *Pool) probeOnceKey(alias string) bool {
 	log.Printf("metricsrelay: recheck %s still dry (%s) — re-marked %s until %s",
 		k.Alias, cause, kind, until.Format(time.RFC3339))
 	p.markDry(k.Alias, kind, until, now)
+	}
 	return live
 }
 
