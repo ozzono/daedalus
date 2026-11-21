@@ -1332,6 +1332,11 @@ func TestRoundEnvVarsCoversServedAndStagedVars(t *testing.T) {
 		"PATH", "HOME", "TMPDIR", // exec, identity, scratch
 		"HTTPS_PROXY", "SSL_CERT_FILE", // egress trust shape
 		"GOPROXY", // a jailed `go test`'s module fetch
+		// Conscious vouch (ai-jail 3.4.0 stamp): correct only while the
+		// worker-env value matches ai-jail's mounted default
+		// ($HOME/go/pkg/mod); presence-gated, so an unset worker env keeps
+		// the spawn argv byte-identical.
+		"GOMODCACHE",
 	} {
 		if !slices.Contains(round, name) {
 			t.Errorf("RoundEnvVars() drops %q; the round builder or an in-jail tool needs it", name)
