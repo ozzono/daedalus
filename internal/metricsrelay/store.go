@@ -89,7 +89,13 @@ CREATE TABLE IF NOT EXISTS managed_keys (
     updated_at INTEGER NOT NULL,
     quota_format TEXT,
     subscription INTEGER NOT NULL DEFAULT 0,
-    quota_window TEXT
+    quota_window TEXT,
+    -- The quota-state triple postdates the table; the DEFAULT keeps this
+    -- face fresh-loadable while migrate's ALTERs below cover standing
+    -- files (-1 reads as the triple's "unknown" percentage).
+    quota_window_type TEXT,
+    quota_used_percentage REAL NOT NULL DEFAULT -1,
+    quota_reset_timestamp INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_managed_keys_wire ON managed_keys(wire);
 CREATE TABLE IF NOT EXISTS key_assignments (
@@ -218,6 +224,51 @@ func (s *Store) migrate() error {
 	rows.Close()
 	if !hasConsumer {
 		if _, err := s.db.Exec(`ALTER TABLE relay_entries ADD COLUMN consumer_type TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	rows, err = s.db.Query(`PRAGMA table_info(managed_keys)`)
+	if err != nil {
+		return err
+	}
+	var hasQwt, hasQup, hasQrt bool
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull, pk int
+			dflt        any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		switch name {
+		case "quota_window_type":
+			hasQwt = true
+		case "quota_used_percentage":
+			hasQup = true
+		case "quota_reset_timestamp":
+			hasQrt = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasQwt {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_window_type TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasQup {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_used_percentage REAL NOT NULL DEFAULT -1`); err != nil {
+			return err
+		}
+	}
+	if !hasQrt {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_reset_timestamp INTEGER`); err != nil {
 			return err
 		}
 	}
@@ -470,30 +521,30 @@ func tierConcurrencyDefault(tier int) int {
 // Quota state (UQ7, UQ9): optional declared format, subscription flag,
 // and declared window that overrides the default 5h/7d boundaries.
 type ManagedKey struct {
-	Alias      string
-	Wire       string
-	URL        string
-	Key        string
-	Models     []string
-	Tier       int
-	MaxWorkers int // 0 = tier default
-	MaxRuns    int // 0 = tier default
-	Enabled    bool
-	DryUntil   time.Time
-	DryKind    string
-	DrySince   time.Time
-	LastUsed   time.Time
-	ExpiresAt  *time.Time
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
-	QuotaFormat string // nullable; "" = off, "plan-quota" = declared format
+	Alias        string
+	Wire         string
+	URL          string
+	Key          string
+	Models       []string
+	Tier         int
+	MaxWorkers   int // 0 = tier default
+	MaxRuns      int // 0 = tier default
+	Enabled      bool
+	DryUntil     time.Time
+	DryKind      string
+	DrySince     time.Time
+	LastUsed     time.Time
+	ExpiresAt    *time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	QuotaFormat  string // nullable; "" = off, "plan-quota" = declared format
 	Subscription bool   // default false
 	QuotaWindow  string // nullable: not set / 5h / weekly / 24h
 	// Quota-state triple (UQ7/UQ9): computed by checks and header
 	// observation, persisted alongside dry state for keys-screen display.
 	// All fields are nullable — absent fields never guessed.
-	QuotaWindowType  string // "" = unlimited / no declared window; inferred kind defaults
-	QuotaUsedPercentage float64 // 0–100, -1 when unknown
+	QuotaWindowType     string    // "" = unlimited / no declared window; inferred kind defaults
+	QuotaUsedPercentage float64   // 0–100, -1 when unknown
 	QuotaResetTimestamp time.Time // zero when absent; refreshes only when dry event had none
 }
 
@@ -572,6 +623,10 @@ func (s *Store) PutKey(k ManagedKey) error {
 	if k.ExpiresAt != nil {
 		exp = k.ExpiresAt.UnixNano()
 	}
+	var reset any
+	if !k.QuotaResetTimestamp.IsZero() {
+		reset = k.QuotaResetTimestamp.UnixNano()
+	}
 	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
 		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(alias) DO UPDATE SET
@@ -593,7 +648,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
 		k.CreatedAt.UnixNano(), k.UpdatedAt.UnixNano(),
 		k.QuotaFormat, boolInt(k.Subscription), k.QuotaWindow,
-		k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
+		k.QuotaWindowType, k.QuotaUsedPercentage, reset)
 	if err != nil {
 		return fmt.Errorf("metricsrelay: managed key upsert %q: %w", k.Alias, err)
 	}
@@ -682,7 +737,7 @@ func scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	}
 	k.QuotaFormat = qf.String // empty string = off / nil = DB NULL
 	k.Subscription = sub != 0
-	k.QuotaWindow = qw.String // empty / null = not set
+	k.QuotaWindow = qw.String      // empty / null = not set
 	k.QuotaWindowType = qwt.String // empty / null = not set
 	if qup.Valid {
 		k.QuotaUsedPercentage = qup.Float64
@@ -734,6 +789,24 @@ func (s *Store) SetKeyDry(alias, kind string, until, since time.Time) error {
 // (D23).
 func (s *Store) ClearKeyDry(alias string) error {
 	return s.SetKeyDry(alias, "", time.Time{}, time.Time{})
+}
+
+// SetKeyQuotaState updates only the quota-state triple columns — the
+// header-observation write and PlanQuotaCheck's endpoint check land here.
+// A targeted column update, never
+// the whole row: an observation racing a dry mark must not revert either
+// side. The reset timestamp is nullable — zero stores NULL, absent stays
+// absent (the scan reads NULL back as the zero time).
+func (s *Store) SetKeyQuotaState(alias, windowType string, usedPct float64, reset time.Time) error {
+	var resetArg any
+	if !reset.IsZero() {
+		resetArg = reset.UnixNano()
+	}
+	if _, err := s.db.Exec(`UPDATE managed_keys SET quota_window_type = ?, quota_used_percentage = ?, quota_reset_timestamp = ?, updated_at = ? WHERE alias = ?`,
+		windowType, usedPct, resetArg, time.Now().UnixNano(), alias); err != nil {
+		return fmt.Errorf("metricsrelay: managed key quota state %q: %w", alias, err)
+	}
+	return nil
 }
 
 // KeyAssignment is one pool worker's locality hint: the alias the

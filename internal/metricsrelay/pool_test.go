@@ -2569,38 +2569,37 @@ func TestPoolRecheck(t *testing.T) {
 	p.now = func() time.Time { return testBase }
 
 	t.Run("fireRecheckLocked — pending recheck fires probe", func(t *testing.T) {
-		if err := p.SetPendingRecheckLocked("k-recheck", testBase.Add(5*time.Minute)); err != nil {
-			t.Fatalf("SetPendingRecheckLocked: %v", err)
+		// The clock steps past (reset − lead): the pending recheck is due.
+		p.now = func() time.Time { return testBase.Add(5 * time.Minute) }
+		p.setPendingRecheckLocked("k-recheck", testBase.Add(5*time.Minute))
+		if !p.recheckDueLocked("k-recheck") {
+			t.Error("recheck should be due (now past reset − lead)")
 		}
-		if !p.RecheckDueLocked("k-recheck") {
-			t.Error("recheck should be pending but not yet due")
-		}
-		fired := p.FireRecheckLocked("k-recheck")
+		fired := p.fireRecheckLocked("k-recheck")
 		if !fired {
 			t.Error("fireRecheckLocked should have fired a recheck")
 		}
 		// After firing, the pending recheck should be cleared
-		if p.RecheckDueLocked("k-recheck") {
+		if p.recheckDueLocked("k-recheck") {
 			t.Error("recheck should be cleared after firing")
 		}
 	})
 
 	t.Run("fireRecheckLocked — not due yet does not fire", func(t *testing.T) {
 		p.now = func() time.Time { return testBase }
-		p.now = nowFunc
-		if err := p.SetPendingRecheckLocked("k-recheck", testBase.Add(5*time.Minute)); err != nil {
-			t.Fatalf("SetPendingRecheckLocked: %v", err)
-		}
+		p.setPendingRecheckLocked("k-recheck", testBase.Add(5*time.Minute))
 		// now() is testBase, reset is testBase+5m, so not due yet
-		if p.RecheckDueLocked("k-recheck") {
+		if p.recheckDueLocked("k-recheck") {
 			t.Error("recheck should not be due yet")
 		}
-		fired := p.FireRecheckLocked("k-recheck")
+		fired := p.fireRecheckLocked("k-recheck")
 		if fired {
 			t.Error("fireRecheckLocked should not fire when not due")
 		}
-		// Pending recheck should still be there
-		if !p.RecheckDueLocked("k-recheck") {
+		// Pending recheck should still be there — recheckDueLocked reads
+		// false for both absent and not-yet-due, so pending-ness is the
+		// map's presence.
+		if _, ok := p.pendingRechecks["k-recheck"]; !ok {
 			t.Error("recheck should still be pending after non-fire")
 		}
 	})
@@ -2618,9 +2617,9 @@ func TestPoolRecheck(t *testing.T) {
 		p2 := NewPool(s2)
 		p2.now = func() time.Time { return testBase }
 
-		live := p2.ProbeOnceKey("k-probe-live")
+		live := p2.probeOnceKey("k-probe-live")
 		if !live {
-			t.Error("ProbeOnceKey(live) should return live")
+			t.Error("probeOnceKey(live) should return live")
 		}
 		kResult, found, _ := s2.Key("k-probe-live")
 		if !found {
@@ -2647,9 +2646,9 @@ func TestPoolRecheck(t *testing.T) {
 		p2 := NewPool(s2)
 		p2.now = func() time.Time { return testBase }
 
-		live := p2.ProbeOnceKey("k-probe-exp")
+		live := p2.probeOnceKey("k-probe-exp")
 		if live {
-			t.Error("ProbeOnceKey(expired) should return not live")
+			t.Error("probeOnceKey(expired) should return not live")
 		}
 		_ = rec
 	})
@@ -2666,14 +2665,14 @@ func TestPoolRecheck(t *testing.T) {
 		p2 := NewPool(s2)
 		p2.now = func() time.Time { return testBase.Add(3 * time.Hour) } // past DryUntil
 
-		// Set pending recheck with a reset time
-		if err := p2.SetPendingRecheckLocked("k-still-dry", testBase.Add(4*time.Hour)); err != nil {
-			t.Fatalf("SetPendingRecheckLocked: %v", err)
-		}
-		if !p2.RecheckDueLocked("k-still-dry") {
+		// Set pending recheck with a reset the clock has already entered:
+		// now (+3h) is past (reset − lead) = +2h59m30s, so the recheck is
+		// due, and now is also past DryUntil (+2h) so the probe runs.
+		p2.setPendingRecheckLocked("k-still-dry", testBase.Add(3*time.Hour))
+		if !p2.recheckDueLocked("k-still-dry") {
 			t.Error("recheck should be due now (now > reset - lead)")
 		}
-		fired := p2.FireRecheckLocked("k-still-dry")
+		fired := p2.fireRecheckLocked("k-still-dry")
 		if !fired {
 			t.Error("fireRecheckLocked should fire when due")
 		}

@@ -247,6 +247,22 @@ func TestTestsFixMarkerDedupKeysOnTheRenderedHead(t *testing.T) {
 	}
 }
 
+func TestTestsFixMarkerDedupWithEmbeddedPrompts(t *testing.T) {
+	got, err := TestsFix("--- FAIL: TestBoom", "cover the error path")
+	if err != nil {
+		t.Fatalf("TestsFix: %v", err)
+	}
+	if !strings.HasPrefix(got, phaseRulesMarker) {
+		t.Errorf("TestsFix = %q, want phase rules marker at head", got)
+	}
+	if n := strings.Count(got, phaseRulesMarker); n != 1 {
+		t.Errorf("TestsFix = %q, want the marker exactly once, got %d occurrences", got, n)
+	}
+	if !strings.Contains(got, "Test review feedback:\n\ncover the error path") {
+		t.Errorf("TestsFix = %q, want the review arm intact after the failure arm", got)
+	}
+}
+
 func TestReview(t *testing.T) {
 	got, err := Review("the implementation", "M foo.go", "", false, "", "")
 	if err != nil {

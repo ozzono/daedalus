@@ -615,7 +615,10 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.serveDeregister(w, req)
 	case req.URL.Path == "/status" && req.Method == http.MethodGet:
 		r.serveStatus(w)
-	case req.URL.Path == "/pool/check" && req.Method == http.MethodGet:
+	case req.URL.Path == "/pool/check" && (req.Method == http.MethodGet || req.Method == http.MethodPost):
+		// GET (the keys screen's polled callers) and POST (the check-now
+		// button fires hx-post) both land here — a method the handler
+		// answers must never 404 at the default arm.
 		r.serveCheckNow(w)
 	case req.URL.Path == "/ledger" && req.Method == http.MethodGet:
 		r.serveLedger(w, req)
@@ -844,7 +847,11 @@ func (r *Relay) serveCheckNow(w http.ResponseWriter) {
 			continue
 		}
 		checked++
-		status, retryAfter, body, perr := r.pool.probeOnce(k)
+		status, retryAfter, body, headers, perr := r.pool.probeOnce(k)
+		// Probe enrichment: quota headers observed before the verdict, so
+		// a dry re-mark below can derive its boundary from a stated reset
+		// the response carried.
+		r.pool.observeQuotaHeadersFromResponse(k, headers)
 		live := perr == nil && probeLive(status)
 		if live {
 			if err := r.pool.store.ClearKeyDry(k.Alias); err != nil {
@@ -867,12 +874,17 @@ func (r *Relay) serveCheckNow(w http.ResponseWriter) {
 			case until.IsZero() || !until.After(now):
 				until = now.Add(DryKindDefaults[kind])
 			}
+			// A declared quota_window shapes the boundary (semantics (a)).
+			kind, until = declaredWindowMark(k, kind, until, now)
 			log.Printf("metricsrelay: check-now %s still dry (%s) — re-marked %s until %s",
 				k.Alias, cause, kind, until.Format(time.RFC3339))
 			// Re-mark with same-or-stricter kind per D19 boundary rules.
 			r.pool.markDry(k.Alias, kind, until, now)
 			stillDry++
 		}
+		// UQ6 (A): the operator's check-now is an explicit quota-check
+		// trigger beside the probe call and the refill-anchored recheck.
+		r.pool.quotaCheckIfGated(k)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
@@ -882,22 +894,37 @@ func (r *Relay) serveCheckNow(w http.ResponseWriter) {
 	})
 }
 
-// planQuotaCheck performs a single quota-check per UQ6/A: gated on
-// subscription + quota_format both set, fire-on-probe/operator/recheck
-// (no interval ticker). It reads the coding-plan quota-limit endpoint,
-// parses the limits triple (window_type, used_percentage, reset_timestamp)
-// and writes it alongside the entry's dry state. A non-subscription entry
-// never generates quota traffic even with a format declared; an unknown
+// planQuotaCheck performs a single quota check per UQ6 (A): gated on
+// subscription + quota_format both set, fired on probe/operator/recheck
+// triggers (no interval ticker). It reads the coding-plan quota-limit
+// endpoint, parses the limits triple (window_type, used_percentage,
+// reset_timestamp) and persists it through the targeted quota-state write
+// (a dry mark landing during the round-trip is never reverted) — and
+// stamps the refill-anchored recheck (Scope 4 item 4): a stated reset
+// schedules the one pending recheck at (stated reset − lead), a newer
+// stated reset replaces it, and a response carrying none schedules
+// nothing and clears any pending one. A non-subscription entry never
+// generates quota traffic even with a format declared; an unknown
 // format member yields a loud config-class error, never a silent skip.
-func (r *Relay) planQuotaCheck(k *ManagedKey) error {
-	// Gate: only check entries that have both gated fields set.
+func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
+	// Gate: only check entries that have both gated fields set. The
+	// percentage normalizes to the triple's unknown face — a fresh struct
+	// carries 0, which would read as a real 0% on the keys screen — and a
+	// checked response that names no TOKENS_LIMIT member leaves the
+	// percentage unknown too: absent fields are never guessed (UQ7).
 	if !k.Subscription || k.QuotaFormat == "" {
+		k.QuotaUsedPercentage = -1
 		return nil // no quota traffic for unchecked entries
 	}
-	// Derive base URL from the key's provider URL.
+	k.QuotaUsedPercentage = -1
+	// Derive base URL from the key's provider URL. Entries are bare
+	// origins the quota endpoint rides: a parse failure or a non-http(s)
+	// scheme is a misconfigured entry, refused loud here — url.Parse alone
+	// accepts schemeless/opaque shapes the request would only trip on
+	// later, past the point the caller sees a legible error.
 	u, err := url.Parse(k.URL)
-	if err != nil {
-		return fmt.Errorf("metricsrelay: plan-quota check: invalid key URL %q: %w", k.Alias, err)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("metricsrelay: plan-quota check: invalid key URL %q", k.URL)
 	}
 	base := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
 
@@ -932,16 +959,20 @@ func (r *Relay) planQuotaCheck(k *ManagedKey) error {
 	q.Set("endTime", endTime)
 	req.URL.RawQuery = q.Encode()
 
-	resp, err := r.pool.client.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("metricsrelay: plan-quota check: request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// Parse the limits JSON response.
+	// Parse the limits JSON response. The token-limit member's percentage
+	// feeds the triple; a member's stated resets_at (when one rides along)
+	// feeds the reset timestamp — the stamp the provider stated, never the
+	// check's own clock.
 	type limitEntry struct {
 		Type       string  `json:"type"`
 		Percentage float64 `json:"percentage"`
+		ResetsAt   string  `json:"resets_at"`
 	}
 	type quotaResponse struct {
 		Limits []limitEntry `json:"limits"`
@@ -952,19 +983,72 @@ func (r *Relay) planQuotaCheck(k *ManagedKey) error {
 		return fmt.Errorf("metricsrelay: plan-quota check: decode response: %w", err)
 	}
 
+	// statedReset carries this response's own stated reset — zero when the
+	// response stated none (Scope 4 item 4: no stated reset schedules
+	// nothing and clears any pending recheck).
+	var statedReset time.Time
 	for _, entry := range qr.Limits {
 		switch entry.Type {
 		case "TOKENS_LIMIT":
+			// The tokens member is the 5-hour window the triple's
+			// window_type models; the entry's declared quota_window
+			// overrides the member's default shape.
 			k.QuotaUsedPercentage = entry.Percentage
-		case "TIME_LIMIT":
-			k.QuotaWindowType = "5h"
+			if k.QuotaWindow != "" {
+				k.QuotaWindowType = k.QuotaWindow
+			} else {
+				k.QuotaWindowType = "5h"
+			}
 		case "CREDIT_LIMIT":
-			k.QuotaResetTimestamp = now
+			if t, ok := parseQuotaReset(entry.ResetsAt); ok {
+				k.QuotaResetTimestamp = t
+				statedReset = t
+			}
 		}
 	}
 
-	// Persist the updated quota state back to the store.
-	return r.pool.store.PutKey(*k)
+	// Refill-anchored scheduling (Scope 4 item 4): a stated reset stamps
+	// the one pending recheck at (stated reset − recheckLead); the zero
+	// value clears — setPendingRecheckLocked's zero face. Never an
+	// interval ticker.
+	p.mu.Lock()
+	p.setPendingRecheckLocked(k.Alias, statedReset)
+	p.mu.Unlock()
+
+	// Persist the triple through the targeted quota-state write: the
+	// check's HTTP round-trip is the longest race window of any writer,
+	// and a dry mark landing inside it must not be reverted by a whole-row
+	// write (the check learns nothing else about the row).
+	return p.store.SetKeyQuotaState(k.Alias, k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
+}
+
+// planQuotaCheck is the relay face of the pool's quota check — the
+// exported trigger callers outside the pool use; the machinery itself
+// lives on the pool, which owns the recheck schedule and the store write.
+func (r *Relay) planQuotaCheck(k *ManagedKey) error {
+	if r.pool == nil {
+		return errNoPoolStore
+	}
+	return r.pool.PlanQuotaCheck(k)
+}
+
+// parseQuotaReset parses a provider-stated quota reset stamp: RFC3339
+// first; a naive stamp (no zone) reads in the provider's reporting zone —
+// UTC+8, the same normalization edge internal/provider/probe.go's
+// quotaResetZone carries — and converts to UTC. A stamp that parses to
+// nothing yields ok=false: absent fields are never guessed (UQ7).
+func parseQuotaReset(stamp string) (time.Time, bool) {
+	if stamp == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339, stamp); err == nil {
+		return t, true
+	}
+	reporting := time.FixedZone("UTC+8", 8*60*60)
+	if t, err := time.ParseInLocation("2006-01-02T15:04:05", stamp, reporting); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
 }
 
 func (r *Relay) serveLedger(w http.ResponseWriter, req *http.Request) {
@@ -1240,12 +1324,15 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 	if ref != nil {
 		if ref.code == poolCodeDry && !pinned {
 			// A full-pool-dry refusal feeds the pool's stopped FIFO (D16).
-			// Pinned workers and seats never enter it (D8/D20).
-			r.pool.PushStop(PoolStop{Wire: wire, Worker: worker, Priority: priority, Reason: StopReasonAllDry, At: time.Now()})
-		} else if ref.code == poolCodeSaturation && !pinned {
-			// Pool saturation refusal feeds the pool's stopped FIFO with the
-			// precise pool-saturated label (D18 audit pin A3).
-			r.pool.PushStop(PoolStop{Wire: wire, Worker: worker, Priority: priority, Reason: StopReasonPoolSaturation, At: time.Now()})
+			// Pinned workers and seats never enter it (D8/D20). Both dry
+			// flavors ride the one pool_dry wire face; the saturated
+			// marker (every key at cap, none dry) labels its stop
+			// pool-saturated (D18 audit pin A3), the rest all-dry.
+			reason := StopReasonAllDry
+			if ref.saturated {
+				reason = StopReasonPoolSaturation
+			}
+			r.pool.PushStop(PoolStop{Wire: wire, Worker: worker, Priority: priority, Reason: reason, At: time.Now()})
 		}
 		log.Printf("metricsrelay: pool refusal worker=%s wire=%s model=%q pinned=%v: %s",
 			worker, wire, model, pinned, ref.message)
@@ -1299,6 +1386,7 @@ type forwardResult struct {
 	status     int
 	retryAfter string
 	body       []byte // inspected shapes only
+	headers    http.Header
 }
 
 // entryForward composes the upstream URL from the serving entry: the
@@ -1348,6 +1436,7 @@ func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward
 	}
 	defer resp.Body.Close()
 	hdr := w.Header()
+	forwardHeaders := http.Header{}
 	for k, vv := range resp.Header {
 		if inspect && (k == "Content-Length" || k == "Connection") {
 			// The tee re-chunks (it cannot know the length up front); a
@@ -1360,6 +1449,7 @@ func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward
 		}
 		for _, v := range vv {
 			hdr.Add(k, v)
+			forwardHeaders.Add(k, v)
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
@@ -1370,12 +1460,14 @@ func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward
 			status:     resp.StatusCode,
 			retryAfter: resp.Header.Get("Retry-After"),
 			body:       buf.Bytes(),
+			headers:    forwardHeaders,
 		}, true
 	}
 	stream(w, resp.Body)
 	return forwardResult{
 		status:     resp.StatusCode,
 		retryAfter: resp.Header.Get("Retry-After"),
+		headers:    forwardHeaders,
 	}, true
 }
 
@@ -1418,9 +1510,67 @@ func (r *Relay) observeManaged(wire string, k *ManagedKey, rec managedRecord, st
 			})
 		}
 	}
-	if kind, until, dry := classifyDry(fr.status, fr.retryAfter, fr.body, time.Now()); dry {
-		r.pool.markDry(k.Alias, kind, until, time.Now())
+	now := time.Now()
+	// Header observation first (Scope 4 item 6): the quota triple
+	// refreshes from the response's headers before the dry mark, so a dry
+	// event that carried no stated reset of its own still derives its
+	// boundary from the observed one (UQ9) — a classifier-stated reset
+	// always wins below, per declaredWindowMark's order.
+	r.pool.observeQuotaHeadersFromResponse(k, fr.headers)
+	if kind, until, dry := classifyDry(fr.status, fr.retryAfter, fr.body, now); dry {
+		// A declared quota_window shapes the boundary (semantics (a)).
+		kind, until = declaredWindowMark(k, kind, until, now)
+		r.pool.markDry(k.Alias, kind, until, now)
 	}
+}
+
+// observeQuotaHeadersFromResponse reads the quota-state header families
+// from one response — the proxy pass-through and every probe path land
+// here — refreshing the entry's quota triple: a stated reset from the
+// first reset-bearing header, and (for entries with no declared format,
+// UQ7) the used percentage derived from a remaining+limit pair when both
+// ride along. Header names match case-insensitively; absent headers leave
+// the triple untouched — nulls are never written over known values. A
+// naive reset stamp (no zone) parses in the provider's UTC+8 reporting
+// zone — the quotaResetZone edge internal/provider/probe.go carries —
+// through parseQuotaReset's same normalization. When the observation
+// changed the triple it persists through the targeted column write
+// (SetKeyQuotaState), so an observation racing a dry mark never reverts
+// either side; the bool reports whether anything was observed.
+func (p *Pool) observeQuotaHeadersFromResponse(k *ManagedKey, headers http.Header) bool {
+	if headers == nil {
+		return false
+	}
+	beforeType, beforePct, beforeReset := k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp
+	now := p.now()
+	for _, name := range quotaResetHeaders {
+		if raw := headers.Get(name); raw != "" {
+			if t, ok := parseQuotaReset(raw); ok && t.After(now) &&
+				(k.QuotaResetTimestamp.IsZero() || k.QuotaResetTimestamp.Before(t)) {
+				k.QuotaResetTimestamp = t
+			}
+			break
+		}
+	}
+	if k.QuotaFormat == "" {
+		for _, pair := range quotaUsageHeaderPairs {
+			remaining, rerr := strconv.ParseFloat(headers.Get(pair[0]), 64)
+			limit, lerr := strconv.ParseFloat(headers.Get(pair[1]), 64)
+			if rerr == nil && lerr == nil && limit > 0 && remaining >= 0 && remaining <= limit {
+				k.QuotaUsedPercentage = (limit - remaining) / limit * 100
+				break
+			}
+		}
+	}
+	if k.QuotaWindowType == beforeType && k.QuotaUsedPercentage == beforePct && k.QuotaResetTimestamp.Equal(beforeReset) {
+		return false
+	}
+	if p.store != nil {
+		if err := p.store.SetKeyQuotaState(k.Alias, k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp); err != nil {
+			log.Printf("metricsrelay: quota state %s: %v", k.Alias, err)
+		}
+	}
+	return true
 }
 
 // serveSeatProxy is the seat path (D20): /seat/<seat>/<wire><upstream-path>

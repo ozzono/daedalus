@@ -82,6 +82,83 @@ var DryKindRank = map[string]int{
 	DryPermanent: 4,
 }
 
+// quotaResetHeaders are the reset-bearing response headers a quota-state
+// observation prefers (first present wins) — the declared families of the
+// passive source, matched by name (http.Header.Get is case-insensitive).
+var quotaResetHeaders = []string{
+	"anthropic-ratelimit-tokens-reset",
+	"x-ratelimit-reset-tokens",
+	"x-ratelimit-reset-requests",
+}
+
+// quotaUsageHeaderPairs are the remaining/limit header pairs the used
+// percentage derives from (UQ7 — for entries with no declared format the
+// only passive source; a declared format's endpoint read owns the value).
+// First derivable pair wins.
+var quotaUsageHeaderPairs = [][2]string{
+	{"anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-tokens-limit"},
+	{"anthropic-ratelimit-requests-remaining", "anthropic-ratelimit-requests-limit"},
+	{"x-ratelimit-remaining-tokens", "x-ratelimit-limit-tokens"},
+	{"x-ratelimit-remaining-requests", "x-ratelimit-limit-requests"},
+}
+
+// declaredWindowMark applies the declared quota_window semantics to a D19
+// dry mark (maintainer note, semantics (a)): a dry-marked entry with a
+// declared window derives dry_until from that window's reset boundary —
+// the response's own stated reset when the classifier found one, else the
+// quota triple's stated reset (the UQ9 refresh: it applies only when the
+// dry event carried none), else the window's own length — instead of the
+// undeclared 5h/7d defaults. The window/week threshold is an undeclared
+// entry's rule: a declared 5h entry stays dry-window however far its
+// stated reset rides. Window-less entries, blip marks (a transient's
+// Retry-After is its own word), and permanent marks (never auto-revive)
+// keep the classifier's word.
+func declaredWindowMark(k *ManagedKey, kind string, until, now time.Time) (string, time.Time) {
+	if k.QuotaWindow == "" || (kind != DryWindow && kind != DryWeek) {
+		return kind, until
+	}
+	span, windowKind := dryWindowDefault, DryWindow
+	switch k.QuotaWindow {
+	case "5h":
+	case "weekly":
+		span, windowKind = dryWeekDefault, DryWeek
+	case "24h":
+		span = 24 * time.Hour
+	default:
+		return kind, until // an unknown window member never rewrites the mark
+	}
+	if !until.IsZero() && until.After(now) && !until.Equal(now.Add(DryKindDefaults[kind])) {
+		return windowKind, until // the response's own stated reset
+	}
+	if !k.QuotaResetTimestamp.IsZero() && k.QuotaResetTimestamp.After(now) {
+		return windowKind, k.QuotaResetTimestamp // the triple's stated reset
+	}
+	return windowKind, now.Add(span) // else the window's own length
+}
+
+// quotaCheckIfGated runs the quota check for entries gated on
+// subscription + declared format — the probe-call trigger of the UQ6 (A)
+// posture, beside the operator's explicit action and the refill-anchored
+// recheck. The check re-reads the row fresh (the probe's verdict above
+// may just have rewritten the dry columns) and persists only the quota
+// triple — a failed check is a refresh miss the next trigger retries,
+// never a verdict — errors log, nothing here re-marks dry.
+func (p *Pool) quotaCheckIfGated(k *ManagedKey) {
+	if p.store == nil || !k.Subscription || k.QuotaFormat == "" {
+		return
+	}
+	fresh, found, err := p.store.Key(k.Alias)
+	if err != nil || !found {
+		if err != nil {
+			log.Printf("metricsrelay: quota check %s: %v", k.Alias, err)
+		}
+		return
+	}
+	if err := p.PlanQuotaCheck(&fresh); err != nil {
+		log.Printf("metricsrelay: quota check %s: %v", k.Alias, err)
+	}
+}
+
 // PoolStop is one entry of a pool's stopped FIFO (D16): a worker that hit
 // a full-pool-dry refusal at the relay, or a wedge the dash pushed through
 // the in-process surface. The orchestration loop consumes it in stop
@@ -100,8 +177,8 @@ type PoolStop struct {
 // registration). pool-saturated is used when every eligible key on a wire
 // is at its concurrency cap.
 const (
-	StopReasonAllDry = "all-dry"
-	StopReasonWedge  = "wedge"
+	StopReasonAllDry         = "all-dry"
+	StopReasonWedge          = "wedge"
 	StopReasonPoolSaturation = "pool-saturated"
 )
 
@@ -120,12 +197,16 @@ type poolRefusal struct {
 	status  int
 	code    string
 	message string
+	// saturated marks the pool_dry face's saturation flavor — every
+	// eligible key at its concurrency cap, none dry. It never rides the
+	// wire body (both flavors answer pool_dry); the relay's stopped-FIFO
+	// feed reads it to label the stop pool-saturated.
+	saturated bool
 }
 
 const (
 	poolCodeConfig = "pool_config"
 	poolCodeDry    = "pool_dry"
-	poolCodeSaturation = "pool_saturation"
 	poolCodeError  = "pool_error"
 )
 
@@ -211,10 +292,10 @@ type Pool struct {
 	stops   []PoolStop
 	probes  map[string]ProbeResult
 
-	now           func() time.Time
-	client        *http.Client
-	probeStop     chan struct{}
-	recheckLead   time.Duration // lead constant: recheck at (reset - lead)
+	now             func() time.Time
+	client          *http.Client
+	probeStop       chan struct{}
+	recheckLead     time.Duration        // lead constant: recheck at (reset - lead)
 	pendingRechecks map[string]time.Time // alias → stated reset; empty = none
 }
 
@@ -382,7 +463,9 @@ func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, pri
 // at all — no entries, or none serving the model — is a config error the
 // workflow parks fast; a pool whose entries are all disabled, dry,
 // expired, or saturated is a waiting state (D18 — disable is waiting,
-// never pool-config), and rides the exhausted face.
+// never pool-config), and rides the exhausted face. The saturation case
+// keeps the pool_dry code (the waiting face's one wire code) and stamps
+// the saturated marker for the FIFO feed's pool-saturated label.
 func (p *Pool) classifyRefusal(keys []ManagedKey, wire, model string, now time.Time) *poolRefusal {
 	if len(keys) == 0 {
 		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
@@ -408,8 +491,8 @@ func (p *Pool) classifyRefusal(keys []ManagedKey, wire, model string, now time.T
 		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
 			fmt.Sprintf("no managed key on wire %s serves model %q (%s)", wire, model, poolState(keys, now))}
 	}
-	return &poolRefusal{http.StatusTooManyRequests, poolCodeSaturation,
-		fmt.Sprintf("every eligible managed key on wire %s is at its concurrency cap (%s)", wire, poolState(keys, now))}
+	return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+		fmt.Sprintf("every eligible managed key on wire %s is at its concurrency cap (%s)", wire, poolState(keys, now)), true}
 }
 
 // poolState renders the wire's entry counts for a refusal message — the
@@ -794,6 +877,25 @@ func (p *Pool) probePass() {
 	if p.store == nil {
 		return
 	}
+	// Refill-anchored rechecks (Scope 4 item 4) ride the same tick: a
+	// pending recheck past its (stated reset − lead) deadline fires here
+	// through the same machinery, its result feeding the revival path
+	// exactly as a probe-pass. The probe loop's cadence is already the
+	// relay's — no interval ticker of its own is added.
+	p.mu.Lock()
+	var due []string
+	for alias := range p.pendingRechecks {
+		if p.recheckDueLocked(alias) {
+			due = append(due, alias)
+		}
+	}
+	p.mu.Unlock()
+	fired := make(map[string]bool, len(due))
+	for _, alias := range due {
+		if p.fireRecheckLocked(alias) {
+			fired[alias] = true
+		}
+	}
 	keys, err := p.store.Keys()
 	if err != nil {
 		log.Printf("metricsrelay: probe pass: %v", err)
@@ -801,11 +903,21 @@ func (p *Pool) probePass() {
 	}
 	for i := range keys {
 		k := &keys[i]
+		// A recheck fired for this alias earlier in the pass already
+		// probed and quota-checked it — the key loop below must not hit
+		// the same provider twice in one pass.
+		if fired[k.Alias] {
+			continue
+		}
 		now := p.now()
 		if !k.Enabled || k.DryKind == "" || k.DryKind == DryPermanent || k.Expired(now) || now.Before(k.DryUntil) {
 			continue
 		}
-		status, retryAfter, body, perr := p.probeOnce(k)
+		status, retryAfter, body, headers, perr := p.probeOnce(k)
+		// Probe enrichment: quota headers observed before the verdict, so
+		// a dry re-mark below can derive its boundary from a stated reset
+		// the response carried.
+		p.observeQuotaHeadersFromResponse(k, headers)
 		live := perr == nil && probeLive(status)
 		p.setProbe(k.Alias, ProbeResult{At: now, Status: status, Live: live})
 		if live {
@@ -814,28 +926,34 @@ func (p *Pool) probePass() {
 				continue
 			}
 			log.Printf("metricsrelay: managed key %s probe live (status %d) — re-admitted", k.Alias, status)
-			continue
-		}
-		cause := "probe unreachable"
-		if perr != nil {
-			cause = perr.Error()
 		} else {
-			cause = fmt.Sprintf("status %d", status)
+			cause := "probe unreachable"
+			if perr != nil {
+				cause = perr.Error()
+			} else {
+				cause = fmt.Sprintf("status %d", status)
+			}
+			kind, until, _ := classifyDry(status, retryAfter, body, now)
+			switch {
+			case kind == "" || DryKindRank[kind] < DryKindRank[k.DryKind]:
+				// The probe gave nothing classifiable, or something milder
+				// than the standing kind: hold the stricter kind on its
+				// default boundary and try again there.
+				kind = k.DryKind
+				until = now.Add(DryKindDefaults[kind])
+			case until.IsZero() || !until.After(now):
+				until = now.Add(DryKindDefaults[kind])
+			}
+			// A declared quota_window shapes the boundary (semantics (a)).
+			kind, until = declaredWindowMark(k, kind, until, now)
+			log.Printf("metricsrelay: managed key %s probe still dry (%s) — re-marked %s until %s",
+				k.Alias, cause, kind, until.Format(time.RFC3339))
+			p.markDry(k.Alias, kind, until, now)
 		}
-		kind, until, _ := classifyDry(status, retryAfter, body, p.now())
-		switch {
-		case kind == "" || DryKindRank[kind] < DryKindRank[k.DryKind]:
-			// The probe gave nothing classifiable, or something milder
-			// than the standing kind: hold the stricter kind on its
-			// default boundary and try again there.
-			kind = k.DryKind
-			until = p.now().Add(DryKindDefaults[kind])
-		case until.IsZero() || !until.After(p.now()):
-			until = p.now().Add(DryKindDefaults[kind])
-		}
-		log.Printf("metricsrelay: managed key %s probe still dry (%s) — re-marked %s until %s",
-			k.Alias, cause, kind, until.Format(time.RFC3339))
-		p.markDry(k.Alias, kind, until, p.now())
+		// UQ6 (A): the probe call is a quota-check trigger for gated
+		// entries. The check re-reads the row fresh — the verdict above
+		// may just have rewritten the dry columns.
+		p.quotaCheckIfGated(k)
 	}
 }
 
@@ -850,7 +968,6 @@ func (p *Pool) setProbe(alias string, res ProbeResult) {
 // pending recheck is due when now has passed (resetTime − recheckLead).
 var recheckLead = 30 * time.Second
 
-
 // recheckDue returns true if the pending recheck for alias has passed its
 // deadline (now > resetTime − recheckLead). The caller must hold p.mu.
 func (p *Pool) recheckDueLocked(alias string) bool {
@@ -858,7 +975,7 @@ func (p *Pool) recheckDueLocked(alias string) bool {
 	if !has {
 		return false
 	}
-	return p.now().Sub(reset) > recheckLead
+	return p.now().After(reset.Add(-recheckLead))
 }
 
 // clearRecheckLocked clears the pending recheck for alias.
@@ -874,29 +991,38 @@ func (p *Pool) clearRecheckLocked(alias string) {
 func (p *Pool) setPendingRecheckLocked(alias string, reset time.Time) {
 	if reset.IsZero() {
 		delete(p.pendingRechecks, alias)
-	} else {
-		p.pendingRechecks[alias] = reset
+		return
 	}
+	if p.pendingRechecks == nil {
+		p.pendingRechecks = map[string]time.Time{}
+	}
+	p.pendingRechecks[alias] = reset
 }
 
 // fireRecheck fires a recheck for alias if one is pending and due.
-// Returns true if a recheck was fired. The caller must hold p.mu.
+// Returns true if a recheck was fired. It takes p.mu itself for the
+// pending check and releases it before probing — the probe path (markDry,
+// the store) must run unlocked, so a caller holding p.mu must not invoke
+// it.
 func (p *Pool) fireRecheckLocked(alias string) bool {
+	p.mu.Lock()
 	if !p.recheckDueLocked(alias) {
+		p.mu.Unlock()
 		return false
 	}
 	p.clearRecheckLocked(alias)
+	p.mu.Unlock()
 	// Fire the probe — result feeds the revival path exactly as a probe-pass.
-	p.mu.Unlock() // release lock before probing
-	live := p.probeOnceKey(alias)
-	p.mu.Lock() // re-acquire lock for any subsequent ops
-	return live
+	p.probeOnceKey(alias)
+	return true
 }
 
-// probeWithRecheck is a helper that fireRecheckLocked can use; it releases
-// the lock, probes, and the result feeds the revival path exactly as a
-// probe-pass (D19/UQ9): passing probe clears dry state; still-dry re-marks
-// with same-or-stricter kind per D19 boundary rules.
+// probeOnceKey probes one entry on demand — fireRecheckLocked's firing
+// arm and the machinery the refill-anchored recheck rides. The result
+// feeds the revival path exactly as a probe-pass (D19/UQ9): a passing
+// probe clears the dry state; still-dry re-marks with same-or-stricter
+// kind per D19 boundary rules. Runs without p.mu held — markDry and the
+// store take their own coordination.
 func (p *Pool) probeOnceKey(alias string) bool {
 	// Direct probe logic mirrored from Pool.probeOnce; kept minimal.
 	k, found, err := p.store.Key(alias)
@@ -904,18 +1030,26 @@ func (p *Pool) probeOnceKey(alias string) bool {
 		return false
 	}
 	now := p.now()
-	if k.Expired(now) || k.DryKind == DryPermanent || k.DryKind == "" || now.Before(k.DryUntil) {
+	// Expiry and dry-permanent never probe (D23/D19); a still-dry entry
+	// inside its boundary waits it out. A live entry (no dry kind) stays
+	// eligible: the quota-refill recheck targets entries whose check fired
+	// regardless of how the revival path has since left them, and its
+	// result feeds the revival path exactly as a probe-pass.
+	if k.Expired(now) || k.DryKind == DryPermanent || now.Before(k.DryUntil) {
 		return false
 	}
-	status, retryAfter, body, perr := p.probeOnce(&k)
+	status, retryAfter, body, headers, perr := p.probeOnce(&k)
+	// Probe enrichment: the quota-state headers ride this response too —
+	// observed into the triple (and persisted) before the verdict, so a
+	// dry re-mark below can still derive its boundary from a stated reset
+	// the response carried.
+	p.observeQuotaHeadersFromResponse(&k, headers)
 	live := perr == nil && probeLive(status)
 	if live {
 		if err := p.store.ClearKeyDry(k.Alias); err != nil {
 			log.Printf("metricsrelay: recheck clear dry: %v", err)
 		}
-	}
-	// Re-mark with same-or-stricter kind per D19 boundary rules.
-	if !live {
+	} else {
 		cause := "probe unreachable"
 		if perr != nil {
 			cause = perr.Error()
@@ -924,15 +1058,23 @@ func (p *Pool) probeOnceKey(alias string) bool {
 		}
 		kind, until, _ := classifyDry(status, retryAfter, body, now)
 		switch {
-	case kind == "" || DryKindRank[kind] < DryKindRank[k.DryKind]:
+		case kind == "" || DryKindRank[kind] < DryKindRank[k.DryKind]:
 			kind = k.DryKind
 			until = now.Add(DryKindDefaults[kind])
 		case until.IsZero() || !until.After(now):
 			until = now.Add(DryKindDefaults[kind])
+		}
+		// A declared quota_window shapes the boundary (semantics (a)).
+		kind, until = declaredWindowMark(&k, kind, until, now)
+		log.Printf("metricsrelay: recheck %s still dry (%s) — re-marked %s until %s",
+			k.Alias, cause, kind, until.Format(time.RFC3339))
+		p.markDry(k.Alias, kind, until, now)
 	}
-	log.Printf("metricsrelay: recheck %s still dry (%s) — re-marked %s until %s",
-		k.Alias, cause, kind, until.Format(time.RFC3339))
-	p.markDry(k.Alias, kind, until, now)
+	// UQ6 (A): the probe call is a quota-check trigger — gated entries
+	// refresh their quota state on every probe (endpoint read where the
+	// declared format names one). The recheck re-reads the row first: the
+	// verdict above may just have rewritten the dry columns.
+	p.quotaCheckIfGated(&k)
 	return live
 }
 
@@ -963,9 +1105,6 @@ type ProbeReport struct {
 // answer the same edit-only rule the reprobe applies: no probe (D23).
 func (p *Pool) ProbeKey(alias string) (ProbeReport, error) {
 
-
-
-
 	if p.store == nil {
 		return ProbeReport{}, errNoPoolStore
 	}
@@ -981,7 +1120,11 @@ func (p *Pool) ProbeKey(alias string) (ProbeReport, error) {
 	if k.Expired(now) {
 		return rep, fmt.Errorf("metricsrelay: key %q is expired — revival is the expiry edit, not a probe", alias)
 	}
-	status, _, _, perr := p.probeOnce(&k)
+	status, _, _, headers, perr := p.probeOnce(&k)
+	// Probe enrichment (Scope 4 item 5): the quota-state headers ride
+	// every probe response — observe them into the triple and persist.
+	// Diagnostic posture unchanged: no dry write rides a manual test.
+	p.observeQuotaHeadersFromResponse(&k, headers)
 	if perr != nil {
 		rep.Err = perr.Error()
 	} else {
@@ -1062,13 +1205,13 @@ func probeLive(status int) bool {
 // key passed auth and quota). The probe dials the entry's own url and
 // key directly; it never rides the proxy path, so it lands in no ledger
 // and marks nothing but what probePass decides.
-func (p *Pool) probeOnce(k *ManagedKey) (status int, retryAfter string, body []byte, err error) {
+func (p *Pool) probeOnce(k *ManagedKey) (status int, retryAfter string, body []byte, headers http.Header, err error) {
 	u, err := url.Parse(k.URL)
 	if err != nil {
-		return 0, "", nil, fmt.Errorf("key %q url %q: %v", k.Alias, k.URL, err)
+		return 0, "", nil, nil, fmt.Errorf("key %q url %q: %v", k.Alias, k.URL, err)
 	}
 	if u.Scheme == "" || u.Host == "" {
-		return 0, "", nil, fmt.Errorf("key %q url %q has no scheme/host", k.Alias, k.URL)
+		return 0, "", nil, nil, fmt.Errorf("key %q url %q has no scheme/host", k.Alias, k.URL)
 	}
 	path := "/v1/messages"
 	if k.Wire == WireOpenAI {
@@ -1084,14 +1227,14 @@ func (p *Pool) probeOnce(k *ManagedKey) (status int, retryAfter string, body []b
 		"messages":   []map[string]string{{"role": "user", "content": "ping"}},
 	})
 	if err != nil { // unreachable: map of marshalable values
-		return 0, "", nil, err
+		return 0, "", nil, nil, err
 	}
 	// The entry's url is a bare origin (PutKey rejects path-bearing ones),
 	// so the probe dials what entryForward composes: scheme and host plus
 	// the wire's provider path.
 	req, err := http.NewRequest(http.MethodPost, u.Scheme+"://"+u.Host+path, bytes.NewReader(payload))
 	if err != nil {
-		return 0, "", nil, err
+		return 0, "", nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	setCredential(req.Header, k.Wire, k.Key)
@@ -1104,14 +1247,14 @@ func (p *Pool) probeOnce(k *ManagedKey) (status int, retryAfter string, body []b
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return 0, "", nil, err
+		return 0, "", nil, nil, err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return resp.StatusCode, resp.Header.Get("Retry-After"), nil, err
+		return resp.StatusCode, resp.Header.Get("Retry-After"), b, resp.Header, err
 	}
-	return resp.StatusCode, resp.Header.Get("Retry-After"), b, nil
+	return resp.StatusCode, resp.Header.Get("Retry-After"), b, resp.Header, nil
 }
 
 // classifyDry applies the D19 taxonomy to a raw provider response: status
