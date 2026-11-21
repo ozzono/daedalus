@@ -872,6 +872,48 @@ func TestIsTestOnlyHandoff(t *testing.T) {
 	}
 }
 
+// TestIsTestEscalationHandoff pins the tester escalation marker's parse:
+// the bare final line is the escalation, and so are its
+// markdown-emphasized forms — a tester that emits the bolded marker means
+// the escalation, and a parse that misses it keeps a red suite looping back
+// to the tester instead of routing through the rebuild cycle. A marker
+// buried mid-reply, a near-miss final line, or the dev-side TEST-ONLY
+// marker is not an escalation. Lockstep with the prompt contract:
+// tests_failed.md's escalation clause names the exact marker this parse
+// accepts, so a template rewording that drops it fails here.
+func TestIsTestEscalationHandoff(t *testing.T) {
+	fix, err := TestsFix("the failing output", "")
+	if err != nil {
+		t.Fatalf("TestsFix: %v", err)
+	}
+	if !strings.Contains(fix, EscalationHandoff) {
+		t.Errorf("tests-fix prompt = %q, want the escalation clause naming the exact marker %q", fix, EscalationHandoff)
+	}
+	for _, c := range []struct {
+		reply string
+		want  bool
+	}{
+		{"the failure is implementation-caused: the handler drops the error\n" + EscalationHandoff, true},
+		{"the failure is implementation-caused\n**" + EscalationHandoff + "**", true},
+		{"the failure is implementation-caused\n*" + EscalationHandoff + "*", true},
+		{"the failure is implementation-caused\n  " + EscalationHandoff + "  ", true},
+		{"\n\n" + EscalationHandoff + "\n", true},
+		{EscalationHandoff + " would end this\nbut the fix landed", false},
+		{"the failure is implementation-caused\nTEST ESCALATION HANDOFF", false},
+		{"the failure is implementation-caused\n**" + EscalationHandoff + "** — thanks", false},
+		{"the failure is implementation-caused\n" + EscalationHandoff + "\n***", false},
+		{"the failure is implementation-caused\n***", false},
+		// The dev-side hand-off marker is a different machine line: a
+		// TEST-ONLY HANDOFF reply is not a tester escalation.
+		{"investigated the task; no implementation change is needed\n" + TestOnlyHandoff, false},
+		{"", false},
+	} {
+		if got := IsTestEscalationHandoff(c.reply); got != c.want {
+			t.Errorf("IsTestEscalationHandoff(%q) = %v, want %v", c.reply, got, c.want)
+		}
+	}
+}
+
 // TestReviewTestScopeAndGateWording pins the two test-review clauses that
 // key on the diff handoff and the relayed logs: with a diff file handoff
 // the scope clause names the digest and the file — never "the diff above" —

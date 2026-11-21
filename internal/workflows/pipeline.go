@@ -343,6 +343,18 @@ const maxQuotaHeartbeats = 5
 // maintainer's eyes anyway.
 const maxTestPhaseRebuilds = 8
 
+// maxConsecutiveRedRounds caps how many consecutive red suite rounds a
+// tester-led phase may absorb before parking the run. The red path loops
+// tester ↔ suite with no reviewer in between — a red result never reaches
+// one — so the reviewer-side churn caps (maxIdenticalVerdicts,
+// maxVerdictlessReviews) cannot bound its non-convergence, and the bound
+// moves into the loop itself. The count is raw and consecutive: a green
+// suite round resets it (the streak broke), but round-to-round variation
+// within the red streak resets nothing — a tester that changes the failure
+// every round without ever converging is still a loop worth a maintainer's
+// eyes. Parked at the bound with the last failure inventory in the reason.
+const maxConsecutiveRedRounds = 8
+
 // ErrAwaitingMaintainer parks a run instead of failing it with a raw error:
 // the API stayed exhausted past every heartbeat, or the reviewer halted with
 // NEEDS_MAINTAINER on a task that cannot be completed as stated. The
@@ -928,6 +940,33 @@ testPhase:
 							if err != nil {
 								return "", err
 							}
+							// A red round engages no reviewer — the reviewer
+							// chain (and its park and REBUILD verdicts) runs on
+							// green suites only. The red handling mirrors the
+							// outer loop's: the escalation marker routes through
+							// rebuildRound and re-enters the whole phase, the
+							// streak counter caps and parks with the failure
+							// inventory, and the tester gets a logs-only fix
+							// round before this skill's next look.
+							if !result.Passed {
+								if template.IsTestEscalationHandoff(testerReply.Text) {
+									restart, rerr := rebuildRound(testerReply.Text)
+									if !restart {
+										return "", rerr
+									}
+									continue testPhase
+								}
+								run.consecutiveRedRounds++
+								if run.consecutiveRedRounds >= maxConsecutiveRedRounds {
+									return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
+										maxConsecutiveRedRounds, result.Logs))
+								}
+								if err := testFixRound(result, activities.ReviewResult{}); err != nil {
+									return "", err
+								}
+								continue
+							}
+							run.consecutiveRedRounds = 0
 						}
 						verdict, err := reviewSuite(result, i)
 						if err != nil {
@@ -960,11 +999,26 @@ testPhase:
 				}
 				return run.finalize()
 			}
+			// Green suite with a bare fix-request verdict: the reviewer's
+			// comments ride to the tester exactly like a skill reviewer's
+			// (above), and the loop re-enters at the top — the red path
+			// below stays red-suite-only, its streak counter and
+			// escalation-marker check untouched by green rounds.
+			if err := testFixRound(result, verdict); err != nil {
+				return "", err
+			}
+			continue
 		}
 
 		// Red result: skip reviewer, send logs-only to tester, then loop.
+		// A marked tester reply — the escalation marker (template.
+		// EscalationHandoff) — is the tester's "this failure is
+		// implementation-caused; no test change can fix it": it routes
+		// through the same rebuildRound a reviewer REBUILD does, the
+		// tester's escalation report riding as the finding, sharing the
+		// maxTestPhaseRebuilds cap.
 		if template.IsTestEscalationHandoff(testerReply.Text) {
-			reply, restart, rerr := run.rebuildRound("", touchesJail)
+			reply, restart, rerr := run.rebuildRound(testerReply.Text, touchesJail)
 			if !restart {
 				return "", rerr
 			}
@@ -973,9 +1027,9 @@ testPhase:
 		}
 
 		run.consecutiveRedRounds++
-		if run.consecutiveRedRounds >= maxTestPhaseRebuilds {
+		if run.consecutiveRedRounds >= maxConsecutiveRedRounds {
 			return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
-				maxTestPhaseRebuilds, result.Logs))
+				maxConsecutiveRedRounds, result.Logs))
 		}
 
 		if err := testFixRound(result, activities.ReviewResult{}); err != nil {
@@ -1194,7 +1248,7 @@ func apiErrorKind(err error) (activities.APIErrorKind, bool) {
 		return 0, false
 	}
 	switch k {
-	case activities.APIExhausted, activities.APIGenerationArtifact, activities.APIPoolConfig, activities.APIIntegrationSetup:
+	case activities.APIExhausted, activities.APIGenerationArtifact, activities.APIPoolConfig, activities.APIIntegrationSetup, activities.APIAuthConfig:
 		return k, true
 	}
 	return 0, false

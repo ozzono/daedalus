@@ -187,10 +187,11 @@ type pipelineRun struct {
 	// deterministically — the counter rides recorded verdicts, like every
 	// workflow-local counter here.
 	testRebuilds int
-	// consecutiveRedRounds counts consecutive red suite rounds. monotonic:
-	// never resets when failures drop. parks the run after
-	// maxTestPhaseRebuilds red rounds, with the last failure inventory
-	// in the park reason.
+	// consecutiveRedRounds counts consecutive red suite rounds. The
+	// streak is raw and consecutive: a green suite round resets it, but
+	// round-to-round variation within the red streak resets nothing.
+	// Parks the run after maxConsecutiveRedRounds red rounds, with the
+	// last failure inventory in the park reason.
 	consecutiveRedRounds int
 	// verdictlessReviews counts consecutive review rounds that completed
 	// without any verdict marker (see maxVerdictlessReviews). Only a
@@ -680,18 +681,24 @@ func (r *pipelineRun) relayPoolLiveness() relayPoolState {
 // dispatch every isAPIExhaustion call site routes through. Pool config
 // parks fast (non-retriable config error: the model or pool entry named in
 // the error is a maintainer decision, no retry answers it — never the
-// heartbeat, never the transients). A local-integration failure parks the
-// same way: a dead MCP transport, hook, or jailed ai-memory command is the
-// operator's host to fix, not a provider state to wait out or fail over
-// from (the 2026-11-15 codex run had exactly this enter the exhaustion
-// crawl and bench a healthy provider). A generation artifact takes the
-// short capped re-run. Exhaustion asks the relay pool first — live
-// capacity retries short against a key that can serve, and everything else
-// (full-pool dry, or unknown while the relay's status extension has yet to
-// land) rides the hourly heartbeat unchanged. Errors whose kind predates
-// the typed channel — every history recorded before it existed — answer no
-// kind here and fall through to the heartbeat: the exact decisions their
-// history holds.
+// heartbeat, never the transients). An authentication/configuration
+// rejection parks the same way: the provider refused the request's
+// credentials or endpoint configuration (the recorded 401 "Missing
+// Authentication header" that previously entered this dispatch as
+// exhaustion and spent five hourly heartbeats teaching an operator the
+// wrong layer), and no retry, failover, or quota wait answers a wrong key
+// — the fix is the wire's configuration. A local-integration failure parks
+// the same way: a dead MCP transport, hook, or jailed ai-memory command is
+// the operator's host to fix, not a provider state to wait out or fail
+// over from (the 2026-11-15 codex run had exactly this enter the
+// exhaustion crawl and bench a healthy provider). A generation artifact
+// takes the short capped re-run. Exhaustion asks the relay pool first —
+// live capacity retries short against a key that can serve, and everything
+// else (full-pool dry, or unknown while the relay's status extension has
+// yet to land) rides the hourly heartbeat unchanged. Errors whose kind
+// predates the typed channel — every history recorded before it existed —
+// answer no kind here and fall through to the heartbeat: the exact
+// decisions their history holds.
 func (r *pipelineRun) apiBackoff(err error, stage string) error {
 	kind, typed := apiErrorKind(err)
 	switch {
@@ -700,6 +707,13 @@ func (r *pipelineRun) apiBackoff(err error, stage string) error {
 		// refused (its construction is the emitter's contract); the park
 		// carries it verbatim.
 		return r.park(fmt.Sprintf("agent pool config error (stage %q): %v", stage, err))
+	case typed && kind == activities.APIAuthConfig:
+		// The error text names the agent and the provider's rejection
+		// evidence, credentials redacted (redactSecrets, the emitter's
+		// contract); the park carries it verbatim and states the
+		// category's behavior — a configuration refusal is the operator's
+		// fix, never a capacity state to wait out.
+		return r.park(fmt.Sprintf("agent api authentication/configuration rejected (stage %q): %v — fix the provider credentials/endpoint configuration for this stage's agent; no retry or quota wait is scheduled", stage, err))
 	case typed && kind == activities.APIIntegrationSetup:
 		// The error text carries the captured round output (the
 		// integration's own diagnostic — what the MCP transport or hook

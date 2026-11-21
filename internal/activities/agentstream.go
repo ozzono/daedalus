@@ -401,10 +401,14 @@ func parseRoundOutput(agent, stdout string) (thinking, text, session string, usa
 // agentAPIError returns the taxonomy kind beside the report: the hands
 // branch decides it — a declared-retriable event whose reason is a
 // model-output artifact (generationArtifactReason) is a generation
-// artifact; every other report, retriable or transient-rider alike, is
-// exhaustion (the rescue those faces share). claude's and pi's faces are
-// exhaustion by definition — their reports say the provider folded, never
-// how the model's turn was shaped.
+// artifact; a report whose reason carries an authentication/configuration
+// rejection signature (authConfigRejection — the recorded 401 "Missing
+// Authentication header", retriable or riding another declared class) is
+// the auth/config kind; every other report, retriable or transient-rider
+// alike, is exhaustion (the rescue those faces share). claude's and pi's
+// faces are exhaustion unless their report text carries the same
+// rejection signature — their reports quote the provider's refusal
+// verbatim, which is where the recorded 401 lived.
 func agentAPIError(agent, stdout string) (string, APIErrorKind) {
 	switch agent {
 	case "hands":
@@ -430,18 +434,39 @@ func agentAPIError(agent, stdout string) (string, APIErrorKind) {
 			// retryable at this boundary regardless of the declared class:
 			// the harness cannot know a serving stack's vocabulary, and
 			// the recorded event is never touched — only this read
-			// reclassifies. A retriable event whose reason is a
-			// model-output artifact is the generation-artifact kind — the
-			// work is good and the generation was not, a short re-run's
-			// job, never the exhaustion crawl.
+			// reclassifies. The same rider shape reclassifies an
+			// authentication/configuration rejection signature
+			// (authConfigRejection) — the recorded 401 reached a hands
+			// face only as round-level verdicts, and the refusal's fix is
+			// the wire's configuration, never a retry. A retriable event
+			// whose reason is a model-output artifact is the
+			// generation-artifact kind — the work is good and the
+			// generation was not, a short re-run's job, never the
+			// exhaustion crawl.
 			switch {
 			case e.Payload.Class == "retriable":
 				apiErr = "class retriable: " + e.Payload.Reason
-				if generationArtifactReason(e.Payload.Reason) {
+				switch {
+				case generationArtifactReason(e.Payload.Reason):
 					kind = APIGenerationArtifact
-				} else {
+				case authConfigRejection(e.Payload.Reason):
+					kind = APIAuthConfig
+				default:
 					kind = APIExhausted
 				}
+			case authConfigRejection(e.Payload.Reason):
+				// The auth/config rider mirrors the transient one below: a
+				// rejection signature reclassifies at this boundary
+				// regardless of the declared class — the harness cannot
+				// know a serving stack's credential vocabulary, and the
+				// recorded event is never touched — only this read
+				// reclassifies.
+				declared := e.Payload.Class
+				if declared == "" {
+					declared = "none"
+				}
+				apiErr = "provider auth/config rejection (declared " + declared + "): " + e.Payload.Reason
+				kind = APIAuthConfig
 			case transientProviderReason(e.Payload.Reason):
 				declared := e.Payload.Class
 				if declared == "" {
@@ -480,6 +505,9 @@ func agentAPIError(agent, stdout string) (string, APIErrorKind) {
 			}
 		}
 		if errMsg != "" {
+			if authConfigRejection(errMsg) {
+				return errMsg, APIAuthConfig
+			}
 			return errMsg, APIExhausted
 		}
 		return "", 0
@@ -491,7 +519,11 @@ func agentAPIError(agent, stdout string) (string, APIErrorKind) {
 			}
 			if m.Type == "result" && m.TerminalReason == "api_error" {
 				if m.Result != "" {
-					return "terminal_reason api_error: " + m.Result, APIExhausted
+					report := "terminal_reason api_error: " + m.Result
+					if authConfigRejection(report) {
+						return report, APIAuthConfig
+					}
+					return report, APIExhausted
 				}
 				return "terminal_reason api_error", APIExhausted
 			}
@@ -550,6 +582,54 @@ func transientProviderReason(reason string) bool {
 func generationArtifactReason(reason string) bool {
 	r := strings.ToLower(reason)
 	return strings.Contains(r, "incomplete_tool_call") || strings.Contains(r, "incomplete tool call")
+}
+
+// authConfigStatus matches the HTTP 401 status word in a provider error
+// line — the recorded authentication rejection's own face ("Failed to
+// authenticate. API Error: 401 Missing Authentication header", the claude
+// round that reached the workflow as exhaustion and sent an operator
+// fixing the wrong layer). 401 alone is adequate evidence for the
+// auth/config category, unlike the transient statuses: 401 is by
+// definition a credential/configuration refusal, never a capacity state.
+var authConfigStatus = regexp.MustCompile(`\b401\b`)
+
+// authConfigPhrases are the credential-rejection wordings providers and
+// their CLIs print with or without the status word ("invalid api key",
+// "missing authentication", "authentication_error"). Matched
+// case-insensitively as substrings, like the other riders' vocabularies.
+var authConfigPhrases = []string{
+	"missing authentication",
+	"invalid api key",
+	"invalid_api_key",
+	"invalid x-api-key",
+	"authentication error",
+	"authentication_error",
+	"unauthorized",
+}
+
+// authConfigRejection reports whether a provider error line is an
+// authentication/configuration rejection — the provider refused the
+// request on its credentials or endpoint configuration, a state no retry,
+// failover, or quota wait can answer (the fix is the wire's configuration,
+// not its capacity). Matched like the transient rider — the status word
+// and the rejection vocabulary, never free text around them, and never a
+// quota shape: 429 rate-limit lines carry no 401 and none of these
+// phrases, so the exhaustion face keeps them. ponytail: the word match can
+// in principle fire on a reason that merely quotes "401" or "unauthorized"
+// in prose; the cost is bounded (one park with the evidence preserved —
+// never silent wrong work, never the hourly crawl), and lines carrying
+// these shapes are provider error lines, so the looseness is accepted.
+func authConfigRejection(reason string) bool {
+	r := strings.ToLower(reason)
+	if authConfigStatus.MatchString(r) {
+		return true
+	}
+	for _, phrase := range authConfigPhrases {
+		if strings.Contains(r, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // handsStuck reports a hands round's structured stream declaring its own

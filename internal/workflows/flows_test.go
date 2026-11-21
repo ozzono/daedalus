@@ -3,9 +3,11 @@ package workflows
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
 	"go.temporal.io/sdk/testsuite"
@@ -493,10 +495,258 @@ func TestTestOnlyWorkflowRebuildLiftsScopeCheckAtFinalize(t *testing.T) {
 	}
 	var branch string
 	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", branch)
+	}
+	if branch != "daedalus/test-only-issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestTestOnlyWorkflowRedSuiteSkipsReview pins the red half of the loop:
+// a red suite round engages no reviewer — the failure logs alone ride the
+// tester fix prompt (the coverage relay rides too, red rounds included) —
+// and the green round after the fix is the first review, whose approval
+// finalizes through the intact test-path scope check.
+func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/test-only-issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline; the loop's round is red; the post-fix
+	// round falls back to green.
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestRepair\nrepair blew up"}},
+	}
+
+	scope := &scopeRecorder{env: env}
+	scope.record()
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/test-only-issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	in := baseInput()
+	in.Flow = "test-only"
+	in.AllowedPaths = activities.TestPathPatterns
+	env.ExecuteWorkflow(TestOnlyWorkflow, in)
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
 		t.Fatalf("workflow result: %v", err)
 	}
 	if branch != "daedalus/test-only-issue-42-1" {
 		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	if len(rec.inputs) != 2 {
+		t.Fatalf("agent ran %d times, want 2 (tests, tests-fix)", len(rec.inputs))
+	}
+	fixPrompt := rec.inputs[1].Prompt
+	for _, want := range []string{
+		"Tests failed with output:",
+		"--- FAIL: TestRepair",
+		"Fix the tests so they pass.",
+	} {
+		if !strings.Contains(fixPrompt, want) {
+			t.Errorf("test-fix prompt %q should contain %q (the red round's logs alone)", fixPrompt, want)
+		}
+	}
+	if strings.Contains(fixPrompt, "Test review feedback") {
+		t.Errorf("test-fix prompt %q should carry the failing logs alone — no review rides a red suite round", fixPrompt)
+	}
+	if got := rec.inputs[1].Role; got != activities.RoleTest {
+		t.Errorf("test-fix round Role = %q, want %q", got, activities.RoleTest)
+	}
+	if got := rec.inputs[1].SessionID; got != "test-s1" {
+		t.Errorf("test-fix round SessionID = %q, want the tester session", got)
+	}
+	// The only reviewer round is the post-fix green round's — the red
+	// result never reached a reviewer.
+	if len(rev.inputs) != 1 {
+		t.Fatalf("reviewer ran %d times, want 1 (the green round's test review only)", len(rev.inputs))
+	}
+	if got := rev.inputs[0].TestLogs; got != "ok" {
+		t.Errorf("test review logs = %q, want the green round's output — the failing logs went to the tester, not a reviewer", got)
+	}
+	if len(suiteRec.runs) != 3 {
+		t.Errorf("suite ran %d times, want 3 (baseline, the red round, post-fix)", len(suiteRec.runs))
+	}
+	if len(scope.inputs) != 1 {
+		t.Errorf("write-scope gate ran %d times, want 1 (no rebuild spent — the red round fixed without one)", len(scope.inputs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestTestOnlyWorkflowTesterEscalationRebuilds pins the flow's escalation
+// route: a red suite round whose tester reply ends in the escalation
+// marker — "this failure is implementation-caused; no test change can fix
+// it" — skips the logs-only fix loop and routes through the same
+// rebuildRound a reviewer REBUILD does, the tester's escalation report
+// riding as the dev round's finding. The rebuilt state passes the code
+// review before the loop resumes, and the resumed test review sees the
+// rebuild round's reply — never the marked tester's.
+func TestTestOnlyWorkflowTesterEscalationRebuilds(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/test-only-issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "the failure is implementation-caused: the helper panics on empty input\n" + template.EscalationHandoff, SessionID: "test-s1"}},
+	}, result: activities.AgentRunResult{Text: "rebuilt the helper", SessionID: "dev-s1"}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline; the loop's round is red and escalates; the
+	// post-rebuild round falls back to green.
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestHelper"}},
+	}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/test-only-issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	in := baseInput()
+	in.Flow = "test-only"
+	in.AllowedPaths = activities.TestPathPatterns
+	env.ExecuteWorkflow(TestOnlyWorkflow, in)
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "daedalus/test-only-issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	// Agent rounds: tests, rebuild — the escalation replaced the logs-only
+	// tests-fix round a plain red round would have run.
+	if len(rec.inputs) != 2 {
+		t.Fatalf("agent ran %d times, want 2 (tests, rebuild)", len(rec.inputs))
+	}
+	rebuild := rec.inputs[1]
+	if got := rebuild.Role; got != activities.RoleDev {
+		t.Errorf("escalation round Role = %q, want %q (the rebuild is this flow's one dev-code path)", got, activities.RoleDev)
+	}
+	if rebuild.SessionID != "" {
+		t.Errorf("escalation round SessionID = %q, want empty — the test-only flow's rebuild is its first dev round, so the dev conversation opens cold (feature-dev's escalation rebuild resumes the phase-1 dev session; this flow has none to resume)", rebuild.SessionID)
+	}
+	if !strings.Contains(rebuild.Prompt, "the helper panics on empty input") {
+		t.Errorf("rebuild prompt %q should carry the tester's escalation report as the finding", rebuild.Prompt)
+	}
+	// Reviewer rounds: the rebuild's code review, then the resumed test
+	// review — the red suite round itself dispatched no review.
+	if len(rev.inputs) != 2 {
+		t.Fatalf("reviewer ran %d times, want 2 (post-rebuild code, test)", len(rev.inputs))
+	}
+	if got := rev.inputs[0].Role; got != activities.RoleDevReview {
+		t.Errorf("post-rebuild review Role = %q, want %q (the rebuilt code is reviewed before the loop resumes)", got, activities.RoleDevReview)
+	}
+	if got := rev.inputs[1].Role; got != activities.RoleTestReview {
+		t.Errorf("final review Role = %q, want %q", got, activities.RoleTestReview)
+	}
+	if got := rev.inputs[1].AgentReply; got != "rebuilt the helper" {
+		t.Errorf("final review AgentReply = %q, want the rebuild round's reply — the marked tester's reply describes a change the reviewer is not looking at", got)
+	}
+	if len(suiteRec.runs) != 3 {
+		t.Errorf("suite ran %d times, want 3 (baseline, the red round, post-rebuild)", len(suiteRec.runs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestTestOnlyWorkflowRedStreakCapParks pins the red path's one bound in
+// the flow that lives on it: the eighth consecutive red suite round parks
+// the run for a maintainer restart instead of looping on the tester
+// forever. The count is raw and consecutive: every red round here fails
+// differently (the tester's fix rounds visibly move the failure), and none
+// of that progress resets the streak — a green round is the only reset.
+// The park carries the last round's failure inventory; the attempt's work
+// is preserved (cleanup, no finalize, no reviewer round ever).
+func TestTestOnlyWorkflowRedStreakCapParks(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/test-only-issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	// The reviewer's mock is Maybe-registered and self-counting: red
+	// rounds engage no reviewer, so the zero-count assertion below is the
+	// pin — and an expectation that requires no call cannot fail
+	// AssertExpectations on the run that legitimately never reviews.
+	var reviewCalls int
+	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { reviewCalls++ }).
+		Return(activities.ReviewResult{}, nil).Maybe()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline, then eight red rounds whose failures
+	// differ round to round — diff progress between reds must not buy the
+	// loop another life.
+	script := []suiteStep{{result: activities.TestResult{Passed: true, Logs: "ok"}}}
+	for i := 1; i <= 8; i++ {
+		script = append(script, suiteStep{result: activities.TestResult{
+			Passed: false,
+			Logs:   fmt.Sprintf("--- FAIL: TestRepair (round %d)", i),
+		}})
+	}
+	suiteRec.script = script
+
+	var cleanupCount int
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { cleanupCount++ }).
+		Return(nil).Once()
+
+	// If the cap regresses, the repeating stubs would feed this loop
+	// forever — bound the test so the regression fails fast instead of
+	// hanging until the go-test timeout.
+	env.SetTestTimeout(30 * time.Second)
+
+	in := baseInput()
+	in.Flow = "test-only"
+	in.AllowedPaths = activities.TestPathPatterns
+	env.ExecuteWorkflow(TestOnlyWorkflow, in)
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want workflow error from the red-streak cap parking the run")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"test phase exceeded 8 consecutive red rounds",
+		"last failure inventory:",
+		"--- FAIL: TestRepair (round 8)",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	// Agent rounds: the opener and one logs-only fix per red round except
+	// the last — the park precedes the eighth fix.
+	if len(rec.inputs) != 8 {
+		t.Errorf("agent ran %d times, want 8 (tests + 7 tests-fix; none after the park)", len(rec.inputs))
+	}
+	if reviewCalls != 0 {
+		t.Errorf("reviewer ran %d times, want 0 (red rounds engage no reviewer)", reviewCalls)
+	}
+	if len(suiteRec.runs) != 9 {
+		t.Errorf("suite ran %d times, want 9 (baseline + 8 red rounds)", len(suiteRec.runs))
+	}
+	if cleanupCount != 1 {
+		t.Errorf("cleanup ran %d times, want 1 (the attempt's work is preserved for continue)", cleanupCount)
 	}
 	env.AssertExpectations(t)
 }
