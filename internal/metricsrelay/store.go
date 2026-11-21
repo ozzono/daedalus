@@ -86,7 +86,10 @@ CREATE TABLE IF NOT EXISTS managed_keys (
     last_used INTEGER NOT NULL,
     expires_at INTEGER,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    quota_format TEXT,
+    subscription INTEGER NOT NULL DEFAULT 0,
+    quota_window TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_managed_keys_wire ON managed_keys(wire);
 CREATE TABLE IF NOT EXISTS key_assignments (
@@ -464,6 +467,8 @@ func tierConcurrencyDefault(tier int) int {
 // past means dry-permanent at every eligibility check with revival only by
 // edit. DryKind/DryUntil/DrySince carry the D19 taxonomy state: kind ""
 // is a live entry, DryPermanent never auto-revives.
+// Quota state (UQ7, UQ9): optional declared format, subscription flag,
+// and declared window that overrides the default 5h/7d boundaries.
 type ManagedKey struct {
 	Alias      string
 	Wire       string
@@ -481,6 +486,15 @@ type ManagedKey struct {
 	ExpiresAt  *time.Time
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+	QuotaFormat string // nullable; "" = off, "plan-quota" = declared format
+	Subscription bool   // default false
+	QuotaWindow  string // nullable: not set / 5h / weekly / 24h
+	// Quota-state triple (UQ7/UQ9): computed by checks and header
+	// observation, persisted alongside dry state for keys-screen display.
+	// All fields are nullable — absent fields never guessed.
+	QuotaWindowType  string // "" = unlimited / no declared window; inferred kind defaults
+	QuotaUsedPercentage float64 // 0–100, -1 when unknown
+	QuotaResetTimestamp time.Time // zero when absent; refreshes only when dry event had none
 }
 
 // Expired reports whether the entry's D23 expiry has passed — an expired
@@ -506,7 +520,8 @@ func (k ManagedKey) ServesModel(model string) bool {
 
 const managedKeyCols = `alias, wire, url, key, models, tier, max_workers,
 	max_runs, enabled, dry_until, dry_kind, dry_since, last_used, expires_at,
-	created_at, updated_at`
+	created_at, updated_at, quota_format, subscription, quota_window,
+	quota_window_type, quota_used_percentage, quota_reset_timestamp`
 
 // PutKey upserts one entry by alias. CreatedAt survives an update (the
 // alias's enrollment age); everything else takes the stored struct's
@@ -558,7 +573,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 		exp = k.ExpiresAt.UnixNano()
 	}
 	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
-		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(alias) DO UPDATE SET
 			wire = excluded.wire, url = excluded.url, key = excluded.key,
 			models = excluded.models, tier = excluded.tier,
@@ -566,11 +581,19 @@ func (s *Store) PutKey(k ManagedKey) error {
 			enabled = excluded.enabled, dry_until = excluded.dry_until,
 			dry_kind = excluded.dry_kind, dry_since = excluded.dry_since,
 			last_used = excluded.last_used, expires_at = excluded.expires_at,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at,
+			quota_format = excluded.quota_format,
+			subscription = excluded.subscription,
+			quota_window = excluded.quota_window,
+			quota_window_type = excluded.quota_window_type,
+			quota_used_percentage = excluded.quota_used_percentage,
+			quota_reset_timestamp = excluded.quota_reset_timestamp`,
 		k.Alias, k.Wire, k.URL, k.Key, string(models), k.Tier,
 		k.MaxWorkers, k.MaxRuns, boolInt(k.Enabled), unixNano(k.DryUntil),
 		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
-		k.CreatedAt.UnixNano(), k.UpdatedAt.UnixNano())
+		k.CreatedAt.UnixNano(), k.UpdatedAt.UnixNano(),
+		k.QuotaFormat, boolInt(k.Subscription), k.QuotaWindow,
+		k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
 	if err != nil {
 		return fmt.Errorf("metricsrelay: managed key upsert %q: %w", k.Alias, err)
 	}
@@ -634,9 +657,16 @@ func scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	var enabled int
 	var dryUntil, drySince, lastUsed, created, updated int64
 	var exp sql.NullInt64
+	var qf sql.NullString
+	var sub int
+	var qw sql.NullString
+	var qwt sql.NullString
+	var qup sql.NullFloat64
+	var qrt sql.NullInt64
 	if err := rows.Scan(&k.Alias, &k.Wire, &k.URL, &k.Key, &models, &k.Tier,
 		&k.MaxWorkers, &k.MaxRuns, &enabled, &dryUntil, &k.DryKind,
-		&drySince, &lastUsed, &exp, &created, &updated); err != nil {
+		&drySince, &lastUsed, &exp, &created, &updated, &qf, &sub, &qw,
+		&qwt, &qup, &qrt); err != nil {
 		return ManagedKey{}, fmt.Errorf("metricsrelay: managed key scan: %w", err)
 	}
 	_ = json.Unmarshal([]byte(models), &k.Models)
@@ -649,6 +679,20 @@ func scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	if exp.Valid {
 		t := time.Unix(0, exp.Int64)
 		k.ExpiresAt = &t
+	}
+	k.QuotaFormat = qf.String // empty string = off / nil = DB NULL
+	k.Subscription = sub != 0
+	k.QuotaWindow = qw.String // empty / null = not set
+	k.QuotaWindowType = qwt.String // empty / null = not set
+	if qup.Valid {
+		k.QuotaUsedPercentage = qup.Float64
+	} else {
+		k.QuotaUsedPercentage = -1
+	}
+	if qrt.Valid {
+		k.QuotaResetTimestamp = time.Unix(0, qrt.Int64)
+	} else {
+		k.QuotaResetTimestamp = time.Time{}
 	}
 	return k, nil
 }

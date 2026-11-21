@@ -177,10 +177,11 @@ type pipelineRun struct {
 	lastSuite    time.Time
 	suiteCommand string
 
-	quotaHeartbeats     int
-	artifactRetries     int
-	consecutiveTimeouts int
-	reviewTimeouts      int
+	quotaHeartbeats      int
+	artifactRetries      int
+	consecutiveLiveBackoffs int
+	consecutiveTimeouts  int
+	reviewTimeouts       int
 	// testRebuilds counts the REBUILD rounds the test phase has spent
 	// against maxTestPhaseRebuilds (pipelineRun.rebuildRound, shared by
 	// every test-phase flow). Replayed history re-increments it
@@ -364,24 +365,25 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		branchScope = flowScope + "-"
 	}
 	r := &pipelineRun{
-		input:              input,
-		logger:             logger,
-		ctx:                ctx,
-		agentCtx:           agentCtx,
-		reviewCtx:          reviewCtx,
-		cleanupCtx:         cleanupCtx,
-		testTimeout:        testTimeout,
-		agentRunTimeout:    agentTimeout,
-		discoverCtx:        discoverCtx,
-		testExecCtx:        testExecCtx,
-		lastVerdictBody:    map[reviewerKey]string{},
-		identicalVerdicts:  map[reviewerKey]int{},
-		lastReviewDigest:   map[activities.SessionRole]string{},
-		lastVerdictDigest:  map[reviewerKey]string{},
-		lastVerdictRebuild: map[reviewerKey]bool{},
-		guideCh:            workflow.GetSignalChannel(ctx, "guide"),
-		wakeupCh:           workflow.GetSignalChannel(ctx, "wakeup"),
-		branchName:         fmt.Sprintf("feat/%sissue-%s-%d", branchScope, input.IssueID, workflow.Now(ctx).Unix()),
+		input:                    input,
+		logger:                   logger,
+		ctx:                      ctx,
+		agentCtx:                 agentCtx,
+		reviewCtx:                reviewCtx,
+		cleanupCtx:               cleanupCtx,
+		testTimeout:              testTimeout,
+		agentRunTimeout:          agentTimeout,
+		discoverCtx:              discoverCtx,
+		testExecCtx:              testExecCtx,
+		lastVerdictBody:          map[reviewerKey]string{},
+		identicalVerdicts:        map[reviewerKey]int{},
+		lastReviewDigest:         map[activities.SessionRole]string{},
+		lastVerdictDigest:        map[reviewerKey]string{},
+		lastVerdictRebuild:       map[reviewerKey]bool{},
+		consecutiveLiveBackoffs:  0,
+		guideCh:                  workflow.GetSignalChannel(ctx, "guide"),
+		wakeupCh:                 workflow.GetSignalChannel(ctx, "wakeup"),
+		branchName:               fmt.Sprintf("feat/%sissue-%s-%d", branchScope, input.IssueID, workflow.Now(ctx).Unix()),
 		// One reviewer conversation per skill review, per phase.
 		skillDevReviewSessions:  make([]string, len(input.ReviewSkillList)),
 		skillTestReviewSessions: make([]string, len(input.ReviewSkillList)),
@@ -752,15 +754,19 @@ func (r *pipelineRun) artifactBackoff(err error, stage string) error {
 // poolLiveBackoff re-runs the round on a short timer when the exhausted
 // hit landed on a pool that still has live capacity — the relay redirects
 // the retry's request to a live key, so the hourly heartbeat budget is not
-// spent on a pool that can serve. Uncapped on purpose: the relay dry-marks
-// every key these retries keep failing, so a pool gone dry answers the
-// liveness check dry on the next exhausted hit and the dispatch falls back
-// to the heartbeat — the loop is self-limiting where the capacity state
-// actually lives. If the activity cannot read a complete live summary, the
-// unknown result keeps the hourly heartbeat as the safe fallback.
+// spent on a pool that can serve. When consecutive live backoffs reach
+// maxPoolLiveBackoffs the run parks on the same exhaustion budget as a dry
+// pool instead of looping 30s re-runs; the counter resets on any successful
+// round. If the activity cannot read a complete live summary, the unknown
+// result keeps the hourly heartbeat as the safe fallback.
 func (r *pipelineRun) poolLiveBackoff(stage string) error {
+	if r.consecutiveLiveBackoffs >= maxPoolLiveBackoffs {
+		return fmt.Errorf("consecutive live backoffs exhausted after %d; falling back to hourly quota heartbeat",
+			maxPoolLiveBackoffs)
+	}
 	r.logger.Warn("Relay pool still has live capacity; short retry before re-running the round",
 		"Stage", stage, "Backoff", poolLiveRetryInterval)
+	r.consecutiveLiveBackoffs++
 	r.setStatus(StatusWaiting)
 	if serr := workflow.Sleep(r.ctx, poolLiveRetryInterval); serr != nil {
 		return fmt.Errorf("pool live retry sleep (stage %q): %w", stage, serr)
@@ -849,6 +855,7 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			r.consecutiveTimeouts = 0
 			r.quotaHeartbeats = 0
 			r.artifactRetries = 0
+			r.consecutiveLiveBackoffs = 0
 			r.touch()
 			// Any agent round may have edited the worktree — this is the
 			// terminal freshness gate's edit timestamp (suiteStale).

@@ -48,27 +48,30 @@ type uiKeysView struct {
 // uiKeyRow is one entry's display-ready row. Runtime faces (holds, probe)
 // stay empty when degraded; the template renders the dash for them.
 type uiKeyRow struct {
-	Alias         string
-	Wire          string
-	Host          string
-	KeyMasked     string
-	Tier          int
-	CapWorkers    string
-	CapRuns       string
-	Enabled       bool
-	Status        string
-	Badge         string
-	Note          string
-	Probe         string
-	Workers       []string
-	Seats         []string
-	HoldCount     int
-	Holding       []string
-	Calls         int64
-	In, Out       int64
-	Cost          string
-	Dryable       bool
-	DeleteConfirm string
+	Alias             string
+	Wire              string
+	Host              string
+	KeyMasked         string
+	Tier              int
+	CapWorkers        string
+	CapRuns           string
+	Enabled           bool
+	Status            string
+	Badge             string
+	Note              string
+	Probe             string
+	Workers           []string
+	Seats             []string
+	HoldCount         int
+	Holding           []string
+	Calls             int64
+	In, Out           int64
+	Cost              string
+	Dryable           bool
+	DeleteConfirm     string
+	QuotaWindowType   string // "" = unlimited / no declared window
+	QuotaUsedPercent  string // "—" when unknown, else "NN%""
+	QuotaReset        string // humanized reset timestamp or "—"
 }
 
 // uiSeatRow is one seat's display-ready row (D20).
@@ -827,7 +830,10 @@ func (s *uiServer) deleteKey(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var workers []string
-	if asg, err := s.mstore.Assignments(); err == nil {
+	if asg, err := s.mstore.Assignments(); err != nil {
+		flash("read assignments: " + err.Error())
+		return
+	} else {
 		for _, a := range asg {
 			if a.Alias == alias {
 				workers = append(workers, a.Worker)
@@ -921,17 +927,37 @@ func (s *uiServer) reenableKey(w http.ResponseWriter, req *http.Request) {
 // saveSeat upserts the seat (D20): the one bound key, the priority
 // (default 1, downgradeable to 2 or 3), the optional write-only secret —
 // blank on an edit keeps the stored one. Re-binding is blocked at the UI:
-// a seat may not take a disabled or expired key, though a standing
-// binding to one stays visible and saveable until the operator moves it.
+ // a seat may not take a disabled or expired key, though a standing
+ // binding to one stays visible and saveable until the operator moves it.
 func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
+	// Preserve the page's ?edit=/?seat= query params so the failure render
+	// does not reset both forms to create mode. The form POST may strip
+	// the original page URL params, so capture them here.
+	editAlias := req.URL.Query().Get("edit")
+	seatName := req.URL.Query().Get("seat")
+
 	fail := func(form uiSeatForm) {
 		if req.Header.Get("HX-Request") != "" {
 			s.render(w, http.StatusOK, "frag_seat_form", form)
 			return
 		}
-		s.render(w, http.StatusOK, "page_keys", keysPageData{
-			Chrome: uiChromeFor("keys", "daedalus — keys"), View: s.keysView(), SeatForm: form,
-		})
+		if seatName != "" {
+			// Use the captured ?seat= state so the form retains its existing
+			// configuration rather than resetting to create mode.
+			s.render(w, http.StatusOK, "page_keys", keysPageData{
+				Chrome:   uiChromeFor("keys", "daedalus — keys"),
+				View:     s.keysView(),
+				SeatForm: s.seatFormFor(seatName),
+				KeyForm:  s.keyFormFor(editAlias),
+			})
+		} else {
+			s.render(w, http.StatusOK, "page_keys", keysPageData{
+				Chrome:   uiChromeFor("keys", "daedalus — keys"),
+				View:     s.keysView(),
+				SeatForm: form,
+				KeyForm:  s.keyFormFor(editAlias),
+			})
+		}
 	}
 	if s.mstore == nil {
 		form := uiSeatForm{Errors: map[string]string{}, Priority: 1}

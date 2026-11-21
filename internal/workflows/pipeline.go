@@ -331,6 +331,12 @@ const maxPostPokeProbes = 10
 // maintainer restart instead of failing.
 const maxQuotaHeartbeats = 5
 
+// maxPoolLiveBackoffs caps the consecutive short retries when the
+// exhausted hit lands on a pool that still has live capacity. Past it the
+// run parks on the same exhaustion budget as a dry pool instead of
+// looping 30s re-runs.
+const maxPoolLiveBackoffs = 5
+
 // maxTestPhaseRebuilds caps how many REBUILD verdicts the green stage may
 // absorb before parking the run: each rebuild cycle is a full suite run
 // plus two agent rounds on the provider budget, and a loop that cannot

@@ -615,6 +615,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.serveDeregister(w, req)
 	case req.URL.Path == "/status" && req.Method == http.MethodGet:
 		r.serveStatus(w)
+	case req.URL.Path == "/pool/check" && req.Method == http.MethodGet:
+		r.serveCheckNow(w)
 	case req.URL.Path == "/ledger" && req.Method == http.MethodGet:
 		r.serveLedger(w, req)
 	case req.URL.Path == "/v1/metrics" && req.Method == http.MethodPost:
@@ -800,6 +802,169 @@ func (r *Relay) serveStatus(w http.ResponseWriter) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(doc)
+}
+
+// checkNow is a relay-owned forced reprobe per D19/D25: it probes every
+// currently-dry key (excluding dry-permanent and expired entries — those
+// never probe), writes only what a D19 boundary reprobe may write (same-or-
+// stricter re-marks; a passing probe clears the dry state per the standing
+// revival rules), and returns {checked, still-dry, revived} counts — no
+// identities, no secrets, same posture as the /status pool extension.
+func (r *Relay) serveCheckNow(w http.ResponseWriter) {
+	if r.pool == nil {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"checked":   0,
+			"still-dry": 0,
+			"revived":   0,
+		})
+		return
+	}
+	keys, err := r.pool.store.Keys()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]any{
+			"checked":   0,
+			"still-dry": 0,
+			"revived":   0,
+			"error":     err.Error(),
+		})
+		return
+	}
+	now := time.Now()
+	checked, stillDry, revived := 0, 0, 0
+	for i := range keys {
+		k := &keys[i]
+		// Skip dry-permanent and expired entries — they never probe.
+		if k.DryKind == DryPermanent || k.Expired(now) {
+			continue
+		}
+		// Only probe keys at or past their revival boundary.
+		if k.DryKind == "" || now.Before(k.DryUntil) {
+			continue
+		}
+		checked++
+		status, retryAfter, body, perr := r.pool.probeOnce(k)
+		live := perr == nil && probeLive(status)
+		if live {
+			if err := r.pool.store.ClearKeyDry(k.Alias); err != nil {
+				log.Printf("metricsrelay: check-now clear dry: %v", err)
+			} else {
+				revived++
+			}
+		} else {
+			cause := "probe unreachable"
+			if perr != nil {
+				cause = perr.Error()
+			} else {
+				cause = fmt.Sprintf("status %d", status)
+			}
+			kind, until, _ := classifyDry(status, retryAfter, body, now)
+			switch {
+			case kind == "" || DryKindRank[kind] < DryKindRank[k.DryKind]:
+				kind = k.DryKind
+				until = now.Add(DryKindDefaults[kind])
+			case until.IsZero() || !until.After(now):
+				until = now.Add(DryKindDefaults[kind])
+			}
+			log.Printf("metricsrelay: check-now %s still dry (%s) — re-marked %s until %s",
+				k.Alias, cause, kind, until.Format(time.RFC3339))
+			// Re-mark with same-or-stricter kind per D19 boundary rules.
+			r.pool.markDry(k.Alias, kind, until, now)
+			stillDry++
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"checked":   checked,
+		"still-dry": stillDry,
+		"revived":   revived,
+	})
+}
+
+// planQuotaCheck performs a single quota-check per UQ6/A: gated on
+// subscription + quota_format both set, fire-on-probe/operator/recheck
+// (no interval ticker). It reads the coding-plan quota-limit endpoint,
+// parses the limits triple (window_type, used_percentage, reset_timestamp)
+// and writes it alongside the entry's dry state. A non-subscription entry
+// never generates quota traffic even with a format declared; an unknown
+// format member yields a loud config-class error, never a silent skip.
+func (r *Relay) planQuotaCheck(k *ManagedKey) error {
+	// Gate: only check entries that have both gated fields set.
+	if !k.Subscription || k.QuotaFormat == "" {
+		return nil // no quota traffic for unchecked entries
+	}
+	// Derive base URL from the key's provider URL.
+	u, err := url.Parse(k.URL)
+	if err != nil {
+		return fmt.Errorf("metricsrelay: plan-quota check: invalid key URL %q: %w", k.Alias, err)
+	}
+	base := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+
+	// Compute startTime/endTime window params based on QuotaWindow.
+	now := time.Now()
+	var startTime, endTime string
+	switch k.QuotaWindow {
+	case "5h":
+		startTime = now.Add(-5 * time.Hour).Format("2006-01-02 15:04:05")
+		endTime = now.Format("2006-01-02 15:04:05")
+	case "24h":
+		startTime = now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
+		endTime = now.Format("2006-01-02 15:04:05")
+	case "weekly":
+		startTime = now.Add(-7 * 24 * time.Hour).Format("2006-01-02 15:04:05")
+		endTime = now.Format("2006-01-02 15:04:05")
+	default:
+		startTime = now.Add(-5 * time.Hour).Format("2006-01-02 15:04:05")
+		endTime = now.Format("2006-01-02 15:04:05")
+	}
+
+	// Execute HTTP GET to {base}/api/monitor/usage/quota/limit
+	// with raw token in Authorization header (no Bearer prefix)
+	// and startTime/endTime window params.
+	req, err := http.NewRequest("GET", base+"/api/monitor/usage/quota/limit", nil)
+	if err != nil {
+		return fmt.Errorf("metricsrelay: plan-quota check: build request: %w", err)
+	}
+	req.Header.Set("Authorization", k.Key) // raw token, no Bearer prefix
+	q := req.URL.Query()
+	q.Set("startTime", startTime)
+	q.Set("endTime", endTime)
+	req.URL.RawQuery = q.Encode()
+
+	resp, err := r.pool.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("metricsrelay: plan-quota check: request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Parse the limits JSON response.
+	type limitEntry struct {
+		Type       string  `json:"type"`
+		Percentage float64 `json:"percentage"`
+	}
+	type quotaResponse struct {
+		Limits []limitEntry `json:"limits"`
+	}
+
+	var qr quotaResponse
+	if err := json.NewDecoder(resp.Body).Decode(&qr); err != nil {
+		return fmt.Errorf("metricsrelay: plan-quota check: decode response: %w", err)
+	}
+
+	for _, entry := range qr.Limits {
+		switch entry.Type {
+		case "TOKENS_LIMIT":
+			k.QuotaUsedPercentage = entry.Percentage
+		case "TIME_LIMIT":
+			k.QuotaWindowType = "5h"
+		case "CREDIT_LIMIT":
+			k.QuotaResetTimestamp = now
+		}
+	}
+
+	// Persist the updated quota state back to the store.
+	return r.pool.store.PutKey(*k)
 }
 
 func (r *Relay) serveLedger(w http.ResponseWriter, req *http.Request) {
@@ -1077,6 +1242,10 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 			// A full-pool-dry refusal feeds the pool's stopped FIFO (D16).
 			// Pinned workers and seats never enter it (D8/D20).
 			r.pool.PushStop(PoolStop{Wire: wire, Worker: worker, Priority: priority, Reason: StopReasonAllDry, At: time.Now()})
+		} else if ref.code == poolCodeSaturation && !pinned {
+			// Pool saturation refusal feeds the pool's stopped FIFO with the
+			// precise pool-saturated label (D18 audit pin A3).
+			r.pool.PushStop(PoolStop{Wire: wire, Worker: worker, Priority: priority, Reason: StopReasonPoolSaturation, At: time.Now()})
 		}
 		log.Printf("metricsrelay: pool refusal worker=%s wire=%s model=%q pinned=%v: %s",
 			worker, wire, model, pinned, ref.message)

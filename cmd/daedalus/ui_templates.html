@@ -997,7 +997,10 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="p-3 whitespace-nowrap">
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/test" hx-target="#key-test" hx-swap="innerHTML">Test</button>
      {{if .Dryable}}<button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>{{end}}
-     <button type="button" class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400" hx-post="/keys/{{pathseg .Alias}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button>
+     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button>
+     {{if and (not .Expired) (ne .DryKind "dry-permanent")}}
+     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/pool/check" hx-target="#keys-flash" hx-swap="innerHTML">Check Now</button>
+     {{end}}
     </td>
    </tr>
   {{else}}

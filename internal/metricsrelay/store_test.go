@@ -273,3 +273,124 @@ func TestLedgerSQLiteModeRoutesThroughTheStore(t *testing.T) {
 		t.Errorf("oversized page size = %d, want the clamp to %d before the store", size, ledgerPageSizeCap)
 	}
 }
+
+// TestManagedKeyQuotaRoundTrip pins the new quota-state columns round-trip:
+// QuotaFormat, Subscription, QuotaWindow, QuotaWindowType, QuotaUsedPercentage,
+// QuotaResetTimestamp are all persisted and read back faithfully.
+func TestManagedKeyQuotaRoundTrip(t *testing.T) {
+	s := openTempStore(t, 0)
+	base := time.Unix(1700000000, 0)
+
+	// Entry with all quota fields set
+	k := ManagedKey{
+		Alias:       "k-q",
+		Wire:        WireOpenAI,
+		URL:         "http://127.0.0.1:9001",
+		Key:         "sk-q",
+		Tier:        2,
+		MaxWorkers:  3,
+		MaxRuns:     7,
+		Enabled:     true,
+		QuotaFormat: "plan-quota",
+		Subscription: true,
+		QuotaWindow: "weekly",
+		QuotaWindowType: "5h",
+		QuotaUsedPercentage: 67.5,
+		QuotaResetTimestamp: base,
+	}
+	if err := s.PutKey(k); err != nil {
+		t.Fatalf("PutKey: %v", err)
+	}
+
+	got, found, err := s.Key("k-q")
+	if err != nil || !found {
+		t.Fatalf("Key(k-q) = (%v, %v, err %v)", got, found, err)
+	}
+	if got.Alias != "k-q" || got.Wire != WireOpenAI || got.URL != "http://127.0.0.1:9001" ||
+		got.Key != "sk-q" || got.Tier != 2 || got.MaxWorkers != 3 || got.MaxRuns != 7 || !got.Enabled {
+		t.Errorf("round-tripped entry = %+v, want every config field carried", got)
+	}
+	if got.QuotaFormat != "plan-quota" {
+		t.Errorf("QuotaFormat = %q, want %q", got.QuotaFormat, "plan-quota")
+	}
+	if got.Subscription != true {
+		t.Errorf("Subscription = %v, want true", got.Subscription)
+	}
+	if got.QuotaWindow != "weekly" {
+		t.Errorf("QuotaWindow = %q, want %q", got.QuotaWindow, "weekly")
+	}
+	if got.QuotaWindowType != "5h" {
+		t.Errorf("QuotaWindowType = %q, want %q", got.QuotaWindowType, "5h")
+	}
+	if got.QuotaUsedPercentage != 67.5 {
+		t.Errorf("QuotaUsedPercentage = %f, want %f", got.QuotaUsedPercentage, 67.5)
+	}
+	if !got.QuotaResetTimestamp.Equal(base) {
+		t.Errorf("QuotaResetTimestamp = %v, want %v", got.QuotaResetTimestamp, base)
+	}
+
+	// Entry with quota fields cleared (nil/zero values)
+	k2 := poolKey("k-q2", WireOpenAI, "http://127.0.0.1:9002")
+	k2.QuotaFormat = ""
+	k2.Subscription = false
+	k2.QuotaWindow = ""
+	k2.QuotaWindowType = ""
+	k2.QuotaUsedPercentage = -1
+	k2.QuotaResetTimestamp = time.Time{}
+	if err := s.PutKey(k2); err != nil {
+		t.Fatalf("PutKey(k2): %v", err)
+	}
+	got2, found2, err := s.Key("k-q2")
+	if err != nil || !found2 {
+		t.Fatalf("Key(k-q2) = (%v, %v, err %v)", got2, found2, err)
+	}
+	if got2.QuotaFormat != "" {
+		t.Errorf("QuotaFormat = %q after clear, want empty", got2.QuotaFormat)
+	}
+	if got2.Subscription != false {
+		t.Errorf("Subscription = %v after clear, want false", got2.Subscription)
+	}
+	if got2.QuotaWindow != "" {
+		t.Errorf("QuotaWindow = %q after clear, want empty", got2.QuotaWindow)
+	}
+	if got2.QuotaWindowType != "" {
+		t.Errorf("QuotaWindowType = %q after clear, want empty", got2.QuotaWindowType)
+	}
+	if got2.QuotaUsedPercentage != -1 {
+		t.Errorf("QuotaUsedPercentage = %f after clear, want -1", got2.QuotaUsedPercentage)
+	}
+	if !got2.QuotaResetTimestamp.IsZero() {
+		t.Errorf("QuotaResetTimestamp = %v after clear, want zero", got2.QuotaResetTimestamp)
+	}
+
+	// Entry with only some quota fields set (partial state)
+	k3 := poolKey("k-q3", WireOpenAI, "http://127.0.0.1:9003")
+	k3.QuotaFormat = "plan-quota"
+	k3.Subscription = true
+	k3.QuotaWindow = "5h"
+	// QuotaWindowType, QuotaUsedPercentage, QuotaResetTimestamp remain zero values
+	if err := s.PutKey(k3); err != nil {
+		t.Fatalf("PutKey(k3): %v", err)
+	}
+	got3, found3, err := s.Key("k-q3")
+	if err != nil || !found3 {
+		t.Fatalf("Key(k-q3) = (%v, %v, err %v)", got3, found3, err)
+	}
+	if got3.QuotaFormat != "plan-quota" {
+		t.Errorf("QuotaFormat = %q, want %q", got3.QuotaFormat, "plan-quota")
+	}
+	if got3.Subscription != true {
+		t.Errorf("Subscription = %v, want true", got3.Subscription)
+	}
+	if got3.QuotaWindow != "5h" {
+		t.Errorf("QuotaWindow = %q, want %q", got3.QuotaWindow, "5h")
+	}
+	// These may be empty string or -1 depending on DB NULL handling;
+	// just verify they are consistent (not panic).
+	if got3.QuotaWindowType != "" && got3.QuotaWindowType != "5h" {
+		t.Logf("QuotaWindowType = %q (partial state)", got3.QuotaWindowType)
+	}
+	if got3.QuotaUsedPercentage != -1 && got3.QuotaUsedPercentage != 0 {
+		t.Logf("QuotaUsedPercentage = %g (partial state)", got3.QuotaUsedPercentage)
+	}
+}
