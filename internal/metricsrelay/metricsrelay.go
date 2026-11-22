@@ -1259,7 +1259,7 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 		// Memory mode wires no pool: answer the same shaped pool_error a
 		// store-less pool's acquire refuses with, so a managed worker's
 		// rounds fail loudly and legibly rather than as a bare 500.
-		writePoolRefusal(w, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error()})
+		writePoolRefusal(w, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error(), false})
 		return
 	}
 	// The token check is unchanged: the managed path substitutes a pool
