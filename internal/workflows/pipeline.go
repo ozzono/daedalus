@@ -688,7 +688,10 @@ func (r *pipelineRun) codeReviewLoop(touchesJail bool) error {
 // the round that produced the change it is looking at, not the
 // pre-rebuild tester. restart reports whether the test phase must start
 // over; false is a park (cap spent) or a failed round — err is the
-// workflow's return, never dropped.
+// workflow's return, never dropped. A restart also re-arms the
+// test-phase entry-classification gate and clears its session
+// (triageArmed/triageSession) — every dev rebuild restart re-fires a
+// fresh classification, not only a triage verdict's own.
 func (r *pipelineRun) rebuildRound(finding string) (reply activities.AgentRunResult, restart bool, err error) {
 	r.testRebuilds++
 	if r.testRebuilds > maxTestPhaseRebuilds {
@@ -706,13 +709,26 @@ func (r *pipelineRun) rebuildRound(finding string) (reply activities.AgentRunRes
 	if err != nil {
 		return activities.AgentRunResult{}, false, fmt.Errorf("rebuild agent run: %w", err)
 	}
+	// The rebuild replaced the code the standing classification judged:
+	// its verdict and conversation may not survive the restart (Q6), and
+	// the restarted loop's first failed suite must re-classify (Q7's
+	// rebuild re-entry) — so the gate re-arms here, on every restart,
+	// whichever reviewer issued the rebuild.
+	r.triageArmed = true
+	r.triageSession = ""
 	return reply, true, nil
 }
 
 // FeatureDevWorkflow drives a full issue-development cycle in two
 // review-gated phases: (1) implementation ↔ code review until the reviewer
 // approves, then (2) tests ↔ test review until the reviewer approves AND the
-// native test suite passes. When the run carries a review_skill_list, each
+// native suite passes. The test phase opens with an entry classification —
+// a read-only RoleTriage round the first failed suite routes through before
+// the tester loop begins: REBUILD spends a capped dev rebuild (re-arming a
+// fresh classification on re-entry), changes-requested hands the tester the
+// allowed-to-fail / move-forward-green directives, and after entry the loop
+// runs ungated, every subsequent red going straight to the tester. When the
+// run carries a review_skill_list, each
 // phase's gate extends to one more ping-pong per listed skill after the
 // default reviewer approves — the code phase routing a skill's feedback
 // through the dev session, the test phase through the tester's, both with
@@ -894,6 +910,70 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 		return true, nil
 	}
 
+	// entryClassification consults the armed gate on a failed suite —
+	// wherever in the phase that failure surfaced (the main loop or the
+	// skill chain): the classification round disarms the gate and routes
+	// its verdict. REBUILD restarts the dev loop and re-arms the gate;
+	// changes-requested rides the tester's fix round; anything else
+	// parks. Both continue-actions re-enter the phase at the top, exactly
+	// like the red-first path. Reports whether the red was routed and the
+	// caller must re-enter its loop at the top; false carries the run's
+	// outcome (a park or a failure) in err.
+	classifyEntry := func(result activities.TestResult) (bool, error) {
+		run.triageArmed = false
+		verdict, err := run.review(reviewOpts{
+			focus:      run.taskFocus("the test-phase entry classification"),
+			testLogs:   result.Logs,
+			agentReply: run.devReply,
+			role:       activities.RoleTriage,
+			session:    &run.triageSession,
+			baseline:   run.baselineFace,
+			triage:     true,
+		})
+		if err != nil {
+			return false, fmt.Errorf("test-phase entry classification: %w", err)
+		}
+		if verdict.NeedsMaintainer {
+			run.logger.Info("Test-phase entry classification halted the run for maintainer input")
+			return false, run.park(fmt.Sprintf("test-phase entry classification halted the run — the task cannot be completed as stated: %s",
+				verdict.Comments))
+		}
+		if verdict.Approved || verdict.NoVerdict {
+			what := "emitted no verdict"
+			if verdict.Approved {
+				what = "approved a red suite"
+			}
+			run.logger.Info("Test-phase entry classification was inconclusive; parking the run")
+			return false, run.park(fmt.Sprintf("test-phase entry classification was inconclusive — the classifier %s on a red suite, and an unrouted red may not proceed; a maintainer must arbitrate: %s%s",
+				what, verdict.Comments, verdictNote(verdict)))
+		}
+		if verdict.Rebuild {
+			restart, rerr := rebuildRound(verdict.Comments)
+			if !restart {
+				return false, rerr
+			}
+			return true, nil
+		}
+		// Changes-requested: the classification's move-forward-green
+		// directives ride the tester's fix round (Q4: the tester
+		// updates the failing tests to the handoff's intended
+		// behavior). The gate stays disarmed — the loop is ungated
+		// from here.
+		if err := testFixRound(result, verdict); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	// The entry classification arms here: the first failed suite of this
+	// test-phase entry routes through the classification round before the
+	// tester loop begins (Q7's entry review), handing the loop its
+	// allowed-to-fail / move-forward-green directives — or routing a
+	// rebuild back to dev. A fresh classification conversation per entry:
+	// no verdict survives a dev-loop restart (Q6), so the session is
+	// cleared at every arm.
+	run.triageArmed = true
+	run.triageSession = ""
 	// The gate is green suite + every reviewer's approval: the default
 	// reviewer first, then one ping-pong per review_skill_list entry in
 	// order, each able to park, request test fixes, or verdict REBUILD
@@ -958,17 +1038,26 @@ testPhase:
 							}
 							// A red round engages no reviewer — the reviewer
 							// chain (and its park and REBUILD verdicts) runs on
-							// green suites only. The red handling mirrors the
-							// outer loop's: the escalation marker routes through
-							// rebuildRound and re-enters the whole phase, the
-							// streak counter caps and parks with the failure
-							// inventory, and the tester gets a logs-only fix
-							// round before this skill's next look.
+							// green suites only — but the armed entry gate
+							// still does: a green-first entry's first failed
+							// suite surfaces here, and routing it to the
+							// tester as bare logs would be the
+							// regression-masking path the gate exists to
+							// intercept, leaving the classification armed to
+							// fire arbitrarily late in the main loop. The
+							// classified verdict re-enters the phase at the
+							// top exactly like the red-first path above.
+							// Ungated reds (after entry) keep the post-entry
+							// handling: the streak counter caps and parks
+							// with the failure inventory, and the tester gets
+							// a logs-only fix round before this skill's next
+							// look. A timed-out suite produced no inventory
+							// to classify and skips the gate here too.
 							if !result.Passed {
-								if template.IsTestEscalationHandoff(testerReply.Text) {
-									restart, rerr := rebuildRound(testerReply.Text)
-									if !restart {
-										return "", rerr
+								if run.triageArmed && !result.TimedOut {
+									routed, err := classifyEntry(result)
+									if err != nil || !routed {
+										return "", err
 									}
 									continue testPhase
 								}
@@ -1018,27 +1107,33 @@ testPhase:
 			// Green suite with a bare fix-request verdict: the reviewer's
 			// comments ride to the tester exactly like a skill reviewer's
 			// (above), and the loop re-enters at the top — the red path
-			// below stays red-suite-only, its streak counter and
-			// escalation-marker check untouched by green rounds.
+			// below stays red-suite-only, its streak counter untouched by
+			// green rounds.
 			if err := testFixRound(result, verdict); err != nil {
 				return "", err
 			}
 			continue
 		}
 
-		// Red result: skip reviewer, send logs-only to tester, then loop.
-		// A marked tester reply — the escalation marker (template.
-		// EscalationHandoff) — is the tester's "this failure is
-		// implementation-caused; no test change can fix it": it routes
-		// through the same rebuildRound a reviewer REBUILD does, the
-		// tester's escalation report riding as the finding, sharing the
-		// maxTestPhaseRebuilds cap.
-		if template.IsTestEscalationHandoff(testerReply.Text) {
-			reply, restart, rerr := run.rebuildRound(testerReply.Text)
-			if !restart {
-				return "", rerr
+		// Red result. The entry gate first: the first failed suite of an
+		// armed entry routes through the classification round (RoleTriage)
+		// before the tester loop runs — wherever that first failure
+		// surfaces, here or inside the skill chain below. REBUILD
+		// restarts the dev loop and re-arms the gate — no classification
+		// verdict survives a dev-loop restart (Q6's new-review gate);
+		// CHANGES_REQUESTED rides the tester's next fix round as its
+		// directives (the allowed-to-fail / move-forward-green set, Q4's
+		// mechanic); anything else parks for the maintainer rather than
+		// guess. After entry the loop is ungated: every subsequent red
+		// goes straight to the tester below, no review or classification
+		// round in between. A timed-out suite produced no failure
+		// inventory to classify — it routes straight to the tester like
+		// any post-entry red.
+		if run.triageArmed && !result.TimedOut {
+			routed, err := classifyEntry(result)
+			if err != nil || !routed {
+				return "", err
 			}
-			testerReply = reply
 			continue
 		}
 
@@ -1118,6 +1213,16 @@ func (r *pipelineRun) preFlightGate() (string, error) {
 	result, err := r.runSuite(command)
 	if err != nil {
 		return "", err
+	}
+	// The baseline suite face (r.baselineFace): the preflight execution's
+	// verdict, threaded to the test-phase entry classification as its
+	// regressive/additive anchor's baseline evidence. A timed-out baseline
+	// produced no verdict — the face stays unavailable rather than guess.
+	if !result.TimedOut {
+		r.baselineFace = "green"
+		if !result.Passed {
+			r.baselineFace = "red"
+		}
 	}
 	if result.Passed {
 		r.logger.Info("Preflight suite green; opening the first session", "Command", command)

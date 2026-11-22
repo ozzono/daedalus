@@ -187,8 +187,7 @@ func TestBugDirPolicy(t *testing.T) {
 
 func TestTestsFix(t *testing.T) {
 	const failed = "Tests failed with output:\n\n--- FAIL: TestBoom\n\n" +
-		"Fix the tests so they pass. Find the root cause first: if the tests assert implementation details or are otherwise wrong, fix the tests; if the code is wrong, that fix is an implementation change this test-scoped round cannot make — say so in your reply instead of forcing the test green, and the reviewer can trigger a rebuild. Never make a test pass by removing, skipping, obfuscating, or tweaking it: test changes follow code changes — a test changes only because the behavior it verifies legitimately changed, never to force a pass. Full-suite testing belongs to the pipeline's gate and the maintainer: verify only that the tests in the packages or files this round's change touched pass; failures elsewhere in the suite are not yours — report them in your reply instead of chasing them. Git writes are forbidden in this sandbox — edit files and leave the changes in the working tree; the pipeline commits approved work. Stay scoped: change only what the failure demands; anything else already differing in the worktree — sandbox or tooling artifacts such as .ai-jail — is unrelated, leave it untouched and ignore it.\n\n" +
-		"When the failure is implementation-caused and no test change can fix it, end your reply with **TEST-ESCALATION HANDOFF**."
+		"Fix the tests so they pass. Find the root cause first: if the tests assert implementation details or are otherwise wrong, fix the tests; if the code is wrong, that fix is an implementation change this test-scoped round cannot make — say so in your reply instead of forcing the test green, and the reviewer can trigger a rebuild. Never make a test pass by removing, skipping, obfuscating, or tweaking it: test changes follow code changes — a test changes only because the behavior it verifies legitimately changed, never to force a pass. Full-suite testing belongs to the pipeline's gate and the maintainer: verify only that the tests in the packages or files this round's change touched pass; failures elsewhere in the suite are not yours — report them in your reply instead of chasing them. Git writes are forbidden in this sandbox — edit files and leave the changes in the working tree; the pipeline commits approved work. Stay scoped: change only what the failure demands; anything else already differing in the worktree — sandbox or tooling artifacts such as .ai-jail — is unrelated, leave it untouched and ignore it."
 	const review = "Test review feedback:\n\ncover the error path\n\n" +
 		"Address the review comments. Changes stay test-scoped: touch only test code; if a comment seems to require an implementation change, say so in your reply instead of making it. Never make a test pass by removing, skipping, obfuscating, or tweaking it: test changes follow code changes — a test changes only because the behavior it verifies legitimately changed, never to force a pass. Git writes are forbidden in this sandbox — edit files and leave the changes in the working tree; the pipeline commits approved work. Stay scoped: address only the comments about the tests; anything else already differing in the worktree — sandbox or tooling artifacts such as .ai-jail — is unrelated, leave it untouched and ignore it. Keep it lazy and minimal: the fewest tests that genuinely verify the behavior the comments name — no redundant or speculative tests, no over-mocking. Full-suite testing belongs to the pipeline's gate and the maintainer: judge and verify only the test packages and files the change touched."
 
@@ -888,44 +887,109 @@ func TestIsTestOnlyHandoff(t *testing.T) {
 	}
 }
 
-// TestIsTestEscalationHandoff pins the tester escalation marker's parse:
-// the bare final line is the escalation, and so are its
-// markdown-emphasized forms — a tester that emits the bolded marker means
-// the escalation, and a parse that misses it keeps a red suite looping back
-// to the tester instead of routing through the rebuild cycle. A marker
-// buried mid-reply, a near-miss final line, or the dev-side TEST-ONLY
-// marker is not an escalation. Lockstep with the prompt contract:
-// tests_failed.md's escalation clause names the exact marker this parse
-// accepts, so a template rewording that drops it fails here.
-func TestIsTestEscalationHandoff(t *testing.T) {
-	fix, err := TestsFix("the failing output", "")
+// TestTriage pins the entry-classification prompt's render: the failing
+// suite output, the change's brief (the focus) and the producing agent's
+// reply ride in, the classification vocabulary (NOT ALLOWED / ALLOWED TO
+// FAIL) and the three-verdict contract render, and APPROVED is named only
+// to be refused — nothing approves a red suite. The optional sections drop
+// out with their inputs: no baseline face, no reply, no logs, no section;
+// the diff embeds inline, swaps for the oversized-diff file handoff, or
+// becomes the NO-DIFF clause when the run has edited nothing. The review
+// prompt's bug policy has no seat here — the classifier routes, it does
+// not file.
+func TestTriage(t *testing.T) {
+	got, err := Triage("ship the widget", "the dev session's reply", "green",
+		"--- FAIL: TestBoom\nboom", "M adder.go\n+the line", nil)
 	if err != nil {
-		t.Fatalf("TestsFix: %v", err)
+		t.Fatalf("Triage: %v", err)
 	}
-	if !strings.Contains(fix, EscalationHandoff) {
-		t.Errorf("tests-fix prompt = %q, want the escalation clause naming the exact marker %q", fix, EscalationHandoff)
-	}
-	for _, c := range []struct {
-		reply string
-		want  bool
-	}{
-		{"the failure is implementation-caused: the handler drops the error\n" + EscalationHandoff, true},
-		{"the failure is implementation-caused\n**" + EscalationHandoff + "**", true},
-		{"the failure is implementation-caused\n*" + EscalationHandoff + "*", true},
-		{"the failure is implementation-caused\n  " + EscalationHandoff + "  ", true},
-		{"\n\n" + EscalationHandoff + "\n", true},
-		{EscalationHandoff + " would end this\nbut the fix landed", false},
-		{"the failure is implementation-caused\nTEST ESCALATION HANDOFF", false},
-		{"the failure is implementation-caused\n**" + EscalationHandoff + "** — thanks", false},
-		{"the failure is implementation-caused\n" + EscalationHandoff + "\n***", false},
-		{"the failure is implementation-caused\n***", false},
-		// The dev-side hand-off marker is a different machine line: a
-		// TEST-ONLY HANDOFF reply is not a tester escalation.
-		{"investigated the task; no implementation change is needed\n" + TestOnlyHandoff, false},
-		{"", false},
+	for _, want := range []string{
+		"You are the test phase's entry classifier",
+		"The change's brief:\n\nship the widget",
+		"The producing agent's latest reply",
+		"the dev session's reply",
+		"Baseline suite face",
+		"preflight gate: green.",
+		"The failing suite's output:\n\n--- FAIL: TestBoom\nboom",
+		"The full diff of the change:\n\nM adder.go\n+the line",
+		"NOT ALLOWED",
+		"ALLOWED TO FAIL",
+		"REBUILD, CHANGES_REQUESTED, or NEEDS_MAINTAINER",
+		"APPROVED does not exist in this phase",
 	} {
-		if got := IsTestEscalationHandoff(c.reply); got != c.want {
-			t.Errorf("IsTestEscalationHandoff(%q) = %v, want %v", c.reply, got, c.want)
+		if !strings.Contains(got, want) {
+			t.Errorf("Triage = %q, want it to contain %q", got, want)
+		}
+	}
+	for _, notWant := range []string{
+		"Bug policy", // the review prompt's bug policy; the classifier routes, never files
+		"The change carries NO DIFF",
+	} {
+		if strings.Contains(got, notWant) {
+			t.Errorf("Triage = %q, want %q absent", got, notWant)
+		}
+	}
+
+	// The optional sections drop out with their inputs: an unavailable
+	// baseline face (never run, skipped, or timed out), a handoff-less
+	// brief, and a verdict-less suite output each leave their section out.
+	bare, err := Triage("ship the widget", "", "", "", "M adder.go", nil)
+	if err != nil {
+		t.Fatalf("Triage (bare): %v", err)
+	}
+	for _, notWant := range []string{
+		"Baseline suite face",
+		"The producing agent's latest reply",
+		"The failing suite's output",
+	} {
+		if strings.Contains(bare, notWant) {
+			t.Errorf("Triage (bare) = %q, want %q absent with its input empty", bare, notWant)
+		}
+	}
+
+	// The oversized-diff handoff swaps the inline diff for the file
+	// handoff, byte-faithful to the review framing's shape.
+	handoff, err := Triage("ship the widget", "", "red", "--- FAIL: TestBoom", "", &DiffHandoff{
+		Path:  ".daedalus-review/diff.patch",
+		Lines: 7,
+		Stat:  "M a.go | 2 +-\n",
+		Files: []string{"lines 1-4: a.go", "lines 5-7: b.go"},
+	})
+	if err != nil {
+		t.Fatalf("Triage (handoff): %v", err)
+	}
+	for _, want := range []string{
+		"is written to `.daedalus-review/diff.patch` in this worktree (7 lines)",
+		"Change digest (git diff --compact-summary):\n\nM a.go | 2 +-",
+		"- lines 1-4: a.go\n- lines 5-7: b.go\n",
+		"Baseline suite face",
+		"preflight gate: red.",
+	} {
+		if !strings.Contains(handoff, want) {
+			t.Errorf("Triage (handoff) = %q, want it to contain %q", handoff, want)
+		}
+	}
+	for _, notWant := range []string{
+		"The full diff of the change",
+		"The change carries NO DIFF",
+	} {
+		if strings.Contains(handoff, notWant) {
+			t.Errorf("Triage (handoff) = %q, want %q absent from the handoff framing", handoff, notWant)
+		}
+	}
+
+	// A run that has edited nothing classifies from the suite output, the
+	// brief, and the baseline face alone — the NO-DIFF clause says so.
+	noDiff, err := Triage("ship the widget", "", "", "--- FAIL: TestBoom", "", nil)
+	if err != nil {
+		t.Fatalf("Triage (no diff): %v", err)
+	}
+	for _, want := range []string{
+		"The change carries NO DIFF",
+		"classify each such failure by what its fix demands",
+	} {
+		if !strings.Contains(noDiff, want) {
+			t.Errorf("Triage (no diff) = %q, want it to contain %q", noDiff, want)
 		}
 	}
 }

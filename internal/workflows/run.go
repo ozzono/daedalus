@@ -235,6 +235,34 @@ type pipelineRun struct {
 	devSession, testSession             string
 	devReviewSession, testReviewSession string
 
+	// triageSession carries the test-phase entry classification's own
+	// conversation id (RoleTriage), stored back after a round like every
+	// reviewer's. Cleared at every arm so each entry classification starts
+	// fresh — no classification verdict survives a dev-loop restart, and
+	// neither does the conversation that produced it; the round's own
+	// retries start fresh too (ReviewInput.Triage suppresses the
+	// recorded-session fallback): the classification prompt is
+	// self-contained, so resuming a killed attempt's conversation has no
+	// value a fresh attempt lacks.
+	triageSession string
+
+	// triageArmed gates the test-phase entry classification. Armed at
+	// test-phase start and re-armed by every dev rebuild restart: the
+	// first failed suite of an armed entry routes through the
+	// classification round (RoleTriage) before the tester loop runs, and
+	// the gate then disarms for the rest of that entry — every subsequent
+	// red goes straight to the tester, ungated (the swift-and-ungated
+	// rule: no review or classification round ever sits between a red
+	// suite and the tester's fix round after entry).
+	triageArmed bool
+
+	// baselineFace is the preflight gate's suite verdict ("green"/"red"),
+	// threaded to the entry classification as its regressive/additive
+	// anchor's baseline evidence. Empty — a baseline that never ran (the
+	// validated-baseline skip), timed out (no verdict to face), or a flow
+	// whose preflight predates the field — means unavailable.
+	baselineFace string
+
 	// devReply is the implementing agent's latest reply text: runAgent
 	// records it on every RoleDev round, and every implementation review
 	// carries it (reviewOpts.agentReply), so a skip the round declares in
@@ -1018,7 +1046,16 @@ type reviewOpts struct {
 	// by the phase order, and the reviewer prompt swaps the NO-DIFF
 	// contract for the plan-verification one (ReviewInput.PlanReview).
 	planReview bool
-	skill      string
+	// triage marks the test-phase entry classification (ReviewInput.
+	// Triage): the triage prompt instead of the review prompt, RoleTriage,
+	// and no standing-verdict swift path — a re-entry classification is
+	// fresh by contract even when the tree happens to match the digest
+	// the previous verdict was rendered on.
+	triage bool
+	// baseline is the preflight gate's suite face, threaded to the triage
+	// prompt (ReviewInput.Baseline); empty elsewhere.
+	baseline string
+	skill    string
 }
 
 // review asks the reviewer for a verdict on the worktree's current state,
@@ -1063,7 +1100,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	// unchanged digest is the normal state between a draft plan and its
 	// revision — carrying the draft's verdict over the revised plan would
 	// skip the re-review the loop exists for.
-	if r.swiftProbe && !opts.claimReview && !opts.planReview && r.lastVerdictBody[key] != "" {
+	if r.swiftProbe && !opts.claimReview && !opts.planReview && !opts.triage && r.lastVerdictBody[key] != "" {
 		var digest string
 		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity,
 			r.worktree.WorktreePath).Get(r.ctx, &digest); err != nil {
@@ -1112,6 +1149,11 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// The slim flow's plan-review round: the plan-verification
 			// framing (ReviewInput.PlanReview).
 			PlanReview: opts.planReview,
+			// The test-phase entry classification: the triage framing
+			// (ReviewInput.Triage), with the preflight gate's suite face
+			// riding as its baseline evidence.
+			Triage:   opts.triage,
+			Baseline: opts.baseline,
 			// Slim's per-sub-task acceptance criteria; nil elsewhere.
 			AcceptanceCriteria: r.reviewCriteria,
 			// The skill-review round's entry, if any; empty elsewhere.

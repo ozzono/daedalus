@@ -759,6 +759,8 @@ func countEnv(env []string, name string) int {
 // reviewer vars set, its final_reviewer fields are unset and every pick
 // falls back to the reviewer section's, so its staging is byte-identical
 // here; the chain's own precedence is TestReviewerEnvFinalReviewFallbackChain's.
+// RoleTriage (the entry classification) stages from the same reviewer
+// chain — the same per-role wiring a reviewer round dials.
 func TestReviewerEnvOverridesReviewerRoundsOnly(t *testing.T) {
 	t.Setenv(config.ReviewerURLEnv, "https://review.example")
 	t.Setenv(config.ReviewerKeyEnv, "sk-review")
@@ -770,7 +772,7 @@ func TestReviewerEnvOverridesReviewerRoundsOnly(t *testing.T) {
 		}
 	}
 
-	for _, role := range []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview} {
+	for _, role := range []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage} {
 		got := reviewerEnv(reviewerRoundBaseEnv(), role)
 		for name, want := range map[string]string{
 			"ANTHROPIC_BASE_URL": "https://review.example",
