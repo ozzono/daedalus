@@ -556,32 +556,6 @@ func IsTestOnlyHandoff(reply string) bool {
 	return false
 }
 
-// EscalationHandoff is the machine marker a tester ends its reply with
-// when the failure is implementation-caused and no test change can fix it:
-// the exact last non-empty line, the same shape as the reviewer verdict
-// protocol — a marker mentioned anywhere else in the reply is not a
-// hand-off.
-const EscalationHandoff = "TEST-ESCALATION HANDOFF"
-
-// IsTestEscalationHandoff reports whether reply ends with the EscalationHandoff
-// line — the tester session's structured "this failure needs a rebuild, not
-// a test change". The line is compared decoration-tolerant: surrounding
-// markdown bold/italics and whitespace are stripped before the match, because
-// a tester that emits the emphasized form ("**TEST-ESCALATION HANDOFF**")
-// means the hand-off, and a parse that misses it keeps the red round looping
-// back to the tester instead of routing through the rebuild cycle.
-func IsTestEscalationHandoff(reply string) bool {
-	lines := strings.Split(strings.TrimSpace(reply), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if line == "" {
-			continue
-		}
-		return strings.ReplaceAll(line, "*", "") == EscalationHandoff
-	}
-	return false
-}
-
 // TestsFix feeds phase-2 (tests ↔ test review) failures back to the agent:
 // the failing test output, the test-review comments, or both. bugDir is the
 // configured out-of-scope-bug filing folder; empty drops the bug policy from
@@ -916,6 +890,36 @@ func Triage(task, reply, baseline, logs, diff, bugDir string, handoff *DiffHando
 		Diff:     diff,
 		Handoff:  handoff,
 		BugDir:   bugDir,
+	})
+}
+
+// triageData is triage.md's data. Handoff is the oversized-diff file
+// handoff (nil embeds the diff inline, byte-identical to the original
+// prompt shape); Baseline is the preflight gate's suite face ("green" or
+// "red") — empty when the baseline never produced a verdict, and the
+// prompt's baseline section drops out with it.
+type triageData struct {
+	Task, Reply, Baseline, Logs string
+	Diff                        string
+	Handoff                     *DiffHandoff
+}
+
+// Triage builds the test-phase entry-classification prompt: the first red
+// suite's output, the change's diff, and the run's handoff (the task plus
+// the producing agent's reply) in — one routing verdict out. The round is
+// read-only: it classifies each failing test as allowed-to-fail
+// (intended-new, stale expectation ⇒ the tester moves it forward green) or
+// not-allowed (a real issue ⇒ REBUILD routes the dev rebuild), on the same
+// verdict vocabulary every review round parses (REBUILD /
+// CHANGES_REQUESTED / NEEDS_MAINTAINER — APPROVED does not exist here).
+func Triage(task, reply, baseline, logs, diff string, handoff *DiffHandoff) (string, error) {
+	return render("triage", triageData{
+		Task:     task,
+		Reply:    reply,
+		Baseline: baseline,
+		Logs:     logs,
+		Diff:     diff,
+		Handoff:  handoff,
 	})
 }
 
