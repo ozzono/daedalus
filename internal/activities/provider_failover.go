@@ -206,9 +206,13 @@ func fallbackEnv() []string {
 
 // reviewRole reports whether the role is one of the review conversations —
 // the roles that never edit and stage from the reviewer chain. The pi edit
-// guardrail and the per-role provider resolution both route on it.
+// guardrail and the per-role provider resolution both route on it. The
+// test-phase entry classification (RoleTriage) is in the set: it is a
+// read-only judgment seat that stages from the same reviewer chain (the
+// same per-role model wiring a reviewer round dials — a config choice per
+// deployment, never code).
 func reviewRole(role SessionRole) bool {
-	return role == RoleDevReview || role == RoleTestReview || role == RoleFinalReview
+	return role == RoleDevReview || role == RoleTestReview || role == RoleFinalReview || role == RoleTriage
 }
 
 // applyRoleOverride writes one resolved role override onto the round env:

@@ -28,7 +28,8 @@ import (
 // order. Labels: "disc" (test-command discovery), "suite" (suite
 // execution), "dev"/"test" (agent rounds by role), "claim"/"code" (reviewer
 // rounds: the hand-off confirmation, other implementation reviews),
-// "test-review" (suite reviews), "finalize". Outcomes: verdicts and suite
+// "test-review" (suite reviews), "triage" (the test-phase entry
+// classification), "finalize". Outcomes: verdicts and suite
 // steps are consumed in order with the last entry repeating; agent rounds
 // play replies in order and fall back to a plain "ok".
 type orderRecorder struct {
@@ -86,6 +87,8 @@ func (o *orderRecorder) record() {
 						o.events = append(o.events, "claim")
 					case in.Role == activities.RoleDevReview:
 						o.events = append(o.events, "code")
+					case in.Role == activities.RoleTriage:
+						o.events = append(o.events, "triage")
 					default:
 						o.events = append(o.events, "test-review")
 					}
@@ -119,10 +122,11 @@ func (o *orderRecorder) assertOrder(t *testing.T, want []string) {
 
 // TestFeatureDevCodeGateFollowsFirstGreenSuite pins the reorder's core: no
 // implementation review is scheduled before a suite execution has passed.
-// A red-first sequence (the opener round's suite is red) shows tester
-// rounds only — the red round engages no reviewer, the fix rides the logs
-// alone — and the first reviewer dispatch is the code gate on the green
-// pass, ahead of the suite review chain.
+// A red-first sequence (the opener round's suite is red) routes through the
+// entry classification — the one reviewer round a red suite engages — then
+// shows tester rounds only, the fix riding the classification's directives,
+// and the first code-gate dispatch is on the green pass, ahead of the suite
+// review chain.
 func TestFeatureDevCodeGateFollowsFirstGreenSuite(t *testing.T) {
 	env := newTestEnv(t)
 	o := &orderRecorder{env: env, suite: []suiteStep{
@@ -131,9 +135,10 @@ func TestFeatureDevCodeGateFollowsFirstGreenSuite(t *testing.T) {
 		// The post-fix round falls back to green.
 	}}
 	o.record()
-	// The code gate approves on the green pass; the stub's repeat approves
-	// the suite review too.
-	o.verdicts = []activities.ReviewResult{{Approved: true}}
+	// The entry classification routes changes-requested (the zero verdict);
+	// the code gate approves on the green pass, and the stub's repeat
+	// approves the suite review too.
+	o.verdicts = []activities.ReviewResult{{}, {Approved: true}}
 
 	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
 	if err := env.GetWorkflowError(); err != nil {
@@ -143,10 +148,11 @@ func TestFeatureDevCodeGateFollowsFirstGreenSuite(t *testing.T) {
 		"disc", "suite", // preflight gate
 		"dev",           // implement
 		"test",          // tests opener
-		"disc", "suite", // red round — no reviewer dispatches here
-		"test",          // logs-only fix
+		"disc", "suite", // red round
+		"triage",        // the entry classification — the red's one reviewer round
+		"test",          // the fix, carrying the classification's directives
 		"disc", "suite", // green pass
-		"code",        // the code gate: the first reviewer, after the suite validated the tree
+		"code",        // the code gate: the next reviewer, after the suite validated the tree
 		"test-review", // the suite review chain
 		"finalize",
 	})

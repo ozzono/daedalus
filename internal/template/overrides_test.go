@@ -39,7 +39,7 @@ func TestPrompts(t *testing.T) {
 		"bugfix", "bugfix_fix", "continue", "implement", "implement_fix",
 		"investigate", "investigate_fix", "rebuild", "refactor", "refactor_fix",
 		"review", "slim_fix", "slim_parse", "slim_parse_reask", "slim_plan",
-		"slim_step", "tests", "tests_failed", "tests_review",
+		"slim_step", "tests", "tests_failed", "tests_review", "triage",
 	}
 	got := Prompts()
 	if !slices.Equal(got, want) {

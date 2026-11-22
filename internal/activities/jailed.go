@@ -995,7 +995,7 @@ func runJailed(ctx context.Context, agent, worktreePath, prompt string, agentArg
 
 // runJailedKind is runJailed for a round that belongs to a chained
 // conversation: role names it (RoleDev/RoleTest/RoleDevReview/
-// RoleTestReview/RoleFinalReview), and the round's conversation id is
+// RoleTestReview/RoleFinalReview/RoleTriage), and the round's conversation id is
 // recorded for retry resume as soon as the CLI creates its session state
 // (see agentsession.go; claude, pi, opencode, and codex keep session state
 // daedalus can address).

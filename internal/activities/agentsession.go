@@ -39,14 +39,15 @@ import (
 // ErrAgentKilled wrap note in runJailedRound). The record is keyed to the
 // worktree path, the workflow run id, and the role, so it can never resume
 // into another tree, another run (sessions do not cross runs), or the
-// wrong one of the run's four conversations.
+// wrong one of the run's five conversations.
 
 // SessionRole names which of a run's chained conversations a jailed round
-// belongs to. The dev agent, the test agent, and the two reviewers run
-// four separate conversations in the same worktree (see FeatureDevWorkflow),
-// so one role's id must never resume another's. The workflow stamps the
-// role into the activity input; an empty role (one-shot rounds like
-// test-command discovery, which never chain) skips session tracking.
+// belongs to. The dev agent, the test agent, the two reviewers, and the
+// triage classifier run five separate conversations in the same worktree
+// (see FeatureDevWorkflow), so one role's id must never resume another's.
+// The workflow stamps the role into the activity input; an empty role
+// (one-shot rounds like test-command discovery, which never chain) skips
+// session tracking.
 type SessionRole string
 
 const (
@@ -65,6 +66,12 @@ const (
 	// every earlier sub-task's reviews resolve as the plain reviewer. Only
 	// the slim flow produces it, always fresh-review (never resumed).
 	RoleFinalReview SessionRole = "final-review"
+	// RoleTriage scopes the test-phase entry classification — the
+	// read-only round that judges a red suite's failures before the
+	// tester loop begins (allowed-to-fail / move-forward-green, or
+	// REBUILD back to dev). It stages from the reviewer chain like the
+	// review conversations (reviewRole) and never edits.
+	RoleTriage SessionRole = "triage"
 )
 
 // sessionState is the persisted record: one file per worktree, holding the
@@ -78,6 +85,7 @@ type sessionState struct {
 	DevReview   string             `json:"dev_review,omitempty"`
 	TestReview  string             `json:"test_review,omitempty"`
 	FinalReview string             `json:"final_review,omitempty"`
+	Triage      string             `json:"triage,omitempty"`
 	Rounds      []RoundAttribution `json:"rounds,omitempty"`
 }
 
@@ -151,6 +159,8 @@ func (s *sessionState) role(role SessionRole) string {
 		return s.TestReview
 	case RoleFinalReview:
 		return s.FinalReview
+	case RoleTriage:
+		return s.Triage
 	default:
 		return s.Dev
 	}
@@ -171,6 +181,11 @@ func (s *sessionState) set(role SessionRole, id string) {
 		// dev retry resuming a reviewer's transcript would be a
 		// cross-role session leak.
 		s.FinalReview = id
+	case RoleTriage:
+		// Same isolation: the classification is its own conversation, and
+		// a slot of its own keeps a dev retry out of it (and it out of
+		// the dev record).
+		s.Triage = id
 	default:
 		s.Dev = id
 	}

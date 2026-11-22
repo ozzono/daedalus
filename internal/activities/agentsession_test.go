@@ -40,6 +40,7 @@ func TestSessionStateRoleAccessors(t *testing.T) {
 		RoleDevReview:   "dr",
 		RoleTestReview:  "tr",
 		RoleFinalReview: "fr",
+		RoleTriage:      "tg",
 	}
 	var st sessionState
 	for role, id := range ids {
@@ -66,7 +67,7 @@ func TestRecordedSessionRoundTrip(t *testing.T) {
 	if id != "sess-t" || stale {
 		t.Fatalf("recordedSession = %q (stale=%v), want sess-t live", id, stale)
 	}
-	for _, role := range []SessionRole{RoleDev, RoleDevReview, RoleTestReview, RoleFinalReview} {
+	for _, role := range []SessionRole{RoleDev, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage} {
 		if id, _ := recordedSession(ctx, wt, role); id != "" {
 			t.Errorf("role %s resumed %q; one role's session must not serve another", role, id)
 		}
@@ -1244,6 +1245,100 @@ exit 0`)
 	}
 }
 
+// TestRunJailedReviewerActivityTriagePrompt pins the entry-classification
+// routing at the activity boundary: a Triage round renders the triage
+// prompt — the failing suite output, the brief, the producer's reply, and
+// the baseline face in; the classification vocabulary and the three-verdict
+// contract out; the review prompt's bug policy has no seat — and its
+// output parses through the same verdict parser a review's does. An empty
+// baseline face (never run, skipped, or timed out) drops the baseline
+// section rather than rendering an unavailable verdict.
+func TestRunJailedReviewerActivityTriagePrompt(t *testing.T) {
+	scrubBugFilingEnv(t)
+	fakeHome(t)
+
+	for _, tc := range []struct {
+		name       string
+		baseline   string
+		want       []string
+		wantAbsent []string
+	}{
+		{
+			name:     "baseline face rides the classification",
+			baseline: "green",
+			want: []string{
+				"The change's brief:\n\nthe test-phase entry classification",
+				"The producing agent's latest reply",
+				"the dev session's own account",
+				"Baseline suite face",
+				"preflight gate: green.",
+				"The failing suite's output:\n\n--- FAIL: TestBoom",
+				"NOT ALLOWED",
+				"ALLOWED TO FAIL",
+				"APPROVED does not exist in this phase",
+			},
+			wantAbsent: []string{"Bug policy"},
+		},
+		{
+			name: "unavailable baseline face drops the section",
+			want: []string{
+				"The failing suite's output:\n\n--- FAIL: TestBoom",
+			},
+			wantAbsent: []string{"Baseline suite face"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wt := t.TempDir()
+			log := newStubLog(t)
+			stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M adder.go\n'; fi
+exit 0`)
+			stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","subtype":"success","result":"TestBoom is a regression: the handler drops the error path.\nREBUILD","session_id":"triage-1"}'; exit 0`)
+
+			res, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+				WorktreePath: wt,
+				Focus:        "the test-phase entry classification",
+				AgentReply:   "the dev session's own account",
+				Baseline:     tc.baseline,
+				TestLogs:     "--- FAIL: TestBoom",
+				Role:         RoleTriage,
+				Triage:       true,
+			})
+			if err != nil {
+				t.Fatalf("RunJailedReviewerActivity: %v", err)
+			}
+			// The same verdict parser consumes the classification: the
+			// REBUILD marker routes as a review's rebuild would.
+			if !res.Rebuild {
+				t.Errorf("Rebuild = false, want the triage REBUILD verdict parsed")
+			}
+			if !strings.Contains(res.Comments, "TestBoom is a regression") {
+				t.Errorf("Comments = %q, want the classification body above the verdict line", res.Comments)
+			}
+
+			var jail *stubCall
+			calls := readCalls(t, log)
+			for i, c := range calls {
+				if len(c.Args) > 0 && c.Args[0] == "--worktree" {
+					jail = &calls[i]
+				}
+			}
+			if jail == nil {
+				t.Fatal("no ai-jail call recorded")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(jail.Stdin, want) {
+					t.Errorf("triage prompt %q should contain %q", jail.Stdin, want)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(jail.Stdin, absent) {
+					t.Errorf("triage prompt %q should not contain %q", jail.Stdin, absent)
+				}
+			}
+		})
+	}
+}
+
 // TestRunJailedReviewerActivityFreshReviewSkipsResume pins the slim flow's
 // context isolation at the activity boundary: with FreshReview set, a
 // recorded reviewer session for the role is never resumed and the
@@ -1288,6 +1383,97 @@ exit 0`)
 	}
 	if contains(jail.Args, "--resume") || contains(jail.Args, "rev-past") {
 		t.Errorf("fresh review args %v must start clean, not resume rev-past", jail.Args)
+	}
+}
+
+// TestRunJailedReviewerActivityTriageNeverResumesRecordedSession pins the
+// classification's context isolation at the activity boundary: a triage
+// round whose SessionID is empty never resumes the conversation the
+// session watcher recorded for RoleTriage — every classification starts
+// fresh (ReviewInput.Triage suppresses the recorded-session fallback; no
+// classification conversation survives the dev-loop restart that re-arms
+// its gate) — while the same call without Triage does resume it (the
+// resume contract the flag suppresses, pinned by
+// TestRunJailedReviewerActivityResumesRecordedSession).
+func TestRunJailedReviewerActivityTriageNeverResumesRecordedSession(t *testing.T) {
+	fakeHome(t)
+	wt := t.TempDir()
+	slug := pathSlug(wt)
+	log := newStubLog(t)
+	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
+exit 0`)
+	// Round one: the entry classification, leaving its transcript behind —
+	// exactly the record a re-entry classification would otherwise resume.
+	stubBin(t, "ai-jail", `mkdir -p "$HOME/.claude/projects/`+slug+`"
+printf '%s\n' '{"type":"system","subtype":"init"}' > "$HOME/.claude/projects/`+slug+`/triage-1.jsonl"
+printf '%s\n' '{"type":"result","subtype":"success","result":"TestBoom is a regression: the handler drops the error path.\nREBUILD","session_id":"triage-1"}'; exit 0`)
+
+	if _, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+		WorktreePath: wt,
+		Focus:        "the test-phase entry classification",
+		AgentReply:   "the dev session's own account",
+		TestLogs:     "--- FAIL: TestBoom",
+		Role:         RoleTriage,
+		Triage:       true,
+	}); err != nil {
+		t.Fatalf("first triage round: %v", err)
+	}
+	// The round recorded its conversation for the role — the record whose
+	// resume the next round forbids.
+	if id, stale := recordedSession(context.Background(), wt, RoleTriage); id != "triage-1" || stale {
+		t.Fatalf("recorded triage session = %q (stale=%v), want triage-1 live", id, stale)
+	}
+
+	// Round two: the restart's re-entry classification — Triage with an
+	// empty SessionID starts a fresh conversation, never triage-1.
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","subtype":"success","result":"TestStale is allowed to fail: update it to the renamed handler.\nCHANGES_REQUESTED","session_id":"triage-2"}'; exit 0`)
+	res, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+		WorktreePath: wt,
+		Focus:        "the test-phase entry classification",
+		AgentReply:   "the dev session's own account",
+		TestLogs:     "--- FAIL: TestStale",
+		Role:         RoleTriage,
+		Triage:       true,
+	})
+	if err != nil {
+		t.Fatalf("re-entry triage round: %v", err)
+	}
+	if res.SessionID != "triage-2" {
+		t.Errorf("res.SessionID = %q, want the fresh session triage-2", res.SessionID)
+	}
+	jailCalls := func() []stubCall {
+		var out []stubCall
+		for _, c := range readCalls(t, log) {
+			if len(c.Args) > 0 && c.Args[0] == "--worktree" {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	if calls := jailCalls(); len(calls) != 2 {
+		t.Fatalf("ai-jail called %d times, want 2 (the recording round, the fresh re-entry)", len(calls))
+	} else if contains(calls[1].Args, "--resume") || contains(calls[1].Args, "triage-1") {
+		t.Errorf("triage re-entry args %v must start clean, not resume triage-1", calls[1].Args)
+	}
+
+	// Control: the same call without Triage does resume the recorded
+	// conversation — the fallback the flag suppresses.
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","subtype":"success","result":"Fine.\nAPPROVED","session_id":"triage-3"}'; exit 0`)
+	if _, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+		WorktreePath: wt,
+		Focus:        "the test-phase entry classification",
+		AgentReply:   "the dev session's own account",
+		TestLogs:     "--- FAIL: TestStale",
+		Role:         RoleTriage,
+	}); err != nil {
+		t.Fatalf("control round: %v", err)
+	}
+	calls := jailCalls()
+	if len(calls) != 3 {
+		t.Fatalf("ai-jail called %d times, want 3 (recording round, fresh re-entry, resuming control)", len(calls))
+	}
+	if !contains(calls[2].Args, "--resume") || !contains(calls[2].Args, "triage-1") {
+		t.Errorf("control args %v should resume the recorded triage session triage-1", calls[2].Args)
 	}
 }
 

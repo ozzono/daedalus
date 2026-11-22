@@ -158,9 +158,12 @@ type ReviewInput struct {
 	SessionID string
 	// Role scopes the recorded-session fallback to one of the run's chained
 	// conversations (RoleDev, RoleTest, RoleDevReview, RoleTestReview,
-	// RoleFinalReview), exactly like AgentRunInput.Role: when SessionID is
-	// empty, the round resumes the conversation the session watcher
-	// recorded for this role, if any. The role also selects the round's
+	// RoleFinalReview, RoleTriage), exactly like AgentRunInput.Role: when
+	// SessionID is empty, the round resumes the conversation the session
+	// watcher recorded for this role, if any — triage rounds excepted,
+	// which always start fresh (their prompt is self-contained, and no
+	// classification conversation survives the dev-loop restart that
+	// re-armed their gate). The role also selects the round's
 	// provider staging (reviewerEnv: the reviewer chain, with the
 	// final_reviewer fields winning on RoleFinalReview) and the wire-level
 	// thinking knob (wireThinkingEnv). Empty role skips the fallback.
@@ -229,6 +232,23 @@ type ReviewInput struct {
 	// seed is needed; the fresh session re-derives the review from the
 	// prompt. Other agents ignore the flag.
 	FreshRetry bool
+	// Triage marks the test-phase entry classification: instead of the
+	// review prompt, the round renders the triage prompt (template.Triage)
+	// — the failing suite output, the change's diff, and the handoff in,
+	// one routing verdict out (REBUILD / CHANGES_REQUESTED /
+	// NEEDS_MAINTAINER; APPROVED does not exist in this framing). The
+	// round is read-only by contract and runs as RoleTriage: the same
+	// reviewer machinery (session tracking, verdict parsing, provider
+	// chain staging) with its own conversation and role — a conversation
+	// that is never resumed (see Role): every classification starts
+	// fresh.
+	Triage bool
+	// Baseline is the preflight gate's suite face ("green" or "red"),
+	// threaded to the triage prompt as the regressive/additive anchor's
+	// baseline evidence. Empty — never run, a validated-baseline skip, or
+	// a timed-out baseline — means unavailable, and the prompt's baseline
+	// section drops out.
+	Baseline string
 }
 
 // ReviewResult is a reviewer verdict. Comments holds everything the reviewer
@@ -554,6 +574,14 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		return ReviewResult{}, err
 	}
 	prompt, err := func() (string, error) {
+		// The triage framing swaps the whole review prompt for the entry
+		// classification's: the verdict vocabulary is the same (the same
+		// parser consumes it), but the contract is classification, not
+		// review — no jail audit, no skill layer, no bug policy of its
+		// own. The oversized-diff handoff rides exactly as a review's.
+		if input.Triage {
+			return template.Triage(input.Focus, input.AgentReply, input.Baseline, input.TestLogs, diff, handoff)
+		}
 		// The configured out-of-scope-bug filing folder, exported at worker
 		// startup iff bug_filing is enabled; empty drops the file-filing
 		// instruction from the reviewer's bug policy.
@@ -621,7 +649,10 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// a retry with no workflow-provided id resumes the conversation
 	// recorded from a cut-off attempt's transcript — the exact incident
 	// this replaces: a long review killed at its ceiling used to restart
-	// from zero and never deliver a verdict.
+	// from zero and never deliver a verdict. Triage rounds skip the
+	// fallback: the classification prompt is self-contained, and no
+	// classification conversation survives the dev-loop restart that
+	// re-arms its gate (ReviewInput.Triage).
 	_, canResume := agentResumeFlag(agent)
 	resume := input.SessionID
 	// A retried Claude or pi review must not re-enter the conversation the
@@ -631,7 +662,7 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		resume = ""
 		activityLogger(ctx).Info("api-error retry: starting a fresh reviewer session instead of resuming",
 			"Role", string(input.Role))
-	} else if resume == "" && canResume && !input.FreshReview {
+	} else if resume == "" && canResume && !input.FreshReview && !input.Triage {
 		logger := activityLogger(ctx)
 		id, stale := recordedAgentSession(ctx, agent, input.WorktreePath, input.Role)
 		if stale {
