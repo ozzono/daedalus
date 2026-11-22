@@ -349,11 +349,11 @@ func entryEligible(k *ManagedKey, model string, now time.Time) bool {
 // its shape is the loud 4xx the relay answers with.
 func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, priority int) (k *ManagedKey, release func(), ref *poolRefusal) {
 	if p.store == nil {
-		return nil, nil, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error()}
+		return nil, nil, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error(), false}
 	}
 	keys, err := p.store.KeysForWire(wire)
 	if err != nil {
-		return nil, nil, &poolRefusal{http.StatusInternalServerError, poolCodeError, err.Error()}
+		return nil, nil, &poolRefusal{http.StatusInternalServerError, poolCodeError, err.Error(), false}
 	}
 	now := p.now()
 	deadline := now.Add(throttleHoldWait)
@@ -371,26 +371,26 @@ func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, pri
 		}
 		if pinnedKey == nil {
 			return nil, nil, &poolRefusal{http.StatusBadRequest, poolCodeConfig,
-				fmt.Sprintf("pinned key %q is not enrolled on wire %s", preferred, wire)}
+				fmt.Sprintf("pinned key %q is not enrolled on wire %s", preferred, wire), false}
 		}
 		switch {
 		case !pinnedKey.Enabled:
 			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-				fmt.Sprintf("pinned key %q is disabled — the run waits for the operator's re-enable", pinnedKey.Alias)}
+				fmt.Sprintf("pinned key %q is disabled — the run waits for the operator's re-enable", pinnedKey.Alias), false}
 		case pinnedKey.Expired(now):
 			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
 				fmt.Sprintf("pinned key %q expired %s — set the expiry to the future or clear it to revive",
-					pinnedKey.Alias, pinnedKey.ExpiresAt.Format(time.RFC3339))}
+					pinnedKey.Alias, pinnedKey.ExpiresAt.Format(time.RFC3339)), false}
 		case pinnedKey.DryKind != "":
 			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-				fmt.Sprintf("pinned key %q is dry (%s) — the run waits on revival", pinnedKey.Alias, dryState(pinnedKey, now))}
+				fmt.Sprintf("pinned key %q is dry (%s) — the run waits on revival", pinnedKey.Alias, dryState(pinnedKey, now)), false}
 		case !pinnedKey.ServesModel(model):
 			return nil, nil, &poolRefusal{http.StatusBadRequest, poolCodeConfig,
-				fmt.Sprintf("pinned key %q does not serve model %q", pinnedKey.Alias, model)}
+				fmt.Sprintf("pinned key %q does not serve model %q", pinnedKey.Alias, model), false}
 		}
 		if !p.admit(consumer, pinnedKey.Alias, priority, EffectiveMaxRuns(*pinnedKey), deadline) {
 			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-				fmt.Sprintf("pinned key %q is at its concurrency cap (%d runs)", pinnedKey.Alias, EffectiveMaxRuns(*pinnedKey))}
+				fmt.Sprintf("pinned key %q is at its concurrency cap (%d runs)", pinnedKey.Alias, EffectiveMaxRuns(*pinnedKey)), false}
 		}
 		p.markUsed(pinnedKey.Alias, now)
 		alias := pinnedKey.Alias
@@ -469,7 +469,7 @@ func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, pri
 func (p *Pool) classifyRefusal(keys []ManagedKey, wire, model string, now time.Time) *poolRefusal {
 	if len(keys) == 0 {
 		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
-			fmt.Sprintf("no managed keys are enrolled for wire %s", wire)}
+			fmt.Sprintf("no managed keys are enrolled for wire %s", wire), false}
 	}
 	ready, serving := 0, 0
 	for i := range keys {
@@ -485,11 +485,11 @@ func (p *Pool) classifyRefusal(keys []ManagedKey, wire, model string, now time.T
 	if ready == 0 {
 		return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
 			fmt.Sprintf("every managed key on wire %s is disabled, dry, or expired (%s) — the pool is waiting, not misconfigured",
-				wire, poolState(keys, now))}
+				wire, poolState(keys, now)), false}
 	}
 	if model != "" && serving == 0 {
 		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
-			fmt.Sprintf("no managed key on wire %s serves model %q (%s)", wire, model, poolState(keys, now))}
+			fmt.Sprintf("no managed key on wire %s serves model %q (%s)", wire, model, poolState(keys, now)), false}
 	}
 	return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
 		fmt.Sprintf("every eligible managed key on wire %s is at its concurrency cap (%s)", wire, poolState(keys, now)), true}

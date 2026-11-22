@@ -679,19 +679,17 @@ func (r *pipelineRun) codeReviewLoop(touchesJail bool) error {
 
 // rebuildRound spends one REBUILD against the test phase's shared cap
 // (maxTestPhaseRebuilds): a dev-role agent run on the finding — the one
-// dev-code path a test-phase flow carries deliberately — then the full
-// code review loop gates the rebuilt state before the caller's test loop
-// resumes. That gate is codeReviewLoop whole: a flow whose other reviews
-// are skill-free (test-only) still re-enters the feature-dev chain
-// review_skill_list included, because the rebuild is where the run's
-// implementation-review budget is spent — on the path that writes
-// application code. reply is the dev round's answer; both callers re-point
+// dev-code path a test-phase flow carries deliberately. The caller's loop
+// gates the rebuilt state: the suite re-runs first, and the code gate in
+// the green branch is where the implementation review lands — after the
+// suite has validated the rebuilt tree green, never before. reply is the
+// dev round's answer; both callers re-point
 // their latest-reply tracking at it, since the test reviewer must next see
 // the round that produced the change it is looking at, not the
 // pre-rebuild tester. restart reports whether the test phase must start
 // over; false is a park (cap spent) or a failed round — err is the
 // workflow's return, never dropped.
-func (r *pipelineRun) rebuildRound(finding string, touchesJail bool) (reply activities.AgentRunResult, restart bool, err error) {
+func (r *pipelineRun) rebuildRound(finding string) (reply activities.AgentRunResult, restart bool, err error) {
 	r.testRebuilds++
 	if r.testRebuilds > maxTestPhaseRebuilds {
 		r.logger.Info("Test phase exceeded the rebuild cap; parking the run")
@@ -707,9 +705,6 @@ func (r *pipelineRun) rebuildRound(finding string, touchesJail bool) (reply acti
 	reply, err = r.runAgent(prompt, "rebuild", activities.RoleDev, &r.devSession)
 	if err != nil {
 		return activities.AgentRunResult{}, false, fmt.Errorf("rebuild agent run: %w", err)
-	}
-	if err := r.codeReviewLoop(touchesJail); err != nil {
-		return activities.AgentRunResult{}, false, fmt.Errorf("post-rebuild code review: %w", err)
 	}
 	return reply, true, nil
 }
@@ -759,9 +754,10 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 
 	// codeReviewLoop runs implementation ↔ code-review rounds until the
 	// code reviewer approves — then one ping-pong per review_skill_list
-	// entry, in order. Both the first pass and a test-phase REBUILD land
-	// here, so the rebuild re-enters the same reviewer conversations
-	// instead of starting cold.
+	// entry, in order. The gate lives inside the test loop's green branch:
+	// no implementation review is scheduled before a suite has validated
+	// the tree, and a rebuild re-enters the same reviewer conversations
+	// on green instead of starting cold.
 	codeReviewLoop := func() error {
 		return run.codeReviewLoop(touchesJail)
 	}
@@ -821,17 +817,13 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 			}
 		}
 	}
-	if !handoff {
-		if err := codeReviewLoop(); err != nil {
-			return "", err
-		}
-	}
-
 	// Phase 2: tests ↔ test review, until the reviewer approves AND the
 	// native suite passes. The tester's latest reply travels to its
 	// reviewer, which alone can verdict REBUILD — routing an
 	// implementation-level finding back through the dev cycle (above)
-	// before the test loop resumes with both sessions intact.
+	// before the test loop resumes with both sessions intact. The code
+	// gate lives inside the loop: the implementation review opens only on
+	// a green suite, so it never sees a delta the suite has not validated.
 	var testsPrompt string
 	if handoff {
 		testsPrompt, err = template.TestsForTask(input.Prompt, bugDir())
@@ -888,12 +880,13 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	}
 
 	// rebuildRound spends one REBUILD against the test phase's shared cap
-	// (pipelineRun.rebuildRound): the dev round rides the dev session, the
-	// whole code gate re-reviews its change, and the tester's latest-reply
-	// tracking moves to the rebuild round — the reviewer's next look must
-	// describe the change it is reviewing.
+	// (pipelineRun.rebuildRound): the dev round rides the dev session, and
+	// the tester's latest-reply tracking moves to the rebuild round — the
+	// reviewer's next look must describe the change it is reviewing. The
+	// caller's loop re-validates the rebuilt state: suite first, the code
+	// gate on green.
 	rebuildRound := func(finding string) (restart bool, err error) {
-		reply, restart, err := run.rebuildRound(finding, touchesJail)
+		reply, restart, err := run.rebuildRound(finding)
 		if !restart {
 			return false, err
 		}
@@ -921,6 +914,23 @@ testPhase:
 
 		if result.Passed {
 			run.consecutiveRedRounds = 0
+			// The code gate rides the suite's green: the implementation
+			// reviewer is scheduled only against a tree the suite just
+			// validated, never a delta no execution has run against. A
+			// handoff run skips the gate until a rebuild has written
+			// application code — an empty diff would park the blind-
+			// collection review instead of acting on the task — while a
+			// rebuild always gets the gate. The gate's fix rounds move the
+			// tree, so a stale suite re-enters the phase: green
+			// revalidation before the suite reviewer is consulted.
+			if !handoff || run.testRebuilds > 0 {
+				if err := codeReviewLoop(); err != nil {
+					return "", err
+				}
+				if run.suiteGate && run.suiteStale() {
+					continue testPhase
+				}
+			}
 			verdict, err := reviewSuite(result, -1)
 			if err != nil {
 				return "", fmt.Errorf("test review: %w", err)
@@ -1024,7 +1034,7 @@ testPhase:
 		// tester's escalation report riding as the finding, sharing the
 		// maxTestPhaseRebuilds cap.
 		if template.IsTestEscalationHandoff(testerReply.Text) {
-			reply, restart, rerr := run.rebuildRound(testerReply.Text, touchesJail)
+			reply, restart, rerr := run.rebuildRound(testerReply.Text)
 			if !restart {
 				return "", rerr
 			}

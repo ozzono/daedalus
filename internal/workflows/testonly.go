@@ -73,6 +73,19 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 		}
 		if result.Passed {
 			run.consecutiveRedRounds = 0
+			// A rebuild writes application code: its implementation review
+			// gates on the suite-validated tree — after the green suite
+			// above, never before it. The gate's fix rounds move the tree,
+			// so a stale suite re-enters the loop: green revalidation
+			// before the suite reviewer is consulted.
+			if run.testRebuilds > 0 {
+				if err := run.codeReviewLoop(false); err != nil {
+					return "", err
+				}
+				if run.suiteGate && run.suiteStale() {
+					continue
+				}
+			}
 			// Green suite: existing review path verbatim.
 			// coverageLogs accumulate on every suite run, red included.
 			verdict, err := run.review(reviewOpts{focus: "the test suite", testLogs: logs, testsInScope: true, agentReply: testerReply.Text, role: activities.RoleTestReview, session: &run.testReviewSession})
@@ -85,7 +98,7 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 					verdict.Comments))
 			}
 			if verdict.Rebuild {
-				reply, restart, rerr := run.rebuildRound(verdict.Comments, false)
+				reply, restart, rerr := run.rebuildRound(verdict.Comments)
 				if !restart {
 					return "", rerr
 				}
@@ -119,7 +132,7 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 			// escalation report riding as the finding, sharing the
 			// maxTestPhaseRebuilds cap.
 			if template.IsTestEscalationHandoff(testerReply.Text) {
-				reply, restart, rerr := run.rebuildRound(testerReply.Text, false)
+				reply, restart, rerr := run.rebuildRound(testerReply.Text)
 				if !restart {
 					return "", rerr
 				}
