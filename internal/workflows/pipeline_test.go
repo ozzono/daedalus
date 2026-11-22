@@ -2215,9 +2215,10 @@ func TestFeatureDevWorkflowGreenFixRoundsStayOffRedPath(t *testing.T) {
 // change can fix it" — skips the logs-only fix loop and routes through the
 // same rebuildRound a reviewer REBUILD does. The tester's escalation report
 // rides as the rebuild finding (an empty finding would send the dev in
-// blind), the rebuilt state passes the code review before the test loop
-// resumes, and the resumed test review sees the rebuild round's reply —
-// never the marked tester's.
+// blind); the rebuilt state is re-validated by the suite first, and the
+// code gate in the green branch is where the implementation review lands —
+// after the suite, before the test loop's review — and the resumed test
+// review sees the rebuild round's reply, never the marked tester's.
 func TestFeatureDevWorkflowTesterEscalationRebuilds(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -2270,18 +2271,24 @@ func TestFeatureDevWorkflowTesterEscalationRebuilds(t *testing.T) {
 	if !strings.Contains(rebuild.Prompt, "the handler drops the error path") {
 		t.Errorf("rebuild prompt %q should carry the tester's escalation report as the finding", rebuild.Prompt)
 	}
-	// Reviewer rounds: phase-1 code review, the rebuild's code review, the
-	// resumed test review — the red suite round itself dispatched no review.
-	if len(rev.inputs) != 3 {
-		t.Fatalf("reviewer ran %d times, want 3 (code, post-rebuild code, test)", len(rev.inputs))
+	// Reviewer rounds: the green branch's code gate (the rebuilt tree is
+	// reviewed only after the suite re-validated it), then the resumed test
+	// review — the red suite round itself dispatched no review, and the
+	// rebuild scheduled none either.
+	if len(rev.inputs) != 2 {
+		t.Fatalf("reviewer ran %d times, want 2 (code gate, test)", len(rev.inputs))
 	}
-	if got := rev.inputs[1].Role; got != activities.RoleDevReview {
-		t.Errorf("post-rebuild review Role = %q, want %q (the rebuilt code is reviewed before the test loop resumes)", got, activities.RoleDevReview)
+	if got := rev.inputs[0].Role; got != activities.RoleDevReview {
+		t.Errorf("code gate review Role = %q, want %q (the rebuilt code is reviewed after the suite validated it, before the test loop's review)", got, activities.RoleDevReview)
 	}
-	if got := rev.inputs[2].Role; got != activities.RoleTestReview {
+	if got := rev.inputs[1].Role; got != activities.RoleTestReview {
 		t.Errorf("final review Role = %q, want %q", got, activities.RoleTestReview)
 	}
-	if got := rev.inputs[2].AgentReply; got != "rebuilt the handler" {
+	// The resumed test review is the phase's second reviewer round since
+	// the reorder: the red suite round dispatches no review, so the final
+	// review lands at index 1 — and it must see the rebuild round's reply,
+	// never the marked tester's.
+	if got := rev.inputs[1].AgentReply; got != "rebuilt the handler" {
 		t.Errorf("final review AgentReply = %q, want the rebuild round's reply — the marked tester's reply describes a change the reviewer is not looking at", got)
 	}
 	if len(suiteRec.runs) != 3 {
@@ -2306,7 +2313,10 @@ func TestFeatureDevWorkflowRedStreakCapParks(t *testing.T) {
 
 	rec := &agentRecorder{env: env}
 	rec.record()
-	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	// Eight red rounds engage no reviewer and the gate never opens without
+	// a green suite, so the registration is optional; it records to prove
+	// the zero below.
+	rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
 	_, suiteRec := stubTestPhase(env)
@@ -2353,10 +2363,11 @@ func TestFeatureDevWorkflowRedStreakCapParks(t *testing.T) {
 	if len(rec.inputs) != 9 {
 		t.Errorf("agent ran %d times, want 9 (implement + tests + 7 tests-fix; none after the park)", len(rec.inputs))
 	}
-	// The only reviewer round is the phase-1 code review: eight red rounds
-	// dispatched no review at all.
-	if len(rev.inputs) != 1 {
-		t.Errorf("reviewer ran %d times, want 1 (code review only — red rounds engage no reviewer)", len(rev.inputs))
+	// No reviewer round at all: eight red rounds engage no reviewer, and
+	// the code gate rides a green suite — no round here is green, so the
+	// implementation review is never scheduled.
+	if len(rev.inputs) != 0 {
+		t.Errorf("reviewer ran %d times, want 0 (red rounds engage no reviewer, and the code gate never opens without a green suite)", len(rev.inputs))
 	}
 	if len(suiteRec.runs) != 9 {
 		t.Errorf("suite ran %d times, want 9 (baseline + 8 red rounds)", len(suiteRec.runs))
@@ -2386,17 +2397,25 @@ func TestFeatureDevWorkflowGreenFixRoundsStayOffRedPath(t *testing.T) {
 		{result: activities.AgentRunResult{Text: "wrote the covering test\n" + template.EscalationHandoff, SessionID: "test-s1"}},
 	}, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
 	rec.record()
-	// Phase-1 code review approves; eight test reviews request changes
-	// (each differently worded — a repeated body would trip the
-	// identical-verdict cap this test is not about); the ninth approves.
-	script := []reviewStep{{result: activities.ReviewResult{Approved: true}}}
+	// Every green pass re-runs the code gate before the test review, so the
+	// reviewer script interleaves: per pass one code-gate approval, then the
+	// test review's differently-worded fix request (a repeated body would
+	// trip the identical-verdict cap this test is not about); the final pass
+	// adds the closing code-gate approval and the approving test review.
+	script := []reviewStep{}
 	for i := 1; i <= 8; i++ {
-		script = append(script, reviewStep{result: activities.ReviewResult{
-			Approved: false,
-			Comments: fmt.Sprintf("cover case %d", i),
-		}})
+		script = append(script,
+			reviewStep{result: activities.ReviewResult{Approved: true}},
+			reviewStep{result: activities.ReviewResult{
+				Approved: false,
+				Comments: fmt.Sprintf("cover case %d", i),
+			}},
+		)
 	}
-	script = append(script, reviewStep{result: activities.ReviewResult{Approved: true}})
+	script = append(script,
+		reviewStep{result: activities.ReviewResult{Approved: true}},
+		reviewStep{result: activities.ReviewResult{Approved: true}},
+	)
 	rev := &reviewerRecorder{env: env, script: script, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
@@ -2441,9 +2460,11 @@ func TestFeatureDevWorkflowGreenFixRoundsStayOffRedPath(t *testing.T) {
 	if strings.Contains(fixPrompt, "Tests failed with output:") {
 		t.Errorf("test-fix prompt %q should carry no failure logs (the suite was green)", fixPrompt)
 	}
-	// Reviewer rounds: code + eight fix-request reviews + the approving one.
-	if len(rev.inputs) != 10 {
-		t.Fatalf("reviewer ran %d times, want 10 (code + 8 fix requests + approve)", len(rev.inputs))
+	// Reviewer rounds: per green pass the code gate plus the fix-request
+	// test review (8×2), then the closing pass's code gate and the
+	// approving test review.
+	if len(rev.inputs) != 18 {
+		t.Fatalf("reviewer ran %d times, want 18 (8×[code gate + fix request] + code gate + approve)", len(rev.inputs))
 	}
 	env.AssertExpectations(t)
 }
