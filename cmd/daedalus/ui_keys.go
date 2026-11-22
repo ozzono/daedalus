@@ -74,6 +74,7 @@ type uiKeyRow struct {
 	QuotaWindowType  string // "" = unlimited / no declared window
 	QuotaUsedPercent string // "—" when unknown, else "NN%""
 	QuotaReset       string // humanized reset timestamp or "—"
+	QuotaNext        string // anchor-derived next refill boundary or "—" (p6)
 }
 
 // uiSeatRow is one seat's display-ready row (D20).
@@ -203,10 +204,12 @@ func (s *uiServer) keysView() uiKeysView {
 			Cost:       "—", // no ledger fold yet — explicit empty, never blank
 			// Quota triple (Scope 4 item 7): window, used percentage, and
 			// the humanized reset — "—" in every unknown face, per the
-			// degradation idiom.
+			// degradation idiom. Beside them, the anchor-derived next
+			// refill boundary (p6), "—" without a declared anchor.
 			QuotaWindowType:  k.QuotaWindowType,
 			QuotaUsedPercent: quotaPctCell(k.QuotaUsedPercentage),
 			QuotaReset:       quotaResetCell(k.QuotaResetTimestamp, now),
+			QuotaNext:        quotaNextCell(k, now),
 			DeleteConfirm:    keyDeleteConfirm(k.Alias, workers, bound),
 		}
 		if pr, ok := probe[k.Alias]; ok {
@@ -329,6 +332,21 @@ func quotaResetCell(t, now time.Time) string {
 	return relTime(t, now)
 }
 
+// quotaNextCell renders the anchor-derived next refill boundary (p6, Q2):
+// the boundary's local wall clock plus the wait — "—" when no anchor
+// stands, or nothing derives (an anchor only parses beside a window kind;
+// the row may still carry a stale pair the store would refuse today).
+func quotaNextCell(k *metricsrelay.ManagedKey, now time.Time) string {
+	if k.QuotaWindow == "" || k.QuotaWindowAnchor == "" {
+		return "—"
+	}
+	b, ok := metricsrelay.NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, now)
+	if !ok {
+		return "—"
+	}
+	return "anchor " + b.Local().Format("Mon 15:04") + " · " + humanizeIn(b.Sub(now))
+}
+
 // capCell renders an effective cap: the override shown plain, the tier
 // default noted when inherited (D12/D21).
 func capCell(override, effective int) string {
@@ -438,12 +456,15 @@ type uiKeyForm struct {
 	// Quota entry surface (Scope 4 item 7): the declared format (empty =
 	// off), the subscription gate, and the declared window — rendered,
 	// submitted, and preserved across a failed submit with the rest.
-	QuotaFormat  string
-	Subscription bool
-	QuotaWindow  string
-	Enabled      bool
-	DryKind      string
-	Expired      bool
+	// QuotaWindowAnchor is the window's refill-boundary anchor (p6): only
+	// rendered beside a window kind, per the Q1/Q2 stamps.
+	QuotaFormat       string
+	Subscription      bool
+	QuotaWindow       string
+	QuotaWindowAnchor string
+	Enabled           bool
+	DryKind           string
+	Expired           bool
 	// SubmitConfirm is the edit submit's hx-confirm text (D18) — empty on
 	// a create, where no confirm is due.
 	SubmitConfirm string
@@ -590,6 +611,7 @@ func (s *uiServer) keyFormFor(alias string) uiKeyForm {
 	form.QuotaFormat = k.QuotaFormat
 	form.Subscription = k.Subscription
 	form.QuotaWindow = k.QuotaWindow
+	form.QuotaWindowAnchor = k.QuotaWindowAnchor
 	form.Enabled = k.Enabled
 	form.DryKind = k.DryKind
 	form.Expired = k.Expired(time.Now())
@@ -711,19 +733,20 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		stored, found = metricsrelay.ManagedKey{}, false
 	}
 	form := uiKeyForm{
-		Editing:      found,
-		Alias:        alias,
-		Wire:         req.FormValue("wire"),
-		URL:          strings.TrimSpace(req.FormValue("url")),
-		Models:       req.FormValue("models"),
-		MaxWorkers:   strings.TrimSpace(req.FormValue("max_workers")),
-		MaxRuns:      strings.TrimSpace(req.FormValue("max_runs")),
-		Expires:      strings.TrimSpace(req.FormValue("expires")),
-		QuotaFormat:  strings.TrimSpace(req.FormValue("quota_format")),
-		Subscription: req.FormValue("subscription") != "",
-		QuotaWindow:  strings.TrimSpace(req.FormValue("quota_window")),
-		Enabled:      req.FormValue("enabled") != "",
-		Errors:       map[string]string{},
+		Editing:           found,
+		Alias:             alias,
+		Wire:              req.FormValue("wire"),
+		URL:               strings.TrimSpace(req.FormValue("url")),
+		Models:            req.FormValue("models"),
+		MaxWorkers:        strings.TrimSpace(req.FormValue("max_workers")),
+		MaxRuns:           strings.TrimSpace(req.FormValue("max_runs")),
+		Expires:           strings.TrimSpace(req.FormValue("expires")),
+		QuotaFormat:       strings.TrimSpace(req.FormValue("quota_format")),
+		Subscription:      req.FormValue("subscription") != "",
+		QuotaWindow:       strings.TrimSpace(req.FormValue("quota_window")),
+		QuotaWindowAnchor: strings.TrimSpace(req.FormValue("quota_window_anchor")),
+		Enabled:           req.FormValue("enabled") != "",
+		Errors:            map[string]string{},
 	}
 	if found {
 		form.KeyMasked = metricsrelay.MaskKey(stored.Key)
@@ -755,7 +778,7 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 	// save.
 	if s.pool != nil && k.Subscription && k.QuotaFormat != "" &&
 		!(stored.Subscription && stored.QuotaFormat != "") {
-		if err := s.pool.PlanQuotaCheck(&k); err != nil {
+		if err := s.pool.QuotaCheck(&k); err != nil {
 			log.Printf("dash: initial quota check %s: %v", k.Alias, err)
 		}
 	}
@@ -837,14 +860,25 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 	// versa) saves fine — the check gate demands both, per the stamped
 	// mechanism.
 	switch form.QuotaFormat {
-	case "", "plan-quota":
+	case "", metricsrelay.QuotaFormatPlanQuota, metricsrelay.QuotaFormatOpenRouterKey:
 	default:
-		errs["quota_format"] = "the quota format is plan-quota, or empty for off."
+		errs["quota_format"] = "the quota format is plan-quota, openrouter-key, or empty for off."
 	}
 	switch form.QuotaWindow {
 	case "", "5h", "weekly", "24h":
 	default:
 		errs["quota_window"] = "the quota window is 5h, weekly, or 24h — empty for none."
+	}
+	// The window anchor (p6, Q1/Q2): captured only beside a window kind,
+	// read server-local — HH:MM for the 5h/24h shapes, day@HH:MM for
+	// weekly. The derivation is the validation: the same helper the
+	// engine schedules through must parse it, or the form errors loud.
+	if form.QuotaWindowAnchor != "" {
+		if form.QuotaWindow == "" {
+			errs["quota_window_anchor"] = "the anchor rides a window kind — pick 5h, weekly, or 24h first."
+		} else if _, ok := metricsrelay.NextQuotaBoundary(form.QuotaWindow, form.QuotaWindowAnchor, time.Now()); !ok {
+			errs["quota_window_anchor"] = "the anchor is HH:MM (day@HH:MM for weekly), interpreted server-local."
+		}
 	}
 	if found {
 		k.DryKind, k.DryUntil, k.DrySince = stored.DryKind, stored.DryUntil, stored.DrySince
@@ -863,6 +897,7 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 	k.QuotaFormat = form.QuotaFormat
 	k.Subscription = form.Subscription
 	k.QuotaWindow = form.QuotaWindow
+	k.QuotaWindowAnchor = form.QuotaWindowAnchor
 	k.Enabled = form.Enabled
 	return k, errs
 }
