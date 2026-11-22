@@ -808,11 +808,13 @@ func (r *Relay) serveStatus(w http.ResponseWriter) {
 }
 
 // checkNow is a relay-owned forced reprobe per D19/D25: it probes every
-// currently-dry key (excluding dry-permanent and expired entries — those
-// never probe), writes only what a D19 boundary reprobe may write (same-or-
-// stricter re-marks; a passing probe clears the dry state per the standing
-// revival rules), and returns {checked, still-dry, revived} counts — no
-// identities, no secrets, same posture as the /status pool extension.
+// currently-dry key (excluding dry-permanent, disabled — the Q4
+// billing-face disable keeps those entries out of every polling path —
+// and expired entries, which never probe), writes only what a D19
+// boundary reprobe may write (same-or-stricter re-marks; a passing probe
+// clears the dry state per the standing revival rules), and returns
+// {checked, still-dry, revived} counts — no identities, no secrets, same
+// posture as the /status pool extension.
 func (r *Relay) serveCheckNow(w http.ResponseWriter) {
 	if r.pool == nil {
 		w.Header().Set("Content-Type", "application/json")
@@ -838,8 +840,10 @@ func (r *Relay) serveCheckNow(w http.ResponseWriter) {
 	checked, stillDry, revived := 0, 0, 0
 	for i := range keys {
 		k := &keys[i]
-		// Skip dry-permanent and expired entries — they never probe.
-		if k.DryKind == DryPermanent || k.Expired(now) {
+		// Skip disabled, dry-permanent, and expired entries — they never
+		// probe (the Q4 billing-face disable parks an entry on both the
+		// disabled and the permanent faces at once).
+		if !k.Enabled || k.DryKind == DryPermanent || k.Expired(now) {
 			continue
 		}
 		// Only probe keys at or past their revival boundary.
@@ -1007,12 +1011,14 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 		}
 	}
 
-	// Refill-anchored scheduling (Scope 4 item 4): a stated reset stamps
-	// the one pending recheck at (stated reset − recheckLead); the zero
-	// value clears — setPendingRecheckLocked's zero face. Never an
-	// interval ticker.
+	// Refill-anchored scheduling (Scope 4 item 4, Q3): a declared anchor
+	// rules — the recheck rides the anchor's next boundary and the stated
+	// reset never reschedules (it keeps its quota-triple post above).
+	// Without an anchor the stated reset stamps the one pending recheck
+	// at (stated reset − recheckLead); the zero value clears —
+	// setPendingRecheckLocked's zero face. Never an interval ticker.
 	p.mu.Lock()
-	p.setPendingRecheckLocked(k.Alias, statedReset)
+	p.setPendingRecheckLocked(k.Alias, recheckResetFor(k, statedReset, now))
 	p.mu.Unlock()
 
 	// Persist the triple through the targeted quota-state write: the
@@ -1023,13 +1029,14 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 }
 
 // planQuotaCheck is the relay face of the pool's quota check — the
-// exported trigger callers outside the pool use; the machinery itself
-// lives on the pool, which owns the recheck schedule and the store write.
+// exported trigger callers outside the pool use; the dispatch (the Scope 4
+// item 3 table: plan-quota, openrouter-key) and the machinery itself live
+// on the pool, which owns the recheck schedule and the store write.
 func (r *Relay) planQuotaCheck(k *ManagedKey) error {
 	if r.pool == nil {
 		return errNoPoolStore
 	}
-	return r.pool.PlanQuotaCheck(k)
+	return r.pool.QuotaCheck(k)
 }
 
 // parseQuotaReset parses a provider-stated quota reset stamp: RFC3339
@@ -1049,6 +1056,98 @@ func parseQuotaReset(stamp string) (time.Time, bool) {
 		return t.UTC(), true
 	}
 	return time.Time{}, false
+}
+
+// openRouterKeyCheck reads OpenRouter's key face — GET /api/v1/key with
+// Bearer auth (unlike plan-quota's raw token), per the p6 evidence — and
+// maps the quota triple: window_type from limit_reset (else the binding
+// budget's reset_interval, read off effective_budget when the live shape
+// carries it whole), used_percentage from limit/limit_remaining when both
+// are non-null (otherwise absent — never guessed), reset_timestamp from
+// the earliest future resets_at across budgets[]. Same gating, relay-owned
+// posture, and refill-anchored recheck as plan-quota: a stated reset (or,
+// per Q3, the declared anchor's boundary) stamps the one pending recheck.
+// The payload shapes are docs-verified, row-unverified (no live key at
+// stamping) — a decode miss or a non-200 is a refresh miss the next
+// trigger retries, never a verdict, and nothing here re-marks dry.
+func (p *Pool) openRouterKeyCheck(k *ManagedKey) error {
+	if !k.Subscription || k.QuotaFormat == "" {
+		k.QuotaUsedPercentage = -1
+		return nil // no quota traffic for unchecked entries
+	}
+	k.QuotaUsedPercentage = -1
+	// Same bare-origin rule as plan-quota: the check endpoint rides the
+	// entry's origin; a parse failure or non-http(s) scheme is a
+	// misconfigured entry, refused loud.
+	u, err := url.Parse(k.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("metricsrelay: openrouter-key check: invalid key URL %q", k.URL)
+	}
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s://%s/api/v1/key", u.Scheme, u.Host), nil)
+	if err != nil {
+		return fmt.Errorf("metricsrelay: openrouter-key check: build request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+k.Key)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("metricsrelay: openrouter-key check: request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("metricsrelay: openrouter-key check: status %d", resp.StatusCode)
+	}
+	var doc struct {
+		Data struct {
+			Limit          *float64 `json:"limit"`
+			LimitReset     string   `json:"limit_reset"`
+			LimitRemaining *float64 `json:"limit_remaining"`
+			Budgets        []struct {
+				ResetsAt string `json:"resets_at"`
+			} `json:"budgets"`
+			EffectiveBudget json.RawMessage `json:"effective_budget"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return fmt.Errorf("metricsrelay: openrouter-key check: decode response: %w", err)
+	}
+	d := doc.Data
+	// window_type: the provider's own reset-shape word; when limit_reset
+	// is absent (never resets), the binding budget's reset_interval when
+	// effective_budget states it — a string-typed effective_budget names
+	// nothing this mapping can link, and stays absent (never guessed).
+	k.QuotaWindowType = d.LimitReset
+	if k.QuotaWindowType == "" {
+		var binding struct {
+			ResetInterval string `json:"reset_interval"`
+		}
+		if json.Unmarshal(d.EffectiveBudget, &binding) == nil {
+			k.QuotaWindowType = binding.ResetInterval
+		}
+	}
+	// Used percentage only when both faces state their numbers — a free
+	// key with no credit cap reads unknown, the "—" face.
+	if d.Limit != nil && d.LimitRemaining != nil && *d.Limit > 0 {
+		k.QuotaUsedPercentage = (*d.Limit - *d.LimitRemaining) / *d.Limit * 100
+	}
+	// The stated reset: the earliest future resets_at across budgets[] —
+	// the provider's own refill boundary (OpenRouter states ISO 8601 UTC;
+	// parseQuotaReset normalizes the zone, Q2).
+	now := p.now()
+	var stated time.Time
+	for _, b := range d.Budgets {
+		if t, ok := parseQuotaReset(b.ResetsAt); ok && t.After(now) && (stated.IsZero() || t.Before(stated)) {
+			stated = t
+		}
+	}
+	k.QuotaResetTimestamp = stated
+	// Refill-anchored scheduling, same face as plan-quota: the declared
+	// anchor rules (Q3), else the stated reset stamps the pending recheck.
+	p.mu.Lock()
+	p.setPendingRecheckLocked(k.Alias, recheckResetFor(k, stated, now))
+	p.mu.Unlock()
+	// Targeted quota-state write: the check's round-trip must not revert
+	// a dry mark landing inside it.
+	return p.store.SetKeyQuotaState(k.Alias, k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
 }
 
 func (r *Relay) serveLedger(w http.ResponseWriter, req *http.Request) {

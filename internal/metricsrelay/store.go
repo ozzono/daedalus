@@ -90,6 +90,9 @@ CREATE TABLE IF NOT EXISTS managed_keys (
     quota_format TEXT,
     subscription INTEGER NOT NULL DEFAULT 0,
     quota_window TEXT,
+    -- The window anchor (p6): the declared window's refill boundary,
+    -- server-local — HH:MM for 5h/24h, day@HH:MM for weekly; NULL = none.
+    quota_window_anchor TEXT,
     -- The quota-state triple postdates the table; the DEFAULT keeps this
     -- face fresh-loadable while migrate's ALTERs below cover standing
     -- files (-1 reads as the triple's "unknown" percentage).
@@ -231,7 +234,7 @@ func (s *Store) migrate() error {
 	if err != nil {
 		return err
 	}
-	var hasQwt, hasQup, hasQrt bool
+	var hasQwt, hasQup, hasQrt, hasQf, hasSub, hasQw, hasQwa bool
 	for rows.Next() {
 		var (
 			cid         int
@@ -250,6 +253,14 @@ func (s *Store) migrate() error {
 			hasQup = true
 		case "quota_reset_timestamp":
 			hasQrt = true
+		case "quota_format":
+			hasQf = true
+		case "subscription":
+			hasSub = true
+		case "quota_window":
+			hasQw = true
+		case "quota_window_anchor":
+			hasQwa = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -257,6 +268,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	rows.Close()
+	// The declarations below postdate the table — the quota triple, the
+	// quota entry surface (format/subscription/window), and the window
+	// anchor. CREATE TABLE IF NOT EXISTS cannot add them to a standing
+	// table, so each gets a guarded ALTER; every read and upsert selects
+	// the full column list and fails loud on a database migrate missed.
 	if !hasQwt {
 		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_window_type TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
@@ -269,6 +285,26 @@ func (s *Store) migrate() error {
 	}
 	if !hasQrt {
 		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_reset_timestamp INTEGER`); err != nil {
+			return err
+		}
+	}
+	if !hasQf {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_format TEXT`); err != nil {
+			return err
+		}
+	}
+	if !hasSub {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN subscription INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !hasQw {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_window TEXT`); err != nil {
+			return err
+		}
+	}
+	if !hasQwa {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_window_anchor TEXT`); err != nil {
 			return err
 		}
 	}
@@ -537,9 +573,15 @@ type ManagedKey struct {
 	ExpiresAt    *time.Time
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
-	QuotaFormat  string // nullable; "" = off, "plan-quota" = declared format
+	QuotaFormat  string // nullable; "" = off, "plan-quota" / "openrouter-key" = declared format
 	Subscription bool   // default false
 	QuotaWindow  string // nullable: not set / 5h / weekly / 24h
+	// QuotaWindowAnchor is the declared window's refill-boundary anchor
+	// (p6, Q1/Q2): "" = none; HH:MM for the 5h/24h shapes, day@HH:MM for
+	// weekly — entered and interpreted in server-local time. The engine
+	// derives the next refill boundary from it and schedules the refill
+	// recheck on it.
+	QuotaWindowAnchor string
 	// Quota-state triple (UQ7/UQ9): computed by checks and header
 	// observation, persisted alongside dry state for keys-screen display.
 	// All fields are nullable — absent fields never guessed.
@@ -572,7 +614,7 @@ func (k ManagedKey) ServesModel(model string) bool {
 const managedKeyCols = `alias, wire, url, key, models, tier, max_workers,
 	max_runs, enabled, dry_until, dry_kind, dry_since, last_used, expires_at,
 	created_at, updated_at, quota_format, subscription, quota_window,
-	quota_window_type, quota_used_percentage, quota_reset_timestamp`
+	quota_window_anchor, quota_window_type, quota_used_percentage, quota_reset_timestamp`
 
 // PutKey upserts one entry by alias. CreatedAt survives an update (the
 // alias's enrollment age); everything else takes the stored struct's
@@ -608,6 +650,14 @@ func (s *Store) PutKey(k ManagedKey) error {
 	if k.MaxWorkers < 0 || k.MaxRuns < 0 {
 		return fmt.Errorf("managed key %q: negative max_workers/max_runs", k.Alias)
 	}
+	// The window anchor (p6): it only parses beside a window kind it
+	// fits — the same derivation the engine schedules through is the
+	// validation, so a malformed anchor never reaches a row.
+	if k.QuotaWindowAnchor != "" {
+		if _, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, time.Now()); !ok {
+			return fmt.Errorf("managed key %q: quota_window_anchor %q needs a quota window (5h/24h/weekly) and an HH:MM anchor (day@HH:MM for weekly)", k.Alias, k.QuotaWindowAnchor)
+		}
+	}
 	models, err := json.Marshal(k.Models)
 	if err != nil { // unreachable: []string always marshals
 		return err
@@ -628,7 +678,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 		reset = k.QuotaResetTimestamp.UnixNano()
 	}
 	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
-		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(alias) DO UPDATE SET
 			wire = excluded.wire, url = excluded.url, key = excluded.key,
 			models = excluded.models, tier = excluded.tier,
@@ -640,6 +690,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 			quota_format = excluded.quota_format,
 			subscription = excluded.subscription,
 			quota_window = excluded.quota_window,
+			quota_window_anchor = excluded.quota_window_anchor,
 			quota_window_type = excluded.quota_window_type,
 			quota_used_percentage = excluded.quota_used_percentage,
 			quota_reset_timestamp = excluded.quota_reset_timestamp`,
@@ -648,6 +699,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
 		k.CreatedAt.UnixNano(), k.UpdatedAt.UnixNano(),
 		k.QuotaFormat, boolInt(k.Subscription), k.QuotaWindow,
+		k.QuotaWindowAnchor,
 		k.QuotaWindowType, k.QuotaUsedPercentage, reset)
 	if err != nil {
 		return fmt.Errorf("metricsrelay: managed key upsert %q: %w", k.Alias, err)
@@ -715,13 +767,14 @@ func scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	var qf sql.NullString
 	var sub int
 	var qw sql.NullString
+	var qwa sql.NullString
 	var qwt sql.NullString
 	var qup sql.NullFloat64
 	var qrt sql.NullInt64
 	if err := rows.Scan(&k.Alias, &k.Wire, &k.URL, &k.Key, &models, &k.Tier,
 		&k.MaxWorkers, &k.MaxRuns, &enabled, &dryUntil, &k.DryKind,
 		&drySince, &lastUsed, &exp, &created, &updated, &qf, &sub, &qw,
-		&qwt, &qup, &qrt); err != nil {
+		&qwa, &qwt, &qup, &qrt); err != nil {
 		return ManagedKey{}, fmt.Errorf("metricsrelay: managed key scan: %w", err)
 	}
 	_ = json.Unmarshal([]byte(models), &k.Models)
@@ -737,8 +790,9 @@ func scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	}
 	k.QuotaFormat = qf.String // empty string = off / nil = DB NULL
 	k.Subscription = sub != 0
-	k.QuotaWindow = qw.String      // empty / null = not set
-	k.QuotaWindowType = qwt.String // empty / null = not set
+	k.QuotaWindow = qw.String        // empty / null = not set
+	k.QuotaWindowAnchor = qwa.String // empty / null = no anchor declared
+	k.QuotaWindowType = qwt.String   // empty / null = not set
 	if qup.Valid {
 		k.QuotaUsedPercentage = qup.Float64
 	} else {
@@ -789,6 +843,19 @@ func (s *Store) SetKeyDry(alias, kind string, until, since time.Time) error {
 // (D23).
 func (s *Store) ClearKeyDry(alias string) error {
 	return s.SetKeyDry(alias, "", time.Time{}, time.Time{})
+}
+
+// SetKeyEnabled flips only the enabled column — the billing-face disable
+// (Q4) writes it beside the dry mark, a targeted update like SetKeyDry's:
+// a whole-row write here could revert a concurrent quota-triple refresh
+// or dry re-mark racing the same entry. The manual re-enable is the only
+// path back (the dash's re-enable writes the whole row).
+func (s *Store) SetKeyEnabled(alias string, enabled bool) error {
+	if _, err := s.db.Exec(`UPDATE managed_keys SET enabled = ?, updated_at = ? WHERE alias = ?`,
+		boolInt(enabled), time.Now().UnixNano(), alias); err != nil {
+		return fmt.Errorf("metricsrelay: managed key enabled flip %q: %w", alias, err)
+	}
+	return nil
 }
 
 // SetKeyQuotaState updates only the quota-state triple columns — the

@@ -981,7 +981,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="mono text-xs pt-3">{{.CapWorkers}}</td>
     <td class="mono text-xs pt-3">{{.CapRuns}}</td>
     <td class="text-xs pt-3">
-     {{if .QuotaWindowType}}<span class="badge b-idle mono">{{.QuotaWindowType}}</span> {{end}}{{.QuotaUsedPercent}}{{if ne .QuotaReset "—"}} · {{.QuotaReset}}{{end}}
+     {{if .QuotaWindowType}}<span class="badge b-idle mono">{{.QuotaWindowType}}</span> {{end}}{{.QuotaUsedPercent}}{{if ne .QuotaReset "—"}} · {{.QuotaReset}}{{end}}{{if ne .QuotaNext "—"}} · {{.QuotaNext}}{{end}}
     </td>
     <td class="pt-3">{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
     <td class="pt-3">
@@ -1114,6 +1114,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <select id="kf-qfmt" name="quota_format" class="inp mono">
      <option value="" {{if eq .QuotaFormat ""}}selected{{end}}>off</option>
      <option value="plan-quota" {{if eq .QuotaFormat "plan-quota"}}selected{{end}}>plan-quota</option>
+     <option value="openrouter-key" {{if eq .QuotaFormat "openrouter-key"}}selected{{end}}>openrouter-key</option>
     </select>
     <p class="text-xs text-slate-500 mt-1">With subscription set, the relay checks this format's quota endpoint on its own triggers — probes, the check-now button, the refill-anchored recheck; saving both newly set fires the first check. No interval polling.</p>
     {{if .Errors.quota_format}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_format}}</p>{{end}}
@@ -1123,7 +1124,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
    </div>
    <div>
     <label class="lbl" for="kf-qwin">Quota window <span class="font-normal">(not set = none)</span></label>
-    <select id="kf-qwin" name="quota_window" class="inp mono">
+    <select id="kf-qwin" name="quota_window" class="inp mono" onchange="var a=document.getElementById('kf-qanchor-wrap');if(a)a.style.display=this.value?'':'none';">
      <option value="" {{if eq .QuotaWindow ""}}selected{{end}}>not set</option>
      <option value="5h" {{if eq .QuotaWindow "5h"}}selected{{end}}>5h</option>
      <option value="weekly" {{if eq .QuotaWindow "weekly"}}selected{{end}}>weekly</option>
@@ -1131,6 +1132,12 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     </select>
     <p class="text-xs text-slate-500 mt-1">Shapes dry-boundary derivation: a dried key with a declared window revives at that window's reset boundary, not the generic 5h/7d defaults.</p>
     {{if .Errors.quota_window}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window}}</p>{{end}}
+   </div>
+   <div id="kf-qanchor-wrap"{{if and (not .QuotaWindow) (not .Errors.quota_window_anchor)}} style="display:none"{{end}}>
+    <label class="lbl" for="kf-qanchor">Window anchor <span class="font-normal">(refill boundary, server-local)</span></label>
+    <input id="kf-qanchor" name="quota_window_anchor" class="inp mono" placeholder="{{if eq .QuotaWindow "weekly"}}sat@09:00{{else}}03:00{{end}}" value="{{.QuotaWindowAnchor}}">
+    <p class="text-xs text-slate-500 mt-1">The window's ending time — the refill boundary the key revives on: HH:MM for 5h/24h, day@HH:MM for weekly. The relay derives the next boundary from it and schedules the refill recheck there.</p>
+    {{if .Errors.quota_window_anchor}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window_anchor}}</p>{{end}}
    </div>
    <div class="flex items-end pb-1">
     <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" class="h-4 w-4"{{if .Enabled}} checked{{end}}> Enabled</label>
