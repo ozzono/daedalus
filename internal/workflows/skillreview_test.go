@@ -120,14 +120,16 @@ func TestFeatureDevWorkflowSkillReviewsChain(t *testing.T) {
 	}
 
 	// The skill's feedback rode the dev session: one fix round carrying its
-	// comments, resuming the implementing conversation.
+	// comments, resuming the implementing conversation. The tests round
+	// opens before the code gate (the gate rides the green suite), so the
+	// fix is the third round.
 	if len(rec.inputs) != 3 {
-		t.Fatalf("agent ran %d times, want 3 (implement, one skill fix round, tests)", len(rec.inputs))
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, one skill fix round)", len(rec.inputs))
 	}
-	if !strings.Contains(rec.inputs[1].Prompt, "no passive voice") {
-		t.Errorf("fix prompt %q should carry the skill's comments", rec.inputs[1].Prompt)
+	if !strings.Contains(rec.inputs[2].Prompt, "no passive voice") {
+		t.Errorf("fix prompt %q should carry the skill's comments", rec.inputs[2].Prompt)
 	}
-	if got := rec.inputs[1].SessionID; got != "dev-s1" {
+	if got := rec.inputs[2].SessionID; got != "dev-s1" {
 		t.Errorf("fix round SessionID = %q, want the dev session", got)
 	}
 	env.AssertExpectations(t)
@@ -169,8 +171,10 @@ func TestFeatureDevWorkflowSkillReviewHaltParks(t *testing.T) {
 				t.Errorf("park error %q should contain %q", err, want)
 			}
 		}
-		if len(rec.inputs) != 1 {
-			t.Errorf("agent ran %d times, want 1 (implement only; no fix round after a halt)", len(rec.inputs))
+		// The tests round opens before the code gate, so the halted skill
+		// review is preceded by implement + tests; no fix round follows.
+		if len(rec.inputs) != 2 {
+			t.Errorf("agent ran %d times, want 2 (implement + tests; no fix round after a halt)", len(rec.inputs))
 		}
 		env.AssertExpectations(t)
 	})

@@ -259,10 +259,16 @@ type reviewerRecorder struct {
 	script  []reviewStep
 	stub    []activities.ReviewResult
 	stubErr error
+	// maybe marks the registration optional: the code gate lives inside the
+	// test loop's green branch, so scenarios that end before any green pass
+	// (all-red streaks, parks and failures ahead of the first suite) never
+	// dispatch a reviewer — those tests record inputs to prove zero without
+	// requiring a call.
+	maybe bool
 }
 
 func (r *reviewerRecorder) record() {
-	r.env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+	call := r.env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
 			for _, a := range args {
 				if in, ok := a.(activities.ReviewInput); ok {
@@ -291,6 +297,9 @@ func (r *reviewerRecorder) record() {
 			}
 			return verdict, nil
 		})
+	if r.maybe {
+		call.Maybe()
+	}
 }
 
 // devReviewCount is the number of recorded rounds on the code-review role.
@@ -733,10 +742,14 @@ func TestFeatureDevWorkflowGuidanceSignal(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
+	// The code gate lives inside the test loop's green branch now: the
+	// tester round runs first, and the code review (whose rejection fires
+	// the mid-run guidance signal and drives the fix round) opens only on
+	// a green suite.
 	if len(rec.inputs) != 3 {
-		t.Fatalf("agent ran %d times, want 3 (implement, review-fix, tests)", len(rec.inputs))
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, review-fix)", len(rec.inputs))
 	}
-	fixPrompt := rec.inputs[1].Prompt
+	fixPrompt := rec.inputs[2].Prompt
 	if !strings.Contains(fixPrompt, "OPERATOR GUIDANCE") ||
 		!strings.Contains(fixPrompt, "write the missing tests first") {
 		t.Errorf("fix prompt lacks guidance: %q", fixPrompt)
@@ -745,8 +758,8 @@ func TestFeatureDevWorkflowGuidanceSignal(t *testing.T) {
 		t.Errorf("fix prompt lacks review comments: %q", fixPrompt)
 	}
 	// Guidance must not leak into rounds it was not sent for.
-	if strings.Contains(rec.inputs[2].Prompt, "OPERATOR GUIDANCE") {
-		t.Errorf("guidance leaked into the tests prompt: %q", rec.inputs[2].Prompt)
+	if strings.Contains(rec.inputs[1].Prompt, "OPERATOR GUIDANCE") {
+		t.Errorf("guidance leaked into the tests prompt: %q", rec.inputs[1].Prompt)
 	}
 	env.AssertExpectations(t)
 }
@@ -782,17 +795,19 @@ func TestFeatureDevWorkflowSessionChaining(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 
+	// The tests round opens before the code gate (the gate rides the green
+	// suite), so the round order is implement, tests, review-fix.
 	if len(rec.inputs) != 3 {
-		t.Fatalf("agent ran %d times, want 3 (implement, review-fix, tests)", len(rec.inputs))
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, review-fix)", len(rec.inputs))
 	}
 	if got := rec.inputs[0].SessionID; got != "" {
 		t.Errorf("implement round SessionID = %q, want empty (dev agent starts cold)", got)
 	}
-	if got := rec.inputs[1].SessionID; got != "agent-s1" {
-		t.Errorf("fix round SessionID = %q, want the dev agent session", got)
-	}
-	if got := rec.inputs[2].SessionID; got != "" {
+	if got := rec.inputs[1].SessionID; got != "" {
 		t.Errorf("tests round SessionID = %q, want empty (test agent is its own session, not the dev agent's)", got)
+	}
+	if got := rec.inputs[2].SessionID; got != "agent-s1" {
+		t.Errorf("fix round SessionID = %q, want the dev agent session", got)
 	}
 
 	if len(rev.inputs) != 3 {
@@ -822,6 +837,9 @@ func TestFeatureDevWorkflowSessionFallback(t *testing.T) {
 	rec := &agentRecorder{env: env, script: []agentStep{
 		// implement: establishes the dev agent session
 		{result: activities.AgentRunResult{Text: "ok", SessionID: "sess-1"}},
+		// tests: the round opens before the code gate (the gate rides the
+		// green suite), cold on the test session
+		{result: activities.AgentRunResult{Text: "ok"}},
 		// fix: the resume fails — session gone
 		{err: errors.New("no conversation found with session ID: sess-1")},
 		// fix retried fresh: succeeds under a new session
@@ -846,16 +864,16 @@ func TestFeatureDevWorkflowSessionFallback(t *testing.T) {
 	}
 
 	if len(rec.inputs) != 4 {
-		t.Fatalf("agent ran %d times, want 4 (implement, failed fix, fresh fix, tests)", len(rec.inputs))
+		t.Fatalf("agent ran %d times, want 4 (implement, tests, failed fix, fresh fix)", len(rec.inputs))
 	}
-	if got := rec.inputs[1].SessionID; got != "sess-1" {
+	if got := rec.inputs[1].SessionID; got != "" {
+		t.Errorf("tests round SessionID = %q, want empty (test agent starts cold regardless of the dev session)", got)
+	}
+	if got := rec.inputs[2].SessionID; got != "sess-1" {
 		t.Errorf("failed fix round SessionID = %q, want sess-1 (the resumed session)", got)
 	}
-	if got := rec.inputs[2].SessionID; got != "" {
-		t.Errorf("fallback fix round SessionID = %q, want empty (fresh session)", got)
-	}
 	if got := rec.inputs[3].SessionID; got != "" {
-		t.Errorf("tests round SessionID = %q, want empty (test agent starts cold regardless of the dev session)", got)
+		t.Errorf("fallback fix round SessionID = %q, want empty (fresh session)", got)
 	}
 	env.AssertExpectations(t)
 }
@@ -1192,10 +1210,12 @@ func TestFeatureDevWorkflowCodeReviewLoop(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
+	// The tests round opens before the code gate (the gate rides the green
+	// suite), so the fix prompt is the third round.
 	if len(rec.inputs) != 3 {
-		t.Fatalf("agent ran %d times, want 3 (implement, review-fix, tests)", len(rec.inputs))
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, review-fix)", len(rec.inputs))
 	}
-	fixPrompt := rec.inputs[1].Prompt
+	fixPrompt := rec.inputs[2].Prompt
 	if !strings.Contains(fixPrompt, "Code review feedback") ||
 		!strings.Contains(fixPrompt, "rename foo to bar") ||
 		!strings.Contains(fixPrompt, "Address the review comments") {
@@ -1344,9 +1364,10 @@ func TestFeatureDevWorkflowTestOutputDumpRelay(t *testing.T) {
 // change can fix it" — skips the logs-only fix loop and routes through the
 // same rebuildRound a reviewer REBUILD does. The tester's escalation report
 // rides as the rebuild finding (an empty finding would send the dev in
-// blind), the rebuilt state passes the code review before the test loop
-// resumes, and the resumed test review sees the rebuild round's reply —
-// never the marked tester's.
+// blind); the rebuilt state is re-validated by the suite first, and the
+// code gate in the green branch is where the implementation review lands —
+// after the suite, before the test loop's review — and the resumed test
+// review sees the rebuild round's reply, never the marked tester's.
 func TestFeatureDevWorkflowTesterEscalationRebuilds(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -1399,18 +1420,24 @@ func TestFeatureDevWorkflowTesterEscalationRebuilds(t *testing.T) {
 	if !strings.Contains(rebuild.Prompt, "the handler drops the error path") {
 		t.Errorf("rebuild prompt %q should carry the tester's escalation report as the finding", rebuild.Prompt)
 	}
-	// Reviewer rounds: phase-1 code review, the rebuild's code review, the
-	// resumed test review — the red suite round itself dispatched no review.
-	if len(rev.inputs) != 3 {
-		t.Fatalf("reviewer ran %d times, want 3 (code, post-rebuild code, test)", len(rev.inputs))
+	// Reviewer rounds: the green branch's code gate (the rebuilt tree is
+	// reviewed only after the suite re-validated it), then the resumed test
+	// review — the red suite round itself dispatched no review, and the
+	// rebuild scheduled none either.
+	if len(rev.inputs) != 2 {
+		t.Fatalf("reviewer ran %d times, want 2 (code gate, test)", len(rev.inputs))
 	}
-	if got := rev.inputs[1].Role; got != activities.RoleDevReview {
-		t.Errorf("post-rebuild review Role = %q, want %q (the rebuilt code is reviewed before the test loop resumes)", got, activities.RoleDevReview)
+	if got := rev.inputs[0].Role; got != activities.RoleDevReview {
+		t.Errorf("code gate review Role = %q, want %q (the rebuilt code is reviewed after the suite validated it, before the test loop's review)", got, activities.RoleDevReview)
 	}
-	if got := rev.inputs[2].Role; got != activities.RoleTestReview {
+	if got := rev.inputs[1].Role; got != activities.RoleTestReview {
 		t.Errorf("final review Role = %q, want %q", got, activities.RoleTestReview)
 	}
-	if got := rev.inputs[2].AgentReply; got != "rebuilt the handler" {
+	// The resumed test review is the phase's second reviewer round since
+	// the reorder: the red suite round dispatches no review, so the final
+	// review lands at index 1 — and it must see the rebuild round's reply,
+	// never the marked tester's.
+	if got := rev.inputs[1].AgentReply; got != "rebuilt the handler" {
 		t.Errorf("final review AgentReply = %q, want the rebuild round's reply — the marked tester's reply describes a change the reviewer is not looking at", got)
 	}
 	if len(suiteRec.runs) != 3 {
@@ -1435,7 +1462,10 @@ func TestFeatureDevWorkflowRedStreakCapParks(t *testing.T) {
 
 	rec := &agentRecorder{env: env}
 	rec.record()
-	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	// Eight red rounds engage no reviewer and the gate never opens without
+	// a green suite, so the registration is optional; it records to prove
+	// the zero below.
+	rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
 	_, suiteRec := stubTestPhase(env)
@@ -1482,10 +1512,11 @@ func TestFeatureDevWorkflowRedStreakCapParks(t *testing.T) {
 	if len(rec.inputs) != 9 {
 		t.Errorf("agent ran %d times, want 9 (implement + tests + 7 tests-fix; none after the park)", len(rec.inputs))
 	}
-	// The only reviewer round is the phase-1 code review: eight red rounds
-	// dispatched no review at all.
-	if len(rev.inputs) != 1 {
-		t.Errorf("reviewer ran %d times, want 1 (code review only — red rounds engage no reviewer)", len(rev.inputs))
+	// No reviewer round at all: eight red rounds engage no reviewer, and
+	// the code gate rides a green suite — no round here is green, so the
+	// implementation review is never scheduled.
+	if len(rev.inputs) != 0 {
+		t.Errorf("reviewer ran %d times, want 0 (red rounds engage no reviewer, and the code gate never opens without a green suite)", len(rev.inputs))
 	}
 	if len(suiteRec.runs) != 9 {
 		t.Errorf("suite ran %d times, want 9 (baseline + 8 red rounds)", len(suiteRec.runs))
@@ -1515,17 +1546,25 @@ func TestFeatureDevWorkflowGreenFixRoundsStayOffRedPath(t *testing.T) {
 		{result: activities.AgentRunResult{Text: "wrote the covering test\n" + template.EscalationHandoff, SessionID: "test-s1"}},
 	}, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
 	rec.record()
-	// Phase-1 code review approves; eight test reviews request changes
-	// (each differently worded — a repeated body would trip the
-	// identical-verdict cap this test is not about); the ninth approves.
-	script := []reviewStep{{result: activities.ReviewResult{Approved: true}}}
+	// Every green pass re-runs the code gate before the test review, so the
+	// reviewer script interleaves: per pass one code-gate approval, then the
+	// test review's differently-worded fix request (a repeated body would
+	// trip the identical-verdict cap this test is not about); the final pass
+	// adds the closing code-gate approval and the approving test review.
+	script := []reviewStep{}
 	for i := 1; i <= 8; i++ {
-		script = append(script, reviewStep{result: activities.ReviewResult{
-			Approved: false,
-			Comments: fmt.Sprintf("cover case %d", i),
-		}})
+		script = append(script,
+			reviewStep{result: activities.ReviewResult{Approved: true}},
+			reviewStep{result: activities.ReviewResult{
+				Approved: false,
+				Comments: fmt.Sprintf("cover case %d", i),
+			}},
+		)
 	}
-	script = append(script, reviewStep{result: activities.ReviewResult{Approved: true}})
+	script = append(script,
+		reviewStep{result: activities.ReviewResult{Approved: true}},
+		reviewStep{result: activities.ReviewResult{Approved: true}},
+	)
 	rev := &reviewerRecorder{env: env, script: script, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
@@ -1570,9 +1609,11 @@ func TestFeatureDevWorkflowGreenFixRoundsStayOffRedPath(t *testing.T) {
 	if strings.Contains(fixPrompt, "Tests failed with output:") {
 		t.Errorf("test-fix prompt %q should carry no failure logs (the suite was green)", fixPrompt)
 	}
-	// Reviewer rounds: code + eight fix-request reviews + the approving one.
-	if len(rev.inputs) != 10 {
-		t.Fatalf("reviewer ran %d times, want 10 (code + 8 fix requests + approve)", len(rev.inputs))
+	// Reviewer rounds: per green pass the code gate plus the fix-request
+	// test review (8×2), then the closing pass's code gate and the
+	// approving test review.
+	if len(rev.inputs) != 18 {
+		t.Fatalf("reviewer ran %d times, want 18 (8×[code gate + fix request] + code gate + approve)", len(rev.inputs))
 	}
 	env.AssertExpectations(t)
 }
@@ -1665,7 +1706,9 @@ func TestFeatureDevWorkflowDiscoveryErrorFails(t *testing.T) {
 		rec := &agentRecorder{env: env}
 		rec.record()
 
-		rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+		// The failing phase-2 discovery parks ahead of the first green
+		// pass, so no reviewer dispatches — the registration is optional.
+		rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
 		rev.record()
 
 		disc, suiteRec := stubTestPhase(env)
@@ -1707,7 +1750,9 @@ func TestFeatureDevWorkflowDiscoveryStuckParks(t *testing.T) {
 	rec := &agentRecorder{env: env}
 	rec.record()
 
-	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	// The stuck discovery parks ahead of the first green pass, so no
+	// reviewer dispatches — the registration is optional.
+	rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
 	disc, suiteRec := stubTestPhase(env)
@@ -1872,7 +1917,9 @@ func TestFeatureDevWorkflowTestActivityError(t *testing.T) {
 	rec := &agentRecorder{env: env}
 	rec.record()
 
-	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	// The failing suite execution fails the run ahead of the first green
+	// pass, so no reviewer dispatches — the registration is optional.
+	rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
 	disc, suiteRec := stubTestPhase(env)
@@ -2347,8 +2394,9 @@ func TestFeatureDevWorkflowAgentStuckOnResumedRoundSurfaces(t *testing.T) {
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
 	rec := &agentRecorder{env: env, script: []agentStep{
-		{result: activities.AgentRunResult{SessionID: "sess-1", Text: "done"}},
-		{err: errStuckStub},
+		{result: activities.AgentRunResult{SessionID: "sess-1", Text: "done"}}, // implement
+		{result: activities.AgentRunResult{Text: "ok"}},                        // the tests opener, ahead of the in-loop gate
+		{err: errStuckStub}, // the resumed gate fix round dies stuck — it surfaces, never retried
 	}}
 	rec.record()
 	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
@@ -2372,11 +2420,13 @@ func TestFeatureDevWorkflowAgentStuckOnResumedRoundSurfaces(t *testing.T) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	if len(rec.inputs) != 2 {
-		t.Fatalf("agent ran %d times, want 2 — the stuck fix round must surface, not spend the fresh-start fallback on a third attempt", len(rec.inputs))
+	// The tests round opens before the code gate, so the stuck fix is the
+	// third round: implement, tests, the resumed fix that died stuck.
+	if len(rec.inputs) != 3 {
+		t.Fatalf("agent ran %d times, want 3 — the stuck fix round must surface, not spend the fresh-start fallback on a fourth attempt", len(rec.inputs))
 	}
-	if rec.inputs[1].SessionID != "sess-1" {
-		t.Errorf("fix round resumed session %q, want sess-1 — the kill hit a resumed round", rec.inputs[1].SessionID)
+	if rec.inputs[2].SessionID != "sess-1" {
+		t.Errorf("fix round resumed session %q, want sess-1 — the kill hit a resumed round", rec.inputs[2].SessionID)
 	}
 	env.AssertExpectations(t)
 }
@@ -3136,7 +3186,9 @@ func TestFeatureDevWorkflowGenerationArtifactStreakResets(t *testing.T) {
 			return activities.AgentRunResult{Text: "done"}, nil
 		})
 
-	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	// The artifact cap parks at the tests stage, ahead of the first green
+	// pass, so no reviewer dispatches — the registration is optional.
+	rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 	stubTestPhase(env)
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
@@ -3901,11 +3953,11 @@ func TestFeatureDevWorkflowQuotaHeartbeatResetsOnRedSuite(t *testing.T) {
 }
 
 // TestFeatureDevWorkflowCodeReviewNeedsMaintainerParks pins the reviewer
-// halt: a NEEDS_MAINTAINER verdict in phase 1 parks the run carrying
-// ErrAwaitingMaintainer and the halting round's comments. The halt arrives
-// after one changes-requested round — the realistic shape, a reviewer that
-// tries to fix and then gives up — so prior rounds are proven not to steer
-// the park path or leak their comments into the error.
+// halt: a NEEDS_MAINTAINER verdict at the in-loop code gate parks the run
+// carrying ErrAwaitingMaintainer and the halting round's comments. The halt
+// arrives after one changes-requested round — the realistic shape, a
+// reviewer that tries to fix and then gives up — so prior rounds are proven
+// not to steer the park path or leak their comments into the error.
 func TestFeatureDevWorkflowCodeReviewNeedsMaintainerParks(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -3940,8 +3992,12 @@ func TestFeatureDevWorkflowCodeReviewNeedsMaintainerParks(t *testing.T) {
 	if strings.Contains(err.Error(), "rename foo to bar") {
 		t.Errorf("park error %q should carry the halting round's comments, not an earlier round's", err)
 	}
-	if len(rec.inputs) != 2 {
-		t.Errorf("agent ran %d times, want 2 (implement plus one fix round; no fix round after a halt)", len(rec.inputs))
+	// The gate lives inside the test loop's green branch, so the tests
+	// opener runs ahead of it: implement, the tests opener, then one fix
+	// round for the changes-requested verdict — and no fix round after the
+	// halt.
+	if len(rec.inputs) != 3 {
+		t.Errorf("agent ran %d times, want 3 (implement, the tests opener, one fix round; no fix round after a halt)", len(rec.inputs))
 	}
 	env.AssertExpectations(t)
 }
@@ -4027,10 +4083,10 @@ func TestFeatureDevWorkflowVerdictlessReviewsPark(t *testing.T) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	// Two verdictless rounds each drove a fix round before the third parked
-	// the run — the changes-requested equivalence holds until the budget.
-	if len(rec.inputs) != 3 {
-		t.Errorf("agent ran %d times, want 3 (implement plus two fix rounds; none after the park)", len(rec.inputs))
+	// The tests round opens before the code gate, so the two verdictless
+	// fix rounds follow it; the park precedes a third fix.
+	if len(rec.inputs) != 4 {
+		t.Errorf("agent ran %d times, want 4 (implement, tests, two fix rounds; none after the park)", len(rec.inputs))
 	}
 	if len(rev.inputs) != 3 {
 		t.Errorf("reviewer ran %d times, want 3", len(rev.inputs))
@@ -4073,19 +4129,21 @@ func TestFeatureDevWorkflowVerdictResetsVerdictlessStreak(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	// implement, one fix per non-approving round (NV, NV, CHANGES_REQUESTED,
-	// NV), then the test phase — the run survived streaks of two around the
-	// markered round instead of parking at three consecutive.
+	// The tests round opens before the code gate, so the round order is
+	// implement, tests, one fix per non-approving code round (NV, NV,
+	// CHANGES_REQUESTED, NV), then the test review — the run survived
+	// streaks of two around the markered round instead of parking at three
+	// consecutive.
 	if len(rec.inputs) != 6 {
-		t.Errorf("agent ran %d times, want 6 (implement, four fix rounds, tests)", len(rec.inputs))
+		t.Errorf("agent ran %d times, want 6 (implement, tests, four fix rounds)", len(rec.inputs))
 	}
 	if len(rev.inputs) != 6 {
 		t.Errorf("reviewer ran %d times, want 6 (five code rounds, test review)", len(rev.inputs))
 	}
 	// A marker-less round is still a changes-requested round: its comments
 	// reach the implementing agent like any other review's.
-	if !strings.Contains(rec.inputs[1].Prompt, "connection reset by peer") {
-		t.Errorf("fix prompt after a verdictless round = %q, want the round's comments relayed", rec.inputs[1].Prompt)
+	if !strings.Contains(rec.inputs[2].Prompt, "connection reset by peer") {
+		t.Errorf("fix prompt after a verdictless round = %q, want the round's comments relayed", rec.inputs[2].Prompt)
 	}
 	var branch string
 	if err := env.GetWorkflowResult(&branch); err != nil {
@@ -4222,13 +4280,15 @@ func TestFeatureDevWorkflowPromotionNotStruck(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
+	// The tests round opens before the code gate, so the fix prompts start
+	// at the third round.
 	if len(rec.inputs) != 4 {
-		t.Errorf("agent ran %d times, want 4 (implement, two fixes, tests)", len(rec.inputs))
+		t.Errorf("agent ran %d times, want 4 (implement, tests, two fixes)", len(rec.inputs))
 	}
 	if len(rev.inputs) != 4 {
 		t.Errorf("reviewer ran %d times, want 4 (three code rounds + the test review)", len(rev.inputs))
 	}
-	fix := rec.inputs[1].Prompt
+	fix := rec.inputs[2].Prompt
 	commentsAt := strings.Index(fix, "connection reset by peer")
 	noteAt := strings.Index(fix, "most likely CHANGES_REQUESTED (confidence 0.42)")
 	if commentsAt < 0 || noteAt < 0 || noteAt < commentsAt {
@@ -4290,8 +4350,10 @@ func TestFeatureDevWorkflowVerdictlessParkCarriesRepairNote(t *testing.T) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	if len(rec.inputs) != 3 {
-		t.Errorf("agent ran %d times, want 3 (implement plus two fix rounds; none after the park)", len(rec.inputs))
+	// The tests round opens before the code gate, so the two annotated fix
+	// rounds follow it; the park precedes a third.
+	if len(rec.inputs) != 4 {
+		t.Errorf("agent ran %d times, want 4 (implement, tests, two fix rounds; none after the park)", len(rec.inputs))
 	}
 	if len(rev.inputs) != 3 {
 		t.Errorf("reviewer ran %d times, want 3", len(rev.inputs))
@@ -4347,10 +4409,10 @@ func TestFeatureDevWorkflowIdenticalVerdictsPark(t *testing.T) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	// Two identical verdicts each drove a fix round before the third
-	// parked the run.
-	if len(rec.inputs) != 3 {
-		t.Errorf("agent ran %d times, want 3 (implement plus two fix rounds; none after the park)", len(rec.inputs))
+	// The tests round opens before the code gate, so the two identical
+	// verdicts' fix rounds follow it; the park precedes a third.
+	if len(rec.inputs) != 4 {
+		t.Errorf("agent ran %d times, want 4 (implement, tests, two fix rounds; none after the park)", len(rec.inputs))
 	}
 	if len(rev.inputs) != 3 {
 		t.Errorf("reviewer ran %d times, want 3", len(rev.inputs))
@@ -4515,18 +4577,15 @@ func TestFeatureDevWorkflowSwiftReviewCarriesVerdictOnUnchangedDiff(t *testing.T
 	if len(probe.probes) != 2 {
 		t.Errorf("change probe ran %d times, want 2 (rounds two and three)", len(probe.probes))
 	}
-	// The first fix round follows the round-one REAL verdict — the standing
-	// comments alone, no re-prompt (the note rides only carried verdicts).
-	// The two carried verdicts each drove a later fix round, and those
-	// prompts carry the standing comments with the unchanged-state
-	// re-prompt — the re-prompt IS the changes-request the carried verdict
-	// no longer restates.
-	if got := rec.inputs[1].Prompt; !strings.Contains(got, "fix the dropped error path") {
+	// The tests round opens before the code gate, so the real verdict's fix
+	// round is the third input and the carried verdict's fix the fourth.
+	// The park precedes a third fix round.
+	if got := rec.inputs[2].Prompt; !strings.Contains(got, "fix the dropped error path") {
 		t.Errorf("first fix prompt = %q, want the standing comments", got)
 	} else if strings.Contains(got, unchangedDiffNote) {
 		t.Errorf("first fix prompt = %q, want no unchanged-diff re-prompt (it follows the real round-one verdict)", got)
 	}
-	for i, fix := range rec.inputs[2:] {
+	for i, fix := range rec.inputs[3:] {
 		if !strings.Contains(fix.Prompt, "fix the dropped error path") {
 			t.Errorf("fix prompt %d = %q, want the standing comments", i, fix.Prompt)
 		}
@@ -4534,8 +4593,8 @@ func TestFeatureDevWorkflowSwiftReviewCarriesVerdictOnUnchangedDiff(t *testing.T
 			t.Errorf("fix prompt %d = %q, want the unchanged-diff re-prompt appended", i, fix.Prompt)
 		}
 	}
-	if len(rec.inputs) != 3 {
-		t.Errorf("agent ran %d times, want 3 (implement plus two fix rounds; none after the park)", len(rec.inputs))
+	if len(rec.inputs) != 4 {
+		t.Errorf("agent ran %d times, want 4 (implement, tests, the real round's fix, the carried round's fix; none after the park)", len(rec.inputs))
 	}
 	env.AssertExpectations(t)
 }
@@ -4648,10 +4707,12 @@ func TestFeatureDevWorkflowConfidentVerdictlessSkipsStrike(t *testing.T) {
 	if got := rev.devReviewCount(); got != 4 {
 		t.Errorf("dev review ran %d times, want 4 (three confidently-classified rounds plus the approval — no strike park at three)", got)
 	}
+	// The tests round opens before the code gate, so the three classified
+	// fix rounds are inputs two through four.
 	if len(rec.inputs) != 5 {
-		t.Errorf("agent ran %d times, want 5 (implement, three fix rounds, tests)", len(rec.inputs))
+		t.Errorf("agent ran %d times, want 5 (implement, tests, three fix rounds)", len(rec.inputs))
 	}
-	for _, fix := range rec.inputs[1:4] {
+	for _, fix := range rec.inputs[2:5] {
 		if !strings.Contains(fix.Prompt, "the request folded at the provider timeout") {
 			t.Errorf("fix prompt %q should carry the classified round's comments", fix.Prompt)
 		}
@@ -4717,15 +4778,16 @@ func TestFeatureDevWorkflowUnchangedDiffVerdictlessSkipsStrike(t *testing.T) {
 		t.Errorf("dev review ran %d times, want 4 (three unchanged-diff rounds plus the approval — no strike park at three)", got)
 	}
 	if len(rec.inputs) != 5 {
-		t.Errorf("agent ran %d times, want 5 (implement, three fix rounds, tests)", len(rec.inputs))
+		t.Errorf("agent ran %d times, want 5 (implement, tests, three fix rounds)", len(rec.inputs))
 	}
 	// The first verdictless round had no previous digest to match, so it
 	// counted its strike and its fix prompt is bare; the unchanged rounds
-	// carry the re-prompt.
-	if strings.Contains(rec.inputs[1].Prompt, unchangedDiffNote) {
-		t.Errorf("first fix prompt %q carries the unchanged-diff re-prompt — the first verdictless round had no previous digest", rec.inputs[1].Prompt)
+	// carry the re-prompt. The tests round opens before the code gate, so
+	// the fix prompts are inputs two through four.
+	if strings.Contains(rec.inputs[2].Prompt, unchangedDiffNote) {
+		t.Errorf("first fix prompt %q carries the unchanged-diff re-prompt — the first verdictless round had no previous digest", rec.inputs[2].Prompt)
 	}
-	for _, fix := range rec.inputs[2:4] {
+	for _, fix := range rec.inputs[3:5] {
 		if !strings.Contains(fix.Prompt, "connection reset by peer") || !strings.Contains(fix.Prompt, unchangedDiffNote) {
 			t.Errorf("fix prompt %q should carry the unchanged round's comments with the re-prompt", fix.Prompt)
 		}
@@ -4997,8 +5059,12 @@ func TestFeatureDevWorkflowRebuildCountIgnoresFixRounds(t *testing.T) {
 
 	rec := &agentRecorder{env: env}
 	rec.record()
+	// The new call order interleaves the code gate into every green pass:
+	// after the fix round's tests-fix, the loop's next green pass re-runs
+	// the gate (an approving code review) before the parking test review.
 	rev := &reviewerRecorder{env: env, stub: append(rebuildScript(8, "rebuild finding"),
 		activities.ReviewResult{Approved: false, Comments: "tests still fail"},     // a tests-fix round
+		activities.ReviewResult{Approved: true},                                    // the gate re-check after the fix
 		activities.ReviewResult{Rebuild: true, Comments: "rebuild finding again"})} // rebuild 9 parks
 	rev.record()
 
@@ -5028,10 +5094,11 @@ func TestFeatureDevWorkflowRebuildCountIgnoresFixRounds(t *testing.T) {
 	if len(rec.inputs) != 11 {
 		t.Errorf("agent ran %d times, want 11 (implement + tests + 8 rebuilds + 1 tests-fix)", len(rec.inputs))
 	}
-	// Phase 1 code review, 8 full rebuild cycles, the fix round's test
-	// review, and the parking test review: 1 + 2*8 + 1 + 1.
-	if len(rev.inputs) != 19 {
-		t.Errorf("reviewer ran %d times, want 19 (1 code + 8×[test + code] + fix-round test + parking test)", len(rev.inputs))
+	// Phase 1's gate approval, 8 full rebuild cycles, the fix round's test
+	// review, the gate re-check after the fix, and the parking test review:
+	// 1 + 2*8 + 1 + 1 + 1.
+	if len(rev.inputs) != 20 {
+		t.Errorf("reviewer ran %d times, want 20 (1 code + 8×[test + code] + fix-round test + gate re-check + parking test)", len(rev.inputs))
 	}
 	env.AssertExpectations(t)
 }
@@ -5048,8 +5115,9 @@ func TestFeatureDevWorkflowTesterReplyRelayedToReview(t *testing.T) {
 	rec := &agentRecorder{env: env, result: activities.AgentRunResult{Text: "the handler fix is outside my test-only scope"}}
 	rec.record()
 	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
-		{Approved: true}, // phase 1 code review
+		{Approved: true}, // code gate on the first green pass
 		{Approved: false, Comments: "name the helper"}, // test review requests changes
+		{Approved: true}, // code gate on the post-fix green pass
 		{Approved: true}, // test review approves
 	}}
 	rev.record()
@@ -5064,8 +5132,8 @@ func TestFeatureDevWorkflowTesterReplyRelayedToReview(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(rev.inputs) != 3 {
-		t.Fatalf("reviewer ran %d times, want 3 (code + test + test)", len(rev.inputs))
+	if len(rev.inputs) != 4 {
+		t.Fatalf("reviewer ran %d times, want 4 (code gate + test + code gate + test)", len(rev.inputs))
 	}
 	// The code review carries the dev agent's latest reply — the relay the
 	// completeness contract reads skips from; the test reviews carry the
@@ -5521,7 +5589,9 @@ func TestFeatureDevWorkflowDiscoveryNoDeliveryParks(t *testing.T) {
 	rec := &agentRecorder{env: env}
 	rec.record()
 
-	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	// The killed discovery parks ahead of the first green pass, so no
+	// reviewer dispatches — the registration is optional.
+	rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
 	disc, suiteRec := stubTestPhase(env)

@@ -1569,15 +1569,17 @@ func TestFeatureDevWorkflowJailTaskThreaded(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 
+	// The tests round opens before the code gate (the gate rides the green
+	// suite), so the fix prompt is the third round.
 	if len(rec.inputs) != 3 {
-		t.Fatalf("agent ran %d times, want 3 (implement, implement-fix, tests)", len(rec.inputs))
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, implement-fix)", len(rec.inputs))
 	}
 	wantFix, err := template.ImplementFix("duplicate grant entry", template.Jail{Touches: true})
 	if err != nil {
 		t.Fatalf("build expected fix prompt: %v", err)
 	}
-	if rec.inputs[1].Prompt != wantFix {
-		t.Errorf("fix prompt = %q, want %q", rec.inputs[1].Prompt, wantFix)
+	if rec.inputs[2].Prompt != wantFix {
+		t.Errorf("fix prompt = %q, want %q", rec.inputs[2].Prompt, wantFix)
 	}
 	if len(rev.inputs) != 3 {
 		t.Fatalf("reviewer ran %d times, want 3 (two code reviews, test review)", len(rev.inputs))

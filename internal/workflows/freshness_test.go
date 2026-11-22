@@ -54,7 +54,10 @@ func TestSuiteStale(t *testing.T) {
 // postdates a never-run suite — structurally stale, independent of the
 // test environment's clock, which sits still across back-to-back activity
 // completions and would collapse a mainline baseline-plus-round run to
-// equal stamps.
+// equal stamps. The code gate now rides the loop's green branch, so a
+// reviewer park can no longer precede the first suite execution; the park
+// here is the stuck tests round — the first agent round after the
+// implement round that stamped the edit — dying before any suite ran.
 func TestParkRunsSuiteFreshnessGate(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -87,12 +90,13 @@ func TestParkRunsSuiteFreshnessGate(t *testing.T) {
 			env := newTestEnv(t)
 			env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 				Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil).Once()
-			rec := &agentRecorder{env: env}
-			rec.record()
-			rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
-				{NeedsMaintainer: true, Comments: "needs the maintainer's secret"},
+			rec := &agentRecorder{env: env, script: []agentStep{
+				// implement: stamps the edit the freshness gate measures
+				{result: activities.AgentRunResult{Text: "done", SessionID: "sess-1"}},
+				// tests: dies stuck — a park, never re-run
+				{err: errStuckStub},
 			}}
-			rev.record()
+			rec.record()
 			_, suiteRec := stubTestPhase(env)
 			// No baseline on a validated continue: the park's forced run is
 			// the only suite execution, and it takes the scripted outcome.
@@ -109,8 +113,9 @@ func TestParkRunsSuiteFreshnessGate(t *testing.T) {
 			}
 			for _, want := range []string{
 				ErrAwaitingMaintainer.Error(),
-				"code review halted the run",
-				"needs the maintainer's secret",
+				"agent round stuck",
+				`stage "tests"`,
+				errStuckStub.Error(),
 				c.wantSuffix,
 			} {
 				if !strings.Contains(err.Error(), want) {
@@ -125,9 +130,10 @@ func TestParkRunsSuiteFreshnessGate(t *testing.T) {
 			if got := suiteRec.runs[0]; got.Command != "go test ./..." || got.WorktreePath != "/wt/issue-42" {
 				t.Errorf("freshness run = %+v, want the resolved command in the run's worktree", got)
 			}
-			// The park ends the run: no fix round after the halted review.
-			if len(rec.inputs) != 1 {
-				t.Errorf("agent ran %d times, want 1 (implement only — the park precedes any fix round)", len(rec.inputs))
+			// The park ends the run: the stuck round is the recorder's second
+			// and final input — no fix round follows it.
+			if len(rec.inputs) != 2 {
+				t.Errorf("agent ran %d times, want 2 (implement, the stuck tests round; the park precedes any fix round)", len(rec.inputs))
 			}
 			env.AssertExpectations(t)
 		})
