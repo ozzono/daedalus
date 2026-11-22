@@ -906,12 +906,15 @@ func (c Config) AIMemoryStateDir() (string, error) {
 
 // TestOutputConfig toggles dumping each native test suite's complete
 // combined output into a worktree file. Off (the section absent, or
-// enabled: false — the default), no file is written and the run behaves
-// byte-identically to before. On, RunTestSuiteActivity writes the full
+// enabled: false — the default), green rounds write no file and behave
+// byte-identically to before; a red round still dumps to
+// DefaultTestOutputDir, because a red whose complete record no jailed
+// round can read starves the entry classification (see
+// RunTestSuiteActivity). On, RunTestSuiteActivity writes the full
 // output to <dir>/<timestamp>.log in the run's worktree and names the path
 // to the jailed tester and reviewer — a worktree-relative dir puts the dump
 // inside the ai-jail sandbox's only mounted tree, so the fix loop holding a
-// transport-bounded tail can read the complete record (the task-log
+// transport-bounded excerpt can read the complete record (the task-log
 // pointer is decorative to a jailed agent; the daemon's task-log dir is
 // not mounted).
 // Dir empty keeps DefaultTestOutputDir. Unlike bug_filing's files, a dump

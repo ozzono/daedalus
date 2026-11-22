@@ -3969,9 +3969,10 @@ func TestRunNativeTestsActivityFail(t *testing.T) {
 // test output at or under the transport limit (testOutputTailLimit) reaches
 // the activity result complete — no truncation marker, no byte bound — so a
 // tests-fix round digests the whole failure, head and tail alike. Over-limit
-// output follows the other contract: boundedOutput reduces it to a marker
-// plus the tail, with the complete record already in the task log (pinned on
-// RunTestSuiteActivity and on boundedOutput directly).
+// output follows the other contract: boundedOutput reduces it to both ends
+// — the first and last testOutputTailLimit bytes around a marker — with the
+// complete record already in the task log (pinned on RunTestSuiteActivity
+// and on boundedOutput directly).
 func TestRunNativeTestsActivityCarriesUnderLimitLogsComplete(t *testing.T) {
 	newStubLog(t)
 	stubBin(t, "go", `head -c 100000 /dev/zero | tr '\0' 'x'; echo 'FAIL: at the end'; exit 1`)
@@ -4303,24 +4304,27 @@ func TestRunTestSuiteActivity(t *testing.T) {
 	})
 }
 
-// hugeSuiteCommand returns a shell command whose combined output is a
-// HEAD-ONLY sentinel line, fill bytes of filler, and a failing tail line —
+// hugeSuiteCommand returns a shell command whose combined output is a HEAD
+// sentinel line, fill bytes of filler, and a tail sentinel line —
 // deterministic byte total, head and tail straddling the transport bound —
-// plus that total for marker assertions.
-func hugeSuiteCommand() (command string, head, tail string, total int) {
-	head, tail = "HEAD-ONLY-SENTINEL", "FAIL: at the end"
+// plus that total for marker assertions. exitCode picks the verdict: 1
+// makes a red round, 0 a green one.
+func hugeSuiteCommand(exitCode int) (command string, head, tail string, total int) {
+	head, tail = "HEAD-SENTINEL", "THE-END-SENTINEL"
 	const fill = 600000
-	command = fmt.Sprintf("printf '%s\\n'; head -c %d /dev/zero | tr '\\0' 'y'; printf '\\n%s\\n'; exit 1", head, fill, tail)
+	command = fmt.Sprintf("printf '%s\\n'; head -c %d /dev/zero | tr '\\0' 'y'; printf '\\n%s\\n'; exit %d", head, fill, tail, exitCode)
 	total = len(head) + 1 + fill + 1 + len(tail) + 1
 	return command, head, tail, total
 }
 
 // TestBoundedOutput pins the transport-bounding contract at the function
 // level: output that fits the limit travels byte-identical; larger output
-// becomes a marker line — the true total size, the fact of the cut, and
-// (when one was written) the task-log path holding the complete record —
-// followed by exactly the final testOutputTailLimit bytes, so the end of
-// the run (where failures live) always survives.
+// keeps both ends — exactly the first testOutputTailLimit bytes, then a
+// marker line (the true total size, the fact of the cut, and when one was
+// written the path holding the complete record), then exactly the final
+// testOutputTailLimit bytes — so the head (where a multi-package suite's
+// failure blocks live) and the tail (where the summary trails last) both
+// survive the bound.
 func TestBoundedOutput(t *testing.T) {
 	t.Run("fits the limit, travels complete", func(t *testing.T) {
 		out := strings.Repeat("x", testOutputTailLimit-1)
@@ -4338,37 +4342,36 @@ func TestBoundedOutput(t *testing.T) {
 		}
 	})
 
-	t.Run("over the limit becomes marker plus tail", func(t *testing.T) {
-		head, tail := "HEAD-ONLY-SENTINEL\n", "FAIL: at the end\n"
+	t.Run("over the limit keeps both ends around the marker", func(t *testing.T) {
+		head, tail := "HEAD-SENTINEL\n", "THE-END-SENTINEL\n"
 		out := head + strings.Repeat("y", testOutputTailLimit) + tail
 		got := boundedOutput("", out)
-		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; last %d bytes follow]\n",
+		if !strings.HasPrefix(got, out[:testOutputTailLimit]) {
+			t.Errorf("bounded output lost the head: the first %d bytes must travel verbatim (where multi-package failure blocks live)", testOutputTailLimit)
+		}
+		if !strings.HasSuffix(got, out[len(out)-testOutputTailLimit:]) {
+			t.Errorf("bounded output lost the tail: the last %d bytes must travel verbatim (where the summary trails)", testOutputTailLimit)
+		}
+		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow]\n",
 			len(out), testOutputTailLimit)
-		if !strings.HasPrefix(got, wantMarker) {
-			t.Errorf("marker = %q, want %q (true total, the cut, no path — none was written)", firstLine(got), wantMarker)
-		}
-		if got != wantMarker+out[len(out)-testOutputTailLimit:] {
-			t.Errorf("body after the marker is not the final %d bytes verbatim", testOutputTailLimit)
-		}
-		if strings.Contains(got, head) {
-			t.Error("bounded output carried the head; over-limit output must keep the tail, not the head")
-		}
-		if !strings.HasSuffix(got, tail) {
-			t.Error("bounded output lost the tail (where failures live)")
+		if want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]; got != want {
+			t.Errorf("bounded output = %d bytes, want %d — the first %d bytes, the marker, then the last %d bytes",
+				len(got), len(want), testOutputTailLimit, testOutputTailLimit)
 		}
 	})
 
-	t.Run("over the limit names the task log", func(t *testing.T) {
+	t.Run("over the limit names the full record", func(t *testing.T) {
 		out := strings.Repeat("y", testOutputTailLimit+10)
 		const path = "/tmp/daedalus/wf-1.log"
 		got := boundedOutput(path, out)
-		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; last %d bytes follow; full output: %s]\n",
-			len(out), testOutputTailLimit, path)
-		if !strings.HasPrefix(got, wantMarker) {
-			t.Errorf("marker = %q, want %q (naming the task log holding the complete record)", firstLine(got), wantMarker)
+		if !strings.Contains(got, fmt.Sprintf("; full output: %s]", path)) {
+			t.Errorf("marker does not name the path holding the complete record: %q", path)
 		}
-		if !strings.HasSuffix(got, out[len(out)-testOutputTailLimit:]) {
-			t.Error("bounded output lost the tail")
+		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow; full output: %s]\n",
+			len(out), testOutputTailLimit, path)
+		if want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]; got != want {
+			t.Errorf("bounded output = %d bytes, want %d — the first %d bytes, the marker naming %q, then the last %d bytes",
+				len(got), len(want), testOutputTailLimit, path, testOutputTailLimit)
 		}
 	})
 }
@@ -4383,20 +4386,23 @@ func firstLine(s string) string {
 }
 
 // TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs pins the
-// payload-limit contract end to end, inside a real activity context: output
-// past the transport limit lands complete in the run's task log BEFORE the
-// result is bounded (the head the result loses must survive in the record),
-// while Logs carries the marker naming that exact path plus the final bytes
-// — a failing suite stays a red round, not a system error.
+// payload-limit contract end to end, inside a real activity context: a red
+// round's over-limit output lands complete in the run's task log BEFORE the
+// result is bounded (the record never loses a byte), the bounded Logs keep
+// both ends around the marker, and the red round — dumping off, here —
+// still dumps the complete record into the worktree's default
+// .daedalus/test-output dir, whose path the marker names. A failing suite
+// stays a red round, not a system error.
 func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
 	dir := useTaskLogDir(t)
-	command, head, tail, total := hugeSuiteCommand()
+	command, head, tail, total := hugeSuiteCommand(1)
+	wt := t.TempDir()
 
 	suite := &testsuite.WorkflowTestSuite{}
 	env := suite.NewTestActivityEnvironment()
 	env.RegisterActivity(RunTestSuiteActivity)
 	v, err := env.ExecuteActivity(RunTestSuiteActivity, TestRunInput{
-		WorktreePath: t.TempDir(),
+		WorktreePath: wt,
 		Command:      command,
 	})
 	if err != nil {
@@ -4409,56 +4415,83 @@ func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
 	if res.Passed {
 		t.Error("Passed = true, want false on non-zero exit")
 	}
-	if !strings.Contains(res.Logs, tail) {
-		t.Error("bounded logs lost the tail (where failures live)")
+	if !strings.Contains(res.Logs, head) {
+		t.Error("bounded logs lost the head (where multi-package failure blocks live)")
 	}
-	if strings.Contains(res.Logs, head) {
-		t.Error("logs carried over-limit output complete; want the bounded tail")
+	if !strings.Contains(res.Logs, tail) {
+		t.Error("bounded logs lost the tail (where the summary trails)")
 	}
 	if !strings.Contains(res.Logs, fmt.Sprintf("%d bytes total", total)) {
-		t.Errorf("marker does not name the true output size %d: %q", total, firstLine(res.Logs))
+		t.Errorf("marker does not name the true output size %d (logs %d bytes)", total, len(res.Logs))
 	}
 	m := regexp.MustCompile(`full output: ([^\]]+)\]`).FindStringSubmatch(res.Logs)
 	if m == nil {
-		t.Fatalf("marker does not name the task log: %q", firstLine(res.Logs))
+		t.Fatalf("marker does not name the complete record (logs %d bytes)", len(res.Logs))
 	}
-	if filepath.Dir(m[1]) != dir {
-		t.Errorf("marker names %q, outside the configured task-log dir %q", m[1], dir)
+	if m[1] != res.DumpPath {
+		t.Errorf("marker names %q, want the dump path %q", m[1], res.DumpPath)
 	}
-	data, err := os.ReadFile(m[1])
+	if dumpRe := regexp.MustCompile(`^\.daedalus/test-output/\d{8}-\d{6}\.log$`); !dumpRe.MatchString(res.DumpPath) {
+		t.Fatalf("DumpPath = %q, want the default-dir dump a red round writes even with dumping off", res.DumpPath)
+	}
+	data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
 	if err != nil {
-		t.Fatalf("the path in the marker (%q) is not readable: %v", m[1], err)
+		t.Fatalf("the dump (%q) is not readable: %v", res.DumpPath, err)
 	}
-	record := string(data)
-	if !strings.Contains(record, head) || !strings.Contains(record, tail) {
+	if record := string(data); !strings.Contains(record, head) || !strings.Contains(record, tail) {
+		t.Errorf("the dump lacks the complete record (head or tail missing): %d bytes, want %d", len(record), total)
+	}
+	// The task log still holds the complete record, written before anything
+	// was bounded.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("task-log dir holds %d entries, want the one suite log", len(entries))
+	}
+	data, err = os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record := string(data); !strings.Contains(record, head) || !strings.Contains(record, tail) {
 		t.Errorf("the task log lacks the complete record (head or tail missing): %d bytes", len(record))
 	}
 }
 
 // TestRunTestSuiteActivityHugeOutputNoTaskLog pins the unit-test path:
-// outside a real activity context no task log exists, so over-limit output
-// still bounds and the marker names the cut without naming any path — and
-// no task-log file appears.
+// outside a real activity context no task log exists, and a green round
+// with dumping off writes no dump — so over-limit output still bounds, the
+// marker names the cut without naming any path, and neither a task-log file
+// nor a default-dir dump appears.
 func TestRunTestSuiteActivityHugeOutputNoTaskLog(t *testing.T) {
 	dir := useTaskLogDir(t)
-	command, head, tail, _ := hugeSuiteCommand()
+	command, head, tail, _ := hugeSuiteCommand(0)
+	wt := t.TempDir()
 
 	res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
-		WorktreePath: t.TempDir(),
+		WorktreePath: wt,
 		Command:      command,
 	})
 	if err != nil {
-		t.Fatalf("a failing suite must not be a system error, got %v", err)
+		t.Fatalf("RunTestSuiteActivity: %v", err)
 	}
-	if res.Passed {
-		t.Error("Passed = true, want false on non-zero exit")
+	if !res.Passed {
+		t.Error("Passed = false, want true on exit 0")
 	}
-	if !strings.Contains(res.Logs, tail) || strings.Contains(res.Logs, head) {
-		t.Errorf("logs not bounded to the tail: %d bytes, head present = %v, tail present = %v",
-			len(res.Logs), strings.Contains(res.Logs, head), strings.Contains(res.Logs, tail))
+	if !strings.Contains(res.Logs, head) || !strings.Contains(res.Logs, tail) {
+		t.Errorf("bounded logs lost an end: head present = %v, tail present = %v (%d bytes)",
+			strings.Contains(res.Logs, head), strings.Contains(res.Logs, tail), len(res.Logs))
+	}
+	if res.DumpPath != "" {
+		t.Errorf("DumpPath = %q, want empty on a green round with dumping off", res.DumpPath)
 	}
 	if strings.Contains(res.Logs, "full output") {
-		t.Errorf("marker names a task log none was written: %q", firstLine(res.Logs))
+		t.Errorf("marker names a full record none was written: %q",
+			regexp.MustCompile(`\[daedalus: suite output exceeds[^\]]*\]`).FindString(res.Logs))
+	}
+	if _, err := os.Stat(filepath.Join(wt, config.DefaultTestOutputDir)); !os.IsNotExist(err) {
+		t.Errorf("green round wrote a default-dir dump with dumping off: %v", err)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -4485,15 +4518,17 @@ func gitInfoExclude(t *testing.T, wt string) string {
 	return path
 }
 
-// TestRunTestSuiteActivityOutputDump pins the suite-output dump contract:
-// off (OutputDir empty) writes nothing at all; on, the complete combined
-// output lands at <dir>/<timestamp>.log inside the worktree and DumpPath
-// names it worktree-relative; a same-second collision gains a -2 suffix,
-// never an overwrite; and a failed dump is best-effort — DumpPath empty,
-// the verdict untouched. A real git repository backs the enabled case, so
-// the .git/info/exclude side effect is asserted too.
+// TestRunTestSuiteActivityOutputDump pins the suite-output dump contract
+// for green rounds: off (OutputDir empty) writes nothing at all; on, the
+// complete combined output lands at <dir>/<timestamp>.log inside the
+// worktree and DumpPath names it worktree-relative; a same-second collision
+// gains a -2 suffix, never an overwrite; and a failed dump is best-effort —
+// DumpPath empty, the verdict untouched. A real git repository backs the
+// enabled case, so the .git/info/exclude side effect is asserted too. The
+// red-round contract — a dump to the default dir even with dumping off — is
+// pinned by TestRunTestSuiteActivityRedDumpsToDefaultDir.
 func TestRunTestSuiteActivityOutputDump(t *testing.T) {
-	t.Run("off writes nothing", func(t *testing.T) {
+	t.Run("off writes nothing on a green round", func(t *testing.T) {
 		newStubLog(t)
 		wt := t.TempDir()
 		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
@@ -4649,13 +4684,74 @@ func TestRunTestSuiteActivityOutputDump(t *testing.T) {
 	})
 }
 
+// TestRunTestSuiteActivityRedDumpsToDefaultDir pins the red-round record
+// contract with dumping off: a failing suite dumps its complete combined
+// output into the worktree's default .daedalus/test-output dir (a red whose
+// full record no jailed round can read starves triage), DumpPath names it
+// worktree-relative, and the dump stays best-effort — a failed write leaves
+// DumpPath empty and the ordinary red verdict untouched.
+func TestRunTestSuiteActivityRedDumpsToDefaultDir(t *testing.T) {
+	t.Run("red round dumps with dumping off", func(t *testing.T) {
+		newStubLog(t)
+		wt := t.TempDir()
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: wt,
+			Command:      "echo 'HEAD of a red suite'; echo 'FAIL: TestBoom' >&2; exit 2",
+		})
+		if err != nil {
+			t.Fatalf("RunTestSuiteActivity: %v", err)
+		}
+		if res.Passed {
+			t.Error("Passed = true, want false on non-zero exit")
+		}
+		dumpRe := regexp.MustCompile(`^\.daedalus/test-output/\d{8}-\d{6}\.log$`)
+		if !dumpRe.MatchString(res.DumpPath) {
+			t.Fatalf("DumpPath = %q, want a worktree-relative <timestamp>.log under the default .daedalus/test-output dir", res.DumpPath)
+		}
+		data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
+		if err != nil {
+			t.Fatalf("read dump: %v", err)
+		}
+		if !strings.Contains(string(data), "HEAD of a red suite") || !strings.Contains(string(data), "FAIL: TestBoom") {
+			t.Errorf("dump %q lacks the complete combined output (stdout or stderr missing)", data)
+		}
+		// The output fits the transport, so Logs carries it complete too.
+		if !strings.Contains(res.Logs, "FAIL: TestBoom") {
+			t.Errorf("logs %q should contain failure output", res.Logs)
+		}
+	})
+
+	t.Run("failed default dump is best-effort", func(t *testing.T) {
+		newStubLog(t)
+		wt := t.TempDir()
+		// A regular file where the default dump dir's parent would go makes
+		// MkdirAll fail — the dump gives up, the suite stays red.
+		if err := os.WriteFile(filepath.Join(wt, ".daedalus"), []byte("in the way"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: wt,
+			Command:      "echo 'FAIL: TestBoom' >&2; exit 1",
+		})
+		if err != nil {
+			t.Fatalf("a failed dump must not fail the suite, got %v", err)
+		}
+		if res.DumpPath != "" {
+			t.Errorf("DumpPath = %q, want empty after the failed dump", res.DumpPath)
+		}
+		if res.Passed || !strings.Contains(res.Logs, "FAIL: TestBoom") {
+			t.Errorf("result = %+v, want the ordinary red result with its logs", res)
+		}
+	})
+}
+
 // TestRunTestSuiteActivityHugeOutputDumpNamesWorktreeRecord pins the
 // over-limit contract with dumping on: the marker names the worktree dump
 // — readable by a jailed agent — instead of the task log, and the dump
 // file itself holds the complete record the result lost.
 func TestRunTestSuiteActivityHugeOutputDumpNamesWorktreeRecord(t *testing.T) {
 	dir := useTaskLogDir(t)
-	command, head, tail, total := hugeSuiteCommand()
+	command, head, tail, total := hugeSuiteCommand(1)
 	wt := t.TempDir()
 
 	suite := &testsuite.WorkflowTestSuite{}
@@ -5566,7 +5662,9 @@ exit 0`)
 // wiring: with dumping on and DAEDALUS_TEST_OUTPUT_MIRROR set, the dump
 // is copied into the host mirror under its dump name (best-effort — the
 // verdict is untouched either way); with the env absent, or dumping off,
-// nothing is mirrored.
+// nothing is mirrored — including the default-dir dump a red round writes
+// with dumping off (the mirror env is only exported when test_output is
+// on).
 func TestRunTestSuiteActivityOutputMirror(t *testing.T) {
 	t.Run("enabled mirrors the dump", func(t *testing.T) {
 		newStubLog(t)
@@ -5623,6 +5721,26 @@ func TestRunTestSuiteActivityOutputMirror(t *testing.T) {
 		}
 		if _, err := os.Stat(mirror); !os.IsNotExist(err) {
 			t.Errorf("mirror dir created with dumping off: %v", err)
+		}
+	})
+
+	t.Run("config-off red dump mirrors nothing", func(t *testing.T) {
+		newStubLog(t)
+		mirror := filepath.Join(t.TempDir(), "mirror")
+		t.Setenv(config.TestOutputMirrorEnv, mirror)
+
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: t.TempDir(),
+			Command:      "echo red; exit 1",
+		})
+		if err != nil {
+			t.Fatalf("RunTestSuiteActivity: %v", err)
+		}
+		if res.Passed || res.DumpPath == "" {
+			t.Errorf("result = %+v, want a red round whose default-dir dump was written", res)
+		}
+		if _, err := os.Stat(mirror); !os.IsNotExist(err) {
+			t.Errorf("mirror dir created for the config-off red dump: %v", err)
 		}
 	})
 }
