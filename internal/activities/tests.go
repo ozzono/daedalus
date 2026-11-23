@@ -42,12 +42,13 @@ type TestResult struct {
 	// against the previous round) to the reviewer.
 	Coverage string
 	// DumpPath is the worktree-relative path of the file holding the
-	// suite's complete combined output (a test_output-enabled suite, or a
-	// red round — which dumps to the default dir even with dumping off —
-	// and the write succeeded); empty otherwise — the best-effort write
-	// failed, in which case the task log alone holds the complete record,
-	// exactly as before. Inside the run's worktree, so a jailed tester,
-	// reviewer, or classifier can read it.
+	// suite's complete combined output (every suite round dumps —
+	// test_output-enabled rounds to the configured dir, dumping-off
+	// rounds to the default dir — when the write succeeded); empty
+	// otherwise — the best-effort write failed, in which case the task
+	// log alone holds the complete record, exactly as before. Inside the
+	// run's worktree, so a jailed tester, reviewer, or classifier can
+	// read it.
 	DumpPath string
 	// TimedOut marks a verdict-less round: the suite executed but never
 	// finished within its ceiling, so nothing here is a verdict — Passed
@@ -154,11 +155,10 @@ type TestRunInput struct {
 	// scheduling deployment and carried through the pipeline input — never
 	// worker env, since a shared test queue can land the suite on a
 	// foreign deployment's worker whose env would name the wrong dir).
-	// Empty means dumping is off: green rounds write nothing and come back
-	// byte-identical to before, but a red round still dumps to
-	// config.DefaultTestOutputDir — a red whose complete record no jailed
-	// round can read starves triage (see RunTestSuiteActivity). It rides
-	// the same config→pipeline-input route as shared_test_queue (one
+	// Empty means dumping is off: the round still dumps to
+	// config.DefaultTestOutputDir — a round whose complete record no
+	// jailed round can read starves triage (see RunTestSuiteActivity). It
+	// rides the same config→pipeline-input route as shared_test_queue (one
 	// config drives the scheduling end).
 	OutputDir string
 }
@@ -247,13 +247,13 @@ func RunTestSuiteActivity(ctx context.Context, input TestRunInput) (TestResult, 
 	logPath := appendTaskLog(ctx, fmt.Sprintf("test suite exited after %s: %s",
 		time.Since(start).Round(time.Second), command), out.String())
 	// Suite-output dump: the complete record also lands in the worktree,
-	// where the jailed tester, reviewer, and classifier can read it.
-	// test_output-enabled suites dump every round; a red round dumps even
-	// when the config keeps dumping off (default dir) — a red whose
-	// complete record no jailed round can read starves the entry
-	// classification into parking instead of routing. Best-effort as
-	// ever — a failed dump leaves DumpPath empty and the task log holding
-	// the complete record, and never changes the verdict.
+	// where the jailed tester, reviewer, and classifier can read it —
+	// every round, green included and dumping-off included (default dir
+	// when the config keeps dumping off): a round whose complete record
+	// no jailed round can read starves the entry classification into
+	// parking instead of routing. Best-effort as ever — a failed dump
+	// leaves DumpPath empty and the task log holding the complete record,
+	// and never changes the verdict.
 	fullLogPath := logPath
 	red := false
 	if err != nil && !isWaitDelay(err) {
@@ -264,7 +264,7 @@ func RunTestSuiteActivity(ctx context.Context, input TestRunInput) (TestResult, 
 		red = true
 	}
 	dumpDir := input.OutputDir
-	if dumpDir == "" && red {
+	if dumpDir == "" {
 		dumpDir = config.DefaultTestOutputDir
 	}
 	if dumpDir != "" {
@@ -275,7 +275,7 @@ func RunTestSuiteActivity(ctx context.Context, input TestRunInput) (TestResult, 
 		// Post-dump mirror (test_output.mirror), the same best-effort
 		// contract as the dump itself: a mirror failure leaves the task
 		// log and the worktree dump holding the complete record and never
-		// changes the verdict. The config-off red dump mirrors nothing —
+		// changes the verdict. The config-off dump mirrors nothing —
 		// the mirror env is only exported when test_output is on.
 		if input.OutputDir != "" {
 			mirrorToHost(ctx, input.WorktreePath, input.OutputDir, os.Getenv(config.TestOutputMirrorEnv))

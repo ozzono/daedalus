@@ -883,15 +883,16 @@ bug_filing:
   dir: ""
   mirror: ""
 
-# Native test-suite output dumping. Off by default (the section absent, or
-# enabled: false): green rounds write nothing and suite output reaches the
-# run's task log only, as before — but a failing round still dumps its
-# complete combined output to the default .daedalus/test-output path, so
-# the entry classification and every jailed round can always read a red's
-# full record. When enabled, every suite execution writes its
-# complete combined output to <dir>/<timestamp>.log in the run's worktree
-# (a same-second collision gains a -2, -3, … suffix, never an overwrite)
-# and the run's tester and reviewer are told the path — a worktree-relative
+# Native test-suite output dumping. Dumping is unconditional: every suite
+# execution, green included, writes its complete combined output to
+# <dir>/<timestamp>.log in the run's worktree (a same-second collision
+# gains a -2, -3, … suffix, never an overwrite) and the run's tester and
+# reviewer are told the path, so the entry classification and every jailed
+# round can always read the full record. Off by default (the section
+# absent, or enabled: false), dir is the default .daedalus/test-output
+# path and nothing mirrors; the section shapes the dumping, it does not
+# switch it off. Enabling applies a configured dir and, when set, mirrors
+# the dumps to the host. A worktree-relative
 # dir puts the dump inside the agent sandbox's only mounted tree, so a fix
 # loop holding a transport-bounded excerpt can read the full record. Files
 # accumulate in the worktree; the run's worktree cleanup disposes of them.

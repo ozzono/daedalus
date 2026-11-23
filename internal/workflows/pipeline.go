@@ -124,7 +124,8 @@ type PipelineInput struct {
 	// TestOutputDir is the worktree-relative folder each suite run's
 	// complete output is dumped into (config test_output, resolved at
 	// start). Empty — dumping off, or a run whose input predates the
-	// field — means no dump, byte-identical behavior. It rides the
+	// field — still dumps, into the activity's DefaultTestOutputDir
+	// fallback; the field only moves the dumps elsewhere. It rides the
 	// pipeline input, not worker env: with a shared test queue a foreign
 	// deployment's worker may run the suite, and env would apply the
 	// wrong deployment's dir.

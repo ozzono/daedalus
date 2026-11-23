@@ -4461,12 +4461,14 @@ func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
 
 // TestRunTestSuiteActivityHugeOutputNoTaskLog pins the unit-test path:
 // outside a real activity context no task log exists, and a green round
-// with dumping off writes no dump — so over-limit output still bounds, the
-// marker names the cut without naming any path, and neither a task-log file
-// nor a default-dir dump appears.
+// with dumping off still dumps the complete record into the worktree's
+// default .daedalus/test-output dir — so over-limit output still bounds,
+// the marker names the worktree dump (never the nonexistent task log), no
+// task-log file appears, and the dump itself holds the whole record the
+// bounded Logs cut the middle from.
 func TestRunTestSuiteActivityHugeOutputNoTaskLog(t *testing.T) {
 	dir := useTaskLogDir(t)
-	command, head, tail, _ := hugeSuiteCommand(0)
+	command, head, tail, total := hugeSuiteCommand(0)
 	wt := t.TempDir()
 
 	res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
@@ -4483,15 +4485,28 @@ func TestRunTestSuiteActivityHugeOutputNoTaskLog(t *testing.T) {
 		t.Errorf("bounded logs lost an end: head present = %v, tail present = %v (%d bytes)",
 			strings.Contains(res.Logs, head), strings.Contains(res.Logs, tail), len(res.Logs))
 	}
-	if res.DumpPath != "" {
-		t.Errorf("DumpPath = %q, want empty on a green round with dumping off", res.DumpPath)
+	if !strings.Contains(res.Logs, fmt.Sprintf("%d bytes total", total)) {
+		t.Errorf("marker does not name the true output size %d (logs %d bytes)", total, len(res.Logs))
 	}
-	if strings.Contains(res.Logs, "full output") {
-		t.Errorf("marker names a full record none was written: %q",
-			regexp.MustCompile(`\[daedalus: suite output exceeds[^\]]*\]`).FindString(res.Logs))
+	m := regexp.MustCompile(`full output: ([^\]]+)\]`).FindStringSubmatch(res.Logs)
+	if m == nil {
+		t.Fatalf("marker does not name the complete record (logs %d bytes)", len(res.Logs))
 	}
-	if _, err := os.Stat(filepath.Join(wt, config.DefaultTestOutputDir)); !os.IsNotExist(err) {
-		t.Errorf("green round wrote a default-dir dump with dumping off: %v", err)
+	if m[1] != res.DumpPath {
+		t.Errorf("marker names %q, want the dump path %q", m[1], res.DumpPath)
+	}
+	if dumpRe := regexp.MustCompile(`^\.daedalus/test-output/\d{8}-\d{6}\.log$`); !dumpRe.MatchString(res.DumpPath) {
+		t.Fatalf("DumpPath = %q, want the default-dir dump a green round writes with dumping off", res.DumpPath)
+	}
+	data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
+	if err != nil {
+		t.Fatalf("the dump (%q) is not readable: %v", res.DumpPath, err)
+	}
+	if record := string(data); len(record) != total || !strings.Contains(record, head) || !strings.Contains(record, tail) {
+		t.Errorf("the dump is not the complete record: %d bytes, want %d (head or tail missing)", len(record), total)
+	}
+	if strings.Contains(res.Logs, dir) {
+		t.Errorf("marker names the task log %q no context created: %q", dir, firstLine(res.Logs))
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -4519,36 +4534,15 @@ func gitInfoExclude(t *testing.T, wt string) string {
 }
 
 // TestRunTestSuiteActivityOutputDump pins the suite-output dump contract
-// for green rounds: off (OutputDir empty) writes nothing at all; on, the
-// complete combined output lands at <dir>/<timestamp>.log inside the
-// worktree and DumpPath names it worktree-relative; a same-second collision
-// gains a -2 suffix, never an overwrite; and a failed dump is best-effort —
-// DumpPath empty, the verdict untouched. A real git repository backs the
-// enabled case, so the .git/info/exclude side effect is asserted too. The
-// red-round contract — a dump to the default dir even with dumping off — is
-// pinned by TestRunTestSuiteActivityRedDumpsToDefaultDir.
+// with dumping on: the complete combined output lands at
+// <dir>/<timestamp>.log inside the worktree and DumpPath names it
+// worktree-relative; a same-second collision gains a -2 suffix, never an
+// overwrite; and a failed dump is best-effort — DumpPath empty, the
+// verdict untouched. A real git repository backs the enabled case, so the
+// .git/info/exclude side effect is asserted too. The dumping-off contract
+// — every round dumps to the default dir — is pinned by
+// TestRunTestSuiteActivityDumpsToDefaultDir.
 func TestRunTestSuiteActivityOutputDump(t *testing.T) {
-	t.Run("off writes nothing on a green round", func(t *testing.T) {
-		newStubLog(t)
-		wt := t.TempDir()
-		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
-			WorktreePath: wt,
-			Command:      "echo 'suite green'",
-		})
-		if err != nil {
-			t.Fatalf("RunTestSuiteActivity: %v", err)
-		}
-		if res.DumpPath != "" {
-			t.Errorf("DumpPath = %q, want empty with dumping off", res.DumpPath)
-		}
-		if _, err := os.Stat(filepath.Join(wt, ".daedalus", "test-output")); !os.IsNotExist(err) {
-			t.Errorf("dump dir exists with dumping off: %v", err)
-		}
-		if !strings.Contains(res.Logs, "suite green") {
-			t.Errorf("logs %q should contain suite output", res.Logs)
-		}
-	})
-
 	t.Run("enabled writes the complete record, excluded from status", func(t *testing.T) {
 		newStubLog(t)
 		wt := gitRepo(t)
@@ -4684,13 +4678,44 @@ func TestRunTestSuiteActivityOutputDump(t *testing.T) {
 	})
 }
 
-// TestRunTestSuiteActivityRedDumpsToDefaultDir pins the red-round record
-// contract with dumping off: a failing suite dumps its complete combined
-// output into the worktree's default .daedalus/test-output dir (a red whose
-// full record no jailed round can read starves triage), DumpPath names it
-// worktree-relative, and the dump stays best-effort — a failed write leaves
-// DumpPath empty and the ordinary red verdict untouched.
-func TestRunTestSuiteActivityRedDumpsToDefaultDir(t *testing.T) {
+// TestRunTestSuiteActivityDumpsToDefaultDir pins the default-dir record
+// contract with dumping off: every round — green and red — dumps its
+// complete combined output into the worktree's default
+// .daedalus/test-output dir (a round whose full record no jailed round
+// can read starves triage), DumpPath names it worktree-relative, and the
+// dump stays best-effort — a failed write leaves DumpPath empty and the
+// ordinary verdict untouched, whatever color the round ran.
+func TestRunTestSuiteActivityDumpsToDefaultDir(t *testing.T) {
+	t.Run("green round dumps with dumping off", func(t *testing.T) {
+		newStubLog(t)
+		wt := t.TempDir()
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: wt,
+			Command:      "echo 'suite green'",
+		})
+		if err != nil {
+			t.Fatalf("RunTestSuiteActivity: %v", err)
+		}
+		if !res.Passed {
+			t.Error("Passed = false, want true on exit 0")
+		}
+		dumpRe := regexp.MustCompile(`^\.daedalus/test-output/\d{8}-\d{6}\.log$`)
+		if !dumpRe.MatchString(res.DumpPath) {
+			t.Fatalf("DumpPath = %q, want a worktree-relative <timestamp>.log under the default .daedalus/test-output dir", res.DumpPath)
+		}
+		data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
+		if err != nil {
+			t.Fatalf("read dump: %v", err)
+		}
+		if !strings.Contains(string(data), "suite green") {
+			t.Errorf("dump %q lacks the complete combined output", data)
+		}
+		// The output fits the transport, so Logs carries it complete too.
+		if !strings.Contains(res.Logs, "suite green") {
+			t.Errorf("logs %q should contain suite output", res.Logs)
+		}
+	})
+
 	t.Run("red round dumps with dumping off", func(t *testing.T) {
 		newStubLog(t)
 		wt := t.TempDir()
@@ -4721,7 +4746,30 @@ func TestRunTestSuiteActivityRedDumpsToDefaultDir(t *testing.T) {
 		}
 	})
 
-	t.Run("failed default dump is best-effort", func(t *testing.T) {
+	t.Run("failed default dump on a green round is best-effort", func(t *testing.T) {
+		newStubLog(t)
+		wt := t.TempDir()
+		// A regular file where the default dump dir would go makes MkdirAll
+		// fail — the dump gives up, the suite stays green.
+		if err := os.WriteFile(filepath.Join(wt, ".daedalus"), []byte("in the way"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: wt,
+			Command:      "echo 'suite green'",
+		})
+		if err != nil {
+			t.Fatalf("a failed dump must not fail the suite, got %v", err)
+		}
+		if res.DumpPath != "" {
+			t.Errorf("DumpPath = %q, want empty after the failed dump", res.DumpPath)
+		}
+		if !res.Passed || !strings.Contains(res.Logs, "suite green") {
+			t.Errorf("result = %+v, want the ordinary green result with its logs", res)
+		}
+	})
+
+	t.Run("failed default dump on a red round is best-effort", func(t *testing.T) {
 		newStubLog(t)
 		wt := t.TempDir()
 		// A regular file where the default dump dir's parent would go makes
@@ -5662,7 +5710,7 @@ exit 0`)
 // wiring: with dumping on and DAEDALUS_TEST_OUTPUT_MIRROR set, the dump
 // is copied into the host mirror under its dump name (best-effort — the
 // verdict is untouched either way); with the env absent, or dumping off,
-// nothing is mirrored — including the default-dir dump a red round writes
+// nothing is mirrored — including the default-dir dump every round writes
 // with dumping off (the mirror env is only exported when test_output is
 // on).
 func TestRunTestSuiteActivityOutputMirror(t *testing.T) {
@@ -5713,11 +5761,17 @@ func TestRunTestSuiteActivityOutputMirror(t *testing.T) {
 		mirror := filepath.Join(t.TempDir(), "mirror")
 		t.Setenv(config.TestOutputMirrorEnv, mirror)
 
-		if _, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
 			WorktreePath: t.TempDir(),
 			Command:      "echo 'suite green'",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("RunTestSuiteActivity: %v", err)
+		}
+		// The green round still dumps to the default dir — it just never
+		// mirrors, the mirror env being exported only when test_output is on.
+		if res.DumpPath == "" {
+			t.Errorf("DumpPath = %q, want the default-dir dump a green round writes with dumping off", res.DumpPath)
 		}
 		if _, err := os.Stat(mirror); !os.IsNotExist(err) {
 			t.Errorf("mirror dir created with dumping off: %v", err)
