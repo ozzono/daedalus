@@ -904,19 +904,20 @@ func (c Config) AIMemoryStateDir() (string, error) {
 	return ResolveMirror("ai_memory state_dir", dir)
 }
 
-// TestOutputConfig toggles dumping each native test suite's complete
-// combined output into a worktree file. Off (the section absent, or
-// enabled: false — the default), green rounds write no file and behave
-// byte-identically to before; a red round still dumps to
-// DefaultTestOutputDir, because a red whose complete record no jailed
-// round can read starves the entry classification (see
-// RunTestSuiteActivity). On, RunTestSuiteActivity writes the full
-// output to <dir>/<timestamp>.log in the run's worktree and names the path
-// to the jailed tester and reviewer — a worktree-relative dir puts the dump
-// inside the ai-jail sandbox's only mounted tree, so the fix loop holding a
-// transport-bounded excerpt can read the complete record (the task-log
-// pointer is decorative to a jailed agent; the daemon's task-log dir is
-// not mounted).
+// TestOutputConfig shapes the dumping each native test suite round does
+// into a worktree file. Dumping is unconditional: every round, green
+// included, RunTestSuiteActivity writes the complete combined output to
+// <dir>/<timestamp>.log in the run's worktree and names the path to the
+// jailed tester and reviewer, because a round whose complete record no
+// jailed round can read starves the entry classification — a
+// worktree-relative dir puts the dump inside the ai-jail sandbox's only
+// mounted tree, so the fix loop holding a transport-bounded excerpt can
+// read the complete record (the task-log pointer is decorative to a
+// jailed agent; the daemon's task-log dir is not mounted). Off (the
+// section absent, or enabled: false — the default), dir is
+// DefaultTestOutputDir and nothing mirrors; the section shapes the
+// dumping, it does not switch it off. On, the configured dir and mirror
+// take effect.
 // Dir empty keeps DefaultTestOutputDir. Unlike bug_filing's files, a dump
 // is transient and never part of the deliverable: the activity keeps the
 // dir out of `git status` via .git/info/exclude.

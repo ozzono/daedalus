@@ -737,20 +737,21 @@ CONFIGURATION REFERENCE
                         configured, a colon in dir (it is composed into the
                         jail's mount spec). Any other bytes render verbatim
                         into the round prompts
-  test_output           Suite-output dump toggle. Off by default (the
-                        section absent, or enabled: false), a failing
-                        round still dumps its complete combined output to
-                        the default .daedalus/test-output path (the red's
-                        record must stay readable inside the sandbox, or
-                        triage starves); green rounds write nothing beyond
-                        today's task log. When enabled, the
-                        native test suite execution each round writes its
-                        complete combined output to
+  test_output           Suite-output dump shape. Dumping is unconditional:
+                        the native test suite execution each round writes
+                        its complete combined output to
                         <test_output.dir>/<timestamp>.log in the run's
                         worktree and the run's tester, reviewer, and result
                         report are told the path — the fix loop can then
                         read the full record inside its sandbox instead of
-                        a transport-bounded excerpt. The dir is kept out of
+                        a transport-bounded excerpt (the record must stay
+                        readable inside the sandbox, or triage starves).
+                        Off by default (the section absent, or enabled:
+                        false), <test_output.dir> is the default
+                        .daedalus/test-output path and nothing mirrors; the
+                        section shapes the dumping, it does not switch it
+                        off. When enabled, a configured dir applies and
+                        mirroring goes live. The dir is kept out of
                         "git status" via .git/info/exclude, so the dump
                         never joins the deliverable diff; the run's
                         worktree cleanup removes it. dir empty keeps the

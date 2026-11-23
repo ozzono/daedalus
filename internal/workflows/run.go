@@ -1431,8 +1431,8 @@ func (r *pipelineRun) runSuite(command string) (activities.TestResult, error) {
 		// The dump relay: wherever Logs already travels — every fix
 		// prompt and reviewer round — a successful dump adds one line
 		// naming the file (worktree-relative, so a jailed agent can open
-		// it), even under the transport limit. Empty DumpPath (dumping
-		// off, or the best-effort write failed) adds nothing.
+		// it), even under the transport limit. Empty DumpPath (the
+		// best-effort write failed) adds nothing.
 		if result.DumpPath != "" {
 			result.Logs += "\nfull suite output: " + result.DumpPath + "\n"
 		}
