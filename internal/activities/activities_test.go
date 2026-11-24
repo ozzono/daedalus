@@ -4682,13 +4682,15 @@ func TestRunTestSuiteActivityOutputDump(t *testing.T) {
 // contract with dumping off: every round — green and red — dumps its
 // complete combined output into the worktree's default
 // .daedalus/test-output dir (a round whose full record no jailed round
-// can read starves triage), DumpPath names it worktree-relative, and the
+// can read starves triage), DumpPath names it worktree-relative, the
 // dump stays best-effort — a failed write leaves DumpPath empty and the
-// ordinary verdict untouched, whatever color the round ran.
+// ordinary verdict untouched, whatever color the round ran — and the
+// dump never joins the deliverable diff (the default dir is excluded
+// from `git status`).
 func TestRunTestSuiteActivityDumpsToDefaultDir(t *testing.T) {
 	t.Run("green round dumps with dumping off", func(t *testing.T) {
 		newStubLog(t)
-		wt := t.TempDir()
+		wt := gitRepo(t)
 		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
 			WorktreePath: wt,
 			Command:      "echo 'suite green'",
@@ -4713,6 +4715,12 @@ func TestRunTestSuiteActivityDumpsToDefaultDir(t *testing.T) {
 		// The output fits the transport, so Logs carries it complete too.
 		if !strings.Contains(res.Logs, "suite green") {
 			t.Errorf("logs %q should contain suite output", res.Logs)
+		}
+		// The dump never joins the deliverable diff: the every-round dump
+		// keeps the default dir out of `git status` via .git/info/exclude,
+		// so even a stage-everything round cannot pick the file up.
+		if out, err := exec.Command("git", "-C", wt, "status", "--porcelain").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "" {
+			t.Errorf("git status after the default dump = %q (%v), want a clean tree", out, err)
 		}
 	})
 
