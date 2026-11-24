@@ -1304,7 +1304,8 @@ func TestFeatureDevWorkflowTestLoopFeedback(t *testing.T) {
 // activity call (never worker env), a dumped round's Logs gain one line
 // naming the file wherever they travel — the red round's logs reach both
 // the entry classification and the tester's fix prompt — and a round
-// with no dump (off, or the write failed) travels byte-identical to
+// whose best-effort dump write failed (DumpPath empty; dumping off still
+// dumps, into the activity's default dir) travels byte-identical to
 // before.
 func TestFeatureDevWorkflowTestOutputDumpRelay(t *testing.T) {
 	env := newTestEnv(t)
