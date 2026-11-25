@@ -4380,6 +4380,33 @@ func TestBoundedOutput(t *testing.T) {
 				len(got), len(want), testOutputTailLimit, path, testOutputTailLimit)
 		}
 	})
+
+	t.Run("1 byte over the limit", func(t *testing.T) {
+		out := strings.Repeat("x", testOutputTailLimit+1)
+		got := boundedOutput("", out)
+		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow]\n",
+			len(out), testOutputTailLimit)
+		want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]
+		if got != want {
+			t.Errorf("bounded output = %d, want %d:\n got: %s\nwant: %s",
+				len(got), len(want), got, want)
+		}
+		if !strings.HasPrefix(got, out[:testOutputTailLimit]) {
+			t.Errorf("bounded output lost the head (first %d bytes)", testOutputTailLimit)
+		}
+		if !strings.HasSuffix(got, out[len(out)-testOutputTailLimit:]) {
+			t.Errorf("bounded output lost the tail (last %d bytes)", testOutputTailLimit)
+		}
+	})
+
+	t.Run("empty output travels complete", func(t *testing.T) {
+		out := ""
+		for _, path := range []string{"", "/tmp/daedalus/wf.log"} {
+			if got := boundedOutput(path, out); got != out {
+				t.Errorf("boundedOutput(%q) empty output (got %d bytes, want %d, byte-identical)", path, len(got), len(out))
+			}
+		}
+	})
 }
 
 // firstLine returns everything up to the first newline of s (all of s when
