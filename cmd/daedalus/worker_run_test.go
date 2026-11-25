@@ -641,6 +641,51 @@ func TestRunWorkerRelayArmsOnOpenaiChannelAlone(t *testing.T) {
 	}
 }
 
+// TestRunWorkerRelayArmsOnOpenaiChannelAlone pins the default-on hygiene
+// staging: the relay starts on a bare openai channel — the legacy openai
+// section's url, or an openai-typed provider section's — with no
+// slim.parser_model and no max_requests_per_minute, because its
+// request-side hygiene (the oversized tool-result cap and the
+// empty-assistant sanitize) is default-on for every round it serves, and
+// marker-filling a reasoning-only empty assistant turn is the only
+// client-side lever against a strict provider's message validation.
+// Without an openai-channel upstream the staged URL stays unset, the
+// pre-relay behavior.
+func TestRunWorkerRelayArmsOnOpenaiChannelAlone(t *testing.T) {
+	restoreProcessEnv(t, "DAEDALUS_SLIM", config.ToolRelayURLEnv,
+		"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "OPENAI_MODEL", "API_TIMEOUT_MS")
+
+	// The legacy openai section alone: the relay arms on its url.
+	if err := runWorker(config.Config{
+		OpenAI:  config.OpenAIConfig{URL: "http://127.0.0.1:11434/v1"},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	staged, err := url.Parse(os.Getenv(config.ToolRelayURLEnv))
+	if err != nil {
+		t.Fatalf("parse staged %s: %v", config.ToolRelayURLEnv, err)
+	}
+	if staged.Scheme != "http" || staged.Hostname() != "127.0.0.1" || staged.Path != "/v1" {
+		t.Errorf("staged relay URL %q, want the loopback relay keeping the openai url's /v1 prefix", staged)
+	}
+
+	// An openai-typed provider section alone arms it the same way.
+	if err := runWorker(config.Config{
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "http://127.0.0.1:11434/v1", Key: "k"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	staged, err = url.Parse(os.Getenv(config.ToolRelayURLEnv))
+	if err != nil {
+		t.Fatalf("parse staged %s: %v", config.ToolRelayURLEnv, err)
+	}
+	if staged.Scheme != "http" || staged.Hostname() != "127.0.0.1" || staged.Path != "/v1" {
+		t.Errorf("staged relay URL %q, want the loopback relay keeping the provider url's /v1 prefix", staged)
+	}
+}
+
 // TestRunWorkerBootRegistrationInterruptible pins the boot window's
 // interruptibility: SIGTERM during the metrics registration retry — the
 // window the post-banner signal arm left unhandled, where the signal killed
