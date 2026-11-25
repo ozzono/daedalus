@@ -1282,9 +1282,9 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		}
 		replan := agents.inputs[1].Prompt
 		if !strings.HasPrefix(replan, planPrompt) ||
-			!strings.Contains(replan, "The plan reviewer requested changes:") ||
+			!strings.Contains(replan, "The plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:") ||
 			!strings.Contains(replan, "the second sub-task is not atomic") {
-			t.Errorf("re-plan prompt should carry the plan prompt with the reviewer's comments appended, got:\n%s", replan)
+			t.Errorf("re-plan prompt should carry the plan prompt with the reviewer's verdict and comments appended, got:\n%s", replan)
 		}
 		if p := agents.inputs[2].Prompt; !strings.Contains(p, revisedPlan) {
 			t.Errorf("parse prompt should transcribe the revised (approved) plan, got:\n%s", p)
@@ -1307,6 +1307,7 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		for _, want := range []string{
 			ErrAwaitingMaintainer.Error(),
 			"plan review could not converge after re-planning",
+			"(verdict CHANGES_REQUESTED again)",
 			"still not atomic",
 		} {
 			if !strings.Contains(err.Error(), want) {
@@ -1338,6 +1339,7 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		for _, want := range []string{
 			ErrAwaitingMaintainer.Error(),
 			"plan review halted the run",
+			"(verdict NEEDS_MAINTAINER)",
 			"the task contradicts the repository",
 		} {
 			if !strings.Contains(err.Error(), want) {

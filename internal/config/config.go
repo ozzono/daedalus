@@ -282,12 +282,13 @@ const (
 	WireThinkingEnv     = "DAEDALUS_WIRE_THINKING"
 	// ToolRelayURLEnv carries the staged base URL of the worker's slim
 	// tool-call relay (internal/toolrelay) — the relay's loopback address
-	// plus the openai upstream's path prefix, so pi's request paths land
-	// on the relay exactly as they would land on the upstream. Exported
-	// only while the relay is running; absent means pi dials the upstream
-	// directly, the pre-relay behavior. Unset symmetrically and scrubbed
-	// from the daemon spawn (ProviderEnvVars) so a stale export can never
-	// point a new worker's rounds at a dead relay.
+	// plus the openai upstream's path prefix, so pi's and opencode's
+	// request paths land on the relay exactly as they would land on the
+	// upstream. Exported only while the relay is running; absent means pi
+	// and opencode dial the upstream directly, the pre-relay behavior.
+	// Unset symmetrically and scrubbed from the daemon spawn
+	// (ProviderEnvVars) so a stale export can never point a new worker's
+	// rounds at a dead relay.
 	ToolRelayURLEnv = "DAEDALUS_TOOL_RELAY_URL"
 	// VerdictRepairURLEnv, VerdictRepairModelEnv, and VerdictRepairKeyEnv
 	// carry the verdict_repair section's endpoint (url / model / key) to
@@ -1518,17 +1519,17 @@ type Config struct {
 	MaxConcurrentAgentRuns int `yaml:"max_concurrent_agent_runs"`
 	// MaxRequestsPerMinute, when positive, paces this deployment's
 	// provider traffic through the worker's loopback relay
-	// (internal/toolrelay): jailed pi rounds' chat-completions requests —
-	// agent and reviewer alike — are forwarded only up to this many per
-	// sliding one-minute window, a request beyond the cap waiting inside
-	// the relay until the window frees. The point is a provider whose API
-	// tier rate-limits by request count: staying under the cap avoids the
-	// 429 quota-heartbeat crawl instead of absorbing it. Enforcement rides
-	// the relay's staging, so it covers exactly the rounds the relay
-	// serves (pi on the openai channel; a reviewer.url or openai-fallback
-	// override bypasses it) — Load rejects the key with any other agent or
-	// without an openai url, where it would be silently inert. Zero
-	// (unset) means unthrottled.
+	// (internal/toolrelay): jailed pi and opencode rounds'
+	// chat-completions requests — agent and reviewer alike — are forwarded
+	// only up to this many per sliding one-minute window, a request beyond
+	// the cap waiting inside the relay until the window frees. The point
+	// is a provider whose API tier rate-limits by request count: staying
+	// under the cap avoids the 429 quota-heartbeat crawl instead of
+	// absorbing it. Enforcement rides the relay's staging, so it covers
+	// exactly the rounds the relay serves (pi and opencode on the openai
+	// channel; a reviewer.url or openai-fallback override bypasses it) —
+	// Load rejects the key with any other agent or without an openai url,
+	// where it would be silently inert. Zero (unset) means unthrottled.
 	MaxRequestsPerMinute int `yaml:"max_requests_per_minute"`
 	// Slim targets small self-hosted models (small context window, low max
 	// output tokens) on the aider and pi agents: when enabled, the worker
@@ -1536,10 +1537,11 @@ type Config struct {
 	// clamped to 1, so no two provider requests are ever in flight) and
 	// exports DAEDALUS_SLIM=1, under which jailed aider rounds pin
 	// AIDER_WEAK_MODEL/AIDER_EDITOR_MODEL to the effective AIDER_MODEL.
-	// With parser_model also set (and the openai section configured), the
-	// worker additionally starts the loopback tool-call relay
-	// (internal/toolrelay), which lifts text-encoded tool calls into the
-	// native tool_calls wire pi executes. Applies to the deployment, not
+	// With parser_model also set, slim additionally arms the worker's
+	// loopback relay (internal/toolrelay, started on any openai channel
+	// for its request-side hygiene) with the lift job: text-encoded tool
+	// calls become the native tool_calls wire pi executes. Applies to the
+	// deployment, not
 	// to an agent: valid regardless of `agent`, so a `run --cli aider`
 	// override needs no config edit. The per-value limits (model ids,
 	// context/output budgets) stay operator-side — see
@@ -2708,17 +2710,18 @@ func (c Config) validate(path string) error {
 	}
 	// A set cap must be enforceable, never silently inert: the pacing lives
 	// in the worker's loopback relay (internal/toolrelay), which forwards
-	// the openai channel and is staged only into pi rounds. Any other
-	// shape — no openai url to resolve the relay's upstream against, or an
-	// agent whose rounds never read the relay's staged URL — would load a
-	// knob that throttles nothing, so it fails at load naming the key.
+	// the openai channel and is staged into pi and opencode rounds. Any
+	// other shape — no openai url to resolve the relay's upstream against,
+	// or an agent whose rounds never read the relay's staged URL — would
+	// load a knob that throttles nothing, so it fails at load naming the
+	// key.
 	if c.MaxRequestsPerMinute > 0 {
 		_, open := c.ProviderChannels()
 		if open.URL == "" {
 			return fmt.Errorf("config %s: max_requests_per_minute: no openai url to relay — the cap is enforced by the worker's loopback provider relay, which forwards the openai channel; set openai.url or remove the key", path)
 		}
-		if c.Agent != "pi" {
-			return fmt.Errorf("config %s: max_requests_per_minute: only pi rounds are staged through the worker's provider relay — set agent: pi or remove the key", path)
+		if c.Agent != "pi" && c.Agent != "opencode" {
+			return fmt.Errorf("config %s: max_requests_per_minute: only pi rounds and opencode rounds are staged through the worker's provider relay — set agent: pi or opencode or remove the key", path)
 		}
 	}
 	if c.MaxConcurrentTests < 0 {

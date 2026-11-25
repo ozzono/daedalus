@@ -335,25 +335,29 @@ func runWorker(cfg config.Config, workerType string) error {
 		}
 	}
 	// The worker's provider relay: a loopback reverse proxy between jailed
-	// pi rounds and the openai channel's upstream (internal/toolrelay). It
-	// starts for either of two jobs — never both required at once: lifting
+	// rounds and the openai channel's upstream (internal/toolrelay). It
+	// starts whenever an openai channel resolves — the provider section's
+	// url when its type is openai, else the legacy openai section's —
+	// because its request-side hygiene (the oversized tool-result cap and
+	// the empty-assistant sanitize) is default-on for every round it
+	// serves: marker-filling a reasoning-only empty assistant turn is the
+	// only client-side lever against a strict provider's message
+	// validation, and opencode has none of its own. On top of the hygiene
+	// it carries two optional jobs — never both required at once: lifting
 	// pi's text-encoded tool calls into the native tool_calls wire (slim
 	// enabled with a parser model), or pacing the upstream's completions
 	// traffic to max_requests_per_minute (a request-counted API tier; the
 	// window is shared by agent and reviewer rounds alike, the accounting
-	// the tier actually enforces). Both gate on an openai-channel upstream
-	// — the provider section's url when its type is openai, else the
-	// legacy openai section's — and absent every trigger the relay never
-	// starts and the env var below stays unset, byte-identical to the
-	// pre-relay behavior. The staged URL (relay address plus the upstream's
-	// path prefix) travels the env channel like every other knob; unset
-	// symmetrically, and scrubbed from the daemon spawn via
+	// the tier actually enforces). Without an openai-channel upstream the
+	// relay never starts and the env var below stays unset, byte-identical
+	// to the pre-relay behavior. The staged URL (relay address plus the
+	// upstream's path prefix) travels the env channel like every other
+	// knob; unset symmetrically, and scrubbed from the daemon spawn via
 	// config.AllWorkerEnvVars, so a stale export can never point a new worker's
 	// rounds at a dead relay.
 	var relayURL string
 	_, open := cfg.ProviderChannels()
-	relayParser := cfg.Slim.Enabled && cfg.Slim.ParserModel != ""
-	if open.URL != "" && (relayParser || cfg.MaxRequestsPerMinute > 0) {
+	if open.URL != "" {
 		// With metrics on, the relay forwards into the metrics relay's
 		// staged openai path — pi → relay → metrics relay → upstream —
 		// so the round's calls land in the ledger attributed to the

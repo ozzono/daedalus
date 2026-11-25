@@ -155,17 +155,19 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 			return "", fmt.Errorf("plan review: %w", err)
 		}
 		if verdict.NeedsMaintainer {
-			return "", run.park(fmt.Sprintf("plan review halted the run — the task cannot be completed as stated: %s", verdict.Comments))
+			return "", run.park(fmt.Sprintf("plan review halted the run (verdict NEEDS_MAINTAINER) — the task cannot be completed as stated: %s", verdict.Comments))
 		}
 		if !verdict.Approved {
-			// CHANGES_REQUESTED: the reviewer's comments ride back to the
-			// planner — the original plan prompt (task included) plus the
-			// comments, resumed in the plan conversation so the planner
-			// revises its own draft — and the revised plan is re-reviewed
-			// once. A second non-approval parks: two drafts without an
-			// approval is the not-converging shape a maintainer
-			// arbitrates, not a loop to keep spending rounds on.
-			replanPrompt := planPrompt + "\n\nThe plan reviewer requested changes:\n\n" + verdict.Comments
+			// CHANGES_REQUESTED: the reviewer's verdict token rides verbatim
+			// beside its comments — the planner reads the same word the
+			// machine parsed, never only the prose — and the comments return
+			// to the planner with the original plan prompt (task included),
+			// resumed in the plan conversation so the planner revises its
+			// own draft — and the revised plan is re-reviewed once. A
+			// second non-approval parks: two drafts without an approval is
+			// the not-converging shape a maintainer arbitrates, not a loop
+			// to keep spending rounds on.
+			replanPrompt := planPrompt + "\n\nThe plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:\n\n" + verdict.Comments
 			replanReply, err := run.runAgent(replanPrompt, "slim-plan-reask", activities.RoleDev, &run.devSession)
 			if err != nil {
 				return "", fmt.Errorf("plan re-ask round: %w", err)
@@ -176,10 +178,10 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 				return "", fmt.Errorf("plan re-review: %w", err)
 			}
 			if verdict.NeedsMaintainer {
-				return "", run.park(fmt.Sprintf("plan review halted the run — the task cannot be completed as stated: %s", verdict.Comments))
+				return "", run.park(fmt.Sprintf("plan review halted the run (verdict NEEDS_MAINTAINER) — the task cannot be completed as stated: %s", verdict.Comments))
 			}
 			if !verdict.Approved {
-				return "", run.park(fmt.Sprintf("plan review could not converge after re-planning — the task cannot be completed as stated: %s", verdict.Comments))
+				return "", run.park(fmt.Sprintf("plan review could not converge after re-planning (verdict CHANGES_REQUESTED again) — the task cannot be completed as stated: %s", verdict.Comments))
 			}
 		}
 	} else if slimPlanReviewEnabled(ctx) {
