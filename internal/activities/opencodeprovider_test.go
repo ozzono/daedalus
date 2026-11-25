@@ -438,6 +438,41 @@ func TestStageOpencodeProviderStagesLimits(t *testing.T) {
 	}
 }
 
+// TestStageOpencodeProviderToolRelayURL pins the provider relay's staging
+// win: when the worker runs the loopback relay (DAEDALUS_TOOL_RELAY_URL
+// exported into the round env), the staged opencode provider dials the
+// relay's loopback URL instead of the openai upstream directly — same key
+// template and model flag, so the only observable change is baseURL (the
+// relay forwards the model untouched and authenticates with the same
+// {env:OPENAI_API_KEY} the jailed round resolves). Without the export the
+// upstream is staged directly — the pins above.
+func TestStageOpencodeProviderToolRelayURL(t *testing.T) {
+	wt := gitRepo(t)
+	path, args, err := stageOpencodeProvider(ocEnv(
+		"OPENAI_BASE_URL=http://localhost:11434/v1",
+		"OPENAI_API_KEY=sk-local",
+		"OPENAI_MODEL=qwen2.5-coder:3b",
+		config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1",
+	), wt)
+	if err != nil {
+		t.Fatalf("stageOpencodeProvider: %v", err)
+	}
+	if want := stagedOpencodeConfigPath(wt); path != want {
+		t.Errorf("path = %q, want %q", path, want)
+	}
+	wantArgs := []string{"-m", opencodeProviderID + "/qwen2.5-coder:3b"}
+	if !slices.Equal(args, wantArgs) {
+		t.Errorf("args = %v, want the round's own model flag (the relay forwards it untouched)", args)
+	}
+	baseURL, apiKey, _ := stagedOpencodeOptions(t, wt)
+	if baseURL != "http://127.0.0.1:41238/v1" {
+		t.Errorf("baseURL = %q, want the relay's staged URL (not the upstream)", baseURL)
+	}
+	if apiKey != "{env:OPENAI_API_KEY}" {
+		t.Errorf("apiKey = %q, want the env template — the relay change touches the baseURL alone", apiKey)
+	}
+}
+
 // TestOpencodeRoundStagesProvider pins the runJailedRound wiring end to
 // end: an opencode round served by the openai section launches ai-jail
 // with the state-dir bridge, the OPENCODE_CONFIG passthrough riding the

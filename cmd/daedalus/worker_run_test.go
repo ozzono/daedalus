@@ -148,7 +148,10 @@ func restoreProcessEnv(t *testing.T, names ...string) {
 // branches clear what a process that kept the inherit semantics (worker
 // foreground) carried in. The slim tool relay's
 // DAEDALUS_TOOL_RELAY_URL obeys the same tri-state rule and additionally
-// needs slim.parser_model plus the openai section, and the slim parse
+// needs an openai-channel upstream (the provider section's url when its
+// type is openai, else the legacy openai section's); slim.parser_model
+// only arms the relay's lift job on top of the always-on request-side
+// hygiene, and the slim parse
 // seat's DAEDALUS_SLIM_PARSER_MODEL follows the set-or-unset rule alone:
 // a configured slim.parser_model exports it (the parse-salvage activity's
 // dial), an unconfigured one clears it. runWorker is driven to
@@ -189,8 +192,8 @@ func TestRunWorkerSlimEnvExports(t *testing.T) {
 		t.Errorf("%s = %q after a config without parser_model, want the stale export cleared — a stale shell export must not arm the parse salvage a config says nothing about", config.SlimParserModelEnv, got)
 	}
 
-	// The on-config exports all three — but slim alone never starts the
-	// relay: without a parser model (and an openai upstream) the staged
+	// The on-config exports all three — but this config names no
+	// openai-channel upstream, so the relay never starts and the staged
 	// URL stays unset, the pre-relay behavior.
 	off := false
 	if err := runWorker(config.Config{Slim: config.SlimConfig{Enabled: true}, Thinking: &off, Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
@@ -451,6 +454,51 @@ func TestRunWorkerRelayProviderUpstream(t *testing.T) {
 	}
 	if staged.Path != "/v1" {
 		t.Errorf("staged relay URL %q, want the legacy openai upstream's /v1 prefix", staged)
+	}
+}
+
+// TestRunWorkerRelayArmsOnOpenaiChannelAlone pins the default-on hygiene
+// staging: the relay starts on a bare openai channel — the legacy openai
+// section's url, or an openai-typed provider section's — with no
+// slim.parser_model and no max_requests_per_minute, because its
+// request-side hygiene (the oversized tool-result cap and the
+// empty-assistant sanitize) is default-on for every round it serves, and
+// marker-filling a reasoning-only empty assistant turn is the only
+// client-side lever against a strict provider's message validation.
+// Without an openai-channel upstream the staged URL stays unset, the
+// pre-relay behavior.
+func TestRunWorkerRelayArmsOnOpenaiChannelAlone(t *testing.T) {
+	restoreProcessEnv(t, "DAEDALUS_SLIM", config.ToolRelayURLEnv,
+		"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "OPENAI_MODEL", "API_TIMEOUT_MS")
+
+	// The legacy openai section alone: the relay arms on its url.
+	if err := runWorker(config.Config{
+		OpenAI:  config.OpenAIConfig{URL: "http://127.0.0.1:11434/v1"},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	staged, err := url.Parse(os.Getenv(config.ToolRelayURLEnv))
+	if err != nil {
+		t.Fatalf("parse staged %s: %v", config.ToolRelayURLEnv, err)
+	}
+	if staged.Scheme != "http" || staged.Hostname() != "127.0.0.1" || staged.Path != "/v1" {
+		t.Errorf("staged relay URL %q, want the loopback relay keeping the openai url's /v1 prefix", staged)
+	}
+
+	// An openai-typed provider section alone arms it the same way.
+	if err := runWorker(config.Config{
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "http://127.0.0.1:11434/v1", Key: "k"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	staged, err = url.Parse(os.Getenv(config.ToolRelayURLEnv))
+	if err != nil {
+		t.Fatalf("parse staged %s: %v", config.ToolRelayURLEnv, err)
+	}
+	if staged.Scheme != "http" || staged.Hostname() != "127.0.0.1" || staged.Path != "/v1" {
+		t.Errorf("staged relay URL %q, want the loopback relay keeping the provider url's /v1 prefix", staged)
 	}
 }
 

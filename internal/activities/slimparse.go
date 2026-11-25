@@ -67,13 +67,24 @@ func SlimParseSalvageActivity(ctx context.Context, in SlimParseSalvageInput) (Sl
 	if in.Prompt == "" || model == "" || base == "" {
 		return SlimParseSalvageOutput{}, nil
 	}
-	reqBody, err := json.Marshal(map[string]any{
+	body := map[string]any{
 		"model": model,
 		"messages": []map[string]string{
 			{"role": "user", "content": in.Prompt},
 		},
 		"stream": false,
-	})
+	}
+	// The salvage face honors the same wire thinking knob as the dev face:
+	// an explicit openai.disable_thinking reaches this worker env as
+	// OpenAIThinkingEnv="off" (exported only when set), and without it a
+	// thinking-by-default parser burns its transcription on reasoning with
+	// no config lever. Absent, the body stays byte-identical to the
+	// unarmed shape — the backend's own thinking default stands, the same
+	// don't-send semantics the jailed-round stagings use.
+	if os.Getenv(config.OpenAIThinkingEnv) == "off" {
+		body["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+	}
+	reqBody, err := json.Marshal(body)
 	if err != nil { // unreachable: map of marshalable values
 		return SlimParseSalvageOutput{}, nil
 	}
