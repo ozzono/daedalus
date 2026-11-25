@@ -1335,6 +1335,18 @@ func jailEgressHosts(env []string, agent string, captureEndpoint string) (hosts 
 	// construction, and for codex it rides argv overrides the env never
 	// carries — so the explicit value, not an env lookup, is the source.
 	_ = grant(captureEndpoint, "metrics capture endpoint", false)
+	// The slim tool relay's staged loopback URL, same classification: pi
+	// and opencode staging resolve the staged base URL through it
+	// (ToolRelayURLEnv) after this derivation's env lookups — metrics
+	// staging may have rewritten the env's base URL to the capture relay
+	// first, so the staged dial targets a listener no env URL names. The
+	// worker resolved the value from its own start-time listener and
+	// scrubs it from the daemon spawn, so the env is the trust boundary;
+	// absent means no relay runs and the round dials the upstream
+	// directly (the pre-relay posture). Best-effort like the capture
+	// endpoint: a malformed value skips rather than failing rounds that
+	// may not stage the relay at all (claude, codex).
+	_ = grant(envLookup(env, config.ToolRelayURLEnv), "slim tool relay", false)
 	// Best-effort: the go module proxy's every CSV entry that parses to a
 	// usable URL (a mid-round fallthrough from the head to a later mirror
 	// must not die on egress; direct/off and other non-URL segments skip)

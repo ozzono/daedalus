@@ -2012,8 +2012,17 @@ func TestJailEgressHosts(t *testing.T) {
 			{"private ip gets the private-host grant", "claude", []string{"ANTHROPIC_BASE_URL=http://192.168.1.10:8000", "ANTHROPIC_API_KEY=sk"}, nil, []string{"192.168.1.10"}, nil},
 			{"cgnat address gets the private-host grant", "claude", []string{"ANTHROPIC_BASE_URL=http://100.64.1.1:8000", "ANTHROPIC_API_KEY=sk"}, nil, []string{"100.64.1.1"}, nil},
 			{"relay and gateway ports collapse", "claude", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:7778/a", "OPENAI_BASE_URL=http://localhost:7778/b", "ANTHROPIC_API_KEY=sk", "OPENAI_API_KEY=sk"}, nil, nil, []int{7778}},
-		}
-		for _, tc := range cases {
+		// pi/opencode staging resolve the staged base URL through the
+		// slim tool relay AFTER this derivation's env lookups, so the
+		// staged dial targets a listener no env base URL names — the
+		// relay's own staged URL must forward its port beside whatever
+		// the env carries (the capture relay on a different loopback
+		// port here).
+		{"slim tool relay url forwards its port beside the env base url", "opencode", []string{"OPENAI_BASE_URL=http://127.0.0.1:7778/relay/daedalus/openai/api/v1", "OPENAI_API_KEY=sk", config.ToolRelayURLEnv + "=http://127.0.0.1:39429/relay/daedalus/openai/api/v1"}, nil, nil, []int{7778, 39429}},
+		{"slim tool relay url alone forwards its port", "pi", []string{"OPENAI_BASE_URL=https://selfhost.example/v1", "OPENAI_API_KEY=sk", config.ToolRelayURLEnv + "=http://127.0.0.1:39429/relay/pi/openai/v1"}, []string{"selfhost.example"}, nil, []int{39429}},
+		{"malformed slim tool relay url skips silently", "claude", []string{"ANTHROPIC_API_KEY=sk", config.ToolRelayURLEnv + "=not-a-url"}, []string{"api.anthropic.com"}, nil, nil},
+	}
+	for _, tc := range cases {
 			gotHosts, gotPrivate, gotPorts, err := jailEgressHosts(tc.env, tc.agent, "")
 			if err != nil {
 				t.Errorf("%s: jailEgressHosts error = %v, want none", tc.name, err)
