@@ -2347,6 +2347,12 @@ func TestParseReviewVerdict(t *testing.T) {
 		{"lowercase is not approved", "fine\napproved", false, false, false, true, "fine\napproved"},
 		{"lowercase is not a maintainer halt", "fine\nneeds_maintainer", false, false, false, true, "fine\nneeds_maintainer"},
 		{"lowercase is not a rebuild", "fine\nrebuild", false, false, false, true, "fine\nrebuild"},
+		// The run 01a1ff36 failure shape: the verdict word wrapped in a
+		// markdown heading is not a verdict line, whatever the word —
+		// exactly-token matching degrades it to NoVerdict (still a
+		// changes-requested round, but counted against the strike budget),
+		// with the whole output — heading included — riding back as comments.
+		{"markdown-embedded is no verdict", "the plan skips validation\n### **CHANGES_REQUESTED**:", false, false, false, true, "the plan skips validation\n### **CHANGES_REQUESTED**:"},
 		{"empty output is verdictless", "", false, false, false, true, ""},
 	}
 	for _, tc := range cases {

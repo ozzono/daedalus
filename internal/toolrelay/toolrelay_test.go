@@ -1055,6 +1055,19 @@ func TestSanitizeEmptyAssistant(t *testing.T) {
 			wantNil: true,
 		},
 		{
+			// The remaining content variants of the briefed matrix, on the
+			// tool_calls side: any tool-call-bearing assistant turn rides
+			// whatever its content holds — the guard reads tool_calls first.
+			name:    "whitespace-only content beside native tool_calls rides",
+			body:    []byte(`{"model":"m","messages":[{"role":"assistant","content":"  \n\t ","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}]}`),
+			wantNil: true,
+		},
+		{
+			name:    "absent content beside native tool_calls rides",
+			body:    []byte(`{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}]}`),
+			wantNil: true,
+		},
+		{
 			name:    "empty user content rides (only assistant turns are repaired)",
 			body:    completionsWithMessages(t, map[string]any{"role": "user", "content": ""}),
 			wantNil: true,
