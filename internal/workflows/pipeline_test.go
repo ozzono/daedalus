@@ -423,11 +423,12 @@ func TestFeatureDevWorkflowHappyPath(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	// The suite ran twice — the preflight baseline plus the phase-2 round —
-	// both executing the command discovery resolved in the worktree the run
-	// created — the discover→suite handoff.
-	if len(suiteRec.runs) != 2 {
-		t.Fatalf("suite ran %d times, want 2 (preflight baseline plus phase 2)", len(suiteRec.runs))
+	// The suite ran three times — the preflight baseline, the phase-2 green
+	// pass, and the green branch's suite re-validation before the code gate
+	// — all executing the command discovery resolved in the worktree the
+	// run created — the discover→suite handoff.
+	if len(suiteRec.runs) != 3 {
+		t.Fatalf("suite ran %d times, want 3 (preflight baseline, phase 2, the gate's re-validation)", len(suiteRec.runs))
 	}
 	for i, run := range suiteRec.runs {
 		if run.Command != "go test ./..." || run.WorktreePath != "/wt/issue-42" {
@@ -464,8 +465,8 @@ func TestFeatureDevWorkflowHappyPath(t *testing.T) {
 	if len(rev.inputs) != 2 {
 		t.Fatalf("reviewer ran %d times, want 2 (code + tests)", len(rev.inputs))
 	}
-	if rev.inputs[0].Focus != "the implementation. The task:\n\nimplement the feature" || rev.inputs[0].TestLogs != "" || rev.inputs[0].AgentReply != "stub agent output" {
-		t.Errorf("code review input = %+v, want focus on the implementation with the task text and the dev relay, no test logs", rev.inputs[0])
+	if rev.inputs[0].Focus != "the implementation. The task:\n\nimplement the feature" || rev.inputs[0].TestLogs != "ok" || rev.inputs[0].AgentReply != "stub agent output" {
+		t.Errorf("code review input = %+v, want focus on the implementation with the task text, the dev relay, and the gate's validating suite logs", rev.inputs[0])
 	}
 	if rev.inputs[1].Focus != "the test suite" || rev.inputs[1].TestLogs != "ok" {
 		t.Errorf("test review input = %+v, want focus on the test suite with test logs", rev.inputs[1])
@@ -687,11 +688,11 @@ func TestFeatureDevWorkflowAgentTravelsToEveryRound(t *testing.T) {
 			t.Errorf("review round %d Agent = %q, want claude", i, input.Agent)
 		}
 	}
-	if len(disc.agents) != 2 || disc.agents[0] != "claude" || disc.agents[1] != "claude" {
-		t.Errorf("discovery agent args = %v, want claude twice (preflight discovery, phase-2 discovery)", disc.agents)
+	if len(disc.agents) != 3 || disc.agents[0] != "claude" || disc.agents[1] != "claude" || disc.agents[2] != "claude" {
+		t.Errorf("discovery agent args = %v, want claude three times (preflight discovery, phase-2 discovery, the gate's re-validation discovery)", disc.agents)
 	}
-	if len(suiteRec.runs) != 2 || suiteRec.runs[0].Command != "go test ./..." {
-		t.Errorf("suite runs = %+v, want the preflight baseline plus phase 2 executing the resolved command", suiteRec.runs)
+	if len(suiteRec.runs) != 3 || suiteRec.runs[0].Command != "go test ./..." {
+		t.Errorf("suite runs = %+v, want the preflight baseline, phase 2, and the gate's re-validation executing the resolved command", suiteRec.runs)
 	}
 	env.AssertExpectations(t)
 }
@@ -1034,11 +1035,11 @@ func TestFeatureDevWorkflowContinuedPreflightGate(t *testing.T) {
 		if err := env.GetWorkflowError(); err != nil {
 			t.Fatalf("workflow error: %v", err)
 		}
-		if len(disc.agents) != 2 {
-			t.Errorf("discovery ran %d times, want 2 (the gate's, phase 2's) — the skip keeps discovery", len(disc.agents))
+		if len(disc.agents) != 3 {
+			t.Errorf("discovery ran %d times, want 3 (the gate's, phase 2's, the gate's re-validation) — the skip keeps discovery", len(disc.agents))
 		}
-		if len(suiteRec.runs) != 1 {
-			t.Errorf("suite ran %d times, want 1 (phase 2 alone — no baseline execution on a validated continue)", len(suiteRec.runs))
+		if len(suiteRec.runs) != 2 {
+			t.Errorf("suite ran %d times, want 2 (phase 2 plus the gate's re-validation — no baseline execution on a validated continue)", len(suiteRec.runs))
 		}
 		if len(rec.inputs) == 0 {
 			t.Error("agent never ran — the skip must open the first session, not stall the run")
@@ -1120,8 +1121,8 @@ func TestFeatureDevWorkflowContinuedPreflightGate(t *testing.T) {
 		if err := env.GetWorkflowError(); err != nil {
 			t.Fatalf("workflow error: %v", err)
 		}
-		if len(suiteRec.runs) != 2 {
-			t.Fatalf("suite ran %d times, want 2 — the disabled skip re-issues the gate suite before phase 2", len(suiteRec.runs))
+		if len(suiteRec.runs) != 3 {
+			t.Fatalf("suite ran %d times, want 3 — the disabled skip re-issues the gate suite before phase 2", len(suiteRec.runs))
 		}
 		if got := suiteRec.runs[0].WorktreePath; got != "/wt/issue-42" {
 			t.Errorf("gate suite worktree = %q, want the preserved worktree the recorded command ran in", got)
@@ -1348,8 +1349,8 @@ func TestFeatureDevWorkflowTestOutputDumpRelay(t *testing.T) {
 	// The dir rides the activity input, so a shared test queue landing the
 	// suite on a foreign deployment's worker still dumps into this run's
 	// worktree-relative dir.
-	if len(suiteRec.runs) != 3 {
-		t.Fatalf("suite ran %d times, want 3 (baseline, red round, fix round)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 4 {
+		t.Fatalf("suite ran %d times, want 4 (baseline, red round, fix round, the gate's re-validation)", len(suiteRec.runs))
 	}
 	for i, run := range suiteRec.runs {
 		if run.OutputDir != ".daedalus/test-output" {
@@ -1506,7 +1507,7 @@ func TestFeatureDevWorkflowTriageRebuildRearms(t *testing.T) {
 	if got := rev.inputs[3].AgentReply; got != "updated the stale test" {
 		t.Errorf("final review AgentReply = %q, want the fix round's reply — the reviewer sees the change actually made", got)
 	}
-	if len(suiteRec.runs) != 4 {
+	if len(suiteRec.runs) != 5 {
 		t.Errorf("suite ran %d times, want 5 (baseline, the two red rounds, the fixed round, extra re-validation)", len(suiteRec.runs))
 	}
 	// The classification never probes the swift path: a standing verdict
@@ -2071,11 +2072,11 @@ func TestFeatureDevWorkflowNoSuitePreflightPassesVacuously(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 2 {
-		t.Errorf("discovery ran %d times, want 2 (no-suite preflight, phase 2)", len(disc.agents))
+	if len(disc.agents) != 3 {
+		t.Errorf("discovery ran %d times, want 3 (no-suite preflight, phase 2, the gate's re-validation)", len(disc.agents))
 	}
-	if len(suiteRec.runs) != 1 {
-		t.Errorf("suite ran %d times, want 1 (the vacuous gate pass runs no baseline suite)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 2 {
+		t.Errorf("suite ran %d times, want 2 (phase 2 plus the gate's re-validation — the vacuous gate pass runs no baseline suite)", len(suiteRec.runs))
 	}
 	var branch string
 	if err := env.GetWorkflowResult(&branch); err != nil {
@@ -3780,11 +3781,11 @@ func TestFeatureDevWorkflowDiscoveryGenerationArtifactRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 3 {
+	if len(disc.agents) != 4 {
 		t.Errorf("discovery ran %d times, want 4 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
 	}
-	if len(suiteRec.runs) != 2 {
-		t.Errorf("suite ran %d times, want 2 (the gate's baseline after the re-run, then phase 2)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 3 {
+		t.Errorf("suite ran %d times, want 3 (the gate's baseline after the re-run, phase 2, the gate's re-validation)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
@@ -4122,8 +4123,8 @@ func TestFeatureDevWorkflowTestsSlotWaitRetries(t *testing.T) {
 	if len(disc.agents) != 4 {
 		t.Fatalf("discovery ran %d times, want 4 (slot-busy gate discovery, its re-queue, then phase 2)", len(disc.agents))
 	}
-	if len(suiteRec.runs) != 2 {
-		t.Fatalf("suite ran %d times, want 2 (the gate's baseline after the re-queue, then phase 2)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 3 {
+		t.Fatalf("suite ran %d times, want 3 (the gate's baseline after the re-queue, phase 2, the gate's re-validation)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }

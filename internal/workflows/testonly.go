@@ -11,11 +11,10 @@ import (
 
 // TestOnlyWorkflow drives a test-improvement run: the agent modifies test
 // files only, the native suite gates every round, and a test reviewer
-// approves the suite. The phase opens with an entry classification — a
-// read-only RoleTriage round the first failed suite routes through before
-// the tester loop begins (rebuild back to dev, or the tester's
-// move-forward-green directives); after entry the loop is ungated. A
-// reviewer REBUILD — a finding the test-only agent
+// approves the suite. There is no entry classification — triage is a
+// post-dev review, and this flow has no dev phase of its own — so every
+// red suite goes straight to the tester fix round, bounded by
+// maxConsecutiveRedRounds. A reviewer REBUILD — a finding the test-only agent
 // cannot apply because the fix is an implementation change — spends a
 // capped rebuild round: a dev-role agent run on the finding, the flow's
 // one dev-code path, its result gated by the code reviewer before the
@@ -62,13 +61,6 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 	// lastCoverage is the previous round's recorded coverage, so the
 	// reviewer sees the delta, not just the level.
 	lastCoverage := ""
-	// The entry classification arms here: the first failed suite routes
-	// through the classification round before the tester loop begins, and
-	// every rebuild restart re-arms it — a fresh classification
-	// conversation per entry, no verdict surviving a dev-loop restart.
-	// After entry the loop is ungated.
-	run.triageArmed = true
-	run.triageSession = ""
 	for {
 		command, err := run.resolveTestCommand()
 		if err != nil {
@@ -137,68 +129,8 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 			}
 			testerReply = fixResult
 		} else {
-			// Red suite. The entry gate first: the first failed suite of an
-			// armed entry routes through the classification round
-			// (RoleTriage) before the tester loop runs — REBUILD restarts
-			// the dev loop and re-arms the gate, CHANGES_REQUESTED rides
-			// the tester's next fix round as its directives (the
-			// allowed-to-fail / move-forward-green set), and anything else
-			// parks for the maintainer rather than guess. A timed-out
-			// suite produced no failure inventory to classify. After
-			// entry: skip reviewer, logs-only fix round — the loop is
-			// ungated, every subsequent red goes straight to the tester.
-			if run.triageArmed && !result.TimedOut {
-				run.triageArmed = false
-				verdict, err := run.review(reviewOpts{
-					focus:      run.taskFocus("the test-phase entry classification"),
-					testLogs:   logs,
-					agentReply: testerReply.Text,
-					role:       activities.RoleTriage,
-					session:    &run.triageSession,
-					baseline:   run.baselineFace,
-					triage:     true,
-				})
-				if err != nil {
-					return "", fmt.Errorf("test-phase entry classification: %w", err)
-				}
-				if verdict.NeedsMaintainer {
-					run.logger.Info("Test-phase entry classification halted the run for maintainer input")
-					return "", run.park(fmt.Sprintf("test-phase entry classification halted the run — the task cannot be completed as stated: %s",
-						verdict.Comments))
-				}
-				if verdict.Approved || verdict.NoVerdict {
-					what := "emitted no verdict"
-					if verdict.Approved {
-						what = "approved a red suite"
-					}
-					run.logger.Info("Test-phase entry classification was inconclusive; parking the run")
-					return "", run.park(fmt.Sprintf("test-phase entry classification was inconclusive — the classifier %s on a red suite, and an unrouted red may not proceed; a maintainer must arbitrate: %s%s",
-						what, verdict.Comments, verdictNote(verdict)))
-				}
-				if verdict.Rebuild {
-					reply, restart, rerr := run.rebuildRound(verdict.Comments)
-					if !restart {
-						return "", rerr
-					}
-					testerReply = reply
-					continue
-				}
-				// Changes-requested: the classification's move-forward-green
-				// directives ride the tester's fix round; the gate stays
-				// disarmed.
-				testFix := testFixPrompt(result, verdict)
-				if g := run.drainGuidance(); g != "" {
-					run.logger.Info("Operator guidance received, folding into fix prompt")
-					testFix = g + "\n\n" + testFix
-				}
-				fixResult, err := run.runAgent(testFix, "tests-fix", activities.RoleTest, &run.testSession)
-				if err != nil {
-					return "", fmt.Errorf("test-fix agent run: %w", err)
-				}
-				testerReply = fixResult
-				continue
-			}
-
+			// Red suite — no entry-classification round. Falls straight
+			// to the consecutive-red cap and the plain tester fix round.
 			run.consecutiveRedRounds++
 			if run.consecutiveRedRounds >= maxConsecutiveRedRounds {
 				return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
