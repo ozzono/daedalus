@@ -151,6 +151,7 @@ func TestFeatureDevCodeGateFollowsFirstGreenSuite(t *testing.T) {
 		"disc", "suite", // red round
 		"triage",        // the entry classification — the red's one reviewer round
 		"test",          // the fix, carrying the classification's directives
+		"disc", "suite", // codePhaseSuiteLogs — suite runs before code review
 		"disc", "suite", // green pass
 		"code",        // the code gate: the next reviewer, after the suite validated the tree
 		"test-review", // the suite review chain
@@ -169,9 +170,7 @@ func TestFeatureDevRebuildRunsSuiteBeforeCodeGate(t *testing.T) {
 	o.record()
 	o.verdicts = []activities.ReviewResult{
 		{Approved: true}, // the code gate on the first green pass
-		{Rebuild: true, Comments: "the handler drops the error path"},
-		{Approved: true}, // the code gate after the rebuild — post-suite
-		{Approved: true}, // the resumed test review
+		{Rebuild: true, Comments: "the handler drops the error path\n" + template.RefactorCode},
 	}
 
 	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
