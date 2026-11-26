@@ -511,11 +511,10 @@ func TestTestOnlyWorkflowRebuildLiftsScopeCheckAtFinalize(t *testing.T) {
 }
 
 // TestTestOnlyWorkflowRedSuiteSkipsReview pins the red half of the loop:
-// the first red routes through the entry classification — the one reviewer
-// round a red suite engages — whose move-forward-green directives ride the
-// tester fix prompt alongside the failure logs, and the green round after
-// the fix is the first suite review, whose approval finalizes through the
-// intact test-path scope check.
+// a red suite engages no reviewer round at all — the failing logs ride the
+// tester fix prompt directly — and the green round after the fix is the
+// first suite review, whose approval finalizes through the intact
+// test-path scope check.
 func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -523,9 +522,7 @@ func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
 
 	rec := &agentRecorder{env: env, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
 	rec.record()
-	rev := &reviewerRecorder{env: env, script: []reviewStep{
-		{result: activities.ReviewResult{Comments: "TestRepair is intended-new: assert the repaired message."}},
-	}, stub: []activities.ReviewResult{{Approved: true}}}
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
 	_, suiteRec := stubTestPhase(env)
@@ -565,12 +562,13 @@ func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
 		"Tests failed with output:",
 		"--- FAIL: TestRepair",
 		"Fix the tests so they pass.",
-		"Test review feedback",
-		"TestRepair is intended-new",
 	} {
 		if !strings.Contains(fixPrompt, want) {
-			t.Errorf("test-fix prompt %q should contain %q (the red round's logs and the classification's directives)", fixPrompt, want)
+			t.Errorf("test-fix prompt %q should contain %q (the red round's logs ride the fix prompt)", fixPrompt, want)
 		}
+	}
+	if strings.Contains(fixPrompt, "Test review feedback") {
+		t.Errorf("test-fix prompt %q carries review feedback — a red suite engages no reviewer round", fixPrompt)
 	}
 	if got := rec.inputs[1].Role; got != activities.RoleTest {
 		t.Errorf("test-fix round Role = %q, want %q", got, activities.RoleTest)
@@ -578,29 +576,20 @@ func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
 	if got := rec.inputs[1].SessionID; got != "test-s1" {
 		t.Errorf("test-fix round SessionID = %q, want the tester session", got)
 	}
-	// The reviewer's two calls: the red round's entry classification, then
-	// the post-fix green round's suite review.
-	if len(rev.inputs) != 2 {
-		t.Fatalf("reviewer ran %d times, want 2 (triage, the green round's test review)", len(rev.inputs))
+	// The reviewer's one call: the post-fix green round's suite review —
+	// the red round engaged no reviewer, triage or otherwise.
+	if len(rev.inputs) != 1 {
+		t.Fatalf("reviewer ran %d times, want 1 (the green round's test review only)", len(rev.inputs))
 	}
-	triage := rev.inputs[0]
-	if got := triage.Role; got != activities.RoleTriage || !triage.Triage {
-		t.Errorf("entry classification Role/Triage = %q/%v, want the triage framing on %q", triage.Role, triage.Triage, activities.RoleTriage)
+	review := rev.inputs[0]
+	if got := review.Role; got != activities.RoleTestReview || review.Triage {
+		t.Errorf("review Role/Triage = %q/%v, want the test-review framing, not a triage round", review.Role, review.Triage)
 	}
-	if triage.TestLogs != "--- FAIL: TestRepair\nrepair blew up" {
-		t.Errorf("entry classification TestLogs = %q, want the red round's output", triage.TestLogs)
-	}
-	if triage.AgentReply != "tester reply" {
-		t.Errorf("entry classification AgentReply = %q, want the tester's opener reply (the handoff's account)", triage.AgentReply)
-	}
-	if triage.Baseline != "green" {
-		t.Errorf("entry classification Baseline = %q, want the preflight gate's face", triage.Baseline)
-	}
-	if got := rev.inputs[1].TestLogs; got != "ok" {
+	if got := review.TestLogs; got != "ok" {
 		t.Errorf("test review logs = %q, want the green round's output — the failing logs went to the tester, not a reviewer", got)
 	}
 	if len(suiteRec.runs) != 3 {
-		t.Errorf("suite ran %d times, want 5 (baseline, the red round, post-fix, extra rounds)", len(suiteRec.runs))
+		t.Errorf("suite ran %d times, want 3 (baseline, the red round, post-fix)", len(suiteRec.runs))
 	}
 	if len(scope.inputs) != 1 {
 		t.Errorf("write-scope gate ran %d times, want 1 (no rebuild spent — the red round fixed without one)", len(scope.inputs))
@@ -608,145 +597,13 @@ func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
-// TestTestOnlyWorkflowTriageRebuildRearms pins the flow's entry
-// classification. The flow opens on its red baseline by identity — so the
-// classification's baseline face rides "red" — and the first red loop
-// round routes through a RoleTriage round: a REBUILD verdict spends the
-// same rebuildRound a test-review REBUILD does, the classification
-// inventory riding as the dev round's finding, and the gate re-arms so the
-// next red opens a FRESH classification conversation whose
-// changes-requested directives ride the tester's fix round. The rebuilt
-// state passes the code review before the loop resumes, and the resumed
-// test review sees the fix round's reply — never the pre-rebuild tester's.
-func TestTestOnlyWorkflowTriageRebuildRearms(t *testing.T) {
-	env := newTestEnv(t)
-	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
-		Return(activities.WorktreeOutput{WorktreePath: "/wt/test-only-issue-42"}, nil)
-
-	rec := &agentRecorder{env: env, script: []agentStep{
-		{result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}},
-		{result: activities.AgentRunResult{Text: "rebuilt the helper", SessionID: "dev-s1"}},
-		{result: activities.AgentRunResult{Text: "updated the stale test", SessionID: "test-s1"}},
-	}}
-	rec.record()
-	rev := &reviewerRecorder{env: env, script: []reviewStep{
-		{result: activities.ReviewResult{
-			Rebuild:   true,
-			Comments:  "TestHelper is not allowed: the helper panics on empty input — rebuild the implementation.",
-			SessionID: "triage-a",
-		}},
-		{result: activities.ReviewResult{
-			Comments:  "TestStale is allowed to fail: update it to the fixed helper.",
-			SessionID: "triage-b",
-		}},
-		{result: activities.ReviewResult{Approved: true}},
-		{result: activities.ReviewResult{Approved: true}},
-	}}
-	rev.record()
-
-	_, suiteRec := stubTestPhase(env)
-	// The red preflight baseline is the flow's input (the identity
-	// exemption opens on it); the loop's round is red and classifies
-	// REBUILD; the post-rebuild round is red again and classifies
-	// changes-requested; the fixed round falls back to green.
-	suiteRec.script = []suiteStep{
-		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBase"}},
-		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestHelper"}},
-		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestStale"}},
-	}
-
-	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
-		Return("daedalus/test-only-issue-42-1", nil).Once()
-	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
-
-	in := baseInput()
-	in.Flow = "test-only"
-	in.AllowedPaths = activities.TestPathPatterns
-	env.ExecuteWorkflow(TestOnlyWorkflow, in)
-
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatalf("workflow error: %v", err)
-	}
-	var branch string
-	if err := env.GetWorkflowResult(&branch); err != nil {
-		t.Fatalf("workflow result: %v", err)
-	}
-	if branch != "daedalus/test-only-issue-42-1" {
-		t.Errorf("workflow result = %q, want the preserved branch name", branch)
-	}
-	// Agent rounds: tests, rebuild, tests-fix.
-	if len(rec.inputs) != 3 {
-		t.Fatalf("agent ran %d times, want 3 (tests, rebuild, tests-fix)", len(rec.inputs))
-	}
-	rebuild := rec.inputs[1]
-	if got := rebuild.Role; got != activities.RoleDev {
-		t.Errorf("rebuild round Role = %q, want %q (the rebuild is this flow's one dev-code path)", got, activities.RoleDev)
-	}
-	if rebuild.SessionID != "" {
-		t.Errorf("rebuild round SessionID = %q, want empty — the test-only flow's rebuild is its first dev round, so the dev conversation opens cold (feature-dev's rebuild resumes the phase-1 dev session; this flow has none to resume)", rebuild.SessionID)
-	}
-	if !strings.Contains(rebuild.Prompt, "the helper panics on empty input") {
-		t.Errorf("rebuild prompt %q should carry the classification's not-allowed inventory as the finding", rebuild.Prompt)
-	}
-	if !strings.Contains(rec.inputs[2].Prompt, "TestStale is allowed to fail") {
-		t.Errorf("fix prompt %q should carry the fresh classification's move-forward-green directives", rec.inputs[2].Prompt)
-	}
-	// Reviewer rounds: triage, triage, the rebuild's code review, the
-	// resumed test review.
-	if len(rev.inputs) != 4 {
-		t.Fatalf("reviewer ran %d times, want 4 (triage, triage, code, test)", len(rev.inputs))
-	}
-	first, second := rev.inputs[0], rev.inputs[1]
-	if got := first.Role; got != activities.RoleTriage || !first.Triage {
-		t.Errorf("first classification Role/Triage = %q/%v, want the triage framing on %q", first.Role, first.Triage, activities.RoleTriage)
-	}
-	if first.Baseline != "red" {
-		t.Errorf("first classification Baseline = %q, want the red preflight face the flow opened on", first.Baseline)
-	}
-	if first.TestLogs != "--- FAIL: TestHelper" {
-		t.Errorf("first classification TestLogs = %q, want the red round's output", first.TestLogs)
-	}
-	if first.AgentReply != "tester reply" {
-		t.Errorf("first classification AgentReply = %q, want the tester's opener reply", first.AgentReply)
-	}
-	if first.SessionID != "" {
-		t.Errorf("first classification SessionID = %q, want empty (each entry opens a fresh conversation)", first.SessionID)
-	}
-	// The re-arm: no classification verdict (or conversation) survives the
-	// dev-loop restart.
-	if second.Role != activities.RoleTriage || second.TestLogs != "--- FAIL: TestStale" {
-		t.Errorf("second classification = %+v, want a fresh triage round on the post-rebuild red", second)
-	}
-	if second.SessionID != "" {
-		t.Errorf("second classification SessionID = %q, want empty — the re-arm clears the conversation triage-a", second.SessionID)
-	}
-	if second.AgentReply != "rebuilt the helper" {
-		t.Errorf("second classification AgentReply = %q, want the rebuild round's reply (the latest handoff)", second.AgentReply)
-	}
-	if got := rev.inputs[2].Role; got != activities.RoleDevReview {
-		t.Errorf("post-rebuild review Role = %q, want %q (the rebuilt code is reviewed before the loop resumes)", got, activities.RoleDevReview)
-	}
-	if got := rev.inputs[3].Role; got != activities.RoleTestReview {
-		t.Errorf("final review Role = %q, want %q", got, activities.RoleTestReview)
-	}
-	if got := rev.inputs[3].AgentReply; got != "updated the stale test" {
-		t.Errorf("final review AgentReply = %q, want the fix round's reply — the reviewer sees the change actually made", got)
-	}
-	if len(suiteRec.runs) != 5 {
-		t.Errorf("suite ran %d times, want 5 (the red baseline, the two classified reds, the fixed round, extra re-validation)", len(suiteRec.runs))
-	}
-	env.AssertExpectations(t)
-}
-
 // TestTestOnlyWorkflowRedStreakCapParks pins the red path's one bound in
-// the flow that lives on it: the eighth consecutive post-entry red suite
-// round parks the run for a maintainer restart instead of looping on the
-// tester forever. The entry classification sits ahead of the loop (its
-// round is the gate, not the loop, and it costs no streak), and after it
-// every red counts, raw and consecutive: every red round here fails
-// differently (the tester's fix rounds visibly move the failure), and none
-// of that progress resets the streak — a green round is the only reset.
-// The park carries the last round's failure inventory; the attempt's work
+// the flow that lives on it: the eighth consecutive red suite round
+// parks the run for a maintainer restart instead of looping on the
+// tester forever. There is no entry-classification round: every red
+// round counts raw and consecutive from the start, and none of that
+// progress resets the streak — a green round is the only reset. The
+// park carries the last round's failure inventory; the attempt's work
 // is preserved (cleanup, no finalize, no reviewer round after the gate).
 func TestTestOnlyWorkflowRedStreakCapParks(t *testing.T) {
 	env := newTestEnv(t)
@@ -755,21 +612,12 @@ func TestTestOnlyWorkflowRedStreakCapParks(t *testing.T) {
 
 	rec := &agentRecorder{env: env}
 	rec.record()
-	// The reviewer's mock is Maybe-registered and self-counting: the entry
-	// classification engages it once (the zero verdict routes
-	// changes-requested), the post-entry red rounds engage no reviewer, so
-	// the one-call assertion below is the pin — and an expectation that
-	// requires no call cannot fail AssertExpectations on the run that
-	// legitimately never reviews again.
-	var reviewCalls int
-	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
-		Run(func(args mock.Arguments) { reviewCalls++ }).
-		Return(activities.ReviewResult{}, nil).Maybe()
 
 	_, suiteRec := stubTestPhase(env)
-	// Green preflight baseline, the classified entry red, then eight
-	// post-entry red rounds whose failures differ round to round — diff
-	// progress between reds must not buy the loop another life.
+	// Green preflight baseline, then nine red rounds whose failures
+	// differ round to round — diff progress between reds must not buy
+	// the loop another life. The streak starts from the first red
+	// round; the cap at 8 parks after the eighth red round.
 	script := []suiteStep{{result: activities.TestResult{Passed: true, Logs: "ok"}}}
 	for i := 1; i <= 9; i++ {
 		script = append(script, suiteStep{result: activities.TestResult{
@@ -802,23 +650,22 @@ func TestTestOnlyWorkflowRedStreakCapParks(t *testing.T) {
 		ErrAwaitingMaintainer.Error(),
 		"test phase exceeded 8 consecutive red rounds",
 		"last failure inventory:",
-		"--- FAIL: TestRepair (round 9)",
+		"--- FAIL: TestRepair (round 8)",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	// Agent rounds: the opener and one fix per red round except the last —
-	// the classified entry red's fix plus one per post-entry red, with the
-	// park preceding the ninth round's fix.
-	if len(rec.inputs) != 9 {
-		t.Errorf("agent ran %d times, want 9 (tests + 8 tests-fix; none after the park)", len(rec.inputs))
+	// Agent rounds: the opener plus one fix per red round that does not
+	// park — reds 1 through 7 each get a fix; the eighth parks before its
+	// fix would run.
+	if len(rec.inputs) != 8 {
+		t.Errorf("agent ran %d times, want 8 (1 opener + 7 tests-fix; "+
+			"the 8th red round triggers the park before its fix)", len(rec.inputs))
 	}
-	if reviewCalls != 1 {
-		t.Errorf("reviewer ran %d times, want 1 (the entry classification only — the post-entry loop is ungated)", reviewCalls)
-	}
-	if len(suiteRec.runs) != 10 {
-		t.Errorf("suite ran %d times, want 11 (baseline + 9 red rounds, extra round)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 9 {
+		t.Errorf("suite ran %d times, want 9 (1 baseline + 8 red rounds; "+
+			"the 9th red round never runs, the park triggers after the 8th)", len(suiteRec.runs))
 	}
 	if cleanupCount != 1 {
 		t.Errorf("cleanup ran %d times, want 1 (the attempt's work is preserved for continue)", cleanupCount)
