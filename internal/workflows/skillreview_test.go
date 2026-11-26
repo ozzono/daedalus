@@ -499,9 +499,17 @@ func TestFeatureDevWorkflowRedSuiteInSkillChainSkipsReviews(t *testing.T) {
 	suiteRec.script = []suiteStep{
 		{result: activities.TestResult{Passed: true, Logs: "baseline"}},
 		{result: activities.TestResult{Passed: true, Logs: "phase2"}},
+		// The code gate chain runs one suite per link: the default's, then
+		// /one's own gate suite.
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
 		// The fix round turned the suite red; the post-red round falls
 		// back to green "ok".
 		{result: activities.TestResult{Passed: false, Logs: "FAIL: TestBoundary"}},
+		// The re-entry's green pass, then its code gate chain's two suites.
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
 	}
 	probe := probeRecorderFor(env)
 	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
@@ -565,8 +573,8 @@ func TestFeatureDevWorkflowRedSuiteInSkillChainSkipsReviews(t *testing.T) {
 	if got := rec.inputs[3].SessionID; got != "test-s1" {
 		t.Errorf("red-round fix SessionID = %q, want the tester session", got)
 	}
-	if len(suiteRec.runs) != 4 {
-		t.Errorf("suite ran %d times, want 4 (baseline, phase 2, the red round, post-red)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 8 {
+		t.Errorf("suite ran %d times, want 8 (baseline, phase 2, the two gate-chain suites, the red round, the post-red green, the re-entry's two gate-chain suites)", len(suiteRec.runs))
 	}
 	// Exactly one swift probe: /one's approval round probes its standing
 	// fix-request verdict (the fix rounds moved the tree, so the probe's

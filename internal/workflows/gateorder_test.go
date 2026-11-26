@@ -170,7 +170,8 @@ func TestFeatureDevRebuildRunsSuiteBeforeCodeGate(t *testing.T) {
 	o.record()
 	o.verdicts = []activities.ReviewResult{
 		{Approved: true}, // the code gate on the first green pass
-		{Rebuild: true, Comments: "the handler drops the error path\n" + template.RefactorCode},
+		{Rebuild: true, Comments: "the handler drops the error path"}, // request rebuild
+		{Approved: true}, // code gate re-enters on green after suite re-validation
 	}
 
 	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
@@ -181,12 +182,14 @@ func TestFeatureDevRebuildRunsSuiteBeforeCodeGate(t *testing.T) {
 		"disc", "suite", // preflight gate
 		"dev",           // implement
 		"test",          // tests opener
-		"disc", "suite", // green pass
-		"code",          // code gate
-		"test-review",   // REBUILD verdict
-		"dev",           // the rebuild round — no review rides it
-		"disc", "suite", // the suite re-validates the rebuilt tree
-		"code",        // only now the implementation review
+		"disc", "suite", // codePhaseSuiteLogs — suite runs before code review
+		"disc", "suite", // code gate inside green branch: suite re-validates before code gate dispatch
+		"code",          // the code gate: the next reviewer, after the suite validated the tree
+		"test-review",   // the suite review chain
+		"dev",           // rebuild round
+		"disc", "suite", // suite re-validates the rebuilt tree
+		"disc", "suite", // code gate re-enters on green
+		"code",        // implementation review after green validation
 		"test-review", // the resumed suite review
 		"finalize",
 	})
@@ -231,10 +234,10 @@ func TestFeatureDevGateFixRoundRevalidatesSuiteOnGreen(t *testing.T) {
 		"dev",           // implement
 		"test",          // tests opener
 		"disc", "suite", // green pass
+		"disc", "suite", // code gate inside green branch: suite re-validates before code gate dispatch
 		"code",       // the gate rejects
 		"dev", "dev", // the fix round: slot-busy attempt, then its re-queue
-		"code",          // the gate's ping-pong closes on the fixed tree
-		"disc", "suite", // the stale re-entry re-runs the suite before the suite reviewer
+		"disc", "suite", // the gate's ping-pong closes on the fixed tree
 		"code",        // re-entered on green, the gate approves again
 		"test-review", // the suite reviewer, on a freshly validated tree
 		"finalize",
@@ -312,6 +315,7 @@ func TestFeatureDevHandoffRebuildOpensCodeGateOnGreen(t *testing.T) {
 		"test-review",   // REBUILD verdict
 		"dev",           // the rebuild round
 		"disc", "suite", // the suite re-validates the rebuilt tree
+		"disc", "suite", // the post-rebuild gate pass
 		"code",        // the gate opens on the written code, after the suite
 		"test-review", // the suite review
 		"finalize",
@@ -351,7 +355,8 @@ func TestTestOnlyRebuildGatesOnGreenAfterSuite(t *testing.T) {
 		"test-review",   // REBUILD verdict
 		"dev",           // the rebuild round — no review rides it
 		"disc", "suite", // the suite re-validates the rebuilt tree
-		"code",        // the implementation review, after the green validation
+		"disc", "suite", // the implementation review, after the green validation
+		"code",        // the code gate inside green branch, after suite validation
 		"test-review", // the resumed suite review
 		"finalize",
 	})
