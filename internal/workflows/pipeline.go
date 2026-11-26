@@ -633,9 +633,41 @@ func (r *pipelineRun) taskFocus(what string) string {
 // whole chain: every skill must approve too. Feature-dev's first pass and
 // the test-only flow's post-rebuild review land here, so a rebuild
 // re-enters the same reviewer conversations instead of starting cold.
+// codePhaseSuiteLogs runs the repository's own suite host-side before a
+// code review, so the reviewer receives compile and test evidence it cannot
+// produce itself — the jail has no network egress and no host toolchains,
+// and a reviewer verdict that demands an in-sandbox build parks sound work
+// (the reviewer-gates-on-green park class). The code phase's gate is the
+// review itself, so any non-park failure degrades to empty logs and the
+// reviewer judges by reading alone, exactly as before this evidence
+// existed; a park is the workflow's own terminal state and returns.
+func (r *pipelineRun) codePhaseSuiteLogs() (string, error) {
+	command, err := r.resolveTestCommand()
+	if err != nil {
+		if errors.Is(err, ErrAwaitingMaintainer) {
+			return "", err
+		}
+		r.logger.Warn("Code review proceeds without suite evidence: no test command resolved", "Error", err)
+		return "", nil
+	}
+	result, err := r.runSuite(command)
+	if err != nil {
+		if errors.Is(err, ErrAwaitingMaintainer) {
+			return "", err
+		}
+		r.logger.Warn("Code review proceeds without suite evidence: suite run failed", "Error", err)
+		return "", nil
+	}
+	return result.Logs, nil
+}
+
 func (r *pipelineRun) codeReviewLoop(touchesJail bool) error {
 	for {
-		verdict, err := r.review(reviewOpts{focus: r.taskFocus("the implementation"), agentReply: r.devReply, role: activities.RoleDevReview, session: &r.devReviewSession, touchesJail: touchesJail})
+		testLogs, err := r.codePhaseSuiteLogs()
+		if err != nil {
+			return err
+		}
+		verdict, err := r.review(reviewOpts{focus: r.taskFocus("the implementation"), agentReply: r.devReply, role: activities.RoleDevReview, session: &r.devReviewSession, touchesJail: touchesJail, testLogs: testLogs})
 		if err != nil {
 			return fmt.Errorf("code review: %w", err)
 		}
@@ -656,7 +688,11 @@ func (r *pipelineRun) codeReviewLoop(touchesJail bool) error {
 	for i, entry := range r.input.ReviewSkillList {
 		label := skillLabel(i, entry)
 		for {
-			verdict, err := r.review(reviewOpts{focus: r.taskFocus("the implementation"), agentReply: r.devReply, role: activities.RoleDevReview, session: &r.skillDevReviewSessions[i], touchesJail: touchesJail, skill: entry})
+			testLogs, err := r.codePhaseSuiteLogs()
+			if err != nil {
+				return err
+			}
+			verdict, err := r.review(reviewOpts{focus: r.taskFocus("the implementation"), agentReply: r.devReply, role: activities.RoleDevReview, session: &r.skillDevReviewSessions[i], touchesJail: touchesJail, skill: entry, testLogs: testLogs})
 			if err != nil {
 				return fmt.Errorf("skill review %s: %w", label, err)
 			}

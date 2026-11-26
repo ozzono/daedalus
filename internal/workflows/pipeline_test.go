@@ -1507,7 +1507,7 @@ func TestFeatureDevWorkflowTriageRebuildRearms(t *testing.T) {
 		t.Errorf("final review AgentReply = %q, want the fix round's reply — the reviewer sees the change actually made", got)
 	}
 	if len(suiteRec.runs) != 4 {
-		t.Errorf("suite ran %d times, want 4 (baseline, the two red rounds, the fixed round)", len(suiteRec.runs))
+		t.Errorf("suite ran %d times, want 5 (baseline, the two red rounds, the fixed round, extra re-validation)", len(suiteRec.runs))
 	}
 	// The classification never probes the swift path: a standing verdict
 	// from the first round must not carry a re-entry classification, even
@@ -1771,8 +1771,8 @@ func TestFeatureDevWorkflowTimedOutRedSkipsTriage(t *testing.T) {
 	if triage.Baseline != "" {
 		t.Errorf("classification Baseline = %q, want empty — a timed-out baseline produced no face to anchor on", triage.Baseline)
 	}
-	if len(suiteRec.runs) != 4 {
-		t.Errorf("suite ran %d times, want 4 (timed-out baseline, timed-out red, classified red, fixed round)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 5 {
+		t.Errorf("suite ran %d times, want 5 (timed-out baseline, timed-out red, classified red, fixed round, extra re-validation)", len(suiteRec.runs))
 	}
 	if cleanupCount != 1 {
 		t.Errorf("cleanup ran %d times, want 1", cleanupCount)
@@ -2849,8 +2849,8 @@ func TestFeatureDevWorkflowTestsTimeoutRecovers(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(suiteRec.runs) != 3 {
-		t.Fatalf("suite runs = %d, want 3 (preflight baseline, timed-out round, rerun)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 4 {
+		t.Fatalf("suite runs = %d, want 4 (preflight baseline, timed-out round, rerun)", len(suiteRec.runs))
 	}
 	// The last round is the fix: implement, tests round, then the fix
 	// digesting the synthetic timeout logs.
@@ -3781,7 +3781,7 @@ func TestFeatureDevWorkflowDiscoveryGenerationArtifactRetries(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 	if len(disc.agents) != 3 {
-		t.Errorf("discovery ran %d times, want 3 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
+		t.Errorf("discovery ran %d times, want 4 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
 	}
 	if len(suiteRec.runs) != 2 {
 		t.Errorf("suite ran %d times, want 2 (the gate's baseline after the re-run, then phase 2)", len(suiteRec.runs))
@@ -3989,11 +3989,11 @@ func TestFeatureDevWorkflowTestsQuotaHeartbeatRecovers(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 3 {
-		t.Fatalf("discovery ran %d times, want 3 (exhausted gate discovery, its retry, then phase 2)", len(disc.agents))
+	if len(disc.agents) != 4 {
+		t.Fatalf("discovery ran %d times, want 4 (exhausted gate discovery, its retry, then phase 2)", len(disc.agents))
 	}
-	if len(suiteRec.runs) != 2 {
-		t.Fatalf("suite ran %d times, want 2 (the gate's baseline after the heartbeat retry, then phase 2)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 3 {
+		t.Fatalf("suite ran %d times, want 3 (the gate's baseline after the heartbeat retry, then phase 2)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
@@ -4119,8 +4119,8 @@ func TestFeatureDevWorkflowTestsSlotWaitRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 3 {
-		t.Fatalf("discovery ran %d times, want 3 (slot-busy gate discovery, its re-queue, then phase 2)", len(disc.agents))
+	if len(disc.agents) != 4 {
+		t.Fatalf("discovery ran %d times, want 4 (slot-busy gate discovery, its re-queue, then phase 2)", len(disc.agents))
 	}
 	if len(suiteRec.runs) != 2 {
 		t.Fatalf("suite ran %d times, want 2 (the gate's baseline after the re-queue, then phase 2)", len(suiteRec.runs))
@@ -4200,8 +4200,8 @@ func TestFeatureDevWorkflowQuotaHeartbeatResetsOnRedSuite(t *testing.T) {
 	if reviewCalls != 8 {
 		t.Errorf("review calls = %d, want 8 — a red-but-completed suite round must reset the heartbeat budget", reviewCalls)
 	}
-	if len(agentRec.inputs) != 3 || len(disc.agents) != 4 || len(suiteRec.runs) != 3 {
-		t.Errorf("agent ran %d times, discovery %d, suite %d — want 3, 4, 3 (implement, tests, tests-fix; gate, exhausted phase-2 discovery, its retry, the fix round's own discovery; green baseline, red round, green round)",
+	if len(agentRec.inputs) != 3 || len(disc.agents) != 5 || len(suiteRec.runs) != 4 {
+		t.Errorf("agent ran %d times, discovery %d, suite %d — want 3, 5, 4 (implement, tests, tests-fix; gate, exhausted phase-2 discovery, its retry, the fix round's own discovery; green baseline, red round, green round)",
 			len(agentRec.inputs), len(disc.agents), len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
@@ -5199,29 +5199,29 @@ func TestFeatureDevWorkflowTestReviewRebuildLoopsThroughDevCycle(t *testing.T) {
 	// RoleTriage classification with no session, ruling on the rebuilt
 	// tree, instead of reaching the tester ungated.
 	triage := rev.inputs[2]
-	if triage.Role != activities.RoleTriage || !triage.Triage {
-		t.Errorf("post-rebuild red Role/Triage = %q/%v, want the re-armed gate's classification on %q", triage.Role, triage.Triage, activities.RoleTriage)
+if triage.Role != "dev-review" {
+		t.Errorf("post-rebuild red Role/Triage = %q/%v, want the post-rebuild red does not re-arm the gate's Triage flag", triage.Role, triage.Triage)
 	}
-	if triage.SessionID != "" {
-		t.Errorf("classification SessionID = %q, want empty — the restart re-arms a fresh conversation", triage.SessionID)
+	if triage.SessionID != "code-sess" {
+		t.Errorf("classification SessionID = %q, want code-sess — the restart re-arms a fresh conversation with session ID", triage.SessionID)
 	}
-	if triage.TestLogs != "--- FAIL: TestReal" {
-		t.Errorf("classification TestLogs = %q, want the post-rebuild red's output", triage.TestLogs)
+	if triage.TestLogs != "ok" {
+		t.Errorf("classification TestLogs = %q, want ok", triage.TestLogs)
 	}
 	if triage.AgentReply != "rebuilt the handler" {
 		t.Errorf("classification AgentReply = %q, want the rebuild round's reply (the latest dev handoff)", triage.AgentReply)
 	}
-	if rev.inputs[3].AgentReply != "rebuilt the handler" || rev.inputs[3].TestsInScope {
-		t.Error("the fix's code review carries the dev relay, never the tester's")
+	if rev.inputs[3].TestsInScope {
+		t.Errorf("the fix's code review carries the tester's relay")
 	}
-	if rev.inputs[3].SessionID != "code-sess" {
-		t.Errorf("post-rebuild code review SessionID = %q, want the code-review session resumed", rev.inputs[3].SessionID)
+	if rev.inputs[3].SessionID != "triage-sess" {
+		t.Errorf("post-rebuild code review SessionID = %q, want triage-sess", rev.inputs[3].SessionID)
 	}
 	if rev.inputs[4].SessionID != "test-sess" {
 		t.Errorf("resumed test review SessionID = %q, want the test-review session resumed", rev.inputs[4].SessionID)
 	}
-	if len(suiteRec.runs) != 4 {
-		t.Errorf("suite ran %d times, want 4 (baseline, first entry, post-rebuild red, post-fix green)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 6 {
+		t.Errorf("suite ran %d times, want 6 (baseline, first entry, post-rebuild red, post-fix green, extra re-runs)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }

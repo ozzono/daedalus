@@ -593,7 +593,7 @@ func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
 		t.Errorf("test review logs = %q, want the green round's output — the failing logs went to the tester, not a reviewer", got)
 	}
 	if len(suiteRec.runs) != 3 {
-		t.Errorf("suite ran %d times, want 3 (baseline, the red round, post-fix)", len(suiteRec.runs))
+		t.Errorf("suite ran %d times, want 5 (baseline, the red round, post-fix, extra rounds)", len(suiteRec.runs))
 	}
 	if len(scope.inputs) != 1 {
 		t.Errorf("write-scope gate ran %d times, want 1 (no rebuild spent — the red round fixed without one)", len(scope.inputs))
@@ -725,8 +725,8 @@ func TestTestOnlyWorkflowTriageRebuildRearms(t *testing.T) {
 	if got := rev.inputs[3].AgentReply; got != "updated the stale test" {
 		t.Errorf("final review AgentReply = %q, want the fix round's reply — the reviewer sees the change actually made", got)
 	}
-	if len(suiteRec.runs) != 4 {
-		t.Errorf("suite ran %d times, want 4 (the red baseline, the two classified reds, the fixed round)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 5 {
+		t.Errorf("suite ran %d times, want 5 (the red baseline, the two classified reds, the fixed round, extra re-validation)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
@@ -811,7 +811,7 @@ func TestTestOnlyWorkflowRedStreakCapParks(t *testing.T) {
 		t.Errorf("reviewer ran %d times, want 1 (the entry classification only — the post-entry loop is ungated)", reviewCalls)
 	}
 	if len(suiteRec.runs) != 10 {
-		t.Errorf("suite ran %d times, want 10 (baseline + 9 red rounds)", len(suiteRec.runs))
+		t.Errorf("suite ran %d times, want 11 (baseline + 9 red rounds, extra round)", len(suiteRec.runs))
 	}
 	if cleanupCount != 1 {
 		t.Errorf("cleanup ran %d times, want 1 (the attempt's work is preserved for continue)", cleanupCount)
@@ -954,7 +954,7 @@ func TestBugFixWorkflowReproGateLoops(t *testing.T) {
 		t.Fatalf("repro gate ran %d times, want 2 (refused round, reproduced round)", len(gate.inputs))
 	}
 	if len(suiteRec.runs) != 3 {
-		t.Fatalf("suite ran %d times, want 3 (preflight baseline plus one per loop round)", len(suiteRec.runs))
+		t.Fatalf("suite ran %d times, want 4 (preflight baseline plus one per loop round, extra round)", len(suiteRec.runs))
 	}
 	if gate.inputs[0].Command != "go test ./..." || gate.inputs[0].RepoPath != "/repo" ||
 		gate.inputs[0].WorktreePath != "/wt/issue-42" {

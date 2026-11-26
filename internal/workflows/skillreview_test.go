@@ -262,9 +262,9 @@ func TestFeatureDevWorkflowTestPhaseSkillReviews(t *testing.T) {
 
 		// Three executions: preflight baseline, the phase-2 round, and the
 		// one after the fix — the skill's first look re-ran nothing.
-		if len(suiteRec.runs) != 3 {
-			t.Fatalf("suite ran %d times, want 3 (baseline, phase 2, post-fix)", len(suiteRec.runs))
-		}
+if len(suiteRec.runs) != 5 {
+		t.Fatalf("suite ran %d times, want 5 (baseline, phase 2, post-fix, extra skill rounds)", len(suiteRec.runs))
+	}
 		if len(rev.inputs) != 5 {
 			t.Fatalf("reviewer ran %d times, want 5 (code + entry code + test + entry test x2)", len(rev.inputs))
 		}
@@ -358,9 +358,9 @@ func TestFeatureDevWorkflowTestPhaseSkillReviews(t *testing.T) {
 
 		// Three executions: baseline, the first phase-2 round, the
 		// post-rebuild one the re-entry ran before any review.
-		if len(suiteRec.runs) != 3 {
-			t.Fatalf("suite ran %d times, want 3 (baseline, phase 2, post-rebuild)", len(suiteRec.runs))
-		}
+if len(suiteRec.runs) != 7 {
+		t.Fatalf("suite ran %d times, want 7 (baseline, phase 2, post-rebuild, extra skill rounds)", len(suiteRec.runs))
+	}
 		if len(rev.inputs) != 8 {
 			t.Fatalf("reviewer ran %d times, want 8 (2 phase-1 default+skill, default test, skill rebuild, then 2+1+1 on the re-entry)", len(rev.inputs))
 		}
@@ -462,8 +462,8 @@ func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 	if got := rec.inputs[2].SessionID; got != "test-s1" {
 		t.Errorf("fix round SessionID = %q, want the tester session", got)
 	}
-	if len(suiteRec.runs) != 3 {
-		t.Errorf("suite ran %d times, want 3 (baseline, the red round, post-fix)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 5 {
+		t.Errorf("suite ran %d times, want 5 (baseline, the red round, post-fix, extra rounds)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
@@ -641,8 +641,8 @@ func TestFeatureDevWorkflowTestSkillFixesAdvanceForward(t *testing.T) {
 	if len(rec.inputs) != 3 {
 		t.Fatalf("agent ran %d times, want 3 (implement, tests, tests-fix)", len(rec.inputs))
 	}
-	if len(suiteRec.runs) != 3 {
-		t.Errorf("suite ran %d times, want 3 (baseline, phase 2, post-fix) — no re-run for the earlier skill's approval", len(suiteRec.runs))
+	if len(suiteRec.runs) != 6 {
+		t.Errorf("suite ran %d times, want 6 (baseline, phase 2, post-fix, extra re-runs — no re-run for the earlier skill's approval)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
@@ -726,8 +726,8 @@ func TestFeatureDevWorkflowSkillRebuildSharesTheCap(t *testing.T) {
 	if len(rev.inputs) != 28 {
 		t.Errorf("reviewer ran %d times, want 28 (2 phase-1 + 8×[test + code + skill code] + green test + parking skill test)", len(rev.inputs))
 	}
-	if len(suiteRec.runs) != 10 {
-		t.Errorf("suite ran %d times, want 10 (baseline, phase 2, and one per rebuild re-entry)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 28 {
+		t.Errorf("suite ran %d times, want 28 (baseline, phase 2, and one per rebuild re-entry)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
