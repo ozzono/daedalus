@@ -515,7 +515,10 @@ func TestCreateWorktreeFromAbortedBase(t *testing.T) {
 func TestAuthorshipIdentityForced(t *testing.T) {
 	home := fakeHome(t)
 	log := newStubLog(t)
-	stubBin(t, "git", "exit 0")
+	// The dirty status report keeps finalize's commit path live (the create
+	// and preserve paths never run `git status`, so only finalize sees it).
+	stubBin(t, "git", `if [ "$3" = "status" ]; then printf 'M  approved.txt\n'; fi
+exit 0`)
 	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
 	fakeGitWorktree(t, worktreePath)
 	identity := []string{"-c", "user.name=daedalus", "-c", "user.email=daedalus@local"}
@@ -2734,7 +2737,10 @@ exit 0`)
 func TestFinalizeWorktreeActivity(t *testing.T) {
 	home := fakeHome(t)
 	log := newStubLog(t)
-	stubBin(t, "git", "exit 0")
+	// A dirty status report keeps the commit path live: a stubbed-clean tree
+	// is the empty-round skip pinned by TestFinalizeWorktreeActivityEmptyTree.
+	stubBin(t, "git", `if [ "$3" = "status" ]; then printf 'M  approved.txt\n'; fi
+exit 0`)
 	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
 
 	preserved, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
@@ -2751,14 +2757,15 @@ func TestFinalizeWorktreeActivity(t *testing.T) {
 	}
 
 	calls := readCalls(t, log)
-	if len(calls) != 3 {
-		t.Fatalf("git called %d times, want 3 (add, commit, branch -m)", len(calls))
+	if len(calls) != 4 {
+		t.Fatalf("git called %d times, want 4 (add, status, commit, branch -m)", len(calls))
 	}
 	assertArgs(t, calls[0].Args, []string{"-C", worktreePath, "add", "-A"}, "finalize add")
-	if !contains(calls[1].Args, "commit") || !contains(calls[1].Args, "daedalus: issue 42") {
-		t.Errorf("finalize commit args = %v, want a commit with the issue message", calls[1].Args)
+	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "status", "--porcelain"}, "dirty check")
+	if !contains(calls[2].Args, "commit") || !contains(calls[2].Args, "daedalus: issue 42") {
+		t.Errorf("finalize commit args = %v, want a commit with the issue message", calls[2].Args)
 	}
-	assertArgs(t, calls[2].Args, []string{"-C", worktreePath, "branch", "-m", "daedalus/issue-42-123"}, "branch rename")
+	assertArgs(t, calls[3].Args, []string{"-C", worktreePath, "branch", "-m", "daedalus/issue-42-123"}, "branch rename")
 }
 
 // TestFinalizeWorktreeActivityCustomPrefix pins the per-run prefix: the
@@ -2767,7 +2774,8 @@ func TestFinalizeWorktreeActivity(t *testing.T) {
 func TestFinalizeWorktreeActivityCustomPrefix(t *testing.T) {
 	home := fakeHome(t)
 	log := newStubLog(t)
-	stubBin(t, "git", "exit 0")
+	stubBin(t, "git", `if [ "$3" = "status" ]; then printf 'M  approved.txt\n'; fi
+exit 0`)
 	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
 
 	preserved, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
@@ -2785,17 +2793,20 @@ func TestFinalizeWorktreeActivityCustomPrefix(t *testing.T) {
 	}
 
 	calls := readCalls(t, log)
-	if len(calls) != 3 {
-		t.Fatalf("git called %d times, want 3 (add, commit, branch -m)", len(calls))
+	if len(calls) != 4 {
+		t.Fatalf("git called %d times, want 4 (add, status, commit, branch -m)", len(calls))
 	}
-	assertArgs(t, calls[2].Args, []string{"-C", worktreePath, "branch", "-m", "team/ship/issue-42-123"}, "branch rename")
+	assertArgs(t, calls[3].Args, []string{"-C", worktreePath, "branch", "-m", "team/ship/issue-42-123"}, "branch rename")
 }
 
 // TestFinalizeWorktreeActivityJailStage pins finalize's jail opt-in: only a
 // TaskTouchesJail run force-stages the worktree's .ai-jail (invisible to
 // `add -A` where the repo ignores the file), and only when it carries
-// content — the jail's untouched empty drop must not ship as a commit. Any
-// other run keeps the plain staging, discarding an out-of-scope jail edit.
+// content — the jail's untouched empty drop must not ship as a commit. The
+// stubbed tree stays clean throughout, so the committed case is precisely
+// the jail-content deliverable: an authored spec alone carries the
+// otherwise empty round through commit and rename, while every other shape
+// skips both and returns the in-flight branch.
 func TestFinalizeWorktreeActivityJailStage(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -2803,11 +2814,13 @@ func TestFinalizeWorktreeActivityJailStage(t *testing.T) {
 		writeSpec    bool
 		spec         string
 		wantForceAdd bool
+		wantCalls    int
+		wantBranch   string
 	}{
-		{name: "authored spec force-staged", touchesJail: true, writeSpec: true, spec: "grant read /etc\n", wantForceAdd: true},
-		{name: "empty untouched drop not staged", touchesJail: true, writeSpec: true},
-		{name: "missing spec not staged", touchesJail: true},
-		{name: "no flag keeps plain staging", touchesJail: false, writeSpec: true, spec: "out-of-scope edit\n"},
+		{name: "authored spec force-staged and committed", touchesJail: true, writeSpec: true, spec: "grant read /etc\n", wantForceAdd: true, wantCalls: 5, wantBranch: "daedalus/issue-42-123"},
+		{name: "empty untouched drop skips commit", touchesJail: true, writeSpec: true, wantCalls: 2, wantBranch: "feat/issue-42-123"},
+		{name: "missing spec skips commit", touchesJail: true, wantCalls: 2, wantBranch: "feat/issue-42-123"},
+		{name: "no flag keeps plain staging, skips commit", touchesJail: false, writeSpec: true, spec: "out-of-scope edit\n", wantCalls: 2, wantBranch: "feat/issue-42-123"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := fakeHome(t)
@@ -2823,23 +2836,23 @@ func TestFinalizeWorktreeActivityJailStage(t *testing.T) {
 				}
 			}
 
-			if _, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
+			branch, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
 				RepoPath:        "/repo",
 				TaskQueue:       "daedalus",
 				IssueID:         "42",
 				BranchName:      "feat/issue-42-123",
 				TaskTouchesJail: tc.touchesJail,
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatalf("FinalizeWorktreeActivity: %v", err)
+			}
+			if branch != tc.wantBranch {
+				t.Errorf("returned branch = %q, want %q", branch, tc.wantBranch)
 			}
 
 			calls := readCalls(t, log)
-			want := 3
-			if tc.wantForceAdd {
-				want = 4
-			}
-			if len(calls) != want {
-				t.Fatalf("git called %d times, want %d (add, [force add,] commit, branch -m)", len(calls), want)
+			if len(calls) != tc.wantCalls {
+				t.Fatalf("git called %d times, want %d (add, [force add,] status[, commit, branch -m])", len(calls), tc.wantCalls)
 			}
 			assertArgs(t, calls[0].Args, []string{"-C", worktreePath, "add", "-A"}, "plain stage")
 			if tc.wantForceAdd {
@@ -2947,24 +2960,38 @@ func TestCleanupRejectsReservedBranchPrefix(t *testing.T) {
 	}
 }
 
-// TestFinalizeWorktreeActivityNothingToCommit pins the anomaly path: an
-// approved change with an empty diff fails finalize instead of preserving a
-// meaningless branch.
-func TestFinalizeWorktreeActivityNothingToCommit(t *testing.T) {
-	fakeHome(t)
-	newStubLog(t)
+// TestFinalizeWorktreeActivityEmptyTree pins the empty approved round: a
+// clean tree (nothing staged, no jail content) is a completed round, not a
+// failure — finalize skips the commit and rename, returning the in-flight
+// branch name so the run completes green. The stub fails any commit, so a
+// regression to the unconditional commit surfaces here as the old
+// "commit approved work" error instead of silently re-failing live runs.
+func TestFinalizeWorktreeActivityEmptyTree(t *testing.T) {
+	home := fakeHome(t)
+	log := newStubLog(t)
 	stubBin(t, "git", `case " $* " in *" commit "*) echo 'nothing to commit, working tree clean' >&2; exit 1 ;; esac
 exit 0`)
+	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
 
-	_, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
+	branch, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
 		RepoPath:   "/repo",
 		TaskQueue:  "daedalus",
 		IssueID:    "42",
 		BranchName: "feat/issue-42-123",
 	})
-	if err == nil || !strings.Contains(err.Error(), "commit approved work") {
-		t.Fatalf("want nothing-to-commit error, got %v", err)
+	if err != nil {
+		t.Fatalf("FinalizeWorktreeActivity on a clean tree: %v", err)
 	}
+	if branch != "feat/issue-42-123" {
+		t.Errorf("returned branch = %q, want the in-flight feat/issue-42-123", branch)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) != 2 {
+		t.Fatalf("git called %d times, want 2 (add, status)", len(calls))
+	}
+	assertArgs(t, calls[0].Args, []string{"-C", worktreePath, "add", "-A"}, "stage")
+	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "status", "--porcelain"}, "clean-tree check")
 }
 
 // goWorktree returns a temp worktree carrying a go.mod marker so the static
