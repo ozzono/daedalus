@@ -589,9 +589,10 @@ func CreateWorktreeActivity(ctx context.Context, input WorktreeInput) (WorktreeO
 // FinalizeWorktreeActivity commits the approved work and renames the run's
 // branch from the in-flight feat/ prefix to the run's preserved prefix
 // (branch_prefix / --prefix), so the deliverable survives cleanup. The
-// workflow returns the preserved branch name to the caller. A run whose
-// approved change produced no diff fails here — an approval of nothing is
-// an anomaly, not a deliverable.
+// workflow returns the preserved branch name to the caller. An approved
+// round that changed nothing is a valid outcome, not a failure: a clean
+// tree (nothing staged, no jail content) skips the commit and rename,
+// returning the in-flight branch name unchanged.
 func FinalizeWorktreeActivity(ctx context.Context, input WorktreeInput) (string, error) {
 	worktreePath, err := input.worktreePath()
 	if err != nil {
@@ -605,12 +606,25 @@ func FinalizeWorktreeActivity(ctx context.Context, input WorktreeInput) (string,
 	// Force-stage it only when it carries content — the jail's own
 	// untouched drop is an empty file, and committing that uninvited would
 	// ship sandbox litter for a task that never edited the spec.
+	var jailStaged bool
 	if input.TaskTouchesJail {
 		if spec, serr := os.Stat(filepath.Join(worktreePath, ".ai-jail")); serr == nil && spec.Size() > 0 {
 			if _, err := runGit(ctx, "-C", worktreePath, "add", "-f", "--", ".ai-jail"); err != nil {
 				return "", fmt.Errorf("stage .ai-jail: %w", err)
 			}
+			jailStaged = true
 		}
+	}
+	// A clean tree is a completed round, not a broken one: the reviewer
+	// approved a no-op diff, and committing it would have git exit 1
+	// ("nothing to commit"). Skip the commit and rename, returning the
+	// in-flight branch name so the run completes green.
+	status, err := runGit(ctx, "-C", worktreePath, "status", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("check for staged work: %w", err)
+	}
+	if strings.TrimSpace(status) == "" && !jailStaged {
+		return input.BranchName, nil
 	}
 	msg := fmt.Sprintf("daedalus: issue %s", input.IssueID)
 	if _, err := runGit(ctx, append(commitAuthorArgs(input.Authorship),
