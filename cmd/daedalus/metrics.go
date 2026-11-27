@@ -449,13 +449,22 @@ func runMetricsDaemon(cfg config.Config) error {
 		}, stopOrch)
 	}
 
-	// The UI mux binds all interfaces — the LAN serving Q17 decided (no
-	// auth; the relay stays loopback-only). The dashboard (ui.go, htmx-ui
-	// pt2) owns the route map; every walk it renders reads the serving
-	// config below.
-	ui, err := net.Listen("tcp", ":"+strconv.Itoa(cfg.Metrics.Port))
+	// The UI mux binds loopback by default — the dashboard now carries
+	// the managed-key CRUD (add/edit/delete/test keys and seats), and
+	// handing that to every LAN peer by default predates the tab holding
+	// live credentials (Q3-A). metrics.bind restores the all-interface
+	// LAN serving Q17 decided for operators who want it; the relay stays
+	// loopback-only with its bearer gate either way. The dashboard
+	// (ui.go, htmx-ui pt2) owns the route map; every walk it renders
+	// reads the serving config below.
+	dashHost := cfg.Metrics.Bind
+	if dashHost == "" {
+		dashHost = "127.0.0.1"
+	}
+	dashAddr := net.JoinHostPort(dashHost, strconv.Itoa(cfg.Metrics.Port))
+	ui, err := net.Listen("tcp", dashAddr)
 	if err != nil {
-		return fmt.Errorf("listen on :%d: %w (the metrics.port knob names this port)", cfg.Metrics.Port, err)
+		return fmt.Errorf("listen on %s: %w (the metrics.port and metrics.bind knobs name this listener)", dashAddr, err)
 	}
 	srv := &http.Server{Handler: uiSrv.routes(), ReadHeaderTimeout: 30 * time.Second}
 	go func() {
@@ -464,8 +473,8 @@ func runMetricsDaemon(cfg config.Config) error {
 		}
 	}()
 
-	fmt.Printf("daedalus dash %s starting %s (relay 127.0.0.1:%d, dashboard :%d)\n",
-		version.String(), time.Now().Format(time.RFC3339), cfg.Metrics.RelayPort, cfg.Metrics.Port)
+	fmt.Printf("daedalus dash %s starting %s (relay 127.0.0.1:%d, dashboard %s)\n",
+		version.String(), time.Now().Format(time.RFC3339), cfg.Metrics.RelayPort, dashAddr)
 	stopPublish := make(chan struct{})
 	defer close(stopPublish)
 	go publishMetricsStatus(cfg, stopPublish)
