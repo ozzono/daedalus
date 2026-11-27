@@ -1256,6 +1256,7 @@ func TestRoundRoleStagingDevAndFinalReview(t *testing.T) {
 
 	t.Run("final-review round dials the reviewer chain and skips the pi edit guardrail", func(t *testing.T) {
 		piTestHome(t)
+		stubPiNode(t)
 		t.Setenv(config.ReviewerURLEnv, "https://review.example")
 		t.Setenv(config.ReviewerKeyEnv, "sk-review")
 		log := newStubLog(t)

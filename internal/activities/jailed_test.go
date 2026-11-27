@@ -1777,6 +1777,37 @@ func TestPiJailMounts(t *testing.T) {
 		}
 	})
 
+	t.Run("colon in the node runtime root rejected", func(t *testing.T) {
+		piTestHome(t)
+		// PATH itself splits at colons, so the coloned root must stay out
+		// of the PATH entry — the only route to the guard is a clean PATH
+		// whose symlink hop lands node inside a coloned root that holds a
+		// `current` symlink of its own.
+		root := filepath.Join(t.TempDir(), "weird:root")
+		bin := filepath.Join(root, "v1", "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatalf("seed pi-node bin dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "node"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("seed stub node: %v", err)
+		}
+		if err := os.Symlink("v1", filepath.Join(root, "current")); err != nil {
+			t.Fatalf("seed pi-node current symlink: %v", err)
+		}
+		entry := t.TempDir()
+		if err := os.Symlink(filepath.Join(root, "v1"), filepath.Join(entry, "current")); err != nil {
+			t.Fatalf("seed PATH symlink hop: %v", err)
+		}
+		t.Setenv("PATH", filepath.Join(entry, "current", "bin"))
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "must not contain") || !strings.Contains(err.Error(), root) {
+			t.Errorf("piJailMounts() err = %v, want the colon-guard rejection naming %s", err, root)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+
 	t.Run("missing dir fails with the path named, creating nothing", func(t *testing.T) {
 		home := fakeHome(t)
 		dir := filepath.Join(home, ".pi")
@@ -2775,6 +2806,7 @@ func TestPiRoundKillsIdenticalToolLoop(t *testing.T) {
 		t.Skip("environment forbids signals; the watcher's group kill cannot fire here")
 	}
 	piTestHome(t)
+	stubPiNode(t)
 	newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"session","id":"sess-loop"}'
 i=0
@@ -2833,6 +2865,7 @@ exit 0`},
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			piTestHome(t)
+			stubPiNode(t)
 			newStubLog(t)
 			stubBin(t, "ai-jail", c.body)
 			res, err := runJailedRound(context.Background(), jailedPiRoundEnv(), "", "pi", t.TempDir(), "round prompt")
