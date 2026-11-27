@@ -13,6 +13,7 @@
 package metricsrelay
 
 import (
+	"crypto/cipher"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -144,6 +145,9 @@ func StoreDSN(path string) string {
 // process is its only writer and reader.
 type Store struct {
 	db *sql.DB
+	// aead seals the credential columns (managed_keys.key, seats.secret)
+	// under the master keyfile beside the db.
+	aead cipher.AEAD
 	// maxAge bounds a row's life; 0 (or less) keeps everything forever.
 	maxAge time.Duration
 	// lastPrune holds the hour bucket of the last prune pass, so Append
@@ -153,11 +157,16 @@ type Store struct {
 
 // OpenStore opens the shared database at path, ensures the schema, and
 // runs the first age prune. The caller owns the path (MkdirAll'd) and
-// closes the store with the daemon. The managed pool stores its keys
-// plaintext in this file by decision (D1) — the file permission is the
-// boundary, so the open tightens it to operator-only on every boot
-// (best-effort: a filesystem that refuses the chmod still serves, the
-// posture is the operator's to enforce).
+// closes the store with the daemon. The managed pool's keys and the seat
+// secrets rest AES-256-GCM encrypted in this file (Q1-A/Q2-A) under a
+// master keyfile beside it — the db alone reads as noise — so the open
+// bootstraps that keyfile first: missing means generate, and a lost
+// keyfile means the stored secrets are unrecoverable (re-enter them
+// through the dashboard; there is no rotation machinery, Q4-A). File
+// permission stays the outer boundary: db, sidecars, and keyfile are
+// tightened to operator-only on every boot (best-effort: a filesystem
+// that refuses the chmod still serves, the posture is the operator's to
+// enforce).
 func OpenStore(path string, maxAge time.Duration) (*Store, error) {
 	db, err := sql.Open("sqlite", StoreDSN(path))
 	if err != nil {
@@ -167,7 +176,12 @@ func OpenStore(path string, maxAge time.Duration) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("metricsrelay: init ledger schema: %w", err)
 	}
-	s := &Store{db: db, maxAge: maxAge}
+	aead, err := loadMasterAEAD(path)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	s := &Store{db: db, maxAge: maxAge, aead: aead}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("metricsrelay: migrate ledger schema: %w", err)
@@ -183,11 +197,12 @@ func OpenStore(path string, maxAge time.Duration) (*Store, error) {
 	return s, nil
 }
 
-// chmodOperatorOnly tightens the database file and its WAL sidecars to
-// operator-only — the plaintext-keys-at-rest boundary (D1). The sidecars
-// may not exist yet on a quiet database; a missing file is fine.
+// chmodOperatorOnly tightens the database file, its WAL sidecars, and the
+// master keyfile beside it to operator-only — the at-rest boundary pair:
+// the ciphertext file and the key that unlocks it must both be. The
+// sidecars may not exist yet on a quiet database; a missing file is fine.
 func chmodOperatorOnly(path string) error {
-	for _, f := range []string{path, path + "-wal", path + "-shm"} {
+	for _, f := range []string{path, path + "-wal", path + "-shm", path + masterKeySuffix} {
 		if err := os.Chmod(f, 0o600); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("chmod %s operator-only: %w", f, err)
 		}
@@ -677,6 +692,10 @@ func (s *Store) PutKey(k ManagedKey) error {
 	if !k.QuotaResetTimestamp.IsZero() {
 		reset = k.QuotaResetTimestamp.UnixNano()
 	}
+	key, err := s.seal(k.Key)
+	if err != nil {
+		return fmt.Errorf("metricsrelay: managed key %q: %w", k.Alias, err)
+	}
 	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
 		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(alias) DO UPDATE SET
@@ -694,7 +713,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 			quota_window_type = excluded.quota_window_type,
 			quota_used_percentage = excluded.quota_used_percentage,
 			quota_reset_timestamp = excluded.quota_reset_timestamp`,
-		k.Alias, k.Wire, k.URL, k.Key, string(models), k.Tier,
+		k.Alias, k.Wire, k.URL, key, string(models), k.Tier,
 		k.MaxWorkers, k.MaxRuns, boolInt(k.Enabled), unixNano(k.DryUntil),
 		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
 		k.CreatedAt.UnixNano(), k.UpdatedAt.UnixNano(),
@@ -720,7 +739,7 @@ func (s *Store) Key(alias string) (ManagedKey, bool, error) {
 		}
 		return ManagedKey{}, false, nil
 	}
-	k, err := scanManagedKey(rows)
+	k, err := s.scanManagedKey(rows)
 	if err != nil {
 		return ManagedKey{}, false, err
 	}
@@ -746,7 +765,7 @@ func (s *Store) queryKeys(q string, args ...any) ([]ManagedKey, error) {
 	defer rows.Close()
 	var out []ManagedKey
 	for rows.Next() {
-		k, err := scanManagedKey(rows)
+		k, err := s.scanManagedKey(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -758,7 +777,7 @@ func (s *Store) queryKeys(q string, args ...any) ([]ManagedKey, error) {
 	return out, nil
 }
 
-func scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
+func (s *Store) scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	var k ManagedKey
 	var models string
 	var enabled int
@@ -803,6 +822,11 @@ func scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	} else {
 		k.QuotaResetTimestamp = time.Time{}
 	}
+	key, err := s.unseal(k.Key)
+	if err != nil {
+		return ManagedKey{}, err
+	}
+	k.Key = key
 	return k, nil
 }
 
@@ -993,12 +1017,16 @@ func (s *Store) PutSeat(st Seat) error {
 	if st.CreatedAt.IsZero() {
 		st.CreatedAt = now
 	}
-	_, err := s.db.Exec(`INSERT INTO seats (`+seatCols+`) VALUES (?, ?, ?, ?, ?, ?, ?)
+	secret, err := s.seal(st.Secret)
+	if err != nil {
+		return fmt.Errorf("metricsrelay: seat %q: %w", st.Name, err)
+	}
+	_, err = s.db.Exec(`INSERT INTO seats (`+seatCols+`) VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			secret = excluded.secret, bound_alias = excluded.bound_alias,
 			priority = excluded.priority, enabled = excluded.enabled,
 			updated_at = excluded.updated_at`,
-		st.Name, st.Secret, st.BoundAlias, st.Priority, boolInt(st.Enabled),
+		st.Name, secret, st.BoundAlias, st.Priority, boolInt(st.Enabled),
 		st.CreatedAt.UnixNano(), st.UpdatedAt.UnixNano())
 	if err != nil {
 		return fmt.Errorf("metricsrelay: seat upsert %q: %w", st.Name, err)
@@ -1019,7 +1047,7 @@ func (s *Store) Seat(name string) (Seat, bool, error) {
 		}
 		return Seat{}, false, nil
 	}
-	st, err := scanSeat(rows)
+	st, err := s.scanSeat(rows)
 	if err != nil {
 		return Seat{}, false, err
 	}
@@ -1035,7 +1063,7 @@ func (s *Store) Seats() ([]Seat, error) {
 	defer rows.Close()
 	var out []Seat
 	for rows.Next() {
-		st, err := scanSeat(rows)
+		st, err := s.scanSeat(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1047,7 +1075,7 @@ func (s *Store) Seats() ([]Seat, error) {
 	return out, nil
 }
 
-func scanSeat(rows *sql.Rows) (Seat, error) {
+func (s *Store) scanSeat(rows *sql.Rows) (Seat, error) {
 	var st Seat
 	var enabled int
 	var created, updated int64
@@ -1055,6 +1083,11 @@ func scanSeat(rows *sql.Rows) (Seat, error) {
 		&enabled, &created, &updated); err != nil {
 		return Seat{}, fmt.Errorf("metricsrelay: seat scan: %w", err)
 	}
+	secret, err := s.unseal(st.Secret)
+	if err != nil {
+		return Seat{}, err
+	}
+	st.Secret = secret
 	st.Enabled = enabled != 0
 	st.CreatedAt = time.Unix(0, created)
 	st.UpdatedAt = time.Unix(0, updated)

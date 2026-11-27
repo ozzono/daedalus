@@ -1373,6 +1373,13 @@ type MetricsConfig struct {
 	// defaults to DefaultMetricsUIPort; equal to relay_port is a load
 	// error — one port, one listener.
 	Port int `yaml:"port"`
+	// Bind is the dashboard UI listener's host: empty (unset) binds
+	// 127.0.0.1 only — the dashboard carries the managed-key CRUD beside
+	// credentials at rest, so LAN serving is an explicit operator
+	// decision, never a default. "0.0.0.0" (or any interface address)
+	// restores the all-interface serving Q17 originally decided; the
+	// relay listener stays loopback-only either way.
+	Bind string `yaml:"bind,omitempty"`
 	// RelayPort is the daemon's relay listener, bound to 127.0.0.1 only —
 	// the relay is unreachable off-host by construction (the UI mux may
 	// serve the LAN; the relay never does). Zero (unset) defaults to
@@ -1424,6 +1431,10 @@ func (m *MetricsConfig) UnmarshalYAML(value *yaml.Node) error {
 			}
 		case "port":
 			if err := val.Decode(&m.Port); err != nil {
+				return err
+			}
+		case "bind":
+			if err := val.Decode(&m.Bind); err != nil {
 				return err
 			}
 		case "relay_port":
@@ -1780,6 +1791,7 @@ func timeoutRender(d *time.Duration) *durationValue {
 type metricsRender struct {
 	Enabled        *bool          `yaml:"enabled,omitempty"`
 	Port           int            `yaml:"port"`
+	Bind           string         `yaml:"bind,omitempty"`
 	RelayPort      int            `yaml:"relay_port"`
 	StorageBackend string         `yaml:"storage_backend,omitempty"`
 	StoragePath    string         `yaml:"storage_path,omitempty"`
@@ -1792,6 +1804,7 @@ func metricsRenderOf(m MetricsConfig) metricsRender {
 	r := metricsRender{
 		Enabled:        m.Enabled,
 		Port:           m.Port,
+		Bind:           m.Bind,
 		RelayPort:      m.RelayPort,
 		StorageBackend: m.StorageBackend,
 		StoragePath:    m.StoragePath,

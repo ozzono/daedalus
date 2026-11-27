@@ -4835,6 +4835,73 @@ func TestRenderYAMLMetrics(t *testing.T) {
 	}
 }
 
+// TestLoadMetricsBind pins the dashboard bind host's parsing: unset is the
+// empty string (the daemon resolves that to loopback — the at-rest-era
+// default), and an explicit value loads verbatim, 0.0.0.0 the
+// all-interface shape the knob exists to restore.
+func TestLoadMetricsBind(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "metrics:\n  port: 7801\n"))
+	if err != nil {
+		t.Fatalf("Load(unset bind): %v", err)
+	}
+	if cfg.Metrics.Bind != "" {
+		t.Errorf("Metrics.Bind = %q unset, want the empty loopback default", cfg.Metrics.Bind)
+	}
+
+	cfg, err = Load(writeConfig(t, "metrics:\n  bind: 0.0.0.0\n  port: 7801\n"))
+	if err != nil {
+		t.Fatalf("Load(bind): %v", err)
+	}
+	if cfg.Metrics.Bind != "0.0.0.0" {
+		t.Errorf("Metrics.Bind = %q, want the explicit value verbatim", cfg.Metrics.Bind)
+	}
+}
+
+// TestRenderYAMLMetricsBind pins the bind host's render contract: an unset
+// bind renders absent — never `bind: null`, a shape no config line means —
+// while an explicit bind prints its value; both renders load back
+// unchanged.
+func TestRenderYAMLMetricsBind(t *testing.T) {
+	render := func(t *testing.T, doc string) string {
+		t.Helper()
+		raw, err := LoadRaw(writeConfig(t, doc))
+		if err != nil {
+			t.Fatalf("LoadRaw(%q): %v", doc, err)
+		}
+		out, err := raw.RenderYAML()
+		if err != nil {
+			t.Fatalf("RenderYAML(%q): %v", doc, err)
+		}
+		return out
+	}
+	metricsSection := func(doc string) string {
+		out := render(t, doc)
+		start := strings.Index(out, "metrics:")
+		if start < 0 {
+			t.Fatalf("RenderYAML has no metrics section:\n%s", out)
+		}
+		end := start + strings.Index(out[start:], "\nprompt:")
+		return out[start:end]
+	}
+
+	section := metricsSection("metrics:\n  port: 7801\n")
+	if strings.Contains(section, "bind") {
+		t.Errorf("metrics render =\n%s\nwant the unset bind absent, not null", section)
+	}
+
+	out := render(t, "metrics:\n  bind: 0.0.0.0\n  port: 7801\n")
+	if !strings.Contains(out, "bind: 0.0.0.0") {
+		t.Errorf("RenderYAML =\n%s\nwant the explicit bind printed", out)
+	}
+	cfg, err := Load(writeConfig(t, out))
+	if err != nil {
+		t.Fatalf("the rendered file does not load back: %v\n%s", err, out)
+	}
+	if cfg.Metrics.Bind != "0.0.0.0" || cfg.Metrics.Port != 7801 {
+		t.Errorf("reloaded Metrics.Bind/Port = (%q, %d), want the rendered values through", cfg.Metrics.Bind, cfg.Metrics.Port)
+	}
+}
+
 // TestProviderEnvVarsIncludesMetricsRelayEnvs pins that both relay roots
 // and the registration token are in the scrub list — a stale export must
 // not survive the daemon spawn's provider-var hygiene (a worker restarted
