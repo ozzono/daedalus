@@ -973,6 +973,7 @@ func TestRunJailedClaudeQuotaResultStaysExhausted(t *testing.T) {
 func TestRunJailedPiAuthConfigCleanExitParked(t *testing.T) {
 	scrubBugFilingEnv(t)
 	piTestHome(t)
+	stubPiNode(t)
 	t.Setenv("DAEDALUS_AGENT", "pi")
 	newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"message_end","message":{"stopReason":"error","errorMessage":"invalid api key: the serving wire refused the credentials"}}'; exit 0`)
@@ -1019,6 +1020,7 @@ func TestRunJailedKilledAPIErrorResultNotForged(t *testing.T) {
 func TestRunJailedPiAPIErrorCleanExitRescued(t *testing.T) {
 	scrubBugFilingEnv(t)
 	piTestHome(t)
+	stubPiNode(t)
 	t.Setenv("DAEDALUS_AGENT", "pi")
 	newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"message_end","message":{"content":[{"type":"text","text":"working"}]}}' '{"type":"message_end","message":{"stopReason":"error","errorMessage":"provider 500"}}'; exit 0`)
@@ -1042,6 +1044,7 @@ func TestRunJailedPiAPIErrorCleanExitRescued(t *testing.T) {
 func TestRunJailedPiAutoRetriedErrorCleared(t *testing.T) {
 	scrubBugFilingEnv(t)
 	piTestHome(t)
+	stubPiNode(t)
 	t.Setenv("DAEDALUS_AGENT", "pi")
 	newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"message_end","message":{"stopReason":"error","errorMessage":"transient 500"}}' '{"type":"message_end","message":{"content":[{"type":"text","text":"recovered"}]}}'; exit 0`)
@@ -1082,6 +1085,11 @@ func TestRunJailedAPIErrorCleanExitOnlyPlainFaces(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("DAEDALUS_AGENT", c.agent)
+			if c.agent == "pi" {
+				// A pi round resolves the node runtime before launch —
+				// against a stub layout, never the ambient PATH.
+				stubPiNode(t)
+			}
 			wt := t.TempDir()
 			if c.agent == "aider" {
 				// The aider face pre-resolves the real install
@@ -5105,6 +5113,7 @@ func gitRepo(t *testing.T) string {
 func TestRunJailedAgentActivityPi(t *testing.T) {
 	scrubBugFilingEnv(t)
 	home := piTestHome(t)
+	nodeRoot := stubPiNode(t)
 	log := newStubLog(t)
 	script := `printf '%s\n' ` +
 		`'{"type":"session","id":"sess-pi-9"}' ` +
@@ -5150,9 +5159,12 @@ func TestRunJailedAgentActivityPi(t *testing.T) {
 			homeClaudeMask(t),
 			// ai-jail 3.x defaults agent-state mounting off, so pi's state
 			// tree mounts explicitly, read-write at the host path pi
-			// resolves it from (piJailMounts).
+			// resolves it from (piJailMounts), and the managed node runtime
+			// pi's launcher chain needs rides as the second map.
 			"--rw-map",
 			filepath.Join(home, ".pi") + ":" + filepath.Join(home, ".pi"),
+			"--rw-map",
+			nodeRoot + ":" + nodeRoot,
 			"--",
 			"pi",
 			"--mode",
@@ -5284,6 +5296,11 @@ func TestRunJailedPiThinkingFlag(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			piTestHome(t)
+			if c.agent == "pi" {
+				// A pi round resolves the node runtime before launch —
+				// against a stub layout, never the ambient PATH.
+				stubPiNode(t)
+			}
 			if c.set {
 				t.Setenv("DAEDALUS_THINKING", c.thinking)
 			}
@@ -5533,6 +5550,7 @@ func TestParseRoundOutput(t *testing.T) {
 func TestNativeTestsAIDiscoveryPi(t *testing.T) {
 	scrubBugFilingEnv(t)
 	home := piTestHome(t)
+	nodeRoot := stubPiNode(t)
 	log := newStubLog(t)
 	stubBin(t, "ai-jail", "echo 'make check'; exit 0")
 	stubBin(t, "sh", "echo 'suite green'; exit 0")
@@ -5571,9 +5589,12 @@ func TestNativeTestsAIDiscoveryPi(t *testing.T) {
 			"--mask",
 			homeClaudeMask(t),
 			// pi's state tree mounts explicitly (piJailMounts) — the
-			// discovery round jails pi like any other.
+			// discovery round jails pi like any other, node runtime root
+			// and all.
 			"--rw-map",
 			filepath.Join(home, ".pi") + ":" + filepath.Join(home, ".pi"),
+			"--rw-map",
+			nodeRoot + ":" + nodeRoot,
 			"--",
 			"pi",
 			"-p",
