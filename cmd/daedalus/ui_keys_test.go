@@ -32,21 +32,26 @@ type keysHarness struct {
 	pool  *metricsrelay.Pool
 	reg   *metricsrelay.Registry
 	led   *metricsrelay.Ledger
+	// dbPath locates the harness store's file — set by the constructors
+	// that open one (the raw at-rest reads in the auth tests use it).
+	dbPath string
 }
 
 func newKeysHarness(t *testing.T) *keysHarness {
 	t.Helper()
 	dir := useDaemonDir(t)
-	store, err := metricsrelay.OpenStore(filepath.Join(dir, "metrics.db"), 0)
+	dbPath := filepath.Join(dir, "metrics.db")
+	store, err := metricsrelay.OpenStore(dbPath, 0)
 	if err != nil {
 		t.Fatalf("open the harness store: %v", err)
 	}
 	t.Cleanup(func() { store.Close() })
 	h := &keysHarness{
-		store: store,
-		pool:  metricsrelay.NewPool(store),
-		reg:   metricsrelay.NewRegistry(time.Minute),
-		led:   &metricsrelay.Ledger{},
+		store:  store,
+		pool:   metricsrelay.NewPool(store),
+		reg:    metricsrelay.NewRegistry(time.Minute),
+		led:    &metricsrelay.Ledger{},
+		dbPath: dbPath,
 	}
 	h.s = newUIServer(config.Config{}, h.led, nil, nil)
 	h.s.pool, h.s.registry, h.s.mstore = h.pool, h.reg, store

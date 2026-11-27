@@ -68,6 +68,7 @@ remains accepted as a hidden compatibility alias.
 
 USAGE
   daedalus [-c config.yaml] dash [start|stop|restart|status|list|foreground]
+  daedalus [-c config.yaml] dash start|restart [--no-auth]
 
 The daemon hosts two listeners. The relay binds 127.0.0.1:<relay_port>
 (default 7778): the reverse proxy every metrics-enabled worker's provider
@@ -81,13 +82,16 @@ whether their workers participate (metrics.enabled).
 ACTIONS
   start         (default) Run the daemon detached: logs append to
                 ~/.local/state/daedalus/metrics.log, the pid lives in
-                ~/.local/state/daedalus/metrics.pid.
+                ~/.local/state/daedalus/metrics.pid. The dash key
+                (password) is prompted for hidden first — see THE DASH
+                KEY below; --no-auth skips the ask.
   stop          Terminate the daemon (SIGTERM) and clear its pid file. The
                 ledger persists in the shared metrics db; only
                 storage_backend: memory (the in-process mode) loses the
                 recorded rows on stop.
   restart       Stop + start with the config the restart is invoked with
-                (the ports re-read from disk).
+                (the ports re-read from disk). The dash key prompt runs
+                on the fresh start; --no-auth skips the ask.
   status        Print the daemon's pid, its two ports, its version, and how
                 fresh its published status file is. Record-driven: works
                 from any directory, no config.
@@ -96,12 +100,36 @@ ACTIONS
                 Record-driven too — the endpoint is the daemon's published
                 relay port, so it works from any directory, no config.
   foreground    Run attached to this terminal — the daemon child's mode, and
-                the way to debug a daemon that will not start.
+                the way to debug a daemon that will not start. The dash key
+                arrives as DAEDALUS_DASH_KEY in the environment (set by a
+                prompting start/restart); without it a password-protected
+                store boots locked — unlock on the Keys screen.
+
+START FLAGS
+  --no-auth     Skip the dash key (password) prompt: a fresh store boots
+                unciphered, a password-protected one boots locked — no
+                key reads, saves, or serving until it is unlocked on the
+                Keys screen (or the daemon restarts prompted).
 
 LIST FLAGS
   --worker <name>   Only this worker's entries.
   --page <n>        The page to print (default 1; 50 entries per page).
   --json            Emit the page as JSON instead of a table.
+
+THE DASH KEY (PASSWORD)
+The managed keys and seat secrets rest encrypted under a master key that
+lives beside the metrics db: raw (<db>.masterkey) until a password is
+set, then wrapped in <db>.masterbox under the password. "dash start" and
+"dash restart" prompt for it hidden (nothing on the command line, nothing
+in shell history): on a fresh store the answer is optional — blank boots
+unciphered, a typed password seals the store; on a password-protected
+store it unlocks (a wrong answer re-asks, a blank aborts). Any string is
+accepted, no policy. The unlock lasts until the daemon restarts — one
+entry per boot. Once a password exists, it gates the Keys screen and
+workers and seats can spend keys only while the daemon runs unlocked
+(--no-auth or a lost prompt means locked, refused loud). The Keys screen
+offers setting the password whenever none is set (with a toggle to cipher
+pre-existing plaintext keys) and unlocking a locked store.
 
 SERVING POSTURE
 The relay binds 127.0.0.1 — its listener is unreachable off-host — while
@@ -112,6 +140,9 @@ Restoring a round's real API key requires the registration's secret token
 key. The dashboard binds all interfaces with no authentication — any LAN
 peer can read every run's data and start runs. That is the accepted
 posture for a local tool on a trusted LAN; do not expose the port further.
+The dash password adds one gate to that posture: the Keys screen's
+credential reads, writes, and key-serving all refuse while the store is
+locked. Runs, workers, and metrics views stay open either way.
 
 Workers with metrics on — the default; only an explicit enabled: false
 opts out — gate their start on the relay (an unreachable daemon fails the
@@ -121,6 +152,7 @@ attributed per round.
 
 EXAMPLES
   $ daedalus dash start
+  $ daedalus dash restart --no-auth
   $ daedalus dash list --worker my-worker --page 2
 `
 

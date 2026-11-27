@@ -392,9 +392,19 @@ func main() {
 		if len(args) >= 2 {
 			action = args[1]
 		}
-		// list parses its own flags below; every other action takes none,
-		// and an extra word is a typo to fail on, not something to drop.
-		if action != "list" && len(args) > 2 {
+		// list parses its own flags below; every other action takes no
+		// positionals, and an extra word is a typo to fail on, not
+		// something to drop. start and restart take the one --no-auth
+		// flag — the skip that boots the store locked (no password ask).
+		noAuth := false
+		if action == "start" || action == "restart" {
+			for _, a := range args[min(2, len(args)):] {
+				if a != "--no-auth" {
+					usageFail("dash %s takes no arguments beyond --no-auth", action)
+				}
+				noAuth = true
+			}
+		} else if action != "list" && len(args) > 2 {
 			usageFail("dash %s takes no arguments", action)
 		}
 		var cfg config.Config
@@ -403,7 +413,7 @@ func main() {
 		}
 		switch action {
 		case "start":
-			if err := metricsStart(cfg, configPath.configPath); err != nil {
+			if err := metricsStart(cfg, configPath.configPath, noAuth); err != nil {
 				fail("dash start", err)
 			}
 		case "stop":
@@ -411,7 +421,7 @@ func main() {
 				fail("dash stop", err)
 			}
 		case "restart":
-			if err := metricsRestart(cfg, configPath.configPath); err != nil {
+			if err := metricsRestart(cfg, configPath.configPath, noAuth); err != nil {
 				fail("dash restart", err)
 			}
 		case "status":

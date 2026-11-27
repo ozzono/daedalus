@@ -605,7 +605,9 @@ func (s *uiServer) golensSyncLayout() {
 	// reached first: a panel referenced twice would fail the PUT
 	// validator, and the keys screen's collision warning is the face that
 	// names the fold.
-	if s.mstore != nil {
+	// A locked store's reads refuse (the master key is wrapped away), so
+	// the managed sections have nothing to place — skipped, not logged.
+	if s.mstore != nil && !s.mstore.Locked() {
 		placed := make(map[string]bool, len(panels))
 		for _, p := range panels {
 			placed[p.ID] = true

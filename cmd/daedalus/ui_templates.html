@@ -942,6 +942,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   {{end}}
  </div>
  {{end}}
+ <div id="key-auth-slot" class="mb-3">{{template "frag_key_auth" .Auth}}</div>
  <div hx-get="/keys/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
 {{template "frag_keys" .View}}
  </div>
@@ -957,6 +958,8 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card p-6 text-center text-sm text-slate-500">The managed key pool is not wired — it needs the sqlite metrics store (memory mode keeps no keys). Enroll keys here once the daemon persists its metrics.</div>
 {{else}}
 {{if .StoreErr}}<div class="card p-3 mb-3 text-sm text-red-600 dark:text-red-400">store read failed: {{.StoreErr}}</div>{{end}}
+{{if .Locked}}<div class="card p-3 mb-3 text-sm text-amber-700 dark:text-amber-400">Key store locked — the daemon booted without the dash password, so keys cannot be read, saved, or served to workers. Enter the password below to unlock until the next restart, or restart without <span class="mono">--no-auth</span>.</div>
+{{else if .NoPassword}}<div class="card p-3 mb-3 text-sm">No dash password is set — the keys rest under the local master keyfile only. Set one below to seal the store: it gates this screen and, once set, workers spend keys only while the daemon runs unlocked.</div>{{end}}
 {{if .Stops}}
 <div class="card p-3 mb-3 text-sm">
  <div class="lbl mb-1">Stopped FIFO — unserved, stop order</div>
@@ -1007,7 +1010,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     </td>
    </tr>
   {{else}}
-    <tr><td colspan="14" class="p-6 text-center text-slate-500">No keys enrolled — add the first one below.</td></tr>
+    {{if .Locked}}<tr><td colspan="14" class="p-6 text-center text-slate-500">The key store is locked — unlock above to see the enrolled keys.</td></tr>{{else}}<tr><td colspan="14" class="p-6 text-center text-slate-500">No keys enrolled — add the first one below.</td></tr>{{end}}
   {{end}}
   </tbody>
  </table>
@@ -1039,6 +1042,28 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  </table>
 </div>
 {{if $.Degraded}}<p class="text-xs text-slate-500">Relay runtime state unavailable — the tables render from the store alone; holds, probes, and the stopped FIFO answer —.</p>{{end}}
+{{end}}
+{{end}}
+
+{{define "frag_key_auth"}}{{/* the Keys tab's password face, outside the polled region — a poll may never swap editable inputs. A locked store renders the unlock field; an unciphered one the set-password field with the cipher-legacy toggle; nothing otherwise (not wired, or unlocked with the box present). The password is write-only — it is never rendered back. */}}
+{{if or .Locked .NoPassword}}
+<div id="key-auth" class="card p-5">
+ <div class="font-medium mb-2">{{if .Locked}}Unlock the key store{{else}}Set a dash password{{end}}</div>
+ {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
+ <form hx-post="/keys/unlock" hx-target="#key-auth" hx-swap="outerHTML">
+  <div class="flex items-end gap-3 flex-wrap">
+   <div>
+    <label class="lbl" for="kf-password">Password</label>
+    <input id="kf-password" name="password" type="password" class="inp mono" autocomplete="off">
+   </div>
+   {{if .NoPassword}}
+   <label class="flex items-center gap-2 text-sm pb-2"><input type="checkbox" name="cipher" value="1"{{if .Cipher}} checked{{end}}> Also cipher pre-existing plaintext keys</label>
+   {{end}}
+   <button type="submit" class="btn">{{if .Locked}}Unlock{{else}}Set password{{end}}</button>
+  </div>
+  {{if .NoPassword}}<p class="text-xs text-slate-500 mt-2">Any string is accepted — no policy. Every later <span class="mono">dash start</span>/<span class="mono">restart</span> prompts for it (<span class="mono">--no-auth</span> boots locked instead); workers spend keys only while the daemon runs unlocked.</p>{{end}}
+ </form>
+</div>
 {{end}}
 {{end}}
 
