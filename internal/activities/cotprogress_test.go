@@ -409,6 +409,7 @@ exit 0`,
 		t.Run(c.name, func(t *testing.T) {
 			newStubLog(t)
 			piTestHome(t)
+			stubPiNode(t)
 			fakeCodexHome(t)
 			wt := t.TempDir()
 			rec := installCotProgressRecorder(t, 10*time.Millisecond)
