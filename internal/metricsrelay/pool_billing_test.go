@@ -294,12 +294,13 @@ func quotaStubUpstream(t *testing.T, rec *recorder, keyBody []byte) *httptest.Se
 	return srv
 }
 
-// TestQuotaCheckDispatch pins the Scope 4 item 3 table: each declared
-// format routes to its own endpoint — plan-quota's monitor read with the
-// raw token, openrouter-key's key face with the Bearer — a format-less
-// entry is gated off (no traffic, no error), an unknown member errors loud
-// naming the format, and the relay's own trigger dispatches through the
-// same table.
+// TestQuotaCheckDispatch pins the D1 provider table: each declared
+// provider routes to its own fetch — plan-quota's monitor read with the
+// raw token, openrouter-key's key face with the Bearer, and the
+// reactive-only subscription providers (claude, openai) whose minimal
+// probe is the status fetch — a format-less entry is gated off (no
+// traffic, no error), an unknown member errors loud naming the format,
+// and the relay's own trigger dispatches through the same table.
 func TestQuotaCheckDispatch(t *testing.T) {
 	rec := &recorder{}
 	up := quotaStubUpstream(t, rec, []byte(`{"data":{"limit":10,"limit_remaining":5}}`))
@@ -315,6 +316,14 @@ func TestQuotaCheckDispatch(t *testing.T) {
 	orKey.Subscription = true
 	orKey.QuotaFormat = QuotaFormatOpenRouterKey
 	mustPutKey(t, s, orKey)
+	claudeKey := poolKey("k-claude", WireAnthropic, up.URL)
+	claudeKey.Subscription = true
+	claudeKey.QuotaFormat = QuotaFormatClaude
+	mustPutKey(t, s, claudeKey)
+	openaiKey := poolKey("k-openai", WireOpenAI, up.URL)
+	openaiKey.Subscription = true
+	openaiKey.QuotaFormat = QuotaFormatOpenAI
+	mustPutKey(t, s, openaiKey)
 
 	if err := p.QuotaCheck(&planKey); err != nil {
 		t.Fatalf("QuotaCheck(plan-quota): %v", err)
@@ -322,9 +331,15 @@ func TestQuotaCheckDispatch(t *testing.T) {
 	if err := p.QuotaCheck(&orKey); err != nil {
 		t.Fatalf("QuotaCheck(openrouter-key): %v", err)
 	}
+	if err := p.QuotaCheck(&claudeKey); err != nil {
+		t.Fatalf("QuotaCheck(claude): %v", err)
+	}
+	if err := p.QuotaCheck(&openaiKey); err != nil {
+		t.Fatalf("QuotaCheck(openai): %v", err)
+	}
 	reqs := rec.all()
-	if len(reqs) != 2 {
-		t.Fatalf("the stub saw %d requests, want one per declared format", len(reqs))
+	if len(reqs) != 4 {
+		t.Fatalf("the stub saw %d requests, want one fetch per declared provider", len(reqs))
 	}
 	if reqs[0].Path != "/api/monitor/usage/quota/limit" {
 		t.Errorf("plan-quota dialed %q, want the monitor endpoint", reqs[0].Path)
@@ -337,6 +352,18 @@ func TestQuotaCheckDispatch(t *testing.T) {
 	}
 	if got := reqs[1].Header.Get("Authorization"); got != "Bearer sk-pool-k-or" {
 		t.Errorf("openrouter-key credential = %q, want the Bearer form", got)
+	}
+	if reqs[2].Path != "/v1/messages" {
+		t.Errorf("claude dialed %q, want the minimal probe", reqs[2].Path)
+	}
+	if got := reqs[2].Header.Get("X-Api-Key"); got != "sk-pool-k-claude" {
+		t.Errorf("claude credential = %q, want the wire's own slot", got)
+	}
+	if reqs[3].Path != "/chat/completions" {
+		t.Errorf("openai dialed %q, want the minimal probe", reqs[3].Path)
+	}
+	if got := reqs[3].Header.Get("Authorization"); got != "Bearer sk-pool-k-openai" {
+		t.Errorf("openai credential = %q, want the Bearer form", got)
 	}
 
 	// A format-less entry is gated off, not unknown: no traffic, no error.
@@ -352,8 +379,8 @@ func TestQuotaCheckDispatch(t *testing.T) {
 	if err := p.QuotaCheck(&weird); err == nil || !strings.Contains(err.Error(), `unknown quota format "bogus-quota"`) {
 		t.Errorf("QuotaCheck(unknown format) = %v, want the loud config error", err)
 	}
-	if got := len(rec.all()); got != 2 {
-		t.Errorf("the gated and unknown entries dialed %d extra requests, want none", got-2)
+	if got := len(rec.all()); got != 4 {
+		t.Errorf("the gated and unknown entries dialed %d extra requests, want none", got-4)
 	}
 
 	// The relay face rides the same table: the openrouter-key entry's
@@ -363,9 +390,156 @@ func TestQuotaCheckDispatch(t *testing.T) {
 		t.Fatalf("relay planQuotaCheck(openrouter-key): %v", err)
 	}
 	reqs = rec.all()
-	if len(reqs) != 3 || reqs[2].Path != "/api/v1/key" {
+	if len(reqs) != 5 || reqs[4].Path != "/api/v1/key" {
 		t.Errorf("the relay trigger dialed %v paths, want the key face once more", pathsOf(reqs))
 	}
+}
+
+// TestReactiveQuotaCheck pins the subscription providers' status fetch
+// (D3): the minimal probe is the whole check — its quota headers refresh
+// the triple (the used percentage from a remaining+limit pair, the reset
+// from the reset family) and persist through the targeted write; a 429
+// probe answer still supplies the refresh (a check is a refresh, never a
+// verdict); an unreachable upstream is a refresh miss the next trigger
+// retries — an error, the stored triple untouched; and an entry not
+// gated for management generates no traffic.
+func TestReactiveQuotaCheck(t *testing.T) {
+	resetAt := testBase.Add(4 * time.Hour).UTC().Format(time.RFC3339)
+	newStub := func(t *testing.T, rec *recorder, status int) *httptest.Server {
+		t.Helper()
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			rec.add(r, b)
+			h := w.Header()
+			h.Set("anthropic-ratelimit-tokens-remaining", "2.5")
+			h.Set("anthropic-ratelimit-tokens-limit", "10")
+			h.Set("anthropic-ratelimit-tokens-reset", resetAt)
+			w.WriteHeader(status)
+			w.Write([]byte(`{"id":"probe-answer"}`))
+		}))
+		t.Cleanup(up.Close)
+		return up
+	}
+	enroll := func(t *testing.T, s *Store, alias, wire, origin, format string) ManagedKey {
+		t.Helper()
+		k := poolKey(alias, wire, origin)
+		k.QuotaFormat = format
+		mustPutKey(t, s, k)
+		stored, found, err := s.Key(alias)
+		if err != nil || !found {
+			t.Fatalf("Key(%s) = (%v, %v, %v)", alias, stored, found, err)
+		}
+		return stored // the store-read shape: Subscription derived by PutKey (D1)
+	}
+
+	t.Run("claude: the probe is the check and the headers are the triple", func(t *testing.T) {
+		rec := &recorder{}
+		up := newStub(t, rec, http.StatusOK)
+		s := openTempStore(t, 0)
+		p := NewPool(s)
+		p.now = func() time.Time { return testBase }
+		k := enroll(t, s, "k-claude", WireAnthropic, up.URL, QuotaFormatClaude)
+
+		if err := p.QuotaCheck(&k); err != nil {
+			t.Fatalf("QuotaCheck(claude): %v", err)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 || reqs[0].Path != "/v1/messages" {
+			t.Fatalf("the stub saw %v, want exactly one minimal probe", pathsOf(reqs))
+		}
+		if k.QuotaUsedPercentage != 75 {
+			t.Errorf("percentage = %g, want 75 ((10 − 2.5)/10)", k.QuotaUsedPercentage)
+		}
+		wantReset, _ := time.Parse(time.RFC3339, resetAt)
+		if !k.QuotaResetTimestamp.Equal(wantReset) {
+			t.Errorf("reset = %v, want the stated stamp %v", k.QuotaResetTimestamp, wantReset)
+		}
+		stored, found, _ := s.Key("k-claude")
+		if !found || stored.QuotaUsedPercentage != 75 || !stored.QuotaResetTimestamp.Equal(wantReset) {
+			t.Errorf("stored triple = (%g, %v), want the refresh persisted",
+				stored.QuotaUsedPercentage, stored.QuotaResetTimestamp)
+		}
+	})
+
+	t.Run("openai: the same fetch on its own wire", func(t *testing.T) {
+		rec := &recorder{}
+		up := newStub(t, rec, http.StatusOK)
+		s := openTempStore(t, 0)
+		p := NewPool(s)
+		p.now = func() time.Time { return testBase }
+		k := enroll(t, s, "k-openai", WireOpenAI, up.URL, QuotaFormatOpenAI)
+
+		if err := p.QuotaCheck(&k); err != nil {
+			t.Fatalf("QuotaCheck(openai): %v", err)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 || reqs[0].Path != "/chat/completions" {
+			t.Fatalf("the stub saw %v, want exactly one minimal probe", pathsOf(reqs))
+		}
+		if got := reqs[0].Header.Get("Authorization"); got != "Bearer sk-pool-k-openai" {
+			t.Errorf("credential = %q, want the wire's Bearer form", got)
+		}
+		if k.QuotaUsedPercentage != 75 {
+			t.Errorf("percentage = %g, want the headers' derivation", k.QuotaUsedPercentage)
+		}
+	})
+
+	t.Run("a 429 probe answer still supplies the refresh", func(t *testing.T) {
+		rec := &recorder{}
+		up := newStub(t, rec, http.StatusTooManyRequests)
+		s := openTempStore(t, 0)
+		p := NewPool(s)
+		p.now = func() time.Time { return testBase }
+		k := enroll(t, s, "k-claude-429", WireAnthropic, up.URL, QuotaFormatClaude)
+
+		if err := p.QuotaCheck(&k); err != nil {
+			t.Fatalf("QuotaCheck over a 429 probe = %v, want the refresh-miss-free nil (a check is never a verdict)", err)
+		}
+		if k.QuotaUsedPercentage != 75 {
+			t.Errorf("percentage = %g, want the headers read off the 429 answer", k.QuotaUsedPercentage)
+		}
+	})
+
+	t.Run("an unreachable upstream is a refresh miss", func(t *testing.T) {
+		s := openTempStore(t, 0)
+		p := NewPool(s)
+		p.now = func() time.Time { return testBase }
+		k := enroll(t, s, "k-claude-dead", WireAnthropic, "http://127.0.0.1:9001", QuotaFormatClaude)
+		if err := s.SetKeyQuotaState("k-claude-dead", "5h", 42, testBase.Add(time.Hour)); err != nil {
+			t.Fatalf("seed the stored triple: %v", err)
+		}
+
+		if err := p.QuotaCheck(&k); err == nil {
+			t.Error("QuotaCheck(dead upstream) = nil, want the refresh miss surfaced")
+		}
+		if k.QuotaUsedPercentage != -1 {
+			t.Errorf("percentage = %g, want the unknown face", k.QuotaUsedPercentage)
+		}
+		if stored, _, _ := s.Key("k-claude-dead"); stored.QuotaUsedPercentage != 42 {
+			t.Errorf("stored triple = %g, want the refresh miss to leave it untouched", stored.QuotaUsedPercentage)
+		}
+	})
+
+	t.Run("an ungated entry generates no traffic", func(t *testing.T) {
+		rec := &recorder{}
+		up := newStub(t, rec, http.StatusOK)
+		s := openTempStore(t, 0)
+		p := NewPool(s)
+		p.now = func() time.Time { return testBase }
+		k := poolKey("k-nosub", WireAnthropic, up.URL)
+		k.QuotaFormat = QuotaFormatClaude
+		k.Subscription = false // the direct-struct ungated shape
+
+		if err := p.QuotaCheck(&k); err != nil {
+			t.Fatalf("QuotaCheck = %v, want the gated-off nil", err)
+		}
+		if k.QuotaUsedPercentage != -1 {
+			t.Errorf("percentage = %g, want the unknown face", k.QuotaUsedPercentage)
+		}
+		if got := len(rec.all()); got != 0 {
+			t.Errorf("the stub saw %d requests, want none for the ungated entry", got)
+		}
+	})
 }
 
 // pathsOf renders the recorded requests' paths — the dispatch assertions'
@@ -384,9 +558,9 @@ func pathsOf(reqs []recordedRequest) []string {
 // used_percentage only when both faces state their numbers, the reset from
 // the earliest future resets_at across budgets[], the triple persisted
 // through the targeted write, and the stated reset stamping the pending
-// recheck (the declared anchor's boundary ruling instead, per Q3). A
-// non-200 or an undecodable body is a refresh miss — an error, the stored
-// triple untouched.
+// recheck (D2 — the declared anchor's boundary is only the default when
+// the response states none). A non-200 or an undecodable body is a
+// refresh miss — an error, the stored triple untouched.
 func TestOpenRouterKeyCheckFaces(t *testing.T) {
 	newPool := func(t *testing.T, keyBody []byte) (*Pool, *Store, *recorder, *httptest.Server) {
 		t.Helper()
@@ -492,10 +666,30 @@ func TestOpenRouterKeyCheckFaces(t *testing.T) {
 		}
 	})
 
-	t.Run("the declared anchor rules the recheck", func(t *testing.T) {
+	t.Run("the provider-stated reset rules the recheck (D2)", func(t *testing.T) {
 		body := fmt.Sprintf(`{"data":{"limit":10,"limit_remaining":5,"limit_reset":"monthly",
 			"budgets":[{"resets_at":%q}]}}`, testBase.Add(3*time.Hour).Format(time.RFC3339))
 		p, s, _, up := newPool(t, []byte(body))
+		k := enrolled(t, s, up, func(k *ManagedKey) {
+			k.QuotaWindow = "24h"
+			k.QuotaWindowAnchor = "03:30"
+		})
+
+		if err := p.openRouterKeyCheck(&k); err != nil {
+			t.Fatalf("openRouterKeyCheck: %v", err)
+		}
+		wantStated := testBase.Add(3 * time.Hour)
+		if pending := p.pendingRechecks[k.Alias]; !pending.Equal(wantStated) {
+			t.Errorf("pending recheck = %v, want the provider-stated reset %v (not the anchor's boundary)", pending, wantStated)
+		}
+		// The stated reset keeps its display post in the triple.
+		if !k.QuotaResetTimestamp.Equal(wantStated) {
+			t.Errorf("triple reset = %v, want the provider-stated stamp kept", k.QuotaResetTimestamp)
+		}
+	})
+
+	t.Run("no stated reset: the declared anchor is the default", func(t *testing.T) {
+		p, s, _, up := newPool(t, []byte(`{"data":{"limit":10,"limit_remaining":5}}`))
 		k := enrolled(t, s, up, func(k *ManagedKey) {
 			k.QuotaWindow = "24h"
 			k.QuotaWindowAnchor = "03:30"
@@ -511,9 +705,8 @@ func TestOpenRouterKeyCheckFaces(t *testing.T) {
 		if pending := p.pendingRechecks[k.Alias]; !pending.Equal(wantBoundary) {
 			t.Errorf("pending recheck = %v, want the anchor's boundary %v", pending, wantBoundary)
 		}
-		// The stated reset keeps its display post in the triple.
-		if !k.QuotaResetTimestamp.Equal(testBase.Add(3 * time.Hour)) {
-			t.Errorf("triple reset = %v, want the provider-stated stamp kept", k.QuotaResetTimestamp)
+		if !k.QuotaResetTimestamp.IsZero() {
+			t.Errorf("triple reset = %v, want it untouched (the response stated none)", k.QuotaResetTimestamp)
 		}
 	})
 
@@ -595,11 +788,11 @@ func TestOpenRouterKeyCheckFaces(t *testing.T) {
 	})
 }
 
-// TestPlanQuotaCheckAnchorSchedules pins the plan-quota half of the Q3
-// ruling: a declared anchor schedules the pending recheck on the anchor's
-// next boundary while the provider-stated reset keeps its display-only
-// post in the triple; without an anchor the stated reset stamps the
-// recheck exactly as before.
+// TestPlanQuotaCheckAnchorSchedules pins the plan-quota half of the D2
+// ruling: a provider-stated reset rules — the recheck rides the stated
+// reset even on an anchored entry, which keeps its display-only post in
+// the triple; when the response states none, the declared anchor's next
+// boundary is the default; without either the pending recheck clears.
 func TestPlanQuotaCheckAnchorSchedules(t *testing.T) {
 	rec := &recorder{}
 	up := quotaStubUpstream(t, rec, []byte(`{"data":{}}`))
@@ -609,6 +802,51 @@ func TestPlanQuotaCheckAnchorSchedules(t *testing.T) {
 	stated := testBase.Add(6 * time.Hour) // the stub's CREDIT_LIMIT resets_at
 
 	anchored := poolKey("k-anchor", WireOpenAI, up.URL)
+	anchored.Subscription = true
+	anchored.QuotaFormat = QuotaFormatPlanQuota
+	anchored.QuotaWindow = "5h"
+	anchored.QuotaWindowAnchor = "08:00"
+	mustPutKey(t, s, anchored)
+	if err := p.PlanQuotaCheck(&anchored); err != nil {
+		t.Fatalf("PlanQuotaCheck(anchored): %v", err)
+	}
+	if pending := p.pendingRechecks[anchored.Alias]; !pending.Equal(stated) {
+		t.Errorf("anchored pending recheck = %v, want the stated reset %v (the provider's word rules, D2)", pending, stated)
+	}
+	if !anchored.QuotaResetTimestamp.Equal(stated) {
+		t.Errorf("triple reset = %v, want the provider-stated stamp kept", anchored.QuotaResetTimestamp)
+	}
+
+	plain := poolKey("k-plain", WireOpenAI, up.URL)
+	plain.Subscription = true
+	plain.QuotaFormat = QuotaFormatPlanQuota
+	mustPutKey(t, s, plain)
+	if err := p.PlanQuotaCheck(&plain); err != nil {
+		t.Fatalf("PlanQuotaCheck(unanchored): %v", err)
+	}
+	if pending := p.pendingRechecks[plain.Alias]; !pending.Equal(stated) {
+		t.Errorf("unanchored pending recheck = %v, want the stated reset %v", pending, stated)
+	}
+}
+
+// TestPlanQuotaCheckAnchorIsTheDefault pins the anchor's demoted face
+// (D2): a plan-quota response that states no reset leaves the recheck to
+// the declared anchor's next boundary; with no anchor either, the pending
+// recheck clears (setPendingRecheckLocked's zero face).
+func TestPlanQuotaCheckAnchorIsTheDefault(t *testing.T) {
+	rec := &recorder{}
+	// The stub states only the tokens member — no resets_at anywhere.
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		rec.add(r, b)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"limits":[{"type":"TOKENS_LIMIT","percentage":42}]}`))
+	}))
+	defer up.Close()
+	s := openTempStore(t, 0)
+	p := NewPool(s)
+
+	anchored := poolKey("k-anchor-default", WireOpenAI, up.URL)
 	anchored.Subscription = true
 	anchored.QuotaFormat = QuotaFormatPlanQuota
 	anchored.QuotaWindow = "5h"
@@ -624,18 +862,18 @@ func TestPlanQuotaCheckAnchorSchedules(t *testing.T) {
 	if pending := p.pendingRechecks[anchored.Alias]; !pending.Equal(before) && !pending.Equal(after) {
 		t.Errorf("anchored pending recheck = %v, want the anchor's boundary (%v or %v)", pending, before, after)
 	}
-	if !anchored.QuotaResetTimestamp.Equal(stated) {
-		t.Errorf("triple reset = %v, want the provider-stated stamp kept", anchored.QuotaResetTimestamp)
+	if !anchored.QuotaResetTimestamp.IsZero() {
+		t.Errorf("triple reset = %v, want it untouched (the response stated none)", anchored.QuotaResetTimestamp)
 	}
 
-	plain := poolKey("k-plain", WireOpenAI, up.URL)
-	plain.Subscription = true
-	plain.QuotaFormat = QuotaFormatPlanQuota
-	mustPutKey(t, s, plain)
-	if err := p.PlanQuotaCheck(&plain); err != nil {
-		t.Fatalf("PlanQuotaCheck(unanchored): %v", err)
+	bare := poolKey("k-bare", WireOpenAI, up.URL)
+	bare.Subscription = true
+	bare.QuotaFormat = QuotaFormatPlanQuota
+	mustPutKey(t, s, bare)
+	if err := p.PlanQuotaCheck(&bare); err != nil {
+		t.Fatalf("PlanQuotaCheck(no anchor): %v", err)
 	}
-	if pending := p.pendingRechecks[plain.Alias]; !pending.Equal(stated) {
-		t.Errorf("unanchored pending recheck = %v, want the stated reset %v", pending, stated)
+	if pending := p.pendingRechecks[bare.Alias]; !pending.IsZero() {
+		t.Errorf("bare pending recheck = %v, want it cleared (no stated reset, no anchor)", pending)
 	}
 }

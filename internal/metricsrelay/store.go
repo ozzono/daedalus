@@ -729,14 +729,15 @@ type ManagedKey struct {
 	ExpiresAt    *time.Time
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
-	QuotaFormat  string // nullable; "" = off, "plan-quota" / "openrouter-key" = declared format
-	Subscription bool   // default false
-	QuotaWindow  string // nullable: not set / 5h / weekly / 24h
+	QuotaFormat  string // nullable; "" = off, plan-quota / openrouter-key / claude / openai = declared provider (D1)
+	Subscription bool   // derived state: true iff QuotaFormat is set; the column stays for read/migration compat
+	QuotaWindow  string // nullable: not set / 5h / weekly / monthly / 24h
 	// QuotaWindowAnchor is the declared window's refill-boundary anchor
 	// (p6, Q1/Q2): "" = none; HH:MM for the 5h/24h shapes, day@HH:MM for
-	// weekly — entered and interpreted in server-local time. The engine
-	// derives the next refill boundary from it and schedules the refill
-	// recheck on it.
+	// weekly, day-of-month@HH:MM for monthly — entered and interpreted
+	// in server-local time. The engine derives the next refill boundary
+	// from it as the default: a provider-stated reset rules the recheck
+	// instead whenever one is stated (D2).
 	QuotaWindowAnchor string
 	// Quota-state triple (UQ7/UQ9): computed by checks and header
 	// observation, persisted alongside dry state for keys-screen display.
@@ -777,10 +778,13 @@ const managedKeyCols = `alias, wire, url, key, models, tier, max_workers,
 // values, dry state included — a caller that means to keep the dry state
 // reads the row first and writes it back. Validation lives here, the one
 // write path every caller (handler, test, future tooling) routes through.
+// The subscription flag is derived state (D1): true iff a quota provider
+// is declared — no row can carry the two out of step.
 func (s *Store) PutKey(k ManagedKey) error {
 	if k.Alias == "" || strings.ContainsAny(k.Alias, "/\x00") {
 		return fmt.Errorf("managed key alias must be non-empty with no '/' (got %q)", k.Alias)
 	}
+	k.Subscription = k.QuotaFormat != ""
 	if k.Wire != WireAnthropic && k.Wire != WireOpenAI {
 		return fmt.Errorf("managed key %q: unknown wire %q", k.Alias, k.Wire)
 	}
@@ -811,7 +815,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 	// validation, so a malformed anchor never reaches a row.
 	if k.QuotaWindowAnchor != "" {
 		if _, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, time.Now()); !ok {
-			return fmt.Errorf("managed key %q: quota_window_anchor %q needs a quota window (5h/24h/weekly) and an HH:MM anchor (day@HH:MM for weekly)", k.Alias, k.QuotaWindowAnchor)
+			return fmt.Errorf("managed key %q: quota_window_anchor %q needs a quota window (5h/24h/weekly/monthly) and an HH:MM anchor (day@HH:MM for weekly, day-of-month@HH:MM for monthly)", k.Alias, k.QuotaWindowAnchor)
 		}
 	}
 	models, err := json.Marshal(k.Models)

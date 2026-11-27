@@ -48,12 +48,18 @@ const (
 	DryPermanent = "dry-permanent"
 )
 
-// The declared quota formats — the Scope 4 item 3 dispatch table's
-// members. An unknown member fails loud at every check trigger, never a
-// silent skip (p5 stamp).
+// The declared quota formats — the provider dropdown's members (D1): the
+// stored value names the provider whose quota status fetch the check
+// dispatch runs. plan-quota and openrouter-key keep their names (no data
+// migration); claude and openai are the reactive-only subscription
+// providers (no endpoint dial — the minimal probe and its header
+// observation are the status fetch). An unknown member fails loud at
+// every check trigger, never a silent skip (p5 stamp).
 const (
 	QuotaFormatPlanQuota     = "plan-quota"
 	QuotaFormatOpenRouterKey = "openrouter-key"
+	QuotaFormatClaude        = "claude"
+	QuotaFormatOpenAI        = "openai"
 )
 
 const (
@@ -63,8 +69,8 @@ const (
 	// dryWeekThreshold splits a body-stated reset between the window and
 	// the weekly kind: a stated refill inside a day is a window, at or
 	// past a day is a weekly horizon. An undeclared entry's rule — a
-	// declared window's kind comes from its declared shape, and an
-	// anchored one's boundary from its anchor (Q3), never this threshold.
+	// declared window's kind comes from its declared shape, and a
+	// provider-stated reset rules the boundary (D2), never this threshold.
 	dryWeekThreshold = 24 * time.Hour
 	// managedBodyCap bounds how much of an inbound request body the
 	// relay buffers to read the model field before selection. Bodies past
@@ -114,55 +120,50 @@ var quotaUsageHeaderPairs = [][2]string{
 
 // declaredWindowMark applies the declared quota_window semantics to a D19
 // dry mark (maintainer note, semantics (a)): a dry-marked entry with a
-// declared window derives dry_until from that window's reset boundary —
-// the declared anchor's next boundary when an anchor stands (Q3: the
-// anchor rules; a stated reset never moves dry_until, it keeps its
-// display-only quota-triple post) — else the response's own stated reset
-// when the classifier found one, else the quota triple's stated reset
-// (the UQ9 refresh: it applies only when the dry event carried none), else
-// the window's own length — instead of the undeclared 5h/7d defaults. The
-// window/week threshold is an undeclared entry's rule: a declared 5h entry
-// stays dry-window however far its stated reset rides. Window-less entries
-// and permanent marks (never auto-revive) keep the classifier's word, as
-// does a blip with its own word — a Retry-After the response carried.
-// One p6 carve-out: a marker-less transient on an anchored entry (the
-// OpenRouter free-model 429's face) rides the anchor instead of the
-// transient default — the anchor rules (Q3), and the daily cap's refill
-// boundary is exactly what it declares.
+// declared window derives dry_until from that window's refill boundary —
+// with the D2 precedence: a provider-stated refresh boundary wins over
+// the declared one, the declared anchor being only the default. The
+// order: the response's own stated reset when the classifier found one,
+// else the quota triple's stated reset (the UQ9 refresh: header and
+// endpoint stamps the observation persisted), else the declared anchor's
+// next boundary (Q3's anchor rules, demoted to the default by D2), else
+// the window's own length — instead of the undeclared 5h/7d defaults.
+// The window/week threshold is an undeclared entry's rule: a declared 5h
+// entry stays dry-window however far its stated reset rides. Window-less
+// entries and permanent marks (never auto-revive) keep the classifier's
+// word, as does every transient (D5): a rate-limit blip takes its own
+// minutes-scale mark — Retry-After when the response carried one, else
+// the transient default — plus the scheduled post-429 probe (D3), never
+// a quota-window-length dry mark.
 func declaredWindowMark(k *ManagedKey, kind string, until, now time.Time) (string, time.Time) {
-	anchored := k.QuotaWindow != "" && k.QuotaWindowAnchor != ""
 	if k.QuotaWindow == "" {
 		return kind, until
 	}
 	if kind != DryWindow && kind != DryWeek {
-		if !anchored || kind != DryTransient ||
-			(until.After(now) && !until.Equal(now.Add(DryKindDefaults[kind]))) {
-			return kind, until // no anchor, or the blip's own Retry-After word
-		}
+		return kind, until // transients and permanents keep the classifier's word (D5)
 	}
 	span, windowKind := dryWindowDefault, DryWindow
 	switch k.QuotaWindow {
 	case "5h":
 	case "weekly":
 		span, windowKind = dryWeekDefault, DryWeek
+	case "monthly":
+		span, windowKind = 30*24*time.Hour, DryWeek
 	case "24h":
 		span = 24 * time.Hour
 	default:
 		return kind, until // an unknown window member never rewrites the mark
 	}
-	if k.QuotaWindowAnchor != "" {
-		if b, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, now); ok {
-			if kind == DryTransient {
-				return DryTransient, b // the anchor rules a marker-less blip too (Q3)
-			}
-			return windowKind, b // the anchor's boundary stands (Q3)
-		}
-	}
 	if !until.IsZero() && until.After(now) && !until.Equal(now.Add(DryKindDefaults[kind])) {
-		return windowKind, until // the response's own stated reset
+		return windowKind, until // the response's own stated reset — provider wins (D2)
 	}
 	if !k.QuotaResetTimestamp.IsZero() && k.QuotaResetTimestamp.After(now) {
-		return windowKind, k.QuotaResetTimestamp // the triple's stated reset
+		return windowKind, k.QuotaResetTimestamp // the triple's provider-stated reset (D2)
+	}
+	if k.QuotaWindowAnchor != "" {
+		if b, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, now); ok {
+			return windowKind, b // the declared anchor: the default boundary (D2)
+		}
 	}
 	return windowKind, now.Add(span) // else the window's own length
 }
@@ -170,14 +171,18 @@ func declaredWindowMark(k *ManagedKey, kind string, until, now time.Time) (strin
 // NextQuotaBoundary derives a declared window's next refill boundary at or
 // after now from its anchor (Q1/Q2): the anchor is the boundary time the
 // operator declared — HH:MM for the 5h/24h shapes, day@HH:MM (weekday +
-// time) for weekly — entered and interpreted in server-local time. 5h
-// windows ride wall-clock boundaries at anchor+5h·k; 24h and weekly step
-// whole days, so a DST edge keeps the declared wall clock. ok is false for
-// an unknown window member or a malformed anchor — the derivation never
-// guesses a boundary the declaration does not parse to.
+// time) for weekly, day-of-month@HH:MM for monthly — entered and
+// interpreted in server-local time. 5h windows ride wall-clock boundaries
+// at anchor+5h·k; 24h and weekly step whole days, so a DST edge keeps the
+// declared wall clock; monthly steps whole months, the declared day
+// clamped to the month's length (a declared 31st reads as the month's
+// last day in a 30-day month). ok is false for an unknown window member
+// or a malformed anchor — the derivation never guesses a boundary the
+// declaration does not parse to.
 func NextQuotaBoundary(window, anchor string, now time.Time) (time.Time, bool) {
 	anchor = strings.TrimSpace(anchor)
 	day := -1
+	monthDay := 0
 	if window == "weekly" {
 		d, rest, found := strings.Cut(anchor, "@")
 		if !found {
@@ -189,12 +194,36 @@ func NextQuotaBoundary(window, anchor string, now time.Time) (time.Time, bool) {
 		}
 		day = int(wd)
 		anchor = rest
+	} else if window == "monthly" {
+		d, rest, found := strings.Cut(anchor, "@")
+		if !found {
+			return time.Time{}, false
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(d))
+		if err != nil || n < 1 || n > 31 {
+			return time.Time{}, false
+		}
+		monthDay = n
+		anchor = rest
 	} else if window != "5h" && window != "24h" {
 		return time.Time{}, false
 	}
 	h, m, ok := parseClock(anchor)
 	if !ok {
 		return time.Time{}, false
+	}
+	if window == "monthly" {
+		y, mo := now.Year(), now.Month()
+		b := monthlyBoundary(y, mo, monthDay, h, m)
+		if b.Before(now) {
+			if mo == time.December {
+				y, mo = y+1, time.January
+			} else {
+				mo++
+			}
+			b = monthlyBoundary(y, mo, monthDay, h, m)
+		}
+		return b, true
 	}
 	b := time.Date(now.Year(), now.Month(), now.Day(), h, m, 0, 0, time.Local)
 	if window == "weekly" {
@@ -223,6 +252,15 @@ func NextQuotaBoundary(window, anchor string, now time.Time) (time.Time, bool) {
 		b = b.Add(time.Duration(q) * span)
 	}
 	return b, true
+}
+
+// monthlyBoundary is one month's day@HH:MM slot in server-local time, the
+// declared day-of-month clamped to the month's length.
+func monthlyBoundary(y int, mo time.Month, day, h, m int) time.Time {
+	if last := time.Date(y, mo, 1, 0, 0, 0, 0, time.Local).AddDate(0, 1, -1).Day(); day > last {
+		day = last
+	}
+	return time.Date(y, mo, day, h, m, 0, 0, time.Local)
 }
 
 // parseClock reads an anchor's HH:MM wall clock: a 1–2 digit hour 0–23
@@ -256,11 +294,15 @@ func anchorWeekDay(s string) (time.Weekday, bool) {
 }
 
 // recheckResetFor resolves the refill-recheck boundary one check response
-// stamps (Q3): a declared anchor rules — the recheck rides the anchor's
-// next boundary and the provider-stated reset never reschedules — else
-// the stated reset stands. Zero clears any pending recheck
+// stamps (Q3 as flipped by D2): a provider-stated reset rules — the
+// recheck rides the stated reset whenever the response carried one — else
+// the declared anchor's next boundary is the default. Zero stated with no
+// derivable anchor clears any pending recheck
 // (setPendingRecheckLocked's zero face).
 func recheckResetFor(k *ManagedKey, stated, now time.Time) time.Time {
+	if !stated.IsZero() {
+		return stated // the provider's word beats the declared anchor (D2)
+	}
 	if k.QuotaWindow != "" && k.QuotaWindowAnchor != "" {
 		if b, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, now); ok {
 			return b
@@ -298,26 +340,60 @@ func (p *Pool) quotaCheckIfGated(k *ManagedKey) {
 	}
 }
 
-// QuotaCheck dispatches the declared format's check — the Scope 4 item 3
-// table: plan-quota's monitor endpoint, openrouter-key's GET /key. A
-// format-less entry is gated off, not unknown — the p5 no-op stands. An
-// unknown member errors loud: a misconfigured entry never silently skips
-// its check (p5 stamp).
+// QuotaCheck dispatches the declared provider's check — the D1 table:
+// plan-quota's monitor endpoint, openrouter-key's GET /key, and the
+// reactive-only subscription providers (claude, openai) whose minimal
+// probe and header observation are the status fetch. A format-less entry
+// is gated off, not unknown — the p5 no-op stands. An unknown member
+// errors loud: a misconfigured entry never silently skips its check (p5
+// stamp).
 func (p *Pool) QuotaCheck(k *ManagedKey) error {
 	switch k.QuotaFormat {
 	case QuotaFormatPlanQuota:
 		return p.PlanQuotaCheck(k)
 	case QuotaFormatOpenRouterKey:
 		return p.openRouterKeyCheck(k)
+	case QuotaFormatClaude, QuotaFormatOpenAI:
+		return p.reactiveQuotaCheck(k)
 	case "":
-		// Gated off — no declared format, no quota traffic. The percentage
-		// normalizes to the triple's unknown face: a fresh caller struct
-		// carries 0, which would read as a real 0% on the keys screen.
+		// Gated off — no declared provider, no quota traffic. The
+		// percentage normalizes to the triple's unknown face: a fresh
+		// caller struct carries 0, which would read as a real 0% on the
+		// keys screen.
 		k.QuotaUsedPercentage = -1
 		return nil
 	default:
 		return fmt.Errorf("metricsrelay: quota check %s: unknown quota format %q", k.Alias, k.QuotaFormat)
 	}
+}
+
+// reactiveQuotaCheck is the subscription providers' status fetch (D3):
+// Claude and OpenAI state quota on their generation responses' headers,
+// never on an endpoint — the minimal probe is the check. Its header
+// observation refreshes and persists the triple — into the row's carried
+// percentage, so a reset-only answer never persists an unknown over a
+// known value; a probe that never reached an HTTP answer is a refresh
+// miss the next trigger retries, the struct's percentage normalized to
+// the unknown face. Nothing here classifies or re-marks dry — a check is
+// a refresh, never a verdict.
+//
+// ponytail: on the probe-path trigger (quotaCheckIfGated after a probe)
+// this doubles the minimal probe — the probe's own header observation
+// already persisted the triple, so the second probe refreshes nothing
+// new. One extra 1-token request per probe pass per reactive-format
+// entry; not worth a freshness cache.
+func (p *Pool) reactiveQuotaCheck(k *ManagedKey) error {
+	if !k.Subscription || k.QuotaFormat == "" {
+		k.QuotaUsedPercentage = -1
+		return nil // no quota traffic for unchecked entries
+	}
+	_, _, _, headers, perr := p.probeOnce(k)
+	if perr != nil {
+		k.QuotaUsedPercentage = -1
+		return perr // the refresh miss: unknown face, stored row untouched
+	}
+	p.observeQuotaHeadersFromResponse(k, headers)
+	return nil
 }
 
 // PoolStop is one entry of a pool's stopped FIFO (D16): a worker that hit
@@ -458,6 +534,11 @@ type Pool struct {
 	probeStop       chan struct{}
 	recheckLead     time.Duration        // lead constant: recheck at (reset - lead)
 	pendingRechecks map[string]time.Time // alias → stated reset; empty = none
+	// pending429Probes marks the pending rechecks the post-429 protocol
+	// (D3) scheduled: their firing arm probes through the standing dry
+	// boundary — the probe re-classifies the very mark the 429 set —
+	// unlike the refill-anchored rechecks, which wait the boundary out.
+	pending429Probes map[string]bool
 }
 
 // NewPool returns the pool over store. The store is the pool's persistent
@@ -1156,9 +1237,13 @@ func (p *Pool) clearRecheckLocked(alias string) {
 
 // setPendingRecheckLocked sets the pending recheck for alias to the stated
 // reset time. If a recheck was already pending, the newer reset replaces it;
-// if the stated reset is zero, any pending recheck is cleared.
+// if the stated reset is zero, any pending recheck is cleared. Either way
+// the post-429 face (D3) dies with the replaced schedule — a
+// provider-stated stamp rules the recheck again until a 429 reschedules
+// the minute-out probe.
 // The caller must hold p.mu.
 func (p *Pool) setPendingRecheckLocked(alias string, reset time.Time) {
+	delete(p.pending429Probes, alias)
 	if reset.IsZero() {
 		delete(p.pendingRechecks, alias)
 		return
@@ -1169,11 +1254,33 @@ func (p *Pool) setPendingRecheckLocked(alias string, reset time.Time) {
 	p.pendingRechecks[alias] = reset
 }
 
+// post429ProbeDelay is the fixed delay any serving-path 429 schedules its
+// quota-status probe at (D3): ~1 minute, riding the pendingRechecks
+// machinery — no verbatim mining of the 429 body for window identity; the
+// probe's own output re-classifies the face (quota exhaustion vs
+// rate-limit noise) and supplies the refresh stamp.
+const post429ProbeDelay = time.Minute
+
+// schedule429Recheck stamps the one pending recheck a serving-path 429
+// schedules (D3): post429ProbeDelay out, firing through the standing dry
+// boundary (the pending429Probes mark). A quota check landing before it
+// fires replaces it — setPendingRecheckLocked's newer-reset face.
+func (p *Pool) schedule429Recheck(alias string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.setPendingRecheckLocked(alias, now.Add(post429ProbeDelay))
+	if p.pending429Probes == nil {
+		p.pending429Probes = map[string]bool{}
+	}
+	p.pending429Probes[alias] = true
+}
+
 // fireRecheck fires a recheck for alias if one is pending and due.
 // Returns true if a recheck was fired. It takes p.mu itself for the
 // pending check and releases it before probing — the probe path (markDry,
 // the store) must run unlocked, so a caller holding p.mu must not invoke
-// it.
+// it. A post-429-scheduled recheck (D3) fires forced — probeOnceKey reads
+// that face off the pending429Probes mark.
 func (p *Pool) fireRecheckLocked(alias string) bool {
 	p.mu.Lock()
 	if !p.recheckDueLocked(alias) {
@@ -1192,8 +1299,14 @@ func (p *Pool) fireRecheckLocked(alias string) bool {
 // feeds the revival path exactly as a probe-pass (D19/UQ9): a passing
 // probe clears the dry state; still-dry re-marks with same-or-stricter
 // kind per D19 boundary rules. Runs without p.mu held — markDry and the
-// store take their own coordination.
+// store take their own coordination. A pending429Probes mark (D3) relaxes
+// only the dry-boundary wait — the post-429 probe re-classifies inside
+// it; a disabled, expired, or dry-permanent entry still never probes.
 func (p *Pool) probeOnceKey(alias string) bool {
+	p.mu.Lock()
+	forced := p.pending429Probes[alias]
+	delete(p.pending429Probes, alias)
+	p.mu.Unlock()
 	// Direct probe logic mirrored from Pool.probeOnce; kept minimal.
 	k, found, err := p.store.Key(alias)
 	if err != nil || !found {
@@ -1203,11 +1316,12 @@ func (p *Pool) probeOnceKey(alias string) bool {
 	// Expiry and dry-permanent never probe (D23/D19); a disabled entry
 	// never probes either (the Q4 billing-face disable keeps it out of
 	// every polling path). A still-dry entry inside its boundary waits it
-	// out. A live entry (no dry kind) stays eligible: the quota-refill
-	// recheck targets entries whose check fired regardless of how the
-	// revival path has since left them, and its result feeds the revival
-	// path exactly as a probe-pass.
-	if !k.Enabled || k.Expired(now) || k.DryKind == DryPermanent || now.Before(k.DryUntil) {
+	// out — unless this is the post-429 probe (D3), which exists to
+	// re-classify that boundary. A live entry (no dry kind) stays
+	// eligible: the quota-refill recheck targets entries whose check
+	// fired regardless of how the revival path has since left them, and
+	// its result feeds the revival path exactly as a probe-pass.
+	if !k.Enabled || k.Expired(now) || k.DryKind == DryPermanent || (!forced && now.Before(k.DryUntil)) {
 		return false
 	}
 	status, retryAfter, body, headers, perr := p.probeOnce(&k)

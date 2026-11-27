@@ -478,13 +478,14 @@ type uiKeyForm struct {
 	MaxWorkers string
 	MaxRuns    string
 	Expires    string
-	// Quota entry surface (Scope 4 item 7): the declared format (empty =
-	// off), the subscription gate, and the declared window — rendered,
-	// submitted, and preserved across a failed submit with the rest.
-	// QuotaWindowAnchor is the window's refill-boundary anchor (p6): only
-	// rendered beside a window kind, per the Q1/Q2 stamps.
+	// Quota entry surface (D1): the optional quota provider (empty = off,
+	// the quota-management gate), and the declared refresh window and
+	// time — rendered, submitted, and preserved across a failed submit
+	// with the rest. The subscription flag is derived at save (true iff a
+	// provider is picked), never a form field. QuotaWindowAnchor is the
+	// declared refresh time (p6, D2): only rendered beside a window kind,
+	// and the provider-stated boundary overrules it.
 	QuotaFormat       string
-	Subscription      bool
 	QuotaWindow       string
 	QuotaWindowAnchor string
 	Enabled           bool
@@ -724,7 +725,6 @@ func (s *uiServer) keyFormFor(alias string) uiKeyForm {
 		form.Expires = k.ExpiresAt.Local().Format("2006-01-02T15:04")
 	}
 	form.QuotaFormat = k.QuotaFormat
-	form.Subscription = k.Subscription
 	form.QuotaWindow = k.QuotaWindow
 	form.QuotaWindowAnchor = k.QuotaWindowAnchor
 	form.Enabled = k.Enabled
@@ -857,7 +857,6 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		MaxRuns:           strings.TrimSpace(req.FormValue("max_runs")),
 		Expires:           strings.TrimSpace(req.FormValue("expires")),
 		QuotaFormat:       strings.TrimSpace(req.FormValue("quota_format")),
-		Subscription:      req.FormValue("subscription") != "",
 		QuotaWindow:       strings.TrimSpace(req.FormValue("quota_window")),
 		QuotaWindowAnchor: strings.TrimSpace(req.FormValue("quota_window_anchor")),
 		Enabled:           req.FormValue("enabled") != "",
@@ -883,16 +882,14 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		fail(form)
 		return
 	}
-	// QA1 (stamped A): a save that newly sets both gated fields fires the
-	// initial quota check; unchanged gated fields fire nothing. The check
+	// QA1 (stamped A): a save that newly picks a quota provider fires the
+	// initial quota check; an unchanged pick fires nothing. The check
 	// persists only the quota triple (SetKeyQuotaState), so it cannot
 	// revert dry state — and on a create the seeded unknown percentage
 	// keeps the "—" until a check states a real value. A failed initial
-	// check is
-	// a refresh miss the next trigger retries — logged, never a failed
-	// save.
-	if s.pool != nil && k.Subscription && k.QuotaFormat != "" &&
-		!(stored.Subscription && stored.QuotaFormat != "") {
+	// check is a refresh miss the next trigger retries — logged, never a
+	// failed save.
+	if s.pool != nil && k.QuotaFormat != "" && stored.QuotaFormat == "" {
 		if err := s.pool.QuotaCheck(&k); err != nil {
 			log.Printf("dash: initial quota check %s: %v", k.Alias, err)
 		}
@@ -969,30 +966,32 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 			k.ExpiresAt = exp
 		}
 	}
-	// The quota entry fields (Scope 4 item 7): the format enum's unknown
-	// member is a loud form error, never a silent skip; the window enum
-	// likewise. An entry gated on subscription without a format (or vice
-	// versa) saves fine — the check gate demands both, per the stamped
-	// mechanism.
+	// The quota entry fields (D1): the provider enum's unknown member is
+	// a loud form error, never a silent skip; the window enum likewise.
+	// Subscription is derived at save — true iff a provider is picked —
+	// so an unknown provider can never silently turn management on.
 	switch form.QuotaFormat {
-	case "", metricsrelay.QuotaFormatPlanQuota, metricsrelay.QuotaFormatOpenRouterKey:
+	case "", metricsrelay.QuotaFormatPlanQuota, metricsrelay.QuotaFormatOpenRouterKey,
+		metricsrelay.QuotaFormatClaude, metricsrelay.QuotaFormatOpenAI:
 	default:
-		errs["quota_format"] = "the quota format is plan-quota, openrouter-key, or empty for off."
+		errs["quota_format"] = "the quota provider is plan-quota, openrouter-key, claude, openai, or empty for off."
 	}
 	switch form.QuotaWindow {
-	case "", "5h", "weekly", "24h":
+	case "", "5h", "weekly", "24h", "monthly":
 	default:
-		errs["quota_window"] = "the quota window is 5h, weekly, or 24h — empty for none."
+		errs["quota_window"] = "the quota window is 5h, weekly, 24h, or monthly — empty for none."
 	}
-	// The window anchor (p6, Q1/Q2): captured only beside a window kind,
-	// read server-local — HH:MM for the 5h/24h shapes, day@HH:MM for
-	// weekly. The derivation is the validation: the same helper the
-	// engine schedules through must parse it, or the form errors loud.
+	// The refresh time (p6, Q1/Q2, D2): captured only beside a window
+	// kind, read server-local — HH:MM for the 5h/24h shapes, day@HH:MM
+	// for weekly, day-of-month@HH:MM for monthly. The derivation is the
+	// validation: the same helper the engine schedules through must parse
+	// it, or the form errors loud. The provider's own stated boundary
+	// overrules it (D2).
 	if form.QuotaWindowAnchor != "" {
 		if form.QuotaWindow == "" {
-			errs["quota_window_anchor"] = "the anchor rides a window kind — pick 5h, weekly, or 24h first."
+			errs["quota_window_anchor"] = "the refresh time rides a window kind — pick 5h, weekly, 24h, or monthly first."
 		} else if _, ok := metricsrelay.NextQuotaBoundary(form.QuotaWindow, form.QuotaWindowAnchor, time.Now()); !ok {
-			errs["quota_window_anchor"] = "the anchor is HH:MM (day@HH:MM for weekly), interpreted server-local."
+			errs["quota_window_anchor"] = "the refresh time is HH:MM (day@HH:MM for weekly, day-of-month@HH:MM for monthly), interpreted server-local."
 		}
 	}
 	if found {
@@ -1010,7 +1009,7 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 		k.QuotaUsedPercentage = -1
 	}
 	k.QuotaFormat = form.QuotaFormat
-	k.Subscription = form.Subscription
+	k.Subscription = form.QuotaFormat != "" // derived state (D1)
 	k.QuotaWindow = form.QuotaWindow
 	k.QuotaWindowAnchor = form.QuotaWindowAnchor
 	k.Enabled = form.Enabled

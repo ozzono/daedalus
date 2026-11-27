@@ -858,9 +858,12 @@ CONFIGURATION REFERENCE
                         them together is a load error), and the pool needs
                         the metrics relay enabled (also a load error).
                         top-level priority orders this deployment's waits;
-                        per-entry quota fields (format, subscription,
-                        window) are set per entry on the dash's keys
-                        screen, not in this config
+                        per-entry quota fields (provider, refresh window
+                        and time) are set per entry on the dash's keys
+                        screen — picking a provider (z.ai plan quota,
+                        openrouter key credits, claude or openai
+                        subscription) turns quota management on and derives
+                        the subscription flag — not in this config
   provider.heartbeat    Which request "worker status" spends to learn the
                         backend is alive — a property of the backend behind
                         url, not of the wire rounds speak: openai (GET

@@ -608,10 +608,11 @@ provider:
   managed_key: ""
   # Quota management for enrolled entries is per-entry and set on the
   # dash's keys screen, not in this config: every entry carries an
-  # optional quota format (empty = off; the first member is "plan-quota",
-  # an unknown member is refused loud), a subscription flag (quota checks
-  # fire only for entries with both set), and a declared quota window
-  # (not set / 5h / weekly / 24h) that shapes that entry's dry-boundary
+  # optional quota provider (empty = off; four members — "plan-quota",
+  # "openrouter-key", "claude", "openai"; an unknown member is refused
+  # loud) whose pick alone turns quota checks on and derives the
+  # subscription flag, and an optional declared quota window (not set /
+  # 5h / weekly / 24h / monthly) that shapes that entry's dry-boundary
   # derivation. The relay also reads quota state passively off proxied
   # response headers; none of it is configured here.
   # Small/fast model for tiny prompts, exported as

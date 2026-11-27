@@ -8,13 +8,14 @@ import (
 	"time"
 )
 
-// The window anchor's pins (p6, Q1/Q2/Q3): the boundary derivation the
-// whole feature schedules through, the anchored dry-mark rules it feeds
-// (the anchor's boundary rules; a stated reset keeps its display-only
-// quota-triple post; a marker-less blip rides the anchor), the recheck
-// stamp's anchor-first resolution, the store column's round-trip and its
-// PutKey validation (the derivation is the validation), and the standing-
-// file migration that adds the anchor column beside the quota fields.
+// The window anchor's pins (p6, Q1/Q2, D2): the boundary derivation the
+// whole feature schedules through (the monthly member included), the
+// declared-window dry-mark rules it feeds (the provider-stated reset
+// rules; the declared anchor is only the default; a blip keeps its own
+// word, D5), the recheck stamp's stated-reset-first resolution, the store
+// column's round-trip and its PutKey validation (the derivation is the
+// validation), and the standing-file migration that adds the anchor
+// column beside the quota fields.
 
 // localAt builds a wall-clock stamp in server-local time — the zone the
 // anchor derivation reads, so every expectation below composes from the
@@ -25,9 +26,10 @@ func localAt(y int, mo time.Month, d, h, mi int) time.Time {
 
 // TestNextQuotaBoundary pins the anchor derivation: 5h windows ride the
 // anchor+5h·k chain through today's earlier slots; 24h and weekly step
-// whole days from the declared wall clock; the boundary is at-or-after
-// now; a malformed anchor or an unknown window member derives nothing
-// (ok=false — the derivation never guesses).
+// whole days from the declared wall clock; monthly steps whole months
+// with the declared day clamped to the month's length; the boundary is
+// at-or-after now; a malformed anchor or an unknown window member derives
+// nothing (ok=false — the derivation never guesses).
 func TestNextQuotaBoundary(t *testing.T) {
 	// 2026-11-22 is a Sunday; the weekly cases lean on that.
 	now := localAt(2026, time.November, 22, 10, 30)
@@ -50,10 +52,19 @@ func TestNextQuotaBoundary(t *testing.T) {
 		{"weekly: full weekday word", "weekly", "Saturday@09:00", now, localAt(2026, time.November, 28, 9, 0), true},
 		{"weekly: today's slot past rolls a week", "weekly", "Sun@09:00", now, localAt(2026, time.November, 29, 9, 0), true},
 		{"weekly: at the slot stands", "weekly", "sat@09:00", localAt(2026, time.November, 28, 9, 0), localAt(2026, time.November, 28, 9, 0), true},
+		{"monthly: the declared day this month", "monthly", "25@09:00", now, localAt(2026, time.November, 25, 9, 0), true},
+		{"monthly: past the day rolls next month", "monthly", "15@09:00", now, localAt(2026, time.December, 15, 9, 0), true},
+		{"monthly: at the slot stands", "monthly", "22@10:30", now, localAt(2026, time.November, 22, 10, 30), true},
+		{"monthly: the day clamps to the month's length", "monthly", "31@09:00", now, localAt(2026, time.November, 30, 9, 0), true},
+		{"monthly: February clamps the declared day", "monthly", "30@09:00", localAt(2027, time.February, 15, 10, 0), localAt(2027, time.February, 28, 9, 0), true},
 		{"5h: unpadded clock tolerated", "5h", "9:05", now, localAt(2026, time.November, 22, 14, 5), true},
 		{"anchor whitespace trimmed", "5h", " 12:00 ", now, localAt(2026, time.November, 22, 12, 0), true},
 		{"weekly needs the @day", "weekly", "09:00", now, time.Time{}, false},
 		{"weekly rejects an unknown day", "weekly", "funday@09:00", now, time.Time{}, false},
+		{"monthly needs the @day", "monthly", "09:00", now, time.Time{}, false},
+		{"monthly rejects day 0", "monthly", "0@09:00", now, time.Time{}, false},
+		{"monthly rejects day 32", "monthly", "32@09:00", now, time.Time{}, false},
+		{"monthly rejects a word for the day", "monthly", "end@09:00", now, time.Time{}, false},
 		{"hour 24 is no clock", "5h", "24:00", now, time.Time{}, false},
 		{"minute 60 is no clock", "24h", "10:60", now, time.Time{}, false},
 		{"garbage hour", "5h", "abc:10", now, time.Time{}, false},
@@ -72,14 +83,16 @@ func TestNextQuotaBoundary(t *testing.T) {
 	}
 }
 
-// TestDeclaredWindowAnchorRules pins the anchored mark semantics (Q3): an
-// anchored entry's dry boundary is the anchor's next refill boundary — the
-// classifier's stated reset never moves dry_until (it keeps the display
-// triple), a declared window's shape rules the kind, and a marker-less
-// transient (the OpenRouter free-model 429's face) rides the anchor while
-// a blip with its own Retry-After keeps its word. Without an anchor the
-// stated reset wins, exactly as before.
-func TestDeclaredWindowAnchorRules(t *testing.T) {
+// TestDeclaredWindowMarkPrecedence pins the declared-window mark semantics
+// (D2): a window/week mark's boundary resolves stated-first — the
+// response's own stated reset, else the quota triple's stated reset, else
+// the declared anchor's next boundary (the anchor is the default now, not
+// the ruler), else the window's own length; a declared window's shape
+// rules the kind, the monthly member riding the weekly kind over a
+// 30-day span. Transients and permanents keep the classifier's word (D5)
+// — a rate-limit blip takes its own minutes-scale mark even on an
+// anchored entry.
+func TestDeclaredWindowMarkPrecedence(t *testing.T) {
 	now := localAt(2026, time.November, 22, 10, 30)
 	dayBoundary := localAt(2026, time.November, 23, 3, 30) // the 03:30 anchor's next boundary at now
 	stated := now.Add(3 * time.Hour)
@@ -88,21 +101,25 @@ func TestDeclaredWindowAnchorRules(t *testing.T) {
 		window, anchor string
 		kind           string
 		until          time.Time
+		tripleReset    time.Time
 		wantKind       string
 		wantUntil      time.Time
 	}{
-		{"anchored window: the boundary rules over the stated reset", "24h", "03:30", DryWindow, stated, DryWindow, dayBoundary},
-		{"anchored weekly: its day boundary", "weekly", "sat@09:00", DryWeek, stated, DryWeek, localAt(2026, time.November, 28, 9, 0)},
-		{"a week-kind mark on a 24h entry takes the declared shape", "24h", "03:30", DryWeek, stated, DryWindow, dayBoundary},
-		{"anchored: no stated reset still lands the boundary", "24h", "03:30", DryWindow, time.Time{}, DryWindow, dayBoundary},
-		{"marker-less transient rides the anchor as transient", "24h", "03:30", DryTransient, now.Add(dryTransientDefault), DryTransient, dayBoundary},
-		{"a transient with its own word keeps it", "24h", "03:30", DryTransient, now.Add(2 * time.Hour), DryTransient, now.Add(2 * time.Hour)},
-		{"permanent is never rewritten", "24h", "03:30", DryPermanent, time.Time{}, DryPermanent, time.Time{}},
-		{"unanchored: the stated reset wins as before", "24h", "", DryWindow, stated, DryWindow, stated},
-		{"no window: untouched", "", "", DryWindow, stated, DryWindow, stated},
-		{"unknown window member: untouched", "6h", "03:30", DryWindow, stated, DryWindow, stated},
+		{"anchored: the response's stated reset rules over the anchor", "24h", "03:30", DryWindow, stated, time.Time{}, DryWindow, stated},
+		{"anchored weekly: the response's stated reset rules", "weekly", "sat@09:00", DryWeek, stated, time.Time{}, DryWeek, stated},
+		{"anchored: the triple's stated reset is the next word", "24h", "03:30", DryWindow, time.Time{}, now.Add(2 * time.Hour), DryWindow, now.Add(2 * time.Hour)},
+		{"anchored: no stated reset still lands the boundary", "24h", "03:30", DryWindow, time.Time{}, time.Time{}, DryWindow, dayBoundary},
+		{"a week-kind mark on a 24h entry takes the declared shape", "24h", "03:30", DryWeek, time.Time{}, time.Time{}, DryWindow, dayBoundary},
+		{"monthly: its day boundary is the default", "monthly", "25@09:00", DryWindow, time.Time{}, time.Time{}, DryWeek, localAt(2026, time.November, 25, 9, 0)},
+		{"monthly: window-length default stands", "monthly", "", DryWindow, time.Time{}, time.Time{}, DryWeek, now.Add(30 * 24 * time.Hour)},
+		{"unanchored: the stated reset wins as before", "24h", "", DryWindow, stated, time.Time{}, DryWindow, stated},
+		{"no window: untouched", "", "", DryWindow, stated, time.Time{}, DryWindow, stated},
+		{"unknown window member: untouched", "6h", "03:30", DryWindow, stated, time.Time{}, DryWindow, stated},
+		{"a marker-less transient keeps its own word (D5)", "24h", "03:30", DryTransient, now.Add(dryTransientDefault), time.Time{}, DryTransient, now.Add(dryTransientDefault)},
+		{"a transient with its own word keeps it", "24h", "03:30", DryTransient, now.Add(2 * time.Hour), time.Time{}, DryTransient, now.Add(2 * time.Hour)},
+		{"permanent is never rewritten", "24h", "03:30", DryPermanent, time.Time{}, time.Time{}, DryPermanent, time.Time{}},
 	} {
-		k := &ManagedKey{QuotaWindow: c.window, QuotaWindowAnchor: c.anchor}
+		k := &ManagedKey{QuotaWindow: c.window, QuotaWindowAnchor: c.anchor, QuotaResetTimestamp: c.tripleReset}
 		gotKind, gotUntil := declaredWindowMark(k, c.kind, c.until, now)
 		if gotKind != c.wantKind || !gotUntil.Equal(c.wantUntil) {
 			t.Errorf("%s: declaredWindowMark = (%s, %v), want (%s, %v)",
@@ -111,18 +128,21 @@ func TestDeclaredWindowAnchorRules(t *testing.T) {
 	}
 }
 
-// TestRecheckResetFor pins the recheck stamp's resolution: a declared
-// anchor rules — the pending recheck rides the anchor's next boundary and
-// the provider-stated reset never reschedules; without an anchor (or with
-// one that fails to derive) the stated reset stands, and a zero clears.
+// TestRecheckResetFor pins the recheck stamp's resolution (D2): a
+// provider-stated reset rules — the pending recheck rides it even on an
+// anchored entry; without one the declared anchor's next boundary is the
+// default, and zero stated with no derivable anchor clears.
 func TestRecheckResetFor(t *testing.T) {
 	now := localAt(2026, time.November, 22, 10, 30)
 	stated := now.Add(3 * time.Hour)
 
 	anchored := &ManagedKey{QuotaWindow: "5h", QuotaWindowAnchor: "08:00"}
+	if got := recheckResetFor(anchored, stated, now); !got.Equal(stated) {
+		t.Errorf("anchored: recheckResetFor = %v, want the stated reset %v (the provider's word rules, D2)", got, stated)
+	}
 	wantBoundary, _ := NextQuotaBoundary("5h", "08:00", now)
-	if got := recheckResetFor(anchored, stated, now); !got.Equal(wantBoundary) {
-		t.Errorf("anchored: recheckResetFor = %v, want the anchor boundary %v (not the stated %v)", got, wantBoundary, stated)
+	if got := recheckResetFor(anchored, time.Time{}, now); !got.Equal(wantBoundary) {
+		t.Errorf("anchored, zero stated: recheckResetFor = %v, want the anchor boundary %v", got, wantBoundary)
 	}
 
 	plain := &ManagedKey{QuotaWindow: "5h"}
@@ -133,6 +153,9 @@ func TestRecheckResetFor(t *testing.T) {
 	broken := &ManagedKey{QuotaWindow: "weekly", QuotaWindowAnchor: "09:00"} // no @day: derives nothing
 	if got := recheckResetFor(broken, stated, now); !got.Equal(stated) {
 		t.Errorf("malformed anchor: recheckResetFor = %v, want the stated reset %v", got, stated)
+	}
+	if got := recheckResetFor(broken, time.Time{}, now); !got.IsZero() {
+		t.Errorf("malformed anchor, zero stated: recheckResetFor = %v, want zero (clears the pending recheck)", got)
 	}
 
 	if got := recheckResetFor(plain, time.Time{}, now); !got.IsZero() {
@@ -167,10 +190,19 @@ func TestManagedKeyAnchorRoundTrip(t *testing.T) {
 		t.Errorf("weekly anchor = %q, want the full weekday word kept", got.QuotaWindowAnchor)
 	}
 
+	// A monthly anchor rides its day-of-month; the derivation's parse is
+	// the whole validation, so a 31st stores even mid-month.
+	k.QuotaWindow = "monthly"
+	k.QuotaWindowAnchor = "31@09:00"
+	mustPutKey(t, s, k)
+	if got, _, _ = s.Key("k-anchor"); got.QuotaWindow != "monthly" || got.QuotaWindowAnchor != "31@09:00" {
+		t.Errorf("monthly anchor = (window %q, anchor %q), want the pair carried", got.QuotaWindow, got.QuotaWindowAnchor)
+	}
+
 	// Clearing the anchor persists; the window stays.
 	k.QuotaWindowAnchor = ""
 	mustPutKey(t, s, k)
-	if got, _, _ = s.Key("k-anchor"); got.QuotaWindowAnchor != "" || got.QuotaWindow != "weekly" {
+	if got, _, _ = s.Key("k-anchor"); got.QuotaWindowAnchor != "" || got.QuotaWindow != "monthly" {
 		t.Errorf("cleared anchor = (window %q, anchor %q), want the anchor gone and the window kept", got.QuotaWindow, got.QuotaWindowAnchor)
 	}
 
@@ -181,9 +213,9 @@ func TestManagedKeyAnchorRoundTrip(t *testing.T) {
 }
 
 // TestManagedKeyAnchorValidation pins PutKey's loud refusals: an anchor
-// without a window kind, a weekly anchor without its day, and a clock the
-// derivation cannot parse all refuse — a malformed anchor never reaches a
-// row.
+// without a window kind, a weekly/monthly anchor without its day, and a
+// clock the derivation cannot parse all refuse — a malformed anchor never
+// reaches a row.
 func TestManagedKeyAnchorValidation(t *testing.T) {
 	s := openTempStore(t, 0)
 	for _, c := range []struct {
@@ -192,6 +224,8 @@ func TestManagedKeyAnchorValidation(t *testing.T) {
 	}{
 		{"anchor without a window", "", "03:30"},
 		{"weekly anchor without the day", "weekly", "09:00"},
+		{"monthly anchor without the day", "monthly", "09:00"},
+		{"monthly day out of range", "monthly", "32@09:00"},
 		{"hour out of range", "5h", "24:00"},
 		{"minute out of range", "24h", "10:60"},
 		{"garbage clock", "5h", "soon"},

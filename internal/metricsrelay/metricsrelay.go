@@ -904,12 +904,14 @@ func (r *Relay) serveCheckNow(w http.ResponseWriter) {
 // endpoint, parses the limits triple (window_type, used_percentage,
 // reset_timestamp) and persists it through the targeted quota-state write
 // (a dry mark landing during the round-trip is never reverted) — and
-// stamps the refill-anchored recheck (Scope 4 item 4): a stated reset
-// schedules the one pending recheck at (stated reset − lead), a newer
-// stated reset replaces it, and a response carrying none schedules
-// nothing and clears any pending one. A non-subscription entry never
-// generates quota traffic even with a format declared; an unknown
-// format member yields a loud config-class error, never a silent skip.
+// stamps the refill-recheck (Scope 4 item 4, D2): a provider-stated
+// reset rules — the one pending recheck rides the stated reset, a
+// newer stated reset replaces it — and without one the declared
+// anchor's next boundary is the default; the zero value (stated with
+// no derivable anchor) clears any pending one. A non-subscription
+// entry never generates quota traffic even with a format declared; an
+// unknown format member yields a loud config-class error, never a
+// silent skip.
 func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 	// Gate: only check entries that have both gated fields set. The
 	// percentage normalizes to the triple's unknown face — a fresh struct
@@ -944,6 +946,9 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 		endTime = now.Format("2006-01-02 15:04:05")
 	case "weekly":
 		startTime = now.Add(-7 * 24 * time.Hour).Format("2006-01-02 15:04:05")
+		endTime = now.Format("2006-01-02 15:04:05")
+	case "monthly":
+		startTime = now.Add(-30 * 24 * time.Hour).Format("2006-01-02 15:04:05")
 		endTime = now.Format("2006-01-02 15:04:05")
 	default:
 		startTime = now.Add(-5 * time.Hour).Format("2006-01-02 15:04:05")
@@ -1011,11 +1016,10 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 		}
 	}
 
-	// Refill-anchored scheduling (Scope 4 item 4, Q3): a declared anchor
-	// rules — the recheck rides the anchor's next boundary and the stated
-	// reset never reschedules (it keeps its quota-triple post above).
-	// Without an anchor the stated reset stamps the one pending recheck
-	// at (stated reset − recheckLead); the zero value clears —
+	// Refill scheduling (Scope 4 item 4, D2): a provider-stated reset
+	// rules — the recheck rides the stated reset when the response
+	// carried one. Without one the declared anchor's next boundary is the
+	// default; the zero value clears —
 	// setPendingRecheckLocked's zero face. Never an interval ticker.
 	p.mu.Lock()
 	p.setPendingRecheckLocked(k.Alias, recheckResetFor(k, statedReset, now))
@@ -1029,8 +1033,8 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 }
 
 // planQuotaCheck is the relay face of the pool's quota check — the
-// exported trigger callers outside the pool use; the dispatch (the Scope 4
-// item 3 table: plan-quota, openrouter-key) and the machinery itself live
+// exported trigger callers outside the pool use; the dispatch (the D1
+// provider table) and the machinery itself live
 // on the pool, which owns the recheck schedule and the store write.
 func (r *Relay) planQuotaCheck(k *ManagedKey) error {
 	if r.pool == nil {
@@ -1065,8 +1069,8 @@ func parseQuotaReset(stamp string) (time.Time, bool) {
 // carries it whole), used_percentage from limit/limit_remaining when both
 // are non-null (otherwise absent — never guessed), reset_timestamp from
 // the earliest future resets_at across budgets[]. Same gating, relay-owned
-// posture, and refill-anchored recheck as plan-quota: a stated reset (or,
-// per Q3, the declared anchor's boundary) stamps the one pending recheck.
+// posture, and refill scheduling as plan-quota: a stated reset rules (D2),
+// else the declared anchor's boundary stamps the one pending recheck.
 // The payload shapes are docs-verified, row-unverified (no live key at
 // stamping) — a decode miss or a non-200 is a refresh miss the next
 // trigger retries, never a verdict, and nothing here re-marks dry.
@@ -1140,8 +1144,9 @@ func (p *Pool) openRouterKeyCheck(k *ManagedKey) error {
 		}
 	}
 	k.QuotaResetTimestamp = stated
-	// Refill-anchored scheduling, same face as plan-quota: the declared
-	// anchor rules (Q3), else the stated reset stamps the pending recheck.
+	// Refill scheduling, same face as plan-quota: the provider-stated
+	// reset rules (D2), else the declared anchor stamps the pending
+	// recheck.
 	p.mu.Lock()
 	p.setPendingRecheckLocked(k.Alias, recheckResetFor(k, stated, now))
 	p.mu.Unlock()
@@ -1617,9 +1622,22 @@ func (r *Relay) observeManaged(wire string, k *ManagedKey, rec managedRecord, st
 	// always wins below, per declaredWindowMark's order.
 	r.pool.observeQuotaHeadersFromResponse(k, fr.headers)
 	if kind, until, dry := classifyDry(fr.status, fr.retryAfter, fr.body, now); dry {
-		// A declared quota_window shapes the boundary (semantics (a)).
+		// A declared quota_window shapes the boundary (semantics (a),
+		// D2 precedence).
 		kind, until = declaredWindowMark(k, kind, until, now)
 		r.pool.markDry(k.Alias, kind, until, now)
+		// D3's uniform protocol: any serving-path 429 schedules a
+		// quota-status probe ~1 minute out — the probe's own output
+		// re-classifies the face (quota exhaustion vs rate-limit noise)
+		// and supplies the refresh stamp. The billing faces never poll
+		// again: the ones that mark without a 429 never reach this gate,
+		// and the one that arrives as a 429 (OpenAI's prepaid
+		// insufficient_quota) is permanent — the kind guard holds it out.
+		// The in-flight-budget 402 carries its own Retry-After — neither
+		// schedules.
+		if fr.status == http.StatusTooManyRequests && kind != DryPermanent {
+			r.pool.schedule429Recheck(k.Alias, now)
+		}
 	}
 }
 
@@ -1627,8 +1645,9 @@ func (r *Relay) observeManaged(wire string, k *ManagedKey, rec managedRecord, st
 // from one response — the proxy pass-through and every probe path land
 // here — refreshing the entry's quota triple: a stated reset from the
 // first reset-bearing header, and (for entries with no declared format,
-// UQ7) the used percentage derived from a remaining+limit pair when both
-// ride along. Header names match case-insensitively; absent headers leave
+// UQ7, and the reactive-only providers claude/openai, whose headers are
+// the only quota source there is) the used percentage derived from a
+// remaining+limit pair when both ride along. Header names match case-insensitively; absent headers leave
 // the triple untouched — nulls are never written over known values. A
 // naive reset stamp (no zone) parses in the provider's UTC+8 reporting
 // zone — the quotaResetZone edge internal/provider/probe.go carries —
@@ -1651,7 +1670,12 @@ func (p *Pool) observeQuotaHeadersFromResponse(k *ManagedKey, headers http.Heade
 			break
 		}
 	}
-	if k.QuotaFormat == "" {
+	// The used percentage derives from a remaining+limit pair when both
+	// ride along — for entries with no declared provider (UQ7) and for
+	// the reactive-only providers (claude, openai), whose headers are
+	// the only quota source there is (no endpoint read owns the value).
+	// A declared endpoint format's read owns the value for the rest.
+	if k.QuotaFormat == "" || k.QuotaFormat == QuotaFormatClaude || k.QuotaFormat == QuotaFormatOpenAI {
 		for _, pair := range quotaUsageHeaderPairs {
 			remaining, rerr := strconv.ParseFloat(headers.Get(pair[0]), 64)
 			limit, lerr := strconv.ParseFloat(headers.Get(pair[1]), 64)
