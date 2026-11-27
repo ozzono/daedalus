@@ -449,19 +449,20 @@ func runMetricsDaemon(cfg config.Config) error {
 		}, stopOrch)
 	}
 
-	// The UI mux binds loopback by default — the dashboard now carries
-	// the managed-key CRUD (add/edit/delete/test keys and seats), and
-	// handing that to every LAN peer by default predates the tab holding
-	// live credentials (Q3-A). metrics.bind restores the all-interface
-	// LAN serving Q17 decided for operators who want it; the relay stays
-	// loopback-only with its bearer gate either way. The dashboard
-	// (ui.go, htmx-ui pt2) owns the route map; every walk it renders
-	// reads the serving config below.
-	dashHost := cfg.Metrics.Bind
-	if dashHost == "" {
-		dashHost = "127.0.0.1"
+	// The UI mux serves all interfaces by default — the Q17 posture:
+	// the empty bind dials ":port", Go's wildcard, so the dashboard
+	// answers on loopback (127.0.0.1 and ::1 — Firefox resolves
+	// localhost to ::1 first) and the LAN alike. metrics.bind pins the
+	// listener to an explicit host for operators who want loopback-only;
+	// the relay stays loopback-only with its bearer gate either way. The
+	// serving posture around the managed-key CRUD is revisited by the
+	// future whole-tool-access task. The dashboard (ui.go, htmx-ui pt2)
+	// owns the route map; every walk it renders reads the serving config
+	// below.
+	dashAddr := ":" + strconv.Itoa(cfg.Metrics.Port)
+	if dashHost := cfg.Metrics.Bind; dashHost != "" {
+		dashAddr = net.JoinHostPort(dashHost, strconv.Itoa(cfg.Metrics.Port))
 	}
-	dashAddr := net.JoinHostPort(dashHost, strconv.Itoa(cfg.Metrics.Port))
 	ui, err := net.Listen("tcp", dashAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w (the metrics.port and metrics.bind knobs name this listener)", dashAddr, err)

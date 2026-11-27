@@ -12,10 +12,13 @@ import (
 )
 
 // The dashboard listener's bind pins (runMetricsDaemon): the default is
-// loopback-only — the dashboard carries the managed-key CRUD beside
-// credentials at rest — and metrics.bind restores the all-interface LAN
-// serving. Observed through the live daemon: its boot line names the
-// resolved address, and the listeners answer (or refuse) accordingly.
+// the all-interface wildcard — the empty bind dials ":port", Go's
+// dual-stack wildcard, so the dashboard answers on loopback (127.0.0.1
+// and ::1) and the LAN alike — and metrics.bind pins the listener to an
+// explicit host (127.0.0.1 the loopback-only posture, 0.0.0.0 the
+// all-interface one). Observed through the live daemon: its boot line
+// names the resolved address, and the listeners answer (or refuse)
+// accordingly.
 
 // freeTCPPort claims an ephemeral port and releases it — the dashboard
 // port a daemon-under-test below binds. The usual release race is
@@ -69,6 +72,20 @@ func dialTCP(addr string) bool {
 	return true
 }
 
+// ipv6Loopback reports whether this host can serve [::1] at all — the
+// IPv6 half of the wildcard bind's dual-stack face. A host without IPv6
+// refuses every ::1 dial regardless of the bind, so the ::1 assertions
+// gate on this instead of testing the host.
+func ipv6Loopback(t *testing.T) bool {
+	t.Helper()
+	l, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		return false
+	}
+	l.Close()
+	return true
+}
+
 // runDashUntilServing runs runMetricsDaemon (memory mode — no store, no
 // pool) with cfg, waits until the dashboard answers on 127.0.0.1:port,
 // runs probe inside the live window — the listener is serving and the
@@ -115,19 +132,45 @@ func runDashUntilServing(t *testing.T, cfg config.Config, port int, probe func()
 }
 
 // TestRunMetricsDaemonDashboardBind pins the listener's serving posture:
-// the unset bind serves loopback only (the boot line names 127.0.0.1, and
-// a LAN address of this host cannot reach it), while bind: 0.0.0.0
-// restores the all-interface serving the LAN vantage reaches.
+// the unset bind serves all interfaces (the boot line names the bare
+// ":port" wildcard, and the vantage points a wildcard listener covers —
+// IPv6 loopback and a LAN address of this host — reach it), while an
+// explicit metrics.bind pins the listener there: 127.0.0.1 loopback-only
+// (the wildcard-only vantages cannot reach it), 0.0.0.0 all-interface
+// again.
 func TestRunMetricsDaemonDashboardBind(t *testing.T) {
-	t.Run("the default binds loopback only", func(t *testing.T) {
+	t.Run("the default serves all interfaces", func(t *testing.T) {
 		port := freeTCPPort(t)
 		cfg := config.Config{}
 		cfg.Metrics.StorageBackend = "memory"
 		cfg.Metrics.Port = port
 
 		out := runDashUntilServing(t, cfg, port, func() {
+			if ipv6Loopback(t) && !dialTCP(net.JoinHostPort("::1", strconv.Itoa(port))) {
+				t.Errorf("the default-bound dashboard refused [::1]:%d — the wildcard default lost its IPv6 face", port)
+			}
+			if lan := lanIPv4(t); lan != "" && !dialTCP(net.JoinHostPort(lan, strconv.Itoa(port))) {
+				t.Errorf("the default-bound dashboard refused %s — the LAN serving did not come back", lan)
+			}
+		})
+		if want := "dashboard :" + strconv.Itoa(port); !strings.Contains(out, want) {
+			t.Errorf("daemon boot line =\n%s\nwant the wildcard address %q", out, want)
+		}
+	})
+
+	t.Run("bind pins loopback only", func(t *testing.T) {
+		port := freeTCPPort(t)
+		cfg := config.Config{}
+		cfg.Metrics.StorageBackend = "memory"
+		cfg.Metrics.Port = port
+		cfg.Metrics.Bind = "127.0.0.1"
+
+		out := runDashUntilServing(t, cfg, port, func() {
+			if dialTCP(net.JoinHostPort("::1", strconv.Itoa(port))) {
+				t.Errorf("the 127.0.0.1-pinned dashboard answered [::1]:%d — the pin did not hold", port)
+			}
 			if lan := lanIPv4(t); lan != "" && dialTCP(net.JoinHostPort(lan, strconv.Itoa(port))) {
-				t.Errorf("the default-bound dashboard answered on %s — the loopback default leaked to the LAN", lan)
+				t.Errorf("the 127.0.0.1-pinned dashboard answered on %s — the pin did not hold", lan)
 			}
 		})
 		if want := "dashboard 127.0.0.1:" + strconv.Itoa(port); !strings.Contains(out, want) {
@@ -135,7 +178,7 @@ func TestRunMetricsDaemonDashboardBind(t *testing.T) {
 		}
 	})
 
-	t.Run("bind restores all-interface serving", func(t *testing.T) {
+	t.Run("bind pins all-interface serving", func(t *testing.T) {
 		port := freeTCPPort(t)
 		cfg := config.Config{}
 		cfg.Metrics.StorageBackend = "memory"
@@ -144,7 +187,7 @@ func TestRunMetricsDaemonDashboardBind(t *testing.T) {
 
 		out := runDashUntilServing(t, cfg, port, func() {
 			if lan := lanIPv4(t); lan != "" && !dialTCP(net.JoinHostPort(lan, strconv.Itoa(port))) {
-				t.Errorf("the 0.0.0.0-bound dashboard refused %s — the LAN serving did not come back", lan)
+				t.Errorf("the 0.0.0.0-pinned dashboard refused %s — the LAN serving did not come back", lan)
 			}
 		})
 		if want := "dashboard 0.0.0.0:" + strconv.Itoa(port); !strings.Contains(out, want) {

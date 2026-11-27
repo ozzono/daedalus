@@ -4836,16 +4836,17 @@ func TestRenderYAMLMetrics(t *testing.T) {
 }
 
 // TestLoadMetricsBind pins the dashboard bind host's parsing: unset is the
-// empty string (the daemon resolves that to loopback — the at-rest-era
-// default), and an explicit value loads verbatim, 0.0.0.0 the
-// all-interface shape the knob exists to restore.
+// empty string (the daemon resolves that to the all-interface wildcard —
+// ":port"), and an explicit value loads verbatim, pinning the listener to
+// that host (127.0.0.1 the loopback-only posture, 0.0.0.0 the
+// all-interface one).
 func TestLoadMetricsBind(t *testing.T) {
 	cfg, err := Load(writeConfig(t, "metrics:\n  port: 7801\n"))
 	if err != nil {
 		t.Fatalf("Load(unset bind): %v", err)
 	}
 	if cfg.Metrics.Bind != "" {
-		t.Errorf("Metrics.Bind = %q unset, want the empty loopback default", cfg.Metrics.Bind)
+		t.Errorf("Metrics.Bind = %q unset, want the empty default — the daemon resolves it to the wildcard", cfg.Metrics.Bind)
 	}
 
 	cfg, err = Load(writeConfig(t, "metrics:\n  bind: 0.0.0.0\n  port: 7801\n"))
