@@ -970,16 +970,15 @@ metrics:
   # out explicitly here — or every worker start/restart fails its
   # daemon probe.
   enabled: false
-  # The dashboard's port. The listener is unauthenticated but binds
-  # 127.0.0.1 only — the dashboard carries the managed-key CRUD beside
-  # credentials at rest, so LAN reachability is now an explicit opt-in.
+  # The dashboard's port. The listener is unauthenticated; the serving
+  # posture is revisited by the future whole-tool-access task.
   # 0 (unset) = 7777.
   port: 7777
-  # The dashboard's bind host. Unset binds 127.0.0.1 (loopback only);
-  # set 0.0.0.0 to restore the all-interface LAN serving (no auth — any
-  # LAN peer can read run data, start runs, and edit the key pool; prefer
-  # an ssh tunnel for remote access). The relay stays loopback-only
-  # regardless.
+  # The dashboard's bind host. Unset binds all interfaces (dual-stack —
+  # loopback and the LAN alike, the pre-Q3-A posture; no auth — any LAN
+  # peer can read run data, start runs, and edit the key pool; prefer an
+  # ssh tunnel for remote access). An explicit host (0.0.0.0, 127.0.0.1)
+  # pins the listener there. The relay stays loopback-only regardless.
   # bind: 0.0.0.0
   # The relay's port, bound to 127.0.0.1 only — physically unreachable
   # off-host. Must differ from port (one port cannot host both

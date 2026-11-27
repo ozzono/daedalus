@@ -1373,12 +1373,14 @@ type MetricsConfig struct {
 	// defaults to DefaultMetricsUIPort; equal to relay_port is a load
 	// error — one port, one listener.
 	Port int `yaml:"port"`
-	// Bind is the dashboard UI listener's host: empty (unset) binds
-	// 127.0.0.1 only — the dashboard carries the managed-key CRUD beside
-	// credentials at rest, so LAN serving is an explicit operator
-	// decision, never a default. "0.0.0.0" (or any interface address)
-	// restores the all-interface serving Q17 originally decided; the
-	// relay listener stays loopback-only either way.
+	// Bind is the dashboard UI listener's host: empty (unset) binds all
+	// interfaces — the listener dials ":port", Go's dual-stack wildcard,
+	// so the dashboard answers on loopback (127.0.0.1 and ::1) and the
+	// LAN alike, the pre-Q3-A posture Q17 decided. An explicit host
+	// (e.g. "0.0.0.0" or "127.0.0.1") pins the listener there. The
+	// serving posture around the managed-key CRUD is revisited by the
+	// future whole-tool-access task; the relay listener stays
+	// loopback-only either way.
 	Bind string `yaml:"bind,omitempty"`
 	// RelayPort is the daemon's relay listener, bound to 127.0.0.1 only —
 	// the relay is unreachable off-host by construction (the UI mux may

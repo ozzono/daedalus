@@ -221,9 +221,9 @@ func (s *uiServer) runInput(c client.Client, workflowID string) workflows.Pipeli
 // routes builds the mux behind the decided route map (Q14). Pages render
 // the full shell; the `frag_` endpoints render only the polled regions
 // htmx swaps. No CORS headers are set: the listener is unauthenticated
-// and loopback-bound by default (metrics.bind restores LAN serving), so
-// a web page in the operator's browser cannot reach it cross-origin —
-// local processes can, the accepted posture.
+// and serves all interfaces by default (metrics.bind pins it to an
+// explicit host) — a web page in the operator's browser can reach it
+// cross-origin, the accepted posture for a local tool on a trusted LAN.
 func (s *uiServer) routes() http.Handler {
 	mux := http.NewServeMux()
 	// Runs are the default view — what an operator opens the dashboard
