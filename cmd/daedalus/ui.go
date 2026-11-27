@@ -251,6 +251,11 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("POST /keys/{alias}/reenable", s.reenableKey)
 	mux.HandleFunc("POST /seats", s.saveSeat)
 	mux.HandleFunc("POST /seats/{name}/delete", s.deleteSeat)
+	// The dash key's password face: unlock a locked store, or set the
+	// password (the cipher-legacy toggle riding along) on an unciphered
+	// one. The submit redirects back — a failure re-renders the password
+	// form with the error, a success a screen with no form to keep.
+	mux.HandleFunc("POST /keys/unlock", s.unlockKeys)
 	// The Models tab: the price form (GET), its upsert-only save
 	// (POST, a redirect back to the form), the polled body fragment
 	// the header countdown re-fetches — the read-only surfaces below the

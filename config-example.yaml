@@ -995,10 +995,17 @@ metrics:
   # ~/.config/daedalus/metrics.db; set it to relocate. Meaningless with
   # storage_backend: memory (a load error named together). The managed
   # key pool's enrolled keys and the seat secrets rest AES-256-GCM
-  # encrypted in this file, under a master keyfile (<path>.masterkey,
-  # 0600) created beside it on first boot — the db file alone reads as
-  # noise. Losing that keyfile loses the stored keys: re-enter them
-  # through the dashboard.
+  # encrypted in this file, under a master key kept beside it: raw
+  # (<path>.masterkey, 0600) until a dash password is set, then wrapped
+  # in <path>.masterbox under that password (PBKDF2-SHA256, 600k
+  # iterations) — the db file alone reads as noise either way. The dash
+  # password is chosen at "daedalus dash start"/"restart" (a hidden
+  # prompt; blank on a fresh store keeps the raw keyfile; --no-auth
+  # skips the ask), or set on the dash's keys screen (with a toggle to
+  # cipher pre-existing plaintext keys). Once set, every later start
+  # prompts for it, and workers spend keys only while the daemon runs
+  # unlocked. Losing both the password and the box loses the stored
+  # keys: re-enter them through the dashboard.
   # The relay ledger's retention (ledger_max_age): per-request rows older
   # than this are pruned, once an hour and once at daemon boot. Unset =
   # 720h (45 days); an explicit 0s keeps every row forever. Meaningless

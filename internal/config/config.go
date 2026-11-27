@@ -317,6 +317,16 @@ const (
 	// round at an upstream it was not registered for.
 	MetricsRelayAnthropicEnv = "DAEDALUS_METRICS_RELAY_ANTHROPIC_URL"
 	MetricsRelayOpenAIEnv    = "DAEDALUS_METRICS_RELAY_OPENAI_URL"
+	// DashKeyEnv is the dash key (password)'s one transport into the
+	// re-exec'd `dash foreground` daemon: `dash start`/`restart` prompts
+	// for it hidden (never a flag — nothing on argv, nothing in shell
+	// history) and hands it to the daemon child through this variable,
+	// where it unlocks the managed keys' master box. Invisible in `ps`,
+	// and /proc/<pid>/environ is same-user-only on a single-user host.
+	// It is deliberately not a worker var (never scrubbed, never exported
+	// to rounds) — it lives only in the daemon child's environment and is
+	// never logged.
+	DashKeyEnv = "DAEDALUS_DASH_KEY"
 	// MetricsRelayTokenEnv is the registration's secret restoration token:
 	// minted by the worker, presented at registration (the relay stores it
 	// and never returns it), and exported by the worker for staging —

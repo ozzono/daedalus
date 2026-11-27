@@ -43,6 +43,24 @@ type uiKeysView struct {
 	// every runtime cell answers "—" rather than an invented zero.
 	Degraded bool
 	StoreErr string
+	// Locked is the locked boot face (dash key): the box exists but no
+	// password was given, so no credential read can succeed — the banner
+	// and the unlock field are the screen. NoPassword is the unciphered
+	// face: no box exists, and the set-password affordance renders.
+	Locked     bool
+	NoPassword bool
+}
+
+// uiKeyAuth is the Keys tab's password face, rendered outside the polled
+// region (a poll may never swap editable inputs): the unlock field on a
+// locked store, the set-password field plus the cipher-legacy toggle on
+// an unciphered one, nothing otherwise (not wired, or unlocked with a box
+// already). Err is the failed submit's re-render message.
+type uiKeyAuth struct {
+	Locked     bool
+	NoPassword bool
+	Cipher     bool
+	Err        string
 }
 
 // uiKeyRow is one entry's display-ready row. Runtime faces (holds, probe)
@@ -127,8 +145,15 @@ func (s *uiServer) keysView() uiKeysView {
 	if s.mstore == nil {
 		return uiKeysView{NotWired: true}
 	}
+	// The locked face: every credential read refuses (the master key is
+	// wrapped away in the box), so the tables have nothing to fold — the
+	// banner explains and the unlock field (frag_key_auth, outside the
+	// poll) is the way back in.
+	if s.mstore.Locked() {
+		return uiKeysView{Locked: true}
+	}
 	now := time.Now()
-	v := uiKeysView{Degraded: s.pool == nil}
+	v := uiKeysView{Degraded: s.pool == nil, NoPassword: !s.mstore.HasPassword()}
 	keys, err := s.mstore.Keys()
 	if err != nil {
 		v.StoreErr = err.Error()
@@ -512,14 +537,94 @@ type uiKeyTest struct {
 
 // keysPageData is the Keys tab page's whole payload: the polled view, the
 // two forms (rendered outside the polled region — a poll may never swap
-// editable inputs), and the post-save flash with its collision banner.
+// editable inputs), the password face, and the post-save flash with its
+// collision banner.
 type keysPageData struct {
 	Chrome    uiChrome
 	View      uiKeysView
 	KeyForm   uiKeyForm
 	SeatForm  uiSeatForm
+	Auth      uiKeyAuth
 	Flash     string
 	Collision []string
+}
+
+// keyAuthState folds the store's at-rest face into the password form's
+// data: which field renders (unlock vs set) and none when neither applies.
+func (s *uiServer) keyAuthState() uiKeyAuth {
+	if s.mstore == nil {
+		return uiKeyAuth{}
+	}
+	locked := s.mstore.Locked()
+	return uiKeyAuth{Locked: locked, NoPassword: !locked && !s.mstore.HasPassword()}
+}
+
+// unlockKeys is POST /keys/unlock — the Keys tab's password face's submit.
+// On a locked store it unwraps the master box (the unlock field); on an
+// unciphered one it sets the password, the cipher toggle adding a re-seal
+// pass over the legacy plaintext columns (SetPassword). A failure
+// re-renders the password form with the error; a success redirects back —
+// the refreshed screen has no password form to keep (unlocked, or boxed).
+func (s *uiServer) unlockKeys(w http.ResponseWriter, req *http.Request) {
+	fail := func(a uiKeyAuth) {
+		if req.Header.Get("HX-Request") != "" {
+			s.render(w, http.StatusOK, "frag_key_auth", a)
+			return
+		}
+		d := s.keysPageData(req)
+		d.Auth = a
+		s.render(w, http.StatusOK, "page_keys", d)
+	}
+	if s.mstore == nil {
+		// Neither face renders an error here — frag_key_auth renders
+		// nothing without Locked/NoPassword, and the page's not-wired
+		// card already explains — so fail empty and let the card speak.
+		fail(uiKeyAuth{})
+		return
+	}
+	if err := req.ParseForm(); err != nil {
+		a := s.keyAuthState()
+		a.Err = "read form: " + err.Error()
+		fail(a)
+		return
+	}
+	pw := req.FormValue("password")
+	cipher := req.FormValue("cipher") != ""
+	a := s.keyAuthState()
+	a.Cipher = cipher
+	switch {
+	case a.Locked:
+		if pw == "" {
+			a.Err = "enter the password — the store is locked and cannot serve keys until it is unlocked."
+			fail(a)
+			return
+		}
+		if err := s.mstore.Unlock(pw); err != nil {
+			a.Err = err.Error()
+			fail(a)
+			return
+		}
+		s.seeOtherKeys(w, req, "/keys?auth=unlocked")
+	case a.NoPassword:
+		if pw == "" {
+			a.Err = "enter a password — a blank one never seals the box."
+			fail(a)
+			return
+		}
+		if err := s.mstore.SetPassword(pw, cipher); err != nil {
+			a.Err = err.Error()
+			fail(a)
+			return
+		}
+		loc := "/keys?auth=set"
+		if cipher {
+			loc += "&cipher=1"
+		}
+		s.seeOtherKeys(w, req, loc)
+	default:
+		// Unlocked with the box already present: nothing to do.
+		s.seeOtherKeys(w, req, "/keys")
+	}
 }
 
 func (s *uiServer) pageKeys(w http.ResponseWriter, req *http.Request) {
@@ -538,6 +643,16 @@ func (s *uiServer) keysPageData(req *http.Request) keysPageData {
 		View:     s.keysView(),
 		KeyForm:  s.keyFormFor(req.URL.Query().Get("edit")),
 		SeatForm: s.seatFormFor(req.URL.Query().Get("seat")),
+		Auth:     s.keyAuthState(),
+	}
+	switch req.URL.Query().Get("auth") {
+	case "unlocked":
+		d.Flash = "store unlocked — keys are readable and serve again until the daemon restarts."
+	case "set":
+		d.Flash = "password set — the master key is sealed under it; dash starts now prompt for it."
+		if req.URL.Query().Get("cipher") != "" {
+			d.Flash += " Legacy plaintext key and seat values were re-sealed."
+		}
 	}
 	if saved := req.URL.Query().Get("saved"); saved != "" {
 		d.Flash = "saved key " + saved + "."
@@ -1069,6 +1184,7 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 				View:     s.keysView(),
 				SeatForm: s.seatFormFor(seatName),
 				KeyForm:  s.keyFormFor(editAlias),
+				Auth:     s.keyAuthState(),
 			})
 		} else {
 			s.render(w, http.StatusOK, "page_keys", keysPageData{
@@ -1076,6 +1192,7 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 				View:     s.keysView(),
 				SeatForm: form,
 				KeyForm:  s.keyFormFor(editAlias),
+				Auth:     s.keyAuthState(),
 			})
 		}
 	}
@@ -1248,7 +1365,7 @@ type uiManagedFold struct {
 // rows, per-bound-key distribution, and per-model breakdown fold beside
 // them — parallel surfaces, never merged into the worker bands (D10/D20).
 func (s *uiServer) managedFold() *uiManagedFold {
-	if s.mstore == nil {
+	if s.mstore == nil || s.mstore.Locked() {
 		return nil
 	}
 	keys, err := s.mstore.Keys()

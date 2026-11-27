@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -142,12 +143,24 @@ func StoreDSN(path string) string {
 }
 
 // Store is the sqlite-backed ledger. Safe for concurrent use; the daemon
-// process is its only writer and reader.
+// process is its only writer and reader. Its at-rest face has three modes
+// (atrest.go): unciphered — no box, the legacy raw keyfile, everything
+// works as before; unlocked — a box opened under the boot (or UI) password;
+// locked — a box booted without the password: aead is nil and every
+// credential operation refuses until Unlock.
 type Store struct {
 	db *sql.DB
+	// mu guards the at-rest pair below: Unlock and SetPassword swap them
+	// from the UI's goroutine while the relay's seal and unseal read them.
+	mu sync.RWMutex
 	// aead seals the credential columns (managed_keys.key, seats.secret)
-	// under the master keyfile beside the db.
+	// under the master key — nil on a locked boot (atrest.go).
 	aead cipher.AEAD
+	// masterKey is the live 32-byte AES key behind aead — the box is built
+	// from it on a UI password-set. Nil while locked.
+	masterKey []byte
+	// dbPath locates the master box/keyfile beside the database.
+	dbPath string
 	// maxAge bounds a row's life; 0 (or less) keeps everything forever.
 	maxAge time.Duration
 	// lastPrune holds the hour bucket of the last prune pass, so Append
@@ -155,19 +168,145 @@ type Store struct {
 	lastPrune atomic.Int64
 }
 
+// atRest snapshots the sealing pair under the lock; ok is false on the
+// locked face (no AEAD — every credential operation refuses).
+func (s *Store) atRest() (aead cipher.AEAD, masterKey []byte, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.aead == nil {
+		return nil, nil, false
+	}
+	return s.aead, s.masterKey, true
+}
+
+// Locked reports the locked boot face: a master box exists beside the db
+// but the store holds no unwrapped key — booted without the password (or
+// booted via --no-auth). Key-serving refuses until Unlock.
+func (s *Store) Locked() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.aead == nil
+}
+
+// HasPassword reports whether a master box — a set dash password — exists
+// beside the db: the Keys screen's set-password affordance shows exactly
+// when this is false.
+func (s *Store) HasPassword() bool { return HasBox(s.dbPath) }
+
+// Unlock unwraps the master box under password in a locked boot — the
+// Keys screen's unlock face. One clear error on a wrong password (the
+// verifier refuses it; no lockout counter — local tool posture); the
+// store serves credentials again from the next call on, until the daemon
+// restarts (one password entry per boot, the decided unlock lifetime).
+func (s *Store) Unlock(password string) error {
+	if !HasBox(s.dbPath) {
+		return fmt.Errorf("metricsrelay: no master box beside %s — no password is set", s.dbPath)
+	}
+	key, err := openBox(s.dbPath, password)
+	if err != nil {
+		return err
+	}
+	aead, err := newAEAD(key)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.masterKey, s.aead = key, aead
+	s.mu.Unlock()
+	return nil
+}
+
+// SetPassword wraps the live master key under a fresh password — the Keys
+// screen's set face on an unciphered store. The store must be unlocked
+// (a locked store holds no master key to wrap — unlock first), the box
+// must not exist yet (no password change here), and the password must be
+// non-empty (an empty password never creates a box). cipherExisting is
+// the Keys screen's cipher toggle: legacy plaintext credential columns
+// are re-sealed on the same pass instead of riding the next upsert.
+func (s *Store) SetPassword(password string, cipherExisting bool) error {
+	_, masterKey, ok := s.atRest()
+	if !ok {
+		return fmt.Errorf("metricsrelay: %w", errLocked)
+	}
+	if password == "" {
+		return fmt.Errorf("metricsrelay: an empty password never seals the box — enter one")
+	}
+	if err := buildBox(s.dbPath, password, masterKey); err != nil {
+		return err
+	}
+	if cipherExisting {
+		return s.reSealLegacy()
+	}
+	return nil
+}
+
+// reSealLegacy re-seals every legacy plaintext credential column under
+// the live AEAD — the cipher toggle's pass when a password is added: rows
+// written before encryption landed read through the passthrough until
+// their next upsert; this closes that window at once.
+func (s *Store) reSealLegacy() error {
+	reseal := func(query, update, idCol, valCol string) error {
+		rows, err := s.db.Query(query)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var pairs [][2]string
+		for rows.Next() {
+			var id, val string
+			if err := rows.Scan(&id, &val); err != nil {
+				return err
+			}
+			if val == "" || strings.HasPrefix(val, encPrefix) {
+				continue
+			}
+			pairs = append(pairs, [2]string{id, val})
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		for _, p := range pairs {
+			sealed, err := s.seal(p[1])
+			if err != nil {
+				return err
+			}
+			if _, err := s.db.Exec(update, sealed, p[0]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := reseal(`SELECT alias, key FROM managed_keys`,
+		`UPDATE managed_keys SET key = ? WHERE alias = ?`, "alias", "key"); err != nil {
+		return fmt.Errorf("metricsrelay: re-seal managed keys: %w", err)
+	}
+	if err := reseal(`SELECT name, secret FROM seats`,
+		`UPDATE seats SET secret = ? WHERE name = ?`, "name", "secret"); err != nil {
+		return fmt.Errorf("metricsrelay: re-seal seat secrets: %w", err)
+	}
+	return nil
+}
+
 // OpenStore opens the shared database at path, ensures the schema, and
 // runs the first age prune. The caller owns the path (MkdirAll'd) and
 // closes the store with the daemon. The managed pool's keys and the seat
 // secrets rest AES-256-GCM encrypted in this file (Q1-A/Q2-A) under a
-// master keyfile beside it — the db alone reads as noise — so the open
-// bootstraps that keyfile first: missing means generate, and a lost
-// keyfile means the stored secrets are unrecoverable (re-enter them
-// through the dashboard; there is no rotation machinery, Q4-A). File
-// permission stays the outer boundary: db, sidecars, and keyfile are
-// tightened to operator-only on every boot (best-effort: a filesystem
-// that refuses the chmod still serves, the posture is the operator's to
-// enforce).
-func OpenStore(path string, maxAge time.Duration) (*Store, error) {
+// master key the dash password wraps at rest (atrest.go) — the db alone
+// reads as noise. The optional password is the boot face: given, a boxed
+// store unlocks (a wrong password fails the boot loud) and a boxless one
+// wraps its key into a box on the spot; absent, a boxless store boots
+// unciphered as before while a boxed one boots locked — aead nil, every
+// credential operation refused until Unlock (the Keys screen's unlock
+// face). File permission stays the outer boundary: db, sidecars, keyfile,
+// and box are tightened to operator-only on every boot (best-effort: a
+// filesystem that refuses the chmod still serves, the posture is the
+// operator's to enforce).
+func OpenStore(path string, maxAge time.Duration, password ...string) (*Store, error) {
+	pw := ""
+	if len(password) > 0 {
+		pw = password[0]
+	}
 	db, err := sql.Open("sqlite", StoreDSN(path))
 	if err != nil {
 		return nil, fmt.Errorf("metricsrelay: open ledger sqlite: %w", err)
@@ -176,12 +315,12 @@ func OpenStore(path string, maxAge time.Duration) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("metricsrelay: init ledger schema: %w", err)
 	}
-	aead, err := loadMasterAEAD(path)
+	aead, masterKey, err := bootMaster(path, pw)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, maxAge: maxAge, aead: aead}
+	s := &Store{db: db, maxAge: maxAge, aead: aead, masterKey: masterKey, dbPath: path}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("metricsrelay: migrate ledger schema: %w", err)
@@ -197,12 +336,13 @@ func OpenStore(path string, maxAge time.Duration) (*Store, error) {
 	return s, nil
 }
 
-// chmodOperatorOnly tightens the database file, its WAL sidecars, and the
-// master keyfile beside it to operator-only — the at-rest boundary pair:
-// the ciphertext file and the key that unlocks it must both be. The
-// sidecars may not exist yet on a quiet database; a missing file is fine.
+// chmodOperatorOnly tightens the database file, its WAL sidecars, the
+// master keyfile beside it, and the master box to operator-only — the
+// at-rest boundary pair: the ciphertext file and the key (raw or wrapped)
+// that unlocks it must both be. The sidecars may not exist yet on a quiet
+// database; a missing file is fine.
 func chmodOperatorOnly(path string) error {
-	for _, f := range []string{path, path + "-wal", path + "-shm", path + masterKeySuffix} {
+	for _, f := range []string{path, path + "-wal", path + "-shm", path + masterKeySuffix, path + masterBoxSuffix} {
 		if err := os.Chmod(f, 0o600); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("chmod %s operator-only: %w", f, err)
 		}

@@ -196,8 +196,19 @@ func envWithoutWorkerVars(environ []string) []string {
 // every worker-exported variable (envWithoutWorkerVars) with the daemon
 // marker re-appended, and records the pid in pidFile. The scrub lives
 // here so a new spawn site inherits it instead of copying the block and
-// dropping the line. Returns the daemon's pid.
+// dropping the line. Returns the daemon's pid. Extra child environment
+// entries (spawnDaemonEnv) are the one channel past the scrub.
 func spawnDaemon(pidFile, logFile string, args ...string) (int, error) {
+	return spawnDaemonEnv(pidFile, logFile, nil, args...)
+}
+
+// spawnDaemonEnv is spawnDaemon with extra child environment entries —
+// the dash key's only transport (config.DashKeyEnv, the re-exec'd `dash
+// foreground` child): the password never enters the spawning process's
+// own environment. The ambient variable is dropped first, so a stale
+// shell export cannot unlock a boot this invocation answered blank or
+// skipped; extraEnv then appends the fresh value.
+func spawnDaemonEnv(pidFile, logFile string, extraEnv []string, args ...string) (int, error) {
 	if err := os.MkdirAll(daemonDir, 0o755); err != nil {
 		return 0, fmt.Errorf("create %s: %w", daemonDir, err)
 	}
@@ -212,7 +223,16 @@ func spawnDaemon(pidFile, logFile string, args ...string) (int, error) {
 		return 0, fmt.Errorf("resolve executable: %w", err)
 	}
 	cmd := exec.Command(self, args...)
-	cmd.Env = append(envWithoutWorkerVars(os.Environ()), daemonEnv+"=1")
+	env := envWithoutWorkerVars(os.Environ())
+	drop := config.DashKeyEnv + "="
+	filtered := env[:0]
+	for _, kv := range env {
+		if strings.HasPrefix(kv, drop) {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	cmd.Env = append(append(filtered, extraEnv...), daemonEnv+"=1")
 	cmd.Stdout = log
 	cmd.Stderr = log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // detach from the terminal
