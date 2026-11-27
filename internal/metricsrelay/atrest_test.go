@@ -144,6 +144,50 @@ func TestCredentialColumnsRestAsCiphertext(t *testing.T) {
 	}
 }
 
+// TestCredentialsRoundTripThroughReopen pins the durability face of the
+// at-rest pair: credentials sealed under one boot's keyfile read back as
+// plaintext through a fresh OpenStore on the next boot — the daemon
+// restart path, the round-trip the persistence exists for — and the raw
+// file still carries no plaintext after it.
+func TestCredentialsRoundTripThroughReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+	s := openStoreAt(t, path, 0)
+
+	keyMaterial := "sk-live-cross-boot-roundtrip-key-material"
+	seatBearer := "seat-bearer-cross-boot-roundtrip-secret"
+	alias := "k-reopen"
+	k := poolKey(alias, WireOpenAI, "http://127.0.0.1:9001")
+	k.Key = keyMaterial
+	mustPutKey(t, s, k)
+	if err := s.PutSeat(Seat{Name: "s-reopen", Secret: seatBearer, BoundAlias: alias, Priority: 2, Enabled: true}); err != nil {
+		t.Fatalf("PutSeat: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close boot one: %v", err)
+	}
+
+	s2 := openStoreAt(t, path, 0) // a fresh OpenStore over the persisted keyfile
+	defer s2.Close()
+
+	got, found, err := s2.Key(alias)
+	if err != nil || !found {
+		t.Fatalf("Key(%s) on the second boot = (%v, %v, %v), want the row back", alias, got, found, err)
+	}
+	if got.Key != keyMaterial {
+		t.Errorf("Key(%s).Key on the second boot = %q, want the plaintext decrypted under the persisted keyfile", alias, got.Key)
+	}
+	st, found, err := s2.Seat("s-reopen")
+	if err != nil || !found {
+		t.Fatalf("Seat(s-reopen) on the second boot = (%v, %v, %v), want the seat back", st, found, err)
+	}
+	if st.Secret != seatBearer {
+		t.Errorf("Seat(s-reopen).Secret on the second boot = %q, want the plaintext decrypted under the persisted keyfile", st.Secret)
+	}
+	if blob := rawFileBytes(t, path); strings.Contains(string(blob), keyMaterial) || strings.Contains(string(blob), seatBearer) {
+		t.Error("a plaintext credential is readable in the raw database bytes after the reopen")
+	}
+}
+
 // TestSeatEmptySecretStoresEmpty pins the empty-secret carve-out: an open
 // seat's secret column stays the empty string — no marker, because a
 // marker around "" would imply a secret existed.

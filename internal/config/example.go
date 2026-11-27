@@ -601,10 +601,10 @@ provider:
   # the relay path with the synthetic attribution key and the relay
   # substitutes the serving entry's credential. A role override or
   # fallback with its own key/url bypasses the pool; without, it
-  # inherits managed mode. Posture note: pool keys rest plaintext in the
-  # shared metrics database (the file's permission is the boundary), so
-  # any backup of that file contains live key material — treat it like
-  # the keys themselves.
+  # inherits managed mode. Posture note: pool keys rest encrypted in the
+  # shared metrics database under a master keyfile beside it — the db
+  # file alone reads as noise, but a backup of the pair (db + keyfile)
+  # contains live key material — treat it like the keys themselves.
   managed_key: ""
   # Quota management for enrolled entries is per-entry and set on the
   # dash's keys screen, not in this config: every entry carries an

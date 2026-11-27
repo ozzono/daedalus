@@ -562,8 +562,9 @@ func tierConcurrencyDefault(tier int) int {
 
 // ManagedKey is one enrolled pool key: the credential the relay serves
 // managed wires from, its routing metadata, its concurrency caps, and its
-// live dry state. Keys rest plaintext in the database file by decision —
-// the file permission is the boundary (D1). Models is the list the entry
+// live dry state. Keys rest AES-256-GCM ciphertext in the database file
+// (Q1-A/Q2-A) under the master keyfile beside it — the db alone reads as
+// noise. Models is the list the entry
 // serves (empty serves everything); MaxWorkers/MaxRuns are 0 = tier
 // default (D12); ExpiresAt is the D23 nullable expiry — nil never expires,
 // past means dry-permanent at every eligibility check with revival only by

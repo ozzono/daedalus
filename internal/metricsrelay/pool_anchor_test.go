@@ -213,7 +213,10 @@ func TestManagedKeyAnchorValidation(t *testing.T) {
 // clean, the guarded ALTERs add every postdating column (the quota entry
 // surface and the p6 window anchor beside them), the legacy row reads back
 // with the default faces, and a freshly written entry with the full quota
-// declaration round-trips.
+// declaration round-trips. The seed itself is pinned to the reported
+// failure first: the read path's full column list against the un-migrated
+// table errors naming quota_format — what every open of this file
+// produced before the migrate ALTERs covered the four late columns.
 func TestOpenStoreMigratesLegacyManagedKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "metrics.db")
 	db, err := sql.Open("sqlite", path)
@@ -237,6 +240,15 @@ func TestOpenStoreMigratesLegacyManagedKeys(t *testing.T) {
 		"k-legacy", "openai", "http://127.0.0.1:9001", "sk-legacy", "[]", 2,
 		0, 0, 1, 0, "", 0, 0, nil, time.Now().UnixNano(), time.Now().UnixNano()); err != nil {
 		t.Fatalf("legacy row: %v", err)
+	}
+	// The reported failure, pinned against the seed: the read path's
+	// SELECT on the un-migrated table fails naming quota_format (the
+	// first unresolved column positionally) — exactly the live daemon's
+	// error for a db migrate did not cover.
+	if _, err := db.Query(`SELECT ` + managedKeyCols + ` FROM managed_keys`); err == nil {
+		t.Fatal("full-column SELECT on the legacy table = nil, want the reported no-such-column failure")
+	} else if !strings.Contains(err.Error(), "no such column: quota_format") {
+		t.Errorf("full-column SELECT on the legacy table = %v, want it naming quota_format like the live report", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close legacy db: %v", err)
@@ -263,5 +275,16 @@ func TestOpenStoreMigratesLegacyManagedKeys(t *testing.T) {
 	if got, found, err = s.Key("k-fresh"); err != nil || !found ||
 		got.QuotaWindowAnchor != "sat@09:00" || got.QuotaWindow != "weekly" || !got.Subscription {
 		t.Fatalf("Key(k-fresh) = (%+v, %v, %v), want the anchor declaration carried", got, found, err)
+	}
+
+	// The whole pool reads through too: both rows, alias-ascending —
+	// Keys shares the same full-column SELECT Key ran, so the migration
+	// serves it identically.
+	keys, err := s.Keys()
+	if err != nil {
+		t.Fatalf("Keys after the migration: %v", err)
+	}
+	if len(keys) != 2 || keys[0].Alias != "k-fresh" || keys[1].Alias != "k-legacy" {
+		t.Errorf("Keys after the migration = %d rows, want k-fresh then k-legacy alias-ascending", len(keys))
 	}
 }
