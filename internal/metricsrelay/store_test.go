@@ -394,3 +394,31 @@ func TestManagedKeyQuotaRoundTrip(t *testing.T) {
 		t.Logf("QuotaUsedPercentage = %g (partial state)", got3.QuotaUsedPercentage)
 	}
 }
+
+// TestPutKeyDerivesSubscription pins the D1 derivation: the subscription
+// flag is not an input — PutKey writes it true iff a quota provider is
+// declared, so no row can carry the two out of step, whichever way the
+// caller's struct leaned.
+func TestPutKeyDerivesSubscription(t *testing.T) {
+	s := openTempStore(t, 0)
+
+	for _, format := range []string{QuotaFormatPlanQuota, QuotaFormatOpenRouterKey, QuotaFormatClaude, QuotaFormatOpenAI} {
+		k := poolKey("k-derived", WireOpenAI, "http://127.0.0.1:9001")
+		k.QuotaFormat = format
+		k.Subscription = false // the caller's struct leans off
+		mustPutKey(t, s, k)
+		if got, _, _ := s.Key("k-derived"); !got.Subscription {
+			t.Errorf("format %q: Subscription = false, want the derived true", format)
+		}
+	}
+
+	// An empty provider forces it back off, whatever the struct carried —
+	// turning management off is one clear of the provider.
+	k := poolKey("k-derived", WireOpenAI, "http://127.0.0.1:9001")
+	k.QuotaFormat = ""
+	k.Subscription = true
+	mustPutKey(t, s, k)
+	if got, _, _ := s.Key("k-derived"); got.Subscription || got.QuotaFormat != "" {
+		t.Errorf("cleared provider = (format %q, subscription %v), want both off", got.QuotaFormat, got.Subscription)
+	}
+}

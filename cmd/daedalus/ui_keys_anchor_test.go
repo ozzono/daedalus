@@ -86,12 +86,26 @@ func TestKeyFromFormAnchor(t *testing.T) {
 		}
 	})
 
+	t.Run("a monthly anchor needs its day in range", func(t *testing.T) {
+		for _, anchor := range []string{"09:00", "0@09:00", "32@09:00", "end@09:00"} {
+			f := valid
+			f.QuotaWindow = "monthly"
+			f.QuotaWindowAnchor = anchor
+			_, errs := keyFromForm(f, "sk-material", "2", metricsrelay.ManagedKey{}, false)
+			if errs["quota_window_anchor"] == "" {
+				t.Errorf("anchor %q: errors = %v, want the anchor field named", anchor, errs)
+			}
+		}
+	})
+
 	t.Run("declared anchors are taken verbatim", func(t *testing.T) {
 		for _, c := range []struct{ window, anchor string }{
 			{"5h", "03:30"},
 			{"24h", "9:05"},
 			{"weekly", "sat@09:00"},
 			{"weekly", "Saturday@09:00"},
+			{"monthly", "15@09:00"},
+			{"monthly", "31@09:00"},
 		} {
 			f := valid
 			f.QuotaWindow = c.window
@@ -165,13 +179,25 @@ func TestKeysTabAnchorFaces(t *testing.T) {
 		t.Errorf("weekly anchor stored = %q, want sat@09:00", k.QuotaWindowAnchor)
 	}
 
+	// So does a monthly one, riding its day-of-month.
+	mform := keyUpsertForm("k-month", "anthropic", "http://u.example", "sk-k-month-material", "", "2", "", "", "", true)
+	mform.Set("quota_window", "monthly")
+	mform.Set("quota_window_anchor", "15@09:00")
+	if code, _, _ := h.postForm(t, "/keys", mform); code != http.StatusSeeOther {
+		t.Fatalf("monthly anchored create = %d, want the 303", code)
+	}
+	if k, _, _ := h.store.Key("k-month"); k.QuotaWindow != "monthly" || k.QuotaWindowAnchor != "15@09:00" {
+		t.Errorf("monthly anchor stored = (window %q, anchor %q), want the pair carried",
+			k.QuotaWindow, k.QuotaWindowAnchor)
+	}
+
 	// The anchored rows render the next-refill cell; the anchor-less row
 	// renders none. The form always names the field, so the row's middot
 	// prefix is the distinguishing face.
 	enrollKey(t, h, "k-plain", nil)
 	page = h.get(t, "/keys")
-	if got := strings.Count(page, "· anchor "); got != 2 {
-		t.Errorf("the page rendered %d anchored cells, want one per declared row (2):\n%s", got, page)
+	if got := strings.Count(page, "· anchor "); got != 3 {
+		t.Errorf("the page rendered %d anchored cells, want one per declared row (3):\n%s", got, page)
 	}
 
 	// The edit form carries the stored anchor and shows the input.
@@ -188,7 +214,7 @@ func TestKeysTabAnchorFaces(t *testing.T) {
 	bad.Set("quota_window", "5h")
 	bad.Set("quota_window_anchor", "9900")
 	code, _, body := h.postHX(t, "/keys", bad)
-	if code != http.StatusOK || !strings.Contains(body, "the anchor is HH:MM") {
+	if code != http.StatusOK || !strings.Contains(body, "the refresh time is HH:MM") {
 		t.Errorf("malformed anchor = (%d, %q), want the re-render naming the clock rule", code, body)
 	}
 	if _, found, _ = h.store.Key("k-bad"); found {
@@ -199,7 +225,7 @@ func TestKeysTabAnchorFaces(t *testing.T) {
 	floating := keyUpsertForm("k-float", "anthropic", "http://u.example", "sk-k-float-material", "", "2", "", "", "", true)
 	floating.Set("quota_window_anchor", "03:30")
 	code, _, body = h.postHX(t, "/keys", floating)
-	if code != http.StatusOK || !strings.Contains(body, "the anchor rides a window kind") {
+	if code != http.StatusOK || !strings.Contains(body, "the refresh time rides a window kind") {
 		t.Errorf("floating anchor = (%d, %q), want the re-render naming the window rule", code, body)
 	}
 	if _, found, _ = h.store.Key("k-float"); found {
