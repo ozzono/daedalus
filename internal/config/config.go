@@ -1942,9 +1942,10 @@ func (c Config) RenderYAML() (string, error) {
 // agents lists the accepted config Agent values. pi and aider authenticate through the
 // provider env vars the worker already exports (ANTHROPIC_API_KEY,
 // OPENAI_API_KEY, ...) with three caveats: pi also reads ~/.pi/agent/auth.json,
-// which the jail's pi preset bridges in read-write (probe-verified — see
-// jailedAgentCLI) and which takes priority over the env vars for the same
-// provider, so a stale host /login wins; pi honors the openai section's key
+// which reaches the jail through the explicit read-write mount piJailMounts
+// (the jail's pi preset no longer bridges it — ai-jail 3.x defaults
+// agent-state mounting off) and which takes priority over the env vars for
+// the same provider, so a stale host /login wins; pi honors the openai section's key
 // env var but no base-URL env var, so openai-served pi rounds are bridged
 // through a staged ~/.pi/agent/models.json provider entry instead
 // (stagePiProvider — an openai section missing url or model fails the round

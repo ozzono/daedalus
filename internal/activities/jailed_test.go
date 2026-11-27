@@ -1717,6 +1717,143 @@ func TestOpencodeJailMounts(t *testing.T) {
 	})
 }
 
+// TestPiJailMounts pins the state-dir resolution behind the pi jail mount:
+// the dir is always $HOME/.pi — pi resolves its whole state tree from there
+// and carries no override env — mapped read-write at the host path, stat'd
+// but never created (the dir is pi's own install tree, so a missing one is
+// an uninstalled pi, not state daedalus could seed), and every failure
+// chains ErrAgentIntegration: a broken local integration, never provider
+// exhaustion.
+func TestPiJailMounts(t *testing.T) {
+	t.Run("default is ~/.pi when it exists", func(t *testing.T) {
+		home := piTestHome(t)
+		args, err := piJailMounts()
+		if err != nil {
+			t.Fatalf("piJailMounts: %v", err)
+		}
+		dir := filepath.Join(home, ".pi")
+		want := []string{"--rw-map", dir + ":" + dir}
+		if !slices.Equal(args, want) {
+			t.Errorf("piJailMounts() = %v, want %v", args, want)
+		}
+	})
+
+	t.Run("missing dir fails with the path named, creating nothing", func(t *testing.T) {
+		home := fakeHome(t)
+		dir := filepath.Join(home, ".pi")
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "unavailable") || !strings.Contains(err.Error(), dir) {
+			t.Fatalf("piJailMounts() err = %v, want the missing %s named", err, dir)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+		if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+			t.Errorf("pi state dir stat err = %v, want the resolution to create nothing", statErr)
+		}
+	})
+
+	t.Run("colon in the dir rejected", func(t *testing.T) {
+		t.Setenv("HOME", filepath.Join(t.TempDir(), "weird:home"))
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "must not contain") {
+			t.Errorf("piJailMounts() err = %v, want the colon-guard rejection", err)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+
+	t.Run("unresolvable home fails", func(t *testing.T) {
+		t.Setenv("HOME", "")
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "resolve pi state dir") {
+			t.Errorf("piJailMounts() err = %v, want a resolution failure", err)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+}
+
+// TestRunJailedPiRoundMountsStateDir pins the jail argv seam the ai-jail
+// 3.x default forced: a pi round maps its host ~/.pi tree read-write before
+// the -- terminator (the preset bridge that used to do it is off by
+// default), a claude round — whose preset still bridges — carries no
+// --rw-map at all, and a pi round on a host without ~/.pi fails before
+// launch on the integration face instead of starting a round whose
+// launcher dies at execve inside the jail.
+func TestRunJailedPiRoundMountsStateDir(t *testing.T) {
+	runRound := func(t *testing.T, agent string) ([]stubCall, error) {
+		t.Helper()
+		log := newStubLog(t)
+		// Pre-create the log so a round that fails before spawn — never
+		// invoking ai-jail, hence never appending — parses as zero calls.
+		if err := os.WriteFile(log, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stubBin(t, "ai-jail", "exit 0")
+		t.Setenv("DAEDALUS_AGENT", agent)
+		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+		})
+		return readCalls(t, log), err
+	}
+
+	t.Run("pi round maps ~/.pi read-write before the terminator", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		home := piTestHome(t)
+		calls, err := runRound(t, "pi")
+		if err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		args := calls[0].Args
+		i := slices.Index(args, "--rw-map")
+		if i == -1 || i+1 >= len(args) {
+			t.Fatalf("args %v carry no --rw-map for pi's state dir", args)
+		}
+		dir := filepath.Join(home, ".pi")
+		want := dir + ":" + dir
+		if args[i+1] != want {
+			t.Errorf("--rw-map spec = %q, want %q (read-write at the host path pi resolves it from)", args[i+1], want)
+		}
+		if term := slices.Index(args, "--"); term == -1 || term < i {
+			t.Errorf("--rw-map at %d is not before the -- terminator in %v", i, args)
+		}
+	})
+
+	t.Run("claude round stays unmounted", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		piTestHome(t)
+		calls, err := runRound(t, "claude")
+		if err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if slices.Contains(calls[0].Args, "--rw-map") {
+			t.Errorf("claude args %v carry a --rw-map, want the agent-state preset bridging alone", calls[0].Args)
+		}
+	})
+
+	t.Run("missing ~/.pi fails the round before launch on the integration face", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		fakeHome(t)
+		calls, err := runRound(t, "pi")
+		if err == nil || !errors.Is(err, ErrAgentIntegration) {
+			t.Fatalf("RunJailedAgentActivity err = %v, want the integration face", err)
+		}
+		if len(calls) != 0 {
+			t.Errorf("ai-jail called %d times, want the round failed before launch (%v)", len(calls), calls)
+		}
+	})
+}
+
 // TestAgentResumeFlag pins the resume-capability table: claude, pi,
 // opencode, codex, and hands take an id-addressable resume (codex and
 // hands via a subcommand, so their flag is empty — agentResumeArgs
@@ -2532,7 +2669,7 @@ func TestRunJailedAgentActivityWindowPreflightRefusesBeforeLaunch(t *testing.T) 
 		{"window with room launches", "131072", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			fakeHome(t)
+			piTestHome(t)
 			log := newStubLog(t)
 			stubBin(t, "ai-jail", `printf '%s\n' '{"type":"session","id":"sess-ok"}' '{"type":"message_end","message":{"content":[{"type":"text","text":"done"}]}}'
 exit 0`)
@@ -2594,6 +2731,7 @@ func TestPiRoundKillsIdenticalToolLoop(t *testing.T) {
 	if !signalsPermitted() {
 		t.Skip("environment forbids signals; the watcher's group kill cannot fire here")
 	}
+	piTestHome(t)
 	newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"session","id":"sess-loop"}'
 i=0
@@ -2651,6 +2789,7 @@ exit 0`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			piTestHome(t)
 			newStubLog(t)
 			stubBin(t, "ai-jail", c.body)
 			res, err := runJailedRound(context.Background(), jailedPiRoundEnv(), "", "pi", t.TempDir(), "round prompt")

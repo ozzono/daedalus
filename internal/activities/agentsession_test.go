@@ -1028,7 +1028,7 @@ func TestRecordNewPiTranscript(t *testing.T) {
 // --session flag, not claude's --resume.
 func TestRunJailedAgentActivityPiRecordsKilledRoundSessionAndResumes(t *testing.T) {
 	scrubBugFilingEnv(t)
-	fakeHome(t)
+	home := piTestHome(t)
 	wt := t.TempDir()
 	sessionsDir, err := piSessionsDir(wt)
 	if err != nil {
@@ -1088,6 +1088,10 @@ exit 0`)
 			".claude/settings.local.json",
 			"--mask",
 			homeClaudeMask(t),
+			// pi's state tree mounts explicitly (piJailMounts) — the same
+			// mount the session tracking below reads through.
+			"--rw-map",
+			filepath.Join(home, ".pi") + ":" + filepath.Join(home, ".pi"),
 			"--",
 			"pi",
 			"--mode",
@@ -2068,7 +2072,7 @@ func TestRunJailedAgentActivityFreshRetryPiStartsNewSession(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			scrubBugFilingEnv(t)
-			fakeHome(t)
+			piTestHome(t)
 			wt := t.TempDir()
 			log := newStubLog(t)
 			stubBin(t, "ai-jail", piFreshSuccessStubBody(t, wt, "sess-fresh", "fresh"))
@@ -2172,7 +2176,7 @@ func TestRunJailedReviewerActivityFreshRetryStartsNewSession(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			scrubBugFilingEnv(t)
-			fakeHome(t)
+			piTestHome(t)
 			wt := t.TempDir()
 			log := newStubLog(t)
 			stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
