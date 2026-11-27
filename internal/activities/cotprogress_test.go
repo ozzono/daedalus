@@ -408,7 +408,7 @@ exit 0`,
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			newStubLog(t)
-			fakeHome(t)
+			piTestHome(t)
 			fakeCodexHome(t)
 			wt := t.TempDir()
 			rec := installCotProgressRecorder(t, 10*time.Millisecond)

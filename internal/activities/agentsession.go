@@ -255,8 +255,10 @@ func SessionStatePath(worktree string) (string, error) {
 // ':' each replaced with '-', wrapped in leading/trailing dashes
 // (pi.dev/docs/latest/session-format) — and each file is named
 // <timestamp>_<session-id>.jsonl. The host sees these because the jail
-// bridges the home: ai-jail's pi preset mounts ~/.pi read-write
-// (probe-verified; see jailedAgentCLI), like claude's ~/.claude.
+// bridges the home: the explicit piJailMounts --rw-map mounts ~/.pi
+// read-write (ai-jail 3.x defaults agent-state mounting off, so the pi
+// preset's old bridge no longer does; see runJailedRoundFolders), like
+// claude's ~/.claude.
 func piSessionsDir(worktree string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

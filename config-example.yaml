@@ -160,9 +160,10 @@ max_requests_per_minute: 0
 # output, whole = easy for weak models); for pi, set contextWindow and
 # maxTokens per model in ~/.pi/agent/models.json (honest values — pi
 # over-stuffs prompts otherwise) plus compaction (reserveTokens/
-# keepRecentTokens) in ~/.pi/agent/settings.json. The jail bridges all of
-# these: aider reads the worker's exported environment, and the jail's pi
-# preset mounts ~/.pi read-write.
+# keepRecentTokens) in ~/.pi/agent/settings.json. These reach the jail:
+# aider reads the worker's exported environment, and daedalus explicitly
+# mounts ~/.pi read-write for the round (the pi preset no longer bridges
+# it — ai-jail 3.x defaults agent-state mounting off).
 # slim also gates the run flow: with slim.enabled: true, a "daedalus run" without
 # an explicit -w/--workflow starts the slim flow — the micro-stepped
 # atomic loop for limited models (a planner round writes the plan in

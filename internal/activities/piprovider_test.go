@@ -20,17 +20,22 @@ import (
 // (~/.pi/agent/models.json and settings.json, plus the ~/.daedalus lock
 // file the read-modify-writes serialize on) at a fresh temp dir and returns
 // it — a test must never touch the real ~/.pi or ~/.daedalus of whatever
-// host runs the suite. It also empties the slim relay's env var: a suite
-// launched by a relay-configured worker inherits DAEDALUS_TOOL_RELAY_URL
-// through os.Environ(), and the staging prefers it over OPENAI_BASE_URL on
-// a plain round — the relay-wins contract is pinned by
-// TestStagePiProviderToolRelayURL through an explicit round env, so here
+// host runs the suite. The home lays out ~/.pi: an installed pi's state
+// tree, which a jailed round's launch resolution stats (piJailMounts) and
+// fails the round on when absent. It also empties the slim relay's env var:
+// a suite launched by a relay-configured worker inherits
+// DAEDALUS_TOOL_RELAY_URL through os.Environ(), and the staging prefers it
+// over OPENAI_BASE_URL on a plain round — the relay-wins contract is pinned
+// by TestStagePiProviderToolRelayURL through an explicit round env, so here
 // the var must be absent, not ambient
 // (backlog/bugs/pi-staging-tests-inherit-ambient-toolrelay-url.md).
 func piTestHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".pi"), 0o755); err != nil {
+		t.Fatalf("seed ~/.pi: %v", err)
+	}
 	t.Setenv(config.ToolRelayURLEnv, "")
 	return home
 }
@@ -1099,7 +1104,7 @@ func TestLockPiAgentConfig(t *testing.T) {
 // TestPiRoundStagesProvider pins the runJailedRound wiring end to end: a
 // pi round served by the openai section launches ai-jail with the staged
 // --model flag selecting an entry that really is in the host models.json
-// the jail's pi preset mounts while the round runs, the round's end prunes
+// piJailMounts mounts read-write for the round, the round's end prunes
 // that entry again, and a staging that fails after the entry landed (the
 // timeout merge) prunes too — a round that never launches leaves nothing
 // behind. A pi round with no openai exports launches with no --model at
@@ -1112,8 +1117,8 @@ func TestPiRoundStagesProvider(t *testing.T) {
 		t.Setenv("OPENAI_API_KEY", "sk-local")
 		t.Setenv("OPENAI_MODEL", "qwen2.5-coder:3b")
 		log := newStubLog(t)
-		// The stub snapshots models.json mid-round — the bytes pi's pi
-		// preset would hand the round at its startup read.
+		// The stub snapshots models.json mid-round — the bytes pi reads
+		// at startup from the ~/.pi state tree piJailMounts mounts in.
 		capture := filepath.Join(t.TempDir(), "midround-models.json")
 		stubBin(t, "ai-jail", fmt.Sprintf(`if [ -f "$HOME/.pi/agent/models.json" ]; then cp "$HOME/.pi/agent/models.json" %q; fi
 exit 0`, capture))

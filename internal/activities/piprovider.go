@@ -23,8 +23,9 @@ import (
 // — the wa-termo 401 that reached api.openai.com carrying the right key),
 // so the env vars alone cannot route a pi round anywhere but the cloud
 // default. A models.json provider entry is pi's only custom-endpoint
-// mechanism, and the jail's pi preset mounts ~/.pi read-write, so the host
-// file is visible to the round.
+// mechanism, and the jail mounts ~/.pi read-write (piJailMounts — explicit
+// since ai-jail 3.x defaults agent-state mounting off), so the host file
+// is visible to the round.
 //
 // The prefix is completed per round with a random token
 // (daedalus-openai-<hex>): every round stages and selects its own entry,

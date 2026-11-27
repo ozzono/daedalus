@@ -90,14 +90,16 @@ func jailedAgentCLI(agent string) (selected string, headless, output []string, e
 		// worker already exports — except the openai section, whose env
 		// vars pi only half-reads (key yes, base URL no): those rounds are
 		// bridged through the host's ~/.pi/agent/models.json per round
-		// instead (stagePiProvider in runJailedRound). Probing
-		// ai-jail with a fake pi verified that the pi preset bridges ~/.pi
-		// into the jail read-write, so pi's host auth.json really does
-		// take priority over these env vars for the same provider (pi's
-		// documented resolution order) — a stale host /login wins, so
-		// keep auth.json clean or aligned. The same mount is what makes
-		// the session tracking below work: the host sees
-		// ~/.pi/agent/sessions.
+		// instead (stagePiProvider in runJailedRound). The host ~/.pi tree
+		// reaches the jail through the explicit read-write mount
+		// (piJailMounts, wired in runJailedRoundFolders): ai-jail 3.x
+		// defaults agent-state mounting off, so the pi preset's ~/.pi
+		// bridge (probe-verified on 2.x with a fake pi) no longer happens.
+		// With that mount, pi's host auth.json really does take priority
+		// over these env vars for the same provider (pi's documented
+		// resolution order) — a stale host /login wins, so keep auth.json
+		// clean or aligned. The same mount is what makes the session
+		// tracking below work: the host sees ~/.pi/agent/sessions.
 		return "pi", []string{"-p"}, []string{"--mode", "json"}, nil
 	case "codex":
 		// codex exec is the headless entry: it reads the prompt from piped
@@ -315,6 +317,45 @@ func codexStateDir() (string, error) {
 		return "", fmt.Errorf("codex state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", dir, ":")
 	}
 	return dir, nil
+}
+
+// piJailMounts resolves the pi state dir a jailed pi round needs mapped
+// into the jail and returns it as an ai-jail argument. ai-jail's pi preset
+// used to bridge ~/.pi read-write, but 3.x defaults agent-state mounting
+// off (--agent-state/--no-agent-state, help text "fresh known-harness
+// profiles: off until approved"), so the bridge never happens and the
+// unmounted round dies before pi's own code runs — see the pi branch in
+// runJailedRoundFolders for the failure evidence. The whole ~/.pi tree
+// mounts read-write at its host path — the launcher needs agent/install/,
+// the staged provider needs agent/models.json (stagePiProvider), the
+// settings merge needs agent/settings.json, and the session tracking needs
+// agent/sessions (piSessionsDir) — four uses of one state tree pi owns,
+// not four speculative slices, and pi resolves it all from $HOME/.pi, so
+// the jail must see the dir exactly where the host has it. No MkdirAll,
+// unlike codexJailMounts: the dir is pi's own install tree, not
+// daedalus-created state, and a missing dir is an uninstalled pi that
+// cannot run regardless — stat it so the round fails loudly before launch
+// with the path named. Errors chain ErrAgentIntegration: a
+// mount-resolution failure is a broken local integration, never provider
+// exhaustion. The colon cap is the --rw-map invariant codexStateDir
+// enforces. ponytail: assembled but never probed against a real ai-jail
+// 3.4.0 — this sandbox has no binary; that the extra --rw-map nests inside
+// the --worktree mount and composes with the bug-mirror/folder-grant maps
+// is the same verification class as the codex block's. Probe on the first
+// live host, alongside them.
+func piJailMounts() ([]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve pi state dir: %w", ErrAgentIntegration, err)
+	}
+	dir := filepath.Join(home, ".pi")
+	if strings.ContainsRune(dir, ':') {
+		return nil, fmt.Errorf("%w: pi state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", ErrAgentIntegration, dir, ":")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		return nil, fmt.Errorf("%w: pi state dir %s unavailable: %w", ErrAgentIntegration, dir, err)
+	}
+	return []string{"--rw-map", dir + ":" + dir}, nil
 }
 
 // codexMCPPorts derives the host loopback ports the mounted codex config
@@ -1656,6 +1697,26 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			}
 		}
 	}
+	// pi's preset bridge is gone by default: ai-jail 3.x defaults
+	// agent-state mounting off (--agent-state/--no-agent-state, help text
+	// "fresh known-harness profiles: off until approved"), so the launcher
+	// dies at execve — inside the jail it cannot read the path below, and
+	// pi's own code never runs (arete-litestream-secret 2026-11-26, runs
+	// 01a21987/01a21ac0 on ai-jail 3.4.0: "cannot open
+	// /home/hugo/.local/bin/../../.pi/agent/install/current-version: No
+	// such file", both rounds failed ~60ms in). Map the whole ~/.pi tree
+	// in read-write before launch (piJailMounts — the per-agent mount
+	// workaround every other jailed agent already carries; pi was the last
+	// one trusting the preset). A resolution failure carries
+	// ErrAgentIntegration: a broken local integration, never provider
+	// exhaustion.
+	if selected == "pi" {
+		mounts, err := piJailMounts()
+		if err != nil {
+			return jailResult{}, err
+		}
+		args = append(args, mounts...)
+	}
 	// Same for opencode: its session database (and auth.json) lives under
 	// the data home (opencodeJailMounts), and an operator-set
 	// XDG_DATA_HOME reaches the child through the generic vouched-env
@@ -1824,7 +1885,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// 2026-09-26), so a pi round served by the openai section needs the
 	// section bridged into pi's own provider config: stagePiProvider stages
 	// a round-unique entry into the host's ~/.pi/agent/models.json
-	// (rw-mounted by the jail's pi preset) and returns the --model flag
+	// (rw-mounted via piJailMounts) and returns the --model flag
 	// selecting it, so a concurrent round — another worker on this host, or
 	// another run in this worker — stages and reads its own entry, never
 	// this one's (the 2026-10-10 wa-termo/bb-eloparse cross-read). The
