@@ -2,6 +2,10 @@
 // seats.secret are AES-256-GCM ciphertext under a master key kept OUT of
 // the database — 32 crypto/rand bytes in a 0600 file beside it,
 // bootstrapped on first open and chmodded operator-only on every boot.
+// Ruling on the task brief's Q1-B passphrase stamp: superseded — the
+// db-file-alone threat model and the no-secret round-trip test pins are
+// met only by the persisted keyfile; a per-boot passphrase buys nothing
+// (the brief's own recommendation line agreed).
 // The threat model: whoever holds the db file alone reads only noise;
 // key material exists as plaintext only in process memory. Losing the
 // master keyfile loses the ciphertexts with it — the recovery path is

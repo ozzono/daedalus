@@ -708,10 +708,12 @@ CONFIGURATION REFERENCE
                         relay. The daemon is host-global — one per
                         machine, its ports taken from the config it was
                         started with. The managed key pool (managed_key)
-                        lives here: its enrolled keys rest plaintext in
-                        the shared metrics database — the file's
-                        permission is the boundary, and any backup of
-                        that file contains live key material
+                        lives here: its enrolled keys rest encrypted in
+                        the shared metrics database under a master
+                        keyfile beside it — the db file alone reads as
+                        noise, but a backup of the pair (db + keyfile)
+                        contains live key material — treat it like the
+                        keys themselves
   bug_filing            Out-of-scope-bug filing toggle. Off by default (the
                         section absent, or enabled: false): no bug files are
                         written and out-of-scope bugs surface in round
