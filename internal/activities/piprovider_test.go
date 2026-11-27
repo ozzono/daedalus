@@ -40,6 +40,35 @@ func piTestHome(t *testing.T) string {
 	return home
 }
 
+// stubPiNode seeds a fake managed pi-node runtime — <root>/v1/bin/node
+// plus a <root>/current → v1 symlink — and puts <root>/current/bin FIRST
+// on PATH, the exact shape piJailMounts resolves on the host: LookPath
+// finds node through the symlinked bin dir, EvalSymlinks lands on the
+// versioned binary, and the walk up finds the `current` symlink ancestor.
+// The entry prepended is the one LookPath can hit, so resolution never
+// depends on the ambient PATH (the sandbox may or may not carry a managed
+// node) while the rest of it — the coreutils stubBin's scripts and the
+// other stubs lean on — stays alive. It must run before any stubBin (that
+// helper prepends too, so both binaries stay findable either way).
+// Returns the managed root the second --rw-map spec names.
+func stubPiNode(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	bin := filepath.Join(root, "v1", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatalf("seed pi-node bin dir: %v", err)
+	}
+	node := filepath.Join(bin, "node")
+	if err := os.WriteFile(node, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("seed stub node: %v", err)
+	}
+	if err := os.Symlink("v1", filepath.Join(root, "current")); err != nil {
+		t.Fatalf("seed pi-node current symlink: %v", err)
+	}
+	t.Setenv("PATH", filepath.Join(root, "current", "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return root
+}
+
 // piEnv builds a round env slice from K=V pairs, the shape stagePiProvider
 // reads (the round's explicit env, not the process's).
 func piEnv(kv ...string) []string {
@@ -1112,6 +1141,7 @@ func TestLockPiAgentConfig(t *testing.T) {
 func TestPiRoundStagesProvider(t *testing.T) {
 	t.Run("openai-served round launches on its own entry and prunes it at round end", func(t *testing.T) {
 		home := piTestHome(t)
+		stubPiNode(t)
 		t.Setenv("DAEDALUS_AGENT", "pi")
 		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
 		t.Setenv("OPENAI_API_KEY", "sk-local")
@@ -1185,6 +1215,7 @@ exit 0`, capture))
 
 	t.Run("plain pi round launches with no model flag", func(t *testing.T) {
 		home := piTestHome(t)
+		stubPiNode(t)
 		t.Setenv("DAEDALUS_AGENT", "pi")
 		log := newStubLog(t)
 		stubBin(t, "ai-jail", "exit 0")
@@ -1210,6 +1241,7 @@ exit 0`, capture))
 
 	t.Run("ambient key without url fails before launch", func(t *testing.T) {
 		piTestHome(t)
+		stubPiNode(t)
 		t.Setenv("DAEDALUS_AGENT", "pi")
 		t.Setenv("OPENAI_API_KEY", "sk-ambient")
 		log := newStubLog(t)
@@ -1236,6 +1268,7 @@ exit 0`, capture))
 
 	t.Run("staging failure after the entry lands prunes it before launch", func(t *testing.T) {
 		home := piTestHome(t)
+		stubPiNode(t)
 		path := piSettingsPath(home)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatalf("mkdir: %v", err)
@@ -1279,6 +1312,7 @@ exit 0`, capture))
 
 	t.Run("failed cleanup never fails the round", func(t *testing.T) {
 		home := piTestHome(t)
+		stubPiNode(t)
 		t.Setenv("DAEDALUS_AGENT", "pi")
 		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
 		t.Setenv("OPENAI_API_KEY", "sk-local")

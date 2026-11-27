@@ -319,10 +319,11 @@ func codexStateDir() (string, error) {
 	return dir, nil
 }
 
-// piJailMounts resolves the pi state dir a jailed pi round needs mapped
-// into the jail and returns it as an ai-jail argument. ai-jail's pi preset
-// used to bridge ~/.pi read-write, but 3.x defaults agent-state mounting
-// off (--agent-state/--no-agent-state, help text "fresh known-harness
+// piJailMounts resolves the state trees a jailed pi round needs mapped
+// into the jail and returns them as ai-jail arguments: ~/.pi first, the
+// managed pi-node runtime root second. ai-jail's pi preset used to bridge
+// ~/.pi read-write, but 3.x defaults agent-state mounting off
+// (--agent-state/--no-agent-state, help text "fresh known-harness
 // profiles: off until approved"), so the bridge never happens and the
 // unmounted round dies before pi's own code runs — see the pi branch in
 // runJailedRoundFolders for the failure evidence. The whole ~/.pi tree
@@ -335,9 +336,28 @@ func codexStateDir() (string, error) {
 // unlike codexJailMounts: the dir is pi's own install tree, not
 // daedalus-created state, and a missing dir is an uninstalled pi that
 // cannot run regardless — stat it so the round fails loudly before launch
-// with the path named. Errors chain ErrAgentIntegration: a
+// with the path named. The second mount is the node interpreter tree pi's
+// JS entry needs: the launcher chain ends in a `#!/usr/bin/env node`
+// script, and the jail passes the worker PATH through, so coreutils env
+// finds the node entry, execs it, and Landlock denies the exec — reported
+// as `env: 'node': No such file or directory`, exit 127, the not-found
+// mimicry that cost the 01a21f28 forensics round (~130ms in, initial
+// round 1). ~/.pi maps fine (the two sh wrappers run) but carries no
+// interpreter, so the runtime root mounts too, at its exact host path:
+// the in-jail PATH entry (`…/pi-node/current/bin`) and the `current`
+// symlink both resolve against it. Resolution follows the aider precedent
+// (aiderJailMounts): LookPath node in the worker env, EvalSymlinks to the
+// real binary, then walk up from its parent dir to the first ancestor
+// holding a `current` symlink — the managed pi-node root (e.g.
+// ~/.local/share/pi-node/current → v0.87.1). Only that managed layout is
+// supported (what this host uses); anything else fails the round before
+// launch with the offending path named rather than launch into a jail
+// known to be missing the interpreter. `--rw-map`, not `--ro-map`, for
+// both mounts: ro-map's exec semantics are unprobed on ai-jail 3.4.0 and
+// ~/.pi is already read-write, so one proven primitive everywhere guards
+// more than it risks. Errors chain ErrAgentIntegration: a
 // mount-resolution failure is a broken local integration, never provider
-// exhaustion. The colon cap is the --rw-map invariant codexStateDir
+// exhaustion. The colon caps are the --rw-map invariant codexStateDir
 // enforces. ponytail: assembled but never probed against a real ai-jail
 // 3.4.0 — this sandbox has no binary; that the extra --rw-map nests inside
 // the --worktree mount and composes with the bug-mirror/folder-grant maps
@@ -355,7 +375,30 @@ func piJailMounts() ([]string, error) {
 	if _, err := os.Stat(dir); err != nil {
 		return nil, fmt.Errorf("%w: pi state dir %s unavailable: %w", ErrAgentIntegration, dir, err)
 	}
-	return []string{"--rw-map", dir + ":" + dir}, nil
+	args := []string{"--rw-map", dir + ":" + dir}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve node runtime for pi on PATH: %w", ErrAgentIntegration, err)
+	}
+	real, err := filepath.EvalSymlinks(node)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve node binary %s: %w", ErrAgentIntegration, node, err)
+	}
+	root := filepath.Dir(real)
+	for {
+		parent := filepath.Dir(root)
+		if parent == root {
+			return nil, fmt.Errorf("%w: node binary %s sits under no managed pi-node root (no `current` symlink ancestor) — unsupported install layout", ErrAgentIntegration, real)
+		}
+		root = parent
+		if fi, statErr := os.Lstat(filepath.Join(root, "current")); statErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			break
+		}
+	}
+	if strings.ContainsRune(root, ':') {
+		return nil, fmt.Errorf("%w: node runtime root %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", ErrAgentIntegration, root, ":")
+	}
+	return append(args, "--rw-map", root+":"+root), nil
 }
 
 // codexMCPPorts derives the host loopback ports the mounted codex config

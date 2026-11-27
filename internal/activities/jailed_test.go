@@ -1717,24 +1717,63 @@ func TestOpencodeJailMounts(t *testing.T) {
 	})
 }
 
-// TestPiJailMounts pins the state-dir resolution behind the pi jail mount:
-// the dir is always $HOME/.pi — pi resolves its whole state tree from there
-// and carries no override env — mapped read-write at the host path, stat'd
-// but never created (the dir is pi's own install tree, so a missing one is
-// an uninstalled pi, not state daedalus could seed), and every failure
-// chains ErrAgentIntegration: a broken local integration, never provider
-// exhaustion.
+// TestPiJailMounts pins the state-tree resolution behind the pi jail
+// mount: the mount list carries two read-write maps at their exact host
+// paths — ~/.pi first (pi resolves its whole state tree from there and
+// carries no override env; the dir is stat'd but never created, since it
+// is pi's own install tree, so a missing one is an uninstalled pi, not
+// state daedalus could seed), then the managed pi-node runtime root (pi's
+// launcher chain ends in a #!/usr/bin/env node script, resolved
+// aider-style: LookPath in the worker env, EvalSymlinks, then walk up to
+// the first ancestor holding a `current` symlink — only that managed
+// layout is supported, anything else fails with the offending path named).
+// Every failure chains ErrAgentIntegration: a broken local integration,
+// never provider exhaustion.
 func TestPiJailMounts(t *testing.T) {
-	t.Run("default is ~/.pi when it exists", func(t *testing.T) {
+	t.Run("maps ~/.pi and the managed node runtime root", func(t *testing.T) {
 		home := piTestHome(t)
+		root := stubPiNode(t)
 		args, err := piJailMounts()
 		if err != nil {
 			t.Fatalf("piJailMounts: %v", err)
 		}
 		dir := filepath.Join(home, ".pi")
-		want := []string{"--rw-map", dir + ":" + dir}
+		want := []string{"--rw-map", dir + ":" + dir, "--rw-map", root + ":" + root}
 		if !slices.Equal(args, want) {
 			t.Errorf("piJailMounts() = %v, want %v", args, want)
+		}
+	})
+
+	t.Run("node missing from PATH fails with ErrAgentIntegration", func(t *testing.T) {
+		piTestHome(t)
+		t.Setenv("PATH", t.TempDir())
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "resolve node runtime for pi") {
+			t.Fatalf("piJailMounts() err = %v, want a node resolution failure", err)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+
+	t.Run("node outside a managed pi-node root fails with the path named", func(t *testing.T) {
+		piTestHome(t)
+		bin := t.TempDir()
+		node := filepath.Join(bin, "node")
+		if err := os.WriteFile(node, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("seed stub node: %v", err)
+		}
+		t.Setenv("PATH", bin)
+		_, err := piJailMounts()
+		real, evalErr := filepath.EvalSymlinks(node)
+		if evalErr != nil {
+			t.Fatalf("EvalSymlinks(%s): %v", node, evalErr)
+		}
+		if err == nil || !strings.Contains(err.Error(), "no managed pi-node root") || !strings.Contains(err.Error(), real) {
+			t.Fatalf("piJailMounts() err = %v, want the unsupported layout named by the real binary path %s", err, real)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
 		}
 	})
 
@@ -1779,10 +1818,12 @@ func TestPiJailMounts(t *testing.T) {
 // TestRunJailedPiRoundMountsStateDir pins the jail argv seam the ai-jail
 // 3.x default forced: a pi round maps its host ~/.pi tree read-write before
 // the -- terminator (the preset bridge that used to do it is off by
-// default), a claude round — whose preset still bridges — carries no
-// --rw-map at all, and a pi round on a host without ~/.pi fails before
-// launch on the integration face instead of starting a round whose
-// launcher dies at execve inside the jail.
+// default) with the managed node runtime root riding as the second map
+// (resolved against a stub layout, never the ambient PATH), a claude round
+// — whose preset still bridges — carries no --rw-map at all, and a pi
+// round on a host without ~/.pi fails before launch on the integration
+// face instead of starting a round whose launcher dies at execve inside
+// the jail.
 func TestRunJailedPiRoundMountsStateDir(t *testing.T) {
 	runRound := func(t *testing.T, agent string) ([]stubCall, error) {
 		t.Helper()
@@ -1804,6 +1845,7 @@ func TestRunJailedPiRoundMountsStateDir(t *testing.T) {
 	t.Run("pi round maps ~/.pi read-write before the terminator", func(t *testing.T) {
 		scrubBugFilingEnv(t)
 		home := piTestHome(t)
+		stubPiNode(t)
 		calls, err := runRound(t, "pi")
 		if err != nil {
 			t.Fatalf("RunJailedAgentActivity: %v", err)
@@ -2670,6 +2712,7 @@ func TestRunJailedAgentActivityWindowPreflightRefusesBeforeLaunch(t *testing.T) 
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			piTestHome(t)
+			stubPiNode(t)
 			log := newStubLog(t)
 			stubBin(t, "ai-jail", `printf '%s\n' '{"type":"session","id":"sess-ok"}' '{"type":"message_end","message":{"content":[{"type":"text","text":"done"}]}}'
 exit 0`)

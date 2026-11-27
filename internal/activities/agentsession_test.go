@@ -1029,6 +1029,7 @@ func TestRecordNewPiTranscript(t *testing.T) {
 func TestRunJailedAgentActivityPiRecordsKilledRoundSessionAndResumes(t *testing.T) {
 	scrubBugFilingEnv(t)
 	home := piTestHome(t)
+	nodeRoot := stubPiNode(t)
 	wt := t.TempDir()
 	sessionsDir, err := piSessionsDir(wt)
 	if err != nil {
@@ -1089,9 +1090,12 @@ exit 0`)
 			"--mask",
 			homeClaudeMask(t),
 			// pi's state tree mounts explicitly (piJailMounts) — the same
-			// mount the session tracking below reads through.
+			// mount the session tracking below reads through, with the
+			// managed node runtime root riding second.
 			"--rw-map",
 			filepath.Join(home, ".pi") + ":" + filepath.Join(home, ".pi"),
+			"--rw-map",
+			nodeRoot + ":" + nodeRoot,
 			"--",
 			"pi",
 			"--mode",
@@ -2073,6 +2077,7 @@ func TestRunJailedAgentActivityFreshRetryPiStartsNewSession(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			scrubBugFilingEnv(t)
 			piTestHome(t)
+			stubPiNode(t)
 			wt := t.TempDir()
 			log := newStubLog(t)
 			stubBin(t, "ai-jail", piFreshSuccessStubBody(t, wt, "sess-fresh", "fresh"))
@@ -2177,6 +2182,11 @@ func TestRunJailedReviewerActivityFreshRetryStartsNewSession(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			scrubBugFilingEnv(t)
 			piTestHome(t)
+			if c.agent == "pi" {
+				// A pi round resolves the node runtime before launch —
+				// against a stub layout, never the ambient PATH.
+				stubPiNode(t)
+			}
 			wt := t.TempDir()
 			log := newStubLog(t)
 			stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
