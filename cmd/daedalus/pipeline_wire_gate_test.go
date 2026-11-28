@@ -55,7 +55,7 @@ func TestWireGateRunWiring(t *testing.T) {
 
 	t.Run("an agent the served wire takes is never refused", func(t *testing.T) {
 		cfg := filepath.Join(t.TempDir(), "config.yaml")
-		if err := os.WriteFile(cfg, []byte("agent: opencode\nopenai:\n  url: https://o.example/v1\n"), 0o644); err != nil {
+		if err := os.WriteFile(cfg, []byte("agent: opencode\nopenai:\n  url: https://o.example/v1\n  model: m\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		_, stderr, code := runMainIn(t, "", "-c", cfg, "run", missingRepo, "42", "fix the parser")

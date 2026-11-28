@@ -950,7 +950,12 @@ func TestCompleteMetricsActions(t *testing.T) {
 func TestMetricsStartReexecArgv(t *testing.T) {
 	useDaemonDir(t)
 	t.Setenv(reexecDumpArgsEnv, "1")
-	cfgPath := writeQueueConfig(t, "daedalus")
+	dbPath := filepath.Join(t.TempDir(), "metrics.db")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	raw := "agent: claude\nmetrics:\n  enabled: false\n  storage_path: " + dbPath + "\ntemporal:\n  task_queue: daedalus\n"
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)

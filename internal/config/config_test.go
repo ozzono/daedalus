@@ -4418,10 +4418,16 @@ func TestLoadMid(t *testing.T) {
 // takes either wire through its own staged provider block and is exempt. A
 // conflict fires only when a serving endpoint exists and no channel serves
 // the agent — an all-unset config is the ambient posture and never trips it.
+// A serving endpoint must also be whole: an openai url without a model is
+// half-specified — the round would dial the bridged endpoint with the
+// agent's own default model — so it leaves the openai-wire agents unserved
+// the same way a missing endpoint does, while claude and hands stay
+// indifferent to the model's absence.
 func TestAgentWireConflict(t *testing.T) {
 	anthURL := AnthropicConfig{URL: "https://a.example", Key: "sk-a"}
 	anthKey := AnthropicConfig{Key: "sk-a"}
-	openURL := OpenAIConfig{URL: "https://o.example/v1", Key: "sk-o"}
+	openURL := OpenAIConfig{URL: "https://o.example/v1", Key: "sk-o", Model: "gpt-x"}
+	openURLNoModel := OpenAIConfig{URL: "https://o.example/v1", Key: "sk-o"}
 	openKey := OpenAIConfig{Key: "sk-o"}
 
 	postures := []struct {
@@ -4432,10 +4438,12 @@ func TestAgentWireConflict(t *testing.T) {
 	}{
 		{"an all-unset config is the ambient posture", Config{}, nil},
 		{"an openai url as the only serving endpoint", Config{OpenAI: openURL}, []string{"claude"}},
+		{"a model-less openai url half-serves the wire", Config{OpenAI: openURLNoModel}, []string{"claude", "pi", "codex", "opencode", "aider"}},
 		{"an anthropic url as the only serving endpoint", Config{Anthropic: anthURL}, []string{"pi", "codex", "opencode", "aider"}},
 		{"an anthropic key alone serves the public base", Config{Anthropic: anthKey}, nil},
 		{"an openai key alone serves nothing", Config{OpenAI: openKey}, nil},
 		{"both channels served", Config{Anthropic: anthURL, OpenAI: openURL}, nil},
+		{"an anthropic url beside a model-less openai url serves claude alone", Config{Anthropic: anthURL, OpenAI: openURLNoModel}, []string{"pi", "codex", "opencode", "aider"}},
 		{"an openai url beside an anthropic key serves both wires", Config{Anthropic: anthKey, OpenAI: openURL}, nil},
 		{"an anthropic url beside an openai key still leaves the openai-wire agents unserved", Config{Anthropic: anthURL, OpenAI: openKey}, []string{"pi", "codex", "opencode", "aider"}},
 	}
@@ -4472,9 +4480,14 @@ func TestAgentWireConflict(t *testing.T) {
 		!strings.Contains(err.Error(), "anthropic wire") || !strings.Contains(err.Error(), "openai") {
 		t.Errorf("opencode refusal = %v, want it to name the anthropic wire and the openai remedy", err)
 	}
+	if err := (Config{OpenAI: openURLNoModel}).AgentWireConflict("aider"); err == nil ||
+		!strings.Contains(err.Error(), "url without a model") || !strings.Contains(err.Error(), "provider.model") {
+		t.Errorf("aider refusal = %v, want it to name the half-specified channel and the provider.model remedy", err)
+	}
 
 	// The provider section serves through the same projection, so its
-	// channel counts for the gate exactly as the legacy section's would.
+	// channel counts for the gate exactly as the legacy section's would —
+	// including the model requirement.
 	t.Run("the provider section's channels count", func(t *testing.T) {
 		cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  url: https://oa.example/v1\n  key: k\n"))
 		if err != nil {
@@ -4482,6 +4495,34 @@ func TestAgentWireConflict(t *testing.T) {
 		}
 		if err := cfg.AgentWireConflict("claude"); err == nil {
 			t.Error("AgentWireConflict(claude, openai-typed provider) = nil, want the unserved-agent refusal")
+		}
+		for _, agent := range []string{"pi", "codex", "opencode", "aider"} {
+			if err := cfg.AgentWireConflict(agent); err == nil {
+				t.Errorf("AgentWireConflict(%s, model-less openai-typed provider) = nil, want the half-specified-channel refusal", agent)
+			}
+		}
+
+		cfg, err = Load(writeConfig(t, "provider:\n  type: openai\n  url: https://oa.example/v1\n  key: k\n  model: gpt-x\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		for _, agent := range []string{"pi", "codex", "opencode", "aider"} {
+			if err := cfg.AgentWireConflict(agent); err != nil {
+				t.Errorf("AgentWireConflict(%s, fully specified openai-typed provider) = %v, want nil", agent, err)
+			}
+		}
+
+		// The model requirement reads the resolved channel, not the
+		// provider section alone: a legacy openai.model survives the
+		// per-field merge and completes a model-less provider url.
+		cfg, err = Load(writeConfig(t, "openai:\n  model: legacy-m\nprovider:\n  type: openai\n  url: https://oa.example/v1\n  key: k\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		for _, agent := range []string{"pi", "codex", "opencode", "aider"} {
+			if err := cfg.AgentWireConflict(agent); err != nil {
+				t.Errorf("AgentWireConflict(%s, provider url over legacy openai.model) = %v, want nil", agent, err)
+			}
 		}
 
 		cfg, err = Load(writeConfig(t, "provider:\n  type: anthropic\n  url: https://pa.example\n  key: sk\n"))
