@@ -285,4 +285,95 @@ namespace).
   hourly retry. It takes no prompt (that is `guide`/`continue`); the run
   keeps its id and worktree. Closed sessions still resume with `continue`.
 
+### Managed keys and seats
+
+The metrics daemon can own a wire's provider credential instead of the
+worker's config: a pool of enrolled keys, edited on the dash's Keys
+screen, with the relay picking the serving key per request —
+redirecting around dry entries, holding at saturated ones, and stamping
+each ledger row with the alias that served it. Key material rests
+AES-256-GCM in the daemon's store under a master keyfile beside it (a
+dash password seals the box — see the `dash` notes above). The pool
+requires `metrics.enabled: true`: config.yaml declares only the
+enrollment, never key material.
+
+**Enroll a worker through config** — set `managed_key` on the
+`provider:` section (or a legacy `anthropic:`/`openai:` section), and
+optionally the top-level `priority`:
+
+- `managed_key: ""` (the default) is off — the section's own `url` and
+  `key` serve every round as before.
+- `managed_key: "pool"` rides the pool's assignments: the relay picks
+  the serving key per request.
+- any other non-empty value pins the wire to the pool entry of that
+  alias — that entry always, never rerouted; its failures are the
+  round's failures.
+
+Rules the config load enforces: a managed section carries no endpoint
+of its own (`url`/`key` beside `managed_key` is a load error — the pool
+entries own both), and an out-of-range `priority` fails the load.
+`priority: 1`–`3` (default 3) orders this deployment's waits wherever
+the pool arbitrates — the hold queue at a saturated key, and revival
+admissions when a dried key comes back — never the routing: a lower
+priority waits longer at the same key, it is not served by a different
+one. A role override (`dev:`/`reviewer:`/`final_reviewer:`) or
+`fallback:` with its own `key`/`url` bypasses the pool; without, it
+inherits managed mode.
+
+At worker boot the enrolled wires register with the relay (the
+enrollment marker and priority ride the registration; `worker_id` names
+the worker) and stage no local real key: rounds dial the relay's
+loopback path with a synthetic attribution key, and the relay
+substitutes the serving entry's credential per request. Set
+`worker_id` when several workers share one pool, so placement and the
+usage ledger tell them apart.
+
+**Add managed keys** on the dash's Keys screen (`metrics.port`,
+default 7777; a dash password gates it when one is set). Each entry:
+`alias` (the name a config pins and ledger rows stamp), `wire`
+(anthropic/openai), `url` (bare origin — the request path rides each
+round's staged path), the `key` material, `models` (empty serves
+everything), `tier` 1–3 with optional `max_workers`/`max_runs`
+overrides (0 = tier default: tier 1 = 4, tier 2 = 2, tier 3 = 1 —
+the placement budget and the per-key in-flight cap respectively), an
+optional expiry (past = ineligible everywhere; revival by edit only),
+and the optional quota face (provider format, declared window, anchor —
+set on the entry, not in config). **Test** runs a one-shot probe. The
+relay owns dry state: a 429-class response stands the entry down
+(minutes for a rate-limit blip, the stated or declared boundary for
+quota exhaustion, a billing face permanently and disabled), and a probe
+loop re-admits entries at their revival boundary. Deleting an entry
+with assigned workers or bound seats names them in the confirmation
+(the assignments cascade; in-flight rounds die loud at the next
+request).
+
+**Add a seat** (the same screen's Seats fold) when a non-worker
+consumer — a local tool, an editor integration — should spend a pool
+key through the same relay. A seat is a named static binding: optional
+Bearer secret, one bound key (picked from the eligible entries),
+priority 1–3, enabled flag. Its endpoint is
+`http://127.0.0.1:7778/seat/<name>/<wire>/…` (`metrics.relay_port`,
+loopback-only); the bound key resolves through the same per-request
+pipeline, redirecting when it is dry, expired, disabled, or not
+serving the model. Ledger attribution is the `seat:<name>`
+pseudo-worker; a seat holds no assignment and never enters the pool's
+stopped list. Deleting a seat makes its endpoint answer not-found from
+the next request.
+
+**How a worker gets its key.** The config never names a serving key
+(unless pinned): the pool orchestrator places each registered
+pool-mode worker with work onto the eligible key with the most free
+slots — tier 1 first, strict fill, soft-overflow onto the least-loaded
+beyond every cap — and the placement is sticky until the worker
+deregisters or goes idle. The placement is a locality hint, never a
+reservation: per request the relay's scan (tier ascending, then
+least-recently-used) picks the serving entry and may redirect away
+from the hint; a full key holds the request up to ten seconds before
+redirecting. When nothing eligible serves a request, the relay answers
+loudly and the run behaves by the refusal's face: `pool_config` (no
+entries for the wire, none serving the model, a pinned alias not
+enrolled) parks the run fast — a maintainer decision; `pool_dry`
+(every eligible entry dry, disabled, expired, or at cap) is a waiting
+state — the run holds for revival the way a quota heartbeat does.
+
 `daedalus` or `daedalus --help` prints full usage.
