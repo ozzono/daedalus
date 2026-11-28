@@ -2197,6 +2197,12 @@ func (c Config) ConsumerPriority() int {
 // serves tooling and openai-wire agents — so the conflict is a property of
 // the launch, checked before any worktree or round exists, on the start
 // path and the continue path alike, never a silent degradation mid-run.
+//
+// A half-specified channel is a conflict too: an openai channel staging a
+// url without a model sends the round at the bridged endpoint with the
+// agent's own default model — aider silently, opencode/codex/pi as a
+// round-start refusal — so the openai-wire branch refuses that shape the
+// same submit-time way, naming the provider.model remedy.
 func (c Config) AgentWireConflict(agent string) error {
 	anth, open := c.ProviderChannels()
 	switch agent {
@@ -2212,6 +2218,9 @@ func (c Config) AgentWireConflict(agent string) error {
 	case "pi", "codex", "opencode", "aider":
 		if open.URL == "" && anth.URL != "" {
 			return fmt.Errorf("agent %q cannot be served by this config: it is served only through the openai channel and the config's only serving endpoint is the anthropic wire's custom URL — pi reads no ANTHROPIC_BASE_URL (and daedalus stages no anthropic-side entry), and codex/opencode/aider have no anthropic channel at all; set an openai url or run an agent that speaks the anthropic wire", agent)
+		}
+		if open.URL != "" && open.Model == "" {
+			return fmt.Errorf("agent %q cannot be served by this config: the openai channel stages a url without a model — the round would dial the bridged endpoint with the agent's own default model (aider silently, opencode/codex/pi as a round-start refusal); set provider.model, or unset the url", agent)
 		}
 	}
 	return nil
