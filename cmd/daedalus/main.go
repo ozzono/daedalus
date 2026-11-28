@@ -394,15 +394,28 @@ func main() {
 		}
 		// list parses its own flags below; every other action takes no
 		// positionals, and an extra word is a typo to fail on, not
-		// something to drop. start and restart take the one --no-auth
-		// flag — the skip that boots the store locked (no password ask).
+		// something to drop. start and restart take --no-auth (the skip
+		// that boots the store locked) or --reset-pw (prompt a new
+		// password twice, wipe the managed keys, seal fresh) — the two
+		// are contradictory and cannot be combined.
 		noAuth := false
+		resetPw := false
 		if action == "start" || action == "restart" {
 			for _, a := range args[min(2, len(args)):] {
-				if a != "--no-auth" {
-					usageFail("dash %s takes no arguments beyond --no-auth", action)
+				switch a {
+				case "--no-auth":
+					if resetPw {
+						usageFail("dash %s: --no-auth and --reset-pw are contradictory — pick one", action)
+					}
+					noAuth = true
+				case "--reset-pw":
+					if noAuth {
+						usageFail("dash %s: --no-auth and --reset-pw are contradictory — pick one", action)
+					}
+					resetPw = true
+				default:
+					usageFail("dash %s takes no arguments beyond --no-auth|--reset-pw", action)
 				}
-				noAuth = true
 			}
 		} else if action != "list" && len(args) > 2 {
 			usageFail("dash %s takes no arguments", action)
@@ -413,7 +426,7 @@ func main() {
 		}
 		switch action {
 		case "start":
-			if err := metricsStart(cfg, configPath.configPath, noAuth); err != nil {
+			if err := metricsStart(cfg, configPath.configPath, noAuth, resetPw); err != nil {
 				fail("dash start", err)
 			}
 		case "stop":
@@ -421,7 +434,7 @@ func main() {
 				fail("dash stop", err)
 			}
 		case "restart":
-			if err := metricsRestart(cfg, configPath.configPath, noAuth); err != nil {
+			if err := metricsRestart(cfg, configPath.configPath, noAuth, resetPw); err != nil {
 				fail("dash restart", err)
 			}
 		case "status":

@@ -1232,20 +1232,22 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 	} else if strings.ContainsAny(form.Name, "/\x00") {
 		form.Errors["name"] = "the seat name may not contain '/'."
 	}
-	boundKey, boundFound, err := s.mstore.Key(form.BoundAlias)
-	switch {
-	case form.BoundAlias == "":
-		form.Errors["bound_alias"] = "pick the key this seat rides — enroll a key first."
-	case err != nil:
-		form.Errors["bound_alias"] = "read key: " + err.Error()
-	case !boundFound:
-		form.Errors["bound_alias"] = "seat " + form.Name + " cannot bind unknown key " + form.BoundAlias + "."
-	case !boundKey.Enabled || boundKey.Expired(time.Now()):
-		// The re-bind block (D20 micro-gap ⑤): a new binding may not take
-		// a disabled or expired key. The seat's own standing binding is
-		// the exception — it stays saveable until moved.
-		if !(found && stored.BoundAlias == form.BoundAlias) {
-			form.Errors["bound_alias"] = "key " + form.BoundAlias + " is " + boundKeyStatusWord(&boundKey, time.Now()) + " — seats bind live keys only."
+	if form.BoundAlias != "" {
+		// The bound-key existence/disabled checks run only when a binding
+		// is submitted: a seat may bind no key at all (optional binding).
+		boundKey, boundFound, err := s.mstore.Key(form.BoundAlias)
+		switch {
+		case err != nil:
+			form.Errors["bound_alias"] = "read key: " + err.Error()
+		case !boundFound:
+			form.Errors["bound_alias"] = "seat " + form.Name + " cannot bind unknown key " + form.BoundAlias + "."
+		case !boundKey.Enabled || boundKey.Expired(time.Now()):
+			// The re-bind block (D20 micro-gap ⑤): a new binding may not
+			// take a disabled or expired key. The seat's own standing
+			// binding is the exception — it stays saveable until moved.
+			if !(found && stored.BoundAlias == form.BoundAlias) {
+				form.Errors["bound_alias"] = "key " + form.BoundAlias + " is " + boundKeyStatusWord(&boundKey, time.Now()) + " — seats bind live keys only."
+			}
 		}
 	}
 	if len(form.Errors) > 0 {

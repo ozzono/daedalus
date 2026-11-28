@@ -1061,7 +1061,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
    {{end}}
    <button type="submit" class="btn">{{if .Locked}}Unlock{{else}}Set password{{end}}</button>
   </div>
-  {{if .NoPassword}}<p class="text-xs text-slate-500 mt-2">Any string is accepted — no policy. Every later <span class="mono">dash start</span>/<span class="mono">restart</span> prompts for it (<span class="mono">--no-auth</span> boots locked instead); workers spend keys only while the daemon runs unlocked.</p>{{end}}
+  {{if .NoPassword}}<p class="text-xs text-slate-500 mt-2">Any string is accepted — no policy. Every later <span class="mono">dash start</span>/<span class="mono">restart</span> prompts for it (<span class="mono">--no-auth</span> boots locked instead); <span class="mono">--reset-pw</span> wipes the stored managed keys and seals fresh under a new one (seats and assignments survive); a store with no password rests plaintext.</p>{{end}}
  </form>
 </div>
 {{end}}

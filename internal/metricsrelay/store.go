@@ -120,6 +120,13 @@ CREATE TABLE IF NOT EXISTS seats (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+-- The at-rest floor: 'sealed = 1' records that a dash password is set and
+-- 'verifier' holds base64(nonce || GCM ct of a fixed constant) sealed under
+-- sha256(password) — the whole at-rest state, no sidecar files.
+CREATE TABLE IF NOT EXISTS store_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 `
 
 // relayCols is the SELECT/INSERT column list, in scan and bind order.
@@ -144,22 +151,21 @@ func StoreDSN(path string) string {
 
 // Store is the sqlite-backed ledger. Safe for concurrent use; the daemon
 // process is its only writer and reader. Its at-rest face has three modes
-// (atrest.go): unciphered — no box, the legacy raw keyfile, everything
-// works as before; unlocked — a box opened under the boot (or UI) password;
-// locked — a box booted without the password: aead is nil and every
-// credential operation refuses until Unlock.
+// resolved at open (atrest.go): plaintext — no sealed row, credential
+// columns read/written raw; unlocked — a sealed store opened under the boot
+// (or UI) password, AEAD live; locked — a sealed store booted without the
+// password: no AEAD, every credential operation refused until Unlock.
 type Store struct {
 	db *sql.DB
 	// mu guards the at-rest pair below: Unlock and SetPassword swap them
 	// from the UI's goroutine while the relay's seal and unseal read them.
 	mu sync.RWMutex
-	// aead seals the credential columns (managed_keys.key, seats.secret)
-	// under the master key — nil on a locked boot (atrest.go).
+	// aead seals the managed_keys.key column under sha256(password) — nil
+	// on plaintext and locked boots (atrest.go).
 	aead cipher.AEAD
-	// masterKey is the live 32-byte AES key behind aead — the box is built
-	// from it on a UI password-set. Nil while locked.
-	masterKey []byte
-	// dbPath locates the master box/keyfile beside the database.
+	// mode is the boot-resolved at-rest face: plaintext, unlocked, locked.
+	mode bootMode
+	// dbPath locates the database (no sidecar files anymore).
 	dbPath string
 	// maxAge bounds a row's life; 0 (or less) keeps everything forever.
 	maxAge time.Duration
@@ -168,138 +174,150 @@ type Store struct {
 	lastPrune atomic.Int64
 }
 
-// atRest snapshots the sealing pair under the lock; ok is false on the
-// locked face (no AEAD — every credential operation refuses).
-func (s *Store) atRest() (aead cipher.AEAD, masterKey []byte, ok bool) {
+// atRest snapshots the sealing pair under the lock; ok is false unless the
+// store booted unlocked (AEAD live — seal/unseal and key-serving allowed).
+func (s *Store) atRest() (aead cipher.AEAD, ok bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.aead == nil {
-		return nil, nil, false
+	if s.mode != modeUnlocked || s.aead == nil {
+		return nil, false
 	}
-	return s.aead, s.masterKey, true
+	return s.aead, true
 }
 
-// Locked reports the locked boot face: a master box exists beside the db
-// but the store holds no unwrapped key — booted without the password (or
-// booted via --no-auth). Key-serving refuses until Unlock.
+// Locked reports the locked boot face: a sealed store booted without the
+// password — no AEAD, every credential operation refuses until Unlock. A
+// plaintext boot (no sealed row) is not locked: it serves credentials raw.
 func (s *Store) Locked() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.aead == nil
+	return s.mode == modeLocked
 }
 
-// HasPassword reports whether a master box — a set dash password — exists
-// beside the db: the Keys screen's set-password affordance shows exactly
-// when this is false.
-func (s *Store) HasPassword() bool { return HasBox(s.dbPath) }
+// HasPassword reports whether a sealed row — a set dash password — exists
+// in the db: the Keys screen's set-password affordance shows exactly when
+// this is false.
+func (s *Store) HasPassword() bool {
+	sealed, err := Sealed(s.dbPath)
+	if err != nil {
+		return false
+	}
+	return sealed
+}
 
-// Unlock unwraps the master box under password in a locked boot — the
+// Unlock unwraps the store's verifier under password in a locked boot — the
 // Keys screen's unlock face. One clear error on a wrong password (the
-// verifier refuses it; no lockout counter — local tool posture); the
-// store serves credentials again from the next call on, until the daemon
+// verifier refuses it; no lockout counter — local tool posture); the store
+// serves credentials again from the next call on, until the daemon
 // restarts (one password entry per boot, the decided unlock lifetime).
 func (s *Store) Unlock(password string) error {
-	if !HasBox(s.dbPath) {
-		return fmt.Errorf("metricsrelay: no master box beside %s — no password is set", s.dbPath)
+	switch s.mode {
+	case modePlaintext:
+		return fmt.Errorf("metricsrelay: no password is set — the store is unciphered")
+	case modeUnlocked:
+		return fmt.Errorf("metricsrelay: the store is already unlocked")
 	}
-	key, err := openBox(s.dbPath, password)
-	if err != nil {
+	if err := VerifyPassword(s.dbPath, password); err != nil {
 		return err
 	}
-	aead, err := newAEAD(key)
+	key := cipherKey(password)
+	aead, err := newAEAD(key[:])
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
-	s.masterKey, s.aead = key, aead
+	s.aead = aead
+	s.mode = modeUnlocked
 	s.mu.Unlock()
 	return nil
 }
 
-// SetPassword wraps the live master key under a fresh password — the Keys
-// screen's set face on an unciphered store. The store must be unlocked
-// (a locked store holds no master key to wrap — unlock first), the box
-// must not exist yet (no password change here), and the password must be
-// non-empty (an empty password never creates a box). cipherExisting is
-// the Keys screen's cipher toggle: legacy plaintext credential columns
-// are re-sealed on the same pass instead of riding the next upsert.
+// SetPassword seals the store under a fresh password — the Keys screen's
+// set face on a plaintext store. The store must not be locked (no AEAD to
+// derive from — unlock first), must not already be sealed (no password
+// change here: `daedalus dash restart --reset-pw` replaces it), and the
+// password must be non-empty. cipherExisting is the Keys screen's cipher
+// toggle: legacy plaintext managed keys are re-sealed on the same pass.
 func (s *Store) SetPassword(password string, cipherExisting bool) error {
-	_, masterKey, ok := s.atRest()
-	if !ok {
+	if s.mode == modeLocked {
 		return fmt.Errorf("metricsrelay: %w", errLocked)
 	}
 	if password == "" {
-		return fmt.Errorf("metricsrelay: an empty password never seals the box — enter one")
+		return fmt.Errorf("metricsrelay: an empty password never seals the store — enter one")
 	}
-	if err := buildBox(s.dbPath, password, masterKey); err != nil {
+	sealed, err := Sealed(s.dbPath)
+	if err != nil {
 		return err
 	}
+	if sealed {
+		return fmt.Errorf("metricsrelay: a password is already set — no password change here; use `daedalus dash restart --reset-pw` to replace it")
+	}
+	key := cipherKey(password)
+	aead, err := newAEAD(key[:])
+	if err != nil {
+		return err
+	}
+	if err := writeMetaRows(s.db, password, key); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.aead = aead
+	s.mode = modeUnlocked
+	s.mu.Unlock()
 	if cipherExisting {
 		return s.reSealLegacy()
 	}
 	return nil
 }
 
-// reSealLegacy re-seals every legacy plaintext credential column under
-// the live AEAD — the cipher toggle's pass when a password is added: rows
-// written before encryption landed read through the passthrough until
-// their next upsert; this closes that window at once.
+// reSealLegacy re-seals every legacy plaintext managed key under the live
+// AEAD — the cipher toggle's pass when a password is added (seats are
+// plaintext in the new model and are not re-sealed).
 func (s *Store) reSealLegacy() error {
-	reseal := func(query, update, idCol, valCol string) error {
-		rows, err := s.db.Query(query)
+	rows, err := s.db.Query(`SELECT alias, key FROM managed_keys`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var pairs [][2]string
+	for rows.Next() {
+		var alias, val string
+		if err := rows.Scan(&alias, &val); err != nil {
+			return err
+		}
+		if val == "" || strings.HasPrefix(val, encPrefix) {
+			continue
+		}
+		pairs = append(pairs, [2]string{alias, val})
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, p := range pairs {
+		sealed, err := s.seal(p[1])
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		var pairs [][2]string
-		for rows.Next() {
-			var id, val string
-			if err := rows.Scan(&id, &val); err != nil {
-				return err
-			}
-			if val == "" || strings.HasPrefix(val, encPrefix) {
-				continue
-			}
-			pairs = append(pairs, [2]string{id, val})
-		}
-		if err := rows.Err(); err != nil {
+		if _, err := s.db.Exec(`UPDATE managed_keys SET key = ? WHERE alias = ?`, sealed, p[0]); err != nil {
 			return err
 		}
-		rows.Close()
-		for _, p := range pairs {
-			sealed, err := s.seal(p[1])
-			if err != nil {
-				return err
-			}
-			if _, err := s.db.Exec(update, sealed, p[0]); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := reseal(`SELECT alias, key FROM managed_keys`,
-		`UPDATE managed_keys SET key = ? WHERE alias = ?`, "alias", "key"); err != nil {
-		return fmt.Errorf("metricsrelay: re-seal managed keys: %w", err)
-	}
-	if err := reseal(`SELECT name, secret FROM seats`,
-		`UPDATE seats SET secret = ? WHERE name = ?`, "name", "secret"); err != nil {
-		return fmt.Errorf("metricsrelay: re-seal seat secrets: %w", err)
 	}
 	return nil
 }
 
 // OpenStore opens the shared database at path, ensures the schema, and
 // runs the first age prune. The caller owns the path (MkdirAll'd) and
-// closes the store with the daemon. The managed pool's keys and the seat
-// secrets rest AES-256-GCM encrypted in this file (Q1-A/Q2-A) under a
-// master key the dash password wraps at rest (atrest.go) — the db alone
-// reads as noise. The optional password is the boot face: given, a boxed
-// store unlocks (a wrong password fails the boot loud) and a boxless one
-// wraps its key into a box on the spot; absent, a boxless store boots
-// unciphered as before while a boxed one boots locked — aead nil, every
+// closes the store with the daemon. The managed pool's keys rest
+// AES-256-GCM encrypted in this file under sha256(dash password); seat
+// secrets are plaintext (atrest.go) — the db alone reads as noise once
+// sealed. The optional password is the boot face: given, a sealed store
+// unlocks (a wrong password fails the boot loud) and a store with no sealed
+// row seals for the first time under it; absent, a store with no sealed row
+// boots plaintext as before while a sealed one boots locked — no AEAD, every
 // credential operation refused until Unlock (the Keys screen's unlock
-// face). File permission stays the outer boundary: db, sidecars, keyfile,
-// and box are tightened to operator-only on every boot (best-effort: a
+// face). File permission stays the outer boundary: the db and its WAL
+// sidecars are tightened to operator-only on every boot (best-effort: a
 // filesystem that refuses the chmod still serves, the posture is the
 // operator's to enforce).
 func OpenStore(path string, maxAge time.Duration, password ...string) (*Store, error) {
@@ -315,12 +333,12 @@ func OpenStore(path string, maxAge time.Duration, password ...string) (*Store, e
 		db.Close()
 		return nil, fmt.Errorf("metricsrelay: init ledger schema: %w", err)
 	}
-	aead, masterKey, err := bootMaster(path, pw)
+	aead, mode, err := bootMaster(db, path, pw)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, maxAge: maxAge, aead: aead, masterKey: masterKey, dbPath: path}
+	s := &Store{db: db, maxAge: maxAge, aead: aead, mode: mode, dbPath: path}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("metricsrelay: migrate ledger schema: %w", err)
@@ -336,13 +354,11 @@ func OpenStore(path string, maxAge time.Duration, password ...string) (*Store, e
 	return s, nil
 }
 
-// chmodOperatorOnly tightens the database file, its WAL sidecars, the
-// master keyfile beside it, and the master box to operator-only — the
-// at-rest boundary pair: the ciphertext file and the key (raw or wrapped)
-// that unlocks it must both be. The sidecars may not exist yet on a quiet
-// database; a missing file is fine.
+// chmodOperatorOnly tightens the database file and its WAL sidecars to
+// operator-only — the at-rest boundary: the ciphertext file must be
+// operator-only since its sidecars (the master key/box) no longer exist.
 func chmodOperatorOnly(path string) error {
-	for _, f := range []string{path, path + "-wal", path + "-shm", path + masterKeySuffix, path + masterBoxSuffix} {
+	for _, f := range []string{path, path + "-wal", path + "-shm"} {
 		if err := os.Chmod(f, 0o600); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("chmod %s operator-only: %w", f, err)
 		}
@@ -1144,13 +1160,12 @@ type Seat struct {
 
 const seatCols = `name, secret, bound_alias, priority, enabled, created_at, updated_at`
 
-// PutSeat upserts one seat by name; CreatedAt survives an update.
+// PutSeat upserts one seat by name; CreatedAt survives an update. The seat
+// secret is stored plaintext — seats are not encrypted in the at-rest
+// model — and a seat may bind no key at all (empty BoundAlias).
 func (s *Store) PutSeat(st Seat) error {
 	if st.Name == "" || strings.ContainsAny(st.Name, "/\x00") {
 		return fmt.Errorf("seat name must be non-empty with no '/' (got %q)", st.Name)
-	}
-	if st.BoundAlias == "" {
-		return fmt.Errorf("seat %q: bound key alias is required", st.Name)
 	}
 	if st.Priority < 1 || st.Priority > 3 {
 		return fmt.Errorf("seat %q: priority %d out of range 1-3", st.Name, st.Priority)
@@ -1162,16 +1177,12 @@ func (s *Store) PutSeat(st Seat) error {
 	if st.CreatedAt.IsZero() {
 		st.CreatedAt = now
 	}
-	secret, err := s.seal(st.Secret)
-	if err != nil {
-		return fmt.Errorf("metricsrelay: seat %q: %w", st.Name, err)
-	}
-	_, err = s.db.Exec(`INSERT INTO seats (`+seatCols+`) VALUES (?, ?, ?, ?, ?, ?, ?)
+	_, err := s.db.Exec(`INSERT INTO seats (`+seatCols+`) VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			secret = excluded.secret, bound_alias = excluded.bound_alias,
 			priority = excluded.priority, enabled = excluded.enabled,
 			updated_at = excluded.updated_at`,
-		st.Name, secret, st.BoundAlias, st.Priority, boolInt(st.Enabled),
+		st.Name, st.Secret, st.BoundAlias, st.Priority, boolInt(st.Enabled),
 		st.CreatedAt.UnixNano(), st.UpdatedAt.UnixNano())
 	if err != nil {
 		return fmt.Errorf("metricsrelay: seat upsert %q: %w", st.Name, err)
@@ -1228,11 +1239,7 @@ func (s *Store) scanSeat(rows *sql.Rows) (Seat, error) {
 		&enabled, &created, &updated); err != nil {
 		return Seat{}, fmt.Errorf("metricsrelay: seat scan: %w", err)
 	}
-	secret, err := s.unseal(st.Secret)
-	if err != nil {
-		return Seat{}, err
-	}
-	st.Secret = secret
+	// seats.secret is plaintext in the at-rest model — served back raw.
 	st.Enabled = enabled != 0
 	st.CreatedAt = time.Unix(0, created)
 	st.UpdatedAt = time.Unix(0, updated)

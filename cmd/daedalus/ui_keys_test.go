@@ -960,7 +960,6 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 			{"name required", url.Values{"name": {""}, "bound_alias": {"k1"}, "priority": {"1"}}, "a seat name is required."},
 			{"name no slash", url.Values{"name": {"a/b"}, "bound_alias": {"k1"}, "priority": {"1"}}, "the seat name may not contain &#39;/&#39;."},
 			{"priority window", url.Values{"name": {"ci"}, "bound_alias": {"k1"}, "priority": {"4"}}, "the priority is 1, 2, or 3 — 1 is the default."},
-			{"binding required", url.Values{"name": {"ci"}, "bound_alias": {""}, "priority": {"1"}}, "pick the key this seat rides — enroll a key first."},
 			{"unknown key", url.Values{"name": {"ci"}, "bound_alias": {"ghost"}, "priority": {"1"}}, "seat ci cannot bind unknown key ghost."},
 			{"disabled key blocked", url.Values{"name": {"ci"}, "bound_alias": {"k-dis"}, "priority": {"1"}}, "key k-dis is disabled — seats bind live keys only."},
 			{"expired key blocked", url.Values{"name": {"ci"}, "bound_alias": {"k-exp"}, "priority": {"1"}}, "key k-exp is expired — seats bind live keys only."},

@@ -26,9 +26,9 @@ the help text are kept in agreement.
 | `worker foreground` | — | `-c -t` | Run the worker attached to this terminal |
 | `worker wakeup` | `<workflow-id>` | `-c` | Interrupt a RUNNING session's quota heartbeat so the round resumes |
 | `worker report` | — | `--json --table` | Summarize AI provider usage (cost, tokens, time) for this config's worker, plus worker slots |
-| `metrics start` | — | `-c --no-auth` | Run the host metrics daemon detached (the default metrics action): usage relay, ledger, dashboard. Prompts hidden for the dash key (password) first — blank on a fresh store boots unciphered, on a password-protected store it unlocks |
+| `metrics start` | — | `-c --no-auth|--reset-pw` | Run the host metrics daemon detached (the default metrics action): usage relay, ledger, dashboard. Prompts hidden for the dash key (password) first — blank on a fresh store boots plaintext, on a password-protected store it unlocks; `--reset-pw` prompts a new password twice and seals fresh (managed keys wiped, seats and assignments untouched) |
 | `metrics stop` / `metrics status` | — | — | Terminate the daemon / report its pid, ports, and version (record-driven, no config) |
-| `metrics restart` | — | `-c --no-auth` | Stop + start the daemon with the config re-read from disk. The dash key prompt runs on the fresh start |
+| `metrics restart` | — | `-c --no-auth|--reset-pw` | Stop + start the daemon with the config re-read from disk. The dash key prompt runs on the fresh start; `--reset-pw` replaces the password without asking for the old one |
 | `metrics list` | — | `--worker --page --json` | Query the live usage ledger, newest first |
 | `metrics foreground` | — | `-c` | Run the metrics daemon attached to this terminal |
 | `init` | `[prompt] [slim]` | — | Generate a fully commented `config-example.yaml` — see command notes below for the profile arguments |
@@ -60,7 +60,8 @@ Flag reference:
 | `-t, --type dev\|test` | `worker start`, bare `worker restart`, `worker foreground` | Which pollers the daemon starts (`dev` or `test`; omit for both). Rejected everywhere else — `run`, `worker status`, the record-driven restarts, `worker stop`/`wakeup`, and every non-worker command |
 | `--all` | `worker restart` | Restart every worker on record (same as the `all` argument; host-global — every worker on record in ~/.local/state/daedalus, any invoking directory) |
 | `--force` (`-f`) | `worker restart` | Immediate swap: SIGTERM the old daemon and start the replacement at once instead of scheduling a drain. The drain restart keeps the old daemon serving until it has drained, then re-executes in place, so only a failure at or after the re-exec takes it down; a forced replacement is a fresh start — a failure after the old daemon was signaled (a relay dying mid-swap, a config deleted after it was loaded, a spawn or boot failure) leaves that worker down |
-| `--no-auth` | `dash start`, `dash restart` | Skip the hidden dash-key (password) prompt: a fresh store boots unciphered; a password-protected one boots locked — keys cannot be read, saved, or served until the Keys screen unlocks it (or the daemon restarts prompted). The password itself never takes a flag: it is prompted hidden so nothing lands on argv or in shell history |
+| `--no-auth` | `dash start`, `dash restart` | Skip the hidden dash-key (password) prompt: a fresh store boots plaintext; a password-protected one boots locked — keys cannot be read, saved, or served until the Keys screen unlocks it (or the daemon restarts prompted). The password itself never takes a flag: it is prompted hidden so nothing lands on argv or in shell history |
+| `--reset-pw` | `dash start`, `dash restart` | Replace the dash password: prompt the new password twice (never the old one), wipe the stored managed keys, and seal the store fresh under it. Seats and assignments survive whole; re-enter keys through the dashboard. Contradictory with `--no-auth`. Creates the store sealed on a fresh host; migrates a store still wearing a legacy `<db>.masterkey`/`<db>.masterbox` sidecar (removed by the reset) |
 | `--yes` | `wipe` | Skip the interactive confirmation (scripted use) |
 | `--json` / `--table` | `worker report`, `metrics list` | JSON vs table output (table is the default; `--table` is accepted for explicitness) |
 | `--worker <name>` / `--page <n>` | `metrics list` | Filter the ledger page to one worker / pick the page (50 entries per page, newest first) |
@@ -73,11 +74,15 @@ Command notes the table compresses:
   record-driven ones (`dash status`, `dash stop`, `dash list`) read the
   daemon's recorded files alone, no config, like their `metrics`
   spellings. The dash key (password): `dash start`/`restart` prompt for
-  it hidden by default — blank on a fresh store boots unciphered, a typed
-  password seals the keys under it, and a password-protected store
-  unlocks with it; `--no-auth` skips the ask (locked boot). It gates the
-  Keys screen and, once set, workers spend keys only while the daemon
-  runs unlocked. `dash foreground` takes the password through
+  it hidden by default — blank on a fresh store boots plaintext, a typed
+  password seals the keys under it (sha256(password) is the AES-256 key;
+  no salt, no KDF, no master key, no sidecar files — the sealed state is
+  two rows in a store_meta table inside the db), and a password-protected
+  store unlocks with it; `--no-auth` skips the ask (locked boot), and
+  `--reset-pw` replaces the password without asking for the old one
+  (managed keys wiped, seats and assignments survive). It gates the Keys
+  screen and, once set, workers spend keys only while the daemon runs
+  unlocked. `dash foreground` takes the password through
   `DAEDALUS_DASH_KEY` in its environment.
 - **`init` profiles.** Bare `init` writes the full example and refuses to
   overwrite an existing file. With profile arguments — `init slim`,
