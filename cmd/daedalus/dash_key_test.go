@@ -73,7 +73,7 @@ func TestResolveDashPasswordBootMatrix(t *testing.T) {
 		seedBoxedMetricsDB(t, path, "op-matrix-passphrase")
 		cfg := config.Config{}
 		cfg.Metrics.StoragePath = path
-		pw, err := resolveDashPassword(cfg, true)
+		pw, err := resolveDashPassword(cfg, true, false)
 		if err != nil || pw != "" {
 			t.Errorf("resolveDashPassword(--no-auth, boxed) = (%q, %v), want the blank skip", pw, err)
 		}
@@ -85,7 +85,7 @@ func TestResolveDashPasswordBootMatrix(t *testing.T) {
 		cfg := config.Config{}
 		cfg.Metrics.StoragePath = path
 		cfg.Metrics.StorageBackend = "memory"
-		pw, err := resolveDashPassword(cfg, false)
+		pw, err := resolveDashPassword(cfg, false, false)
 		if err != nil || pw != "" {
 			t.Errorf("resolveDashPassword(memory, boxed) = (%q, %v), want the blank skip", pw, err)
 		}
@@ -94,7 +94,7 @@ func TestResolveDashPasswordBootMatrix(t *testing.T) {
 	t.Run("a boxless store under a script boots unciphered", func(t *testing.T) {
 		cfg := config.Config{}
 		cfg.Metrics.StoragePath = filepath.Join(t.TempDir(), "metrics.db")
-		pw, err := resolveDashPassword(cfg, false)
+		pw, err := resolveDashPassword(cfg, false, false)
 		if err != nil || pw != "" {
 			t.Errorf("resolveDashPassword(boxless, non-tty) = (%q, %v), want the unciphered boot", pw, err)
 		}
@@ -105,7 +105,7 @@ func TestResolveDashPasswordBootMatrix(t *testing.T) {
 		seedBoxedMetricsDB(t, path, "op-matrix-passphrase")
 		cfg := config.Config{}
 		cfg.Metrics.StoragePath = path
-		pw, err := resolveDashPassword(cfg, false)
+		pw, err := resolveDashPassword(cfg, false, false)
 		if err == nil {
 			t.Fatal("resolveDashPassword(boxed, non-tty) = nil error, want the loud refusal")
 		}
@@ -240,7 +240,7 @@ func TestDashStartBootMatrix(t *testing.T) {
 		cfg.Metrics.StoragePath = path
 		useNullStdin(t)
 
-		err := metricsStart(cfg, filepath.Join(dir, "config.yaml"))
+		err := metricsStart(cfg, filepath.Join(dir, "config.yaml"), false, false)
 		if err == nil || !strings.Contains(err.Error(), "--no-auth") {
 			t.Fatalf("metricsStart(boxed, non-tty) = %v, want the refusal naming the remedy", err)
 		}
@@ -259,7 +259,7 @@ func TestDashStartBootMatrix(t *testing.T) {
 		cfg.Metrics.StoragePath = path
 
 		captureStdout(t, func() {
-			if err := metricsStart(cfg, filepath.Join(dir, "config.yaml"), true); err != nil {
+			if err := metricsStart(cfg, filepath.Join(dir, "config.yaml"), true, false); err != nil {
 				t.Errorf("metricsStart(boxed, --no-auth): %v", err)
 			}
 		})
@@ -276,14 +276,14 @@ func TestDashStartBootMatrix(t *testing.T) {
 		useNullStdin(t)
 
 		captureStdout(t, func() {
-			if err := metricsStart(cfg, filepath.Join(dir, "config.yaml")); err != nil {
+			if err := metricsStart(cfg, filepath.Join(dir, "config.yaml"), false, false); err != nil {
 				t.Errorf("metricsStart(boxless, non-tty): %v", err)
 			}
 		})
 		pidFile, _, _ := metricsPaths()
 		reapSpawnedDaemon(t, pidFile)
-		if metricsrelay.HasBox(path) {
-			t.Error("a scripted start of a boxless store sealed a box — blank boots unciphered")
+		if sealed, _ := metricsrelay.Sealed(path); sealed {
+			t.Error("a scripted start of a boxless store sealed the store — blank boots unciphered")
 		}
 	})
 }

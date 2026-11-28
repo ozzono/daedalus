@@ -171,17 +171,29 @@ func metricsGateCheck(cfg config.Config) error {
 
 // metricsStart launches the metrics daemon as a detached process — the
 // worker daemon's start shape (spawnDaemon): re-exec `dash foreground`,
-// redirected into the metrics log, write the pid file. The optional
-// trailing no-auth is the --no-auth skip: without it the dash key
-// (password) is resolved per the boot matrix (resolveDashPassword) and
-// travels to the daemon child as config.DashKeyEnv — never a flag, never
-// on argv.
-func metricsStart(cfg config.Config, configPath string, noAuth ...bool) error {
+// redirected into the metrics log, write the pid file. The no-auth flag is
+// the --no-auth skip (locked boot); resetPw is --reset-pw: the new dash
+// password is prompted twice in this parent, the store is reset/sealed
+// here before the child boots, and the password travels to the child as
+// config.DashKeyEnv — never a flag, never on argv.
+func metricsStart(cfg config.Config, configPath string, noAuth, resetPw bool) error {
 	pidFile, logFile, _ := metricsPaths()
 	if pid, ok := readLivePid(pidFile); ok {
 		return fmt.Errorf("already running (pid %d) — use 'daedalus dash restart' or 'stop'", pid)
 	}
-	pw, err := resolveDashPassword(cfg, forceSet(noAuth))
+	// resetPw seals (or re-seals) the store in this parent before the
+	// child boots; remember whether the db existed to pick the logline.
+	created := false
+	if resetPw {
+		dbPath, err := metricsDBPath(cfg)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(dbPath); err != nil {
+			created = errors.Is(err, os.ErrNotExist)
+		}
+	}
+	pw, err := resolveDashPassword(cfg, noAuth, resetPw)
 	if err != nil {
 		return err
 	}
@@ -196,7 +208,13 @@ func metricsStart(cfg config.Config, configPath string, noAuth ...bool) error {
 	if err != nil {
 		return err
 	}
-
+	if resetPw {
+		if created {
+			fmt.Println("metrics store created and sealed under the new password")
+		} else {
+			fmt.Println("metrics store reset — stored keys were wiped")
+		}
+	}
 	fmt.Printf("metrics daemon started (pid %d)\n", pid)
 	fmt.Printf("  relay:     127.0.0.1:%d\n", cfg.Metrics.RelayPort)
 	fmt.Printf("  dashboard: :%d\n", cfg.Metrics.Port)
@@ -206,15 +224,53 @@ func metricsStart(cfg config.Config, configPath string, noAuth ...bool) error {
 }
 
 // resolveDashPassword resolves the dash key (password) for the daemon
-// child per the boot matrix. A boxed store (a password is set) prompts to
-// unlock — a wrong password retries at the prompt via the box's verifier,
-// a blank answer aborts; a boxless store prompts on a terminal only,
-// where blank boots unciphered and a typed password sets one at boot; a
-// non-terminal stdin (scripts) skips the ask on a boxless store and fails
-// loud with the remedy on a boxed one. --no-auth skips the whole matrix
-// (the locked boot), and memory mode has no store at all: no prompt ever.
-// The answer never touches argv and is never logged.
-func resolveDashPassword(cfg config.Config, noAuth bool) (string, error) {
+// child per the boot matrix. With --reset-pw it prompts the new password
+// twice (hidden, mismatch and blank refuse loud), resets the store in this
+// parent through metricsrelay.ResetPassword (memory mode and non-TTY
+// refuse loud first), and returns the password for the DashKeyEnv
+// transport — reset never asks for the old password. Otherwise: a sealed
+// store prompts to unlock — a wrong password retries at the prompt via the
+// verifier, a blank answer aborts; a store with no sealed row prompts on a
+// terminal only, where blank boots plaintext and a typed password sets one
+// at the child's boot; a non-terminal stdin (scripts) skips the ask on an
+// unsealed store and fails loud with the remedy on a sealed one. --no-auth
+// skips the whole matrix (the locked boot), and memory mode has no store:
+// no prompt ever. The answer never touches argv and is never logged.
+func resolveDashPassword(cfg config.Config, noAuth, resetPw bool) (string, error) {
+	if resetPw {
+		if cfg.Metrics.StorageBackend == "memory" {
+			return "", fmt.Errorf("memory mode has no store to reset")
+		}
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			return "", fmt.Errorf("--reset-pw needs a terminal — enter the new dash password interactively")
+		}
+		dbPath, err := metricsDBPath(cfg)
+		if err != nil {
+			return "", err
+		}
+		fmt.Print("new dash password: ")
+		pw1, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			return "", fmt.Errorf("read the new dash password: %v", err)
+		}
+		if string(pw1) == "" {
+			return "", fmt.Errorf("a blank password never seals the store — enter one")
+		}
+		fmt.Print("retype the new dash password: ")
+		pw2, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			return "", fmt.Errorf("read the new dash password: %v", err)
+		}
+		if string(pw1) != string(pw2) {
+			return "", fmt.Errorf("the new dash password does not match — try again")
+		}
+		if err := metricsrelay.ResetPassword(dbPath, string(pw1)); err != nil {
+			return "", err
+		}
+		return string(pw1), nil
+	}
 	if noAuth || cfg.Metrics.StorageBackend == "memory" {
 		return "", nil
 	}
@@ -222,10 +278,13 @@ func resolveDashPassword(cfg config.Config, noAuth bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	boxed := metricsrelay.HasBox(dbPath)
+	sealed, err := metricsrelay.Sealed(dbPath)
+	if err != nil {
+		return "", err
+	}
 	tty := term.IsTerminal(int(os.Stdin.Fd()))
-	if !boxed && !tty {
-		// A fresh store under a script cannot be asked: boot unciphered
+	if !sealed && !tty {
+		// A fresh store under a script cannot be asked: boot plaintext
 		// (the pre-dash-key behavior) rather than fail the start.
 		return "", nil
 	}
@@ -233,17 +292,17 @@ func resolveDashPassword(cfg config.Config, noAuth bool) (string, error) {
 		if !tty {
 			return "", fmt.Errorf("the metrics store is password-protected — enter the dash password from a terminal, or pass --no-auth for a locked boot")
 		}
-		fmt.Print("dash password (blank on a fresh store boots unciphered): ")
+		fmt.Print("dash password (blank on a fresh store boots plaintext): ")
 		pw, err := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Println()
 		if err != nil {
-			if !boxed {
+			if !sealed {
 				return "", nil
 			}
 			return "", fmt.Errorf("read the dash password: %v — the store is password-protected: run from a terminal, or pass --no-auth for a locked boot", err)
 		}
 		answer := string(pw)
-		if !boxed {
+		if !sealed {
 			return answer, nil
 		}
 		if answer == "" {
@@ -251,8 +310,8 @@ func resolveDashPassword(cfg config.Config, noAuth bool) (string, error) {
 		}
 		if err := metricsrelay.VerifyPassword(dbPath, answer); err != nil {
 			if !errors.Is(err, metricsrelay.ErrWrongPassword) {
-				// A box that cannot be read or parsed (truncated,
-				// foreign magic, deleted mid-prompt) never opens by
+				// A verifier that cannot be read or parsed (truncated,
+				// foreign row, deleted mid-prompt) never opens by
 				// retyping the password — abort naming the cause.
 				return "", fmt.Errorf("check the dash password: %w", err)
 			}
@@ -397,13 +456,13 @@ func isDashForegroundArgv(args []string) bool {
 
 // metricsRestart cycles the daemon with the invoking command's config —
 // the serving ports re-read from disk on every restart, like the worker's.
-// The optional no-auth rides to the fresh start (--no-auth, the locked
-// boot skip).
-func metricsRestart(cfg config.Config, configPath string, noAuth ...bool) error {
+// no-auth is --no-auth (locked boot); reset-pw is --reset-pw (seal fresh
+// in the parent before the child starts).
+func metricsRestart(cfg config.Config, configPath string, noAuth, resetPw bool) error {
 	if err := metricsStop(); err != nil {
 		return err
 	}
-	return metricsStart(cfg, configPath, noAuth...)
+	return metricsStart(cfg, configPath, noAuth, resetPw)
 }
 
 // metricsStatusDoc is the JSON document the daemon publishes to

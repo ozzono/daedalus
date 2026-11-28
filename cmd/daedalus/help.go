@@ -68,7 +68,7 @@ remains accepted as a hidden compatibility alias.
 
 USAGE
   daedalus [-c config.yaml] dash [start|stop|restart|status|list|foreground]
-  daedalus [-c config.yaml] dash start|restart [--no-auth]
+  daedalus [-c config.yaml] dash start|restart [--no-auth|--reset-pw]
 
 The daemon hosts two listeners. The relay binds 127.0.0.1:<relay_port>
 (default 7778): the reverse proxy every metrics-enabled worker's provider
@@ -107,9 +107,19 @@ ACTIONS
 
 START FLAGS
   --no-auth     Skip the dash key (password) prompt: a fresh store boots
-                unciphered, a password-protected one boots locked — no
+                plaintext, a password-protected one boots locked — no
                 key reads, saves, or serving until it is unlocked on the
                 Keys screen (or the daemon restarts prompted).
+  --reset-pw    Replace the dash password: prompt the new password twice
+                (hidden; never the old one), wipe the stored managed
+                keys, and seal the store fresh under the new password.
+                Seats and assignments survive whole; the operator
+                re-enters keys through the dashboard afterward. A store
+                with no db yet is created sealed; a store still wearing
+                a legacy <db>.masterkey/<db>.masterbox sidecar is
+                migrated by this flag (the sidecars are removed).
+                --no-auth and --reset-pw are contradictory and cannot
+                be combined.
 
 LIST FLAGS
   --worker <name>   Only this worker's entries.
@@ -117,19 +127,24 @@ LIST FLAGS
   --json            Emit the page as JSON instead of a table.
 
 THE DASH KEY (PASSWORD)
-The managed keys and seat secrets rest encrypted under a master key that
-lives beside the metrics db: raw (<db>.masterkey) until a password is
-set, then wrapped in <db>.masterbox under the password. "dash start" and
-"dash restart" prompt for it hidden (nothing on the command line, nothing
-in shell history): on a fresh store the answer is optional — blank boots
-unciphered, a typed password seals the store; on a password-protected
-store it unlocks (a wrong answer re-asks, a blank aborts). Any string is
-accepted, no policy. The unlock lasts until the daemon restarts — one
-entry per boot. Once a password exists, it gates the Keys screen and
-workers and seats can spend keys only while the daemon runs unlocked
-(--no-auth or a lost prompt means locked, refused loud). The Keys screen
-offers setting the password whenever none is set (with a toggle to cipher
-pre-existing plaintext keys) and unlocking a locked store.
+The managed keys rest sealed under sha256(password) — the dash password is
+the cipher key itself, no salt, no KDF stretch, no master key, no sidecar
+files. "dash start" and "dash restart" prompt for it hidden (nothing on the
+command line, nothing in shell history): on a fresh store the answer is
+optional — blank boots plaintext, a typed password seals the store; on a
+password-protected store it unlocks (a wrong answer re-asks, a blank
+aborts). Any string is accepted, no policy. The unlock lasts until the
+daemon restarts — one entry per boot. Once a password exists, it gates the
+Keys screen and workers and seats can spend keys only while the daemon runs
+unlocked (--no-auth or a lost prompt means locked, refused loud). Seat
+secrets are plaintext columns: a seat's secret is stored and served raw,
+and a seat may bind no key at all (the Keys screen shows an empty binding
+cell until one is picked). The Keys screen offers setting the password
+whenever none is set and unlocking a locked store. To replace an existing
+password, daedalus dash restart --reset-pw prompts a new one twice,
+wipes the stored managed keys, and seals fresh (seats and assignments
+survive); a store still carrying a legacy <db>.masterkey/<db>.masterbox
+sidecar refuses to boot until that flag is run.
 
 SERVING POSTURE
 The relay binds 127.0.0.1 — its listener is unreachable off-host — while
@@ -153,6 +168,7 @@ attributed per round.
 EXAMPLES
   $ daedalus dash start
   $ daedalus dash restart --no-auth
+  $ daedalus dash start --reset-pw
   $ daedalus dash list --worker my-worker --page 2
 `
 

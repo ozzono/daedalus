@@ -224,7 +224,7 @@ func TestMetricsRestartAbsorbsOrphan(t *testing.T) {
 	cfg := config.Config{}
 	cfg.Metrics.StoragePath = filepath.Join(dir, "metrics.db")
 	out := captureStdout(t, func() {
-		if err := metricsRestart(cfg, ""); err != nil {
+		if err := metricsRestart(cfg, "", false, false); err != nil {
 			t.Errorf("metricsRestart: %v", err)
 		}
 	})

@@ -9,11 +9,6 @@ import (
 	"testing"
 )
 
-// The master box's pins (atrest.go/store.go): the dash password's wrap of
-// the master key, the three at-rest faces (unciphered / unlocked / locked),
-// and the boundary failures — read straight off the files where the store's
-// own answers cannot flatter the result.
-
 // openRawDB opens one plain connection over the store file — the at-rest
 // view the store's own decode paths never touch (atrest_test.go's shape).
 func openRawDB(t *testing.T, path string) *sql.DB {
@@ -46,16 +41,20 @@ func seededBoxedStore(t *testing.T, path, password string) {
 	}
 }
 
-// TestSetPasswordSealsTheBoxAndKeepsServing pins the set face: the box
-// appears beside the db (operator-only), the raw keyfile retires, the
-// password and the key material appear in neither the box nor any leftover
-// file — and the running store serves on, its live key unchanged by the
-// wrap.
-func TestSetPasswordSealsTheBoxAndKeepsServing(t *testing.T) {
+// TestSetPasswordSealsStoreMetaAndKeepsServing pins the set face: SetPassword
+// writes the sealed row + verifier into store_meta inside metrics.db, no
+// legacy sidecar is created, the sealed store_meta carries neither the
+// password nor the key material verbatim, and the running store serves on,
+// its live key unchanged by the seal.
+func TestSetPasswordSealsStoreMetaAndKeepsServing(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "metrics.db")
 	s := openStoreAt(t, path, 0)
-	if HasBox(path) || s.HasPassword() {
-		t.Fatal("a fresh store reported a box — the unciphered boot premise is broken")
+	sealed, err := Sealed(path)
+	if err != nil {
+		t.Fatalf("Sealed: %v", err)
+	}
+	if sealed || s.HasPassword() {
+		t.Fatal("a fresh store reported sealed — the unciphered boot premise is broken")
 	}
 	k := poolKey("k-seal", WireOpenAI, "http://127.0.0.1:9001")
 	k.Key = "sk-seal-key-material"
@@ -66,8 +65,12 @@ func TestSetPasswordSealsTheBoxAndKeepsServing(t *testing.T) {
 		t.Fatalf("SetPassword: %v", err)
 	}
 
-	if !HasBox(path) || !s.HasPassword() {
-		t.Error("no box beside the db after SetPassword — the password never landed")
+	sealed, err = Sealed(path)
+	if err != nil {
+		t.Fatalf("Sealed: %v", err)
+	}
+	if !sealed || !s.HasPassword() {
+		t.Error("no sealed row after SetPassword — the password never landed")
 	}
 	if s.Locked() {
 		t.Error("the set face locked the running store — its live key must keep serving")
@@ -75,22 +78,13 @@ func TestSetPasswordSealsTheBoxAndKeepsServing(t *testing.T) {
 	if got, found, err := s.Key("k-seal"); err != nil || !found || got.Key != k.Key {
 		t.Errorf("Key after SetPassword = (%+v, %v, %v), want the enrolled key served by the unchanged live key", got, found, err)
 	}
-	if _, err := os.Stat(path + masterKeySuffix); !os.IsNotExist(err) {
-		t.Errorf("the raw keyfile survived the wrap (stat err %v) — the key would stay readable unwrapped on disk", err)
+	for _, suf := range []string{legacyMasterSuffix, legacyBoxSuffix} {
+		if _, err := os.Stat(path + suf); !os.IsNotExist(err) {
+			t.Errorf("a legacy sidecar survived the seal (stat err %v) — no sidecar beside the db", err)
+		}
 	}
-	fi, err := os.Stat(path + masterBoxSuffix)
-	if err != nil {
-		t.Fatalf("stat the box: %v", err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Errorf("box mode = %v, want operator-only 0600", fi.Mode().Perm())
-	}
-	box, err := os.ReadFile(path + masterBoxSuffix)
-	if err != nil {
-		t.Fatalf("read the box: %v", err)
-	}
-	if strings.Contains(string(box), password) || strings.Contains(string(box), k.Key) {
-		t.Error("the box file carries the password or the key material verbatim")
+	if got := rawColumn(t, path, `SELECT value FROM store_meta WHERE key = 'verifier'`); strings.Contains(got, password) || strings.Contains(got, k.Key) {
+		t.Error("the sealed store_meta carries the password or the key material verbatim")
 	}
 }
 
@@ -135,11 +129,14 @@ func TestPasswordBootFaces(t *testing.T) {
 		if _, _, err := s.Key("k-boxed"); !errors.Is(err, errLocked) {
 			t.Errorf("Key under the locked boot = %v, want the locked refusal", err)
 		}
-		if _, _, err := s.Seat("s-boxed"); !errors.Is(err, errLocked) {
-			t.Errorf("Seat under the locked boot = %v, want the locked refusal", err)
-		}
 		if err := s.PutKey(poolKey("k-new", WireOpenAI, "http://127.0.0.1:9002")); !errors.Is(err, errLocked) {
 			t.Errorf("PutKey under the locked boot = %v, want the locked refusal", err)
+		}
+		// seats.secret is plaintext in the at-rest model and is served back
+		// raw even while locked; only managed keys are refused.
+		st, _, err := s.Seat("s-boxed")
+		if err != nil || st.Secret != "seat-boxed-secret" {
+			t.Errorf("Seat under the locked boot = (%+v, %v), want the plaintext seat served raw", st, err)
 		}
 		if err := s.Unlock("nope"); err == nil || !strings.Contains(err.Error(), "wrong password") {
 			t.Errorf("Unlock(wrong) = %v, want the verifier's wrong-password refusal", err)
@@ -166,7 +163,7 @@ func TestPasswordBootFaces(t *testing.T) {
 	})
 
 	t.Run("a locked boot refuses even the legacy plaintext passthrough", func(t *testing.T) {
-		// A fresh seeded store: the outer path is already boxed by the
+		// A fresh seeded store: the outer path is already sealed by the
 		// earlier subtests, and the seed must enroll over an unciphered
 		// boot.
 		legacyPath := filepath.Join(t.TempDir(), "metrics.db")
@@ -191,16 +188,16 @@ func TestPasswordBootFaces(t *testing.T) {
 	})
 }
 
-// TestFirstPasswordBootWrapsALegacyStore pins the upgrade face: a standing
-// raw-keyfile store booted under a password wraps its key into the box on
-// the spot — the raw keyfile retires, the stored credentials survive, and
-// the box's verifier probes the password without unwrapping.
-func TestFirstPasswordBootWrapsALegacyStore(t *testing.T) {
+// TestFirstPasswordBootSealsAndVerifies pins the first-password face: a
+// store with no sealed row boots plaintext until a password is given, at
+// which point it seals (sealed row + verifier), keeps serving the enrolled
+// key, and the verifier accepts the new password while refusing a wrong one.
+func TestFirstPasswordBootSealsAndVerifies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "metrics.db")
 	s := openStoreAt(t, path, 0)
 	mustPutKey(t, s, poolKey("k-legacy", WireOpenAI, "http://127.0.0.1:9001"))
 	if err := s.Close(); err != nil {
-		t.Fatalf("close the legacy boot: %v", err)
+		t.Fatalf("close the plaintext boot: %v", err)
 	}
 
 	s2, err := OpenStore(path, 0, "boot-passphrase")
@@ -208,15 +205,21 @@ func TestFirstPasswordBootWrapsALegacyStore(t *testing.T) {
 		t.Fatalf("the first password boot: %v", err)
 	}
 	defer s2.Close()
-	if !HasBox(path) {
-		t.Error("the first password boot left no box beside the db")
+	sealed, err := Sealed(path)
+	if err != nil {
+		t.Fatalf("Sealed: %v", err)
 	}
-	if _, err := os.Stat(path + masterKeySuffix); !os.IsNotExist(err) {
-		t.Errorf("the raw keyfile survived the first password boot (stat err %v)", err)
+	if !sealed {
+		t.Error("the first password boot left no sealed row — the store never sealed")
+	}
+	for _, suf := range []string{legacyMasterSuffix, legacyBoxSuffix} {
+		if _, err := os.Stat(path + suf); !os.IsNotExist(err) {
+			t.Errorf("a legacy sidecar survived the first password boot (stat err %v)", err)
+		}
 	}
 	got, found, err := s2.Key("k-legacy")
 	if err != nil || !found || got.Key != "sk-pool-k-legacy" {
-		t.Errorf("Key across the wrap boot = (%+v, %v, %v), want the enrolled key served", got, found, err)
+		t.Errorf("Key across the seal boot = (%+v, %v, %v), want the enrolled key served", got, found, err)
 	}
 	if err := VerifyPassword(path, "boot-passphrase"); err != nil {
 		t.Errorf("VerifyPassword(right) = %v, want nil", err)
@@ -226,12 +229,11 @@ func TestFirstPasswordBootWrapsALegacyStore(t *testing.T) {
 	}
 }
 
-// TestBootPasswordWrapsALegacyStore pins the boot-time wrap: OpenStore
-// under a password over a boxless (raw-keyfile) store seals the box on
-// the spot — the keyfile retires, the enrolled credential survives the
-// wrap, and the next passwordless boot of the now-boxed store is the
-// locked face.
-func TestBootPasswordWrapsALegacyStore(t *testing.T) {
+// TestBootPasswordSealsThenLocks pins the boot-time seal: OpenStore under a
+// fresh password over a store with no sealed row seals on the spot, serves
+// the enrolled key from the live face, and the next passwordless boot of
+// the now-sealed store is the locked face. No legacy sidecar is created.
+func TestBootPasswordSealsThenLocks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "metrics.db")
 	const password = "op-bootwrap-passphrase"
 	s := openStoreAt(t, path, 0)
@@ -241,28 +243,31 @@ func TestBootPasswordWrapsALegacyStore(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("close the seeding boot: %v", err)
 	}
-	if _, err := os.Stat(path + masterKeySuffix); err != nil {
-		t.Fatalf("stat the raw keyfile the seeding boot made: %v", err)
-	}
 
 	s2, err := OpenStore(path, 0, password)
 	if err != nil {
 		t.Fatalf("OpenStore under a fresh password: %v", err)
 	}
-	if !HasBox(path) || !s2.HasPassword() {
-		t.Fatal("a passworded boot over a boxless store sealed no box")
+	sealed, err := Sealed(path)
+	if err != nil {
+		t.Fatalf("Sealed: %v", err)
+	}
+	if !sealed || !s2.HasPassword() {
+		t.Fatal("a passworded boot over a store with no sealed row sealed nothing")
 	}
 	if s2.Locked() {
-		t.Error("the wrapping boot came up locked — it must serve from the live key")
+		t.Error("the sealing boot came up locked — it must serve from the live key")
 	}
 	if got, found, err := s2.Key("k-bootwrap"); err != nil || !found || got.Key != "sk-bootwrap-key-material" {
-		t.Errorf("Key after the boot-time wrap = (%+v, %v, %v), want the enrolled key served", got, found, err)
+		t.Errorf("Key after the boot-time seal = (%+v, %v, %v), want the enrolled key served", got, found, err)
 	}
 	if err := s2.Close(); err != nil {
-		t.Fatalf("close the wrapping boot: %v", err)
+		t.Fatalf("close the sealing boot: %v", err)
 	}
-	if _, err := os.Stat(path + masterKeySuffix); !os.IsNotExist(err) {
-		t.Errorf("the raw keyfile survived the boot-time wrap (stat err %v)", err)
+	for _, suf := range []string{legacyMasterSuffix, legacyBoxSuffix} {
+		if _, err := os.Stat(path + suf); !os.IsNotExist(err) {
+			t.Errorf("a legacy sidecar survived the boot-time seal (stat err %v)", err)
+		}
 	}
 
 	s3, err := OpenStore(path, 0)
@@ -271,34 +276,35 @@ func TestBootPasswordWrapsALegacyStore(t *testing.T) {
 	}
 	defer s3.Close()
 	if !s3.Locked() {
-		t.Error("the boxed store's next passwordless boot is not the locked face")
+		t.Error("the sealed store's next passwordless boot is not the locked face")
 	}
 }
 
 // TestSetPasswordAndUnlockRefusals pins the form-level guards: an empty
-// password never seals a box, a boxed store takes no second password, a
-// locked store has no key to wrap, and a boxless store has nothing to
-// unlock.
+// password never seals a store, a sealed store takes no second password, a
+// locked store has no key to wrap, and a store with no sealed row has
+// nothing to unlock.
 func TestSetPasswordAndUnlockRefusals(t *testing.T) {
-	t.Run("a boxless store has nothing to unlock", func(t *testing.T) {
+	t.Run("a store with no sealed row has nothing to unlock", func(t *testing.T) {
 		s := openTempStore(t, 0)
-		if err := s.Unlock("any"); err == nil || !strings.Contains(err.Error(), "no master box") {
-			t.Errorf("Unlock on a boxless store = %v, want the no-box refusal", err)
+		if err := s.Unlock("any"); err == nil || !strings.Contains(err.Error(), "no password is set") {
+			t.Errorf("Unlock on a store with no sealed row = %v, want the no-box refusal", err)
 		}
 	})
 
-	t.Run("an empty password never seals a box", func(t *testing.T) {
+	t.Run("an empty password never seals a store", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "metrics.db")
 		s := openStoreAt(t, path, 0)
 		if err := s.SetPassword("", false); err == nil {
 			t.Error("SetPassword(\"\") = nil, want the empty-password refusal")
 		}
-		if HasBox(path) {
-			t.Error("an empty password created a box")
+		sealed, _ := Sealed(path)
+		if sealed {
+			t.Error("an empty password sealed the store")
 		}
 	})
 
-	t.Run("a boxed store takes no second password", func(t *testing.T) {
+	t.Run("a sealed store takes no second password", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "metrics.db")
 		const password = "op-first-passphrase"
 		seededBoxedStore(t, path, password)
@@ -307,8 +313,8 @@ func TestSetPasswordAndUnlockRefusals(t *testing.T) {
 			t.Fatalf("OpenStore under the password: %v", err)
 		}
 		defer s.Close()
-		if err := s.SetPassword("op-second-passphrase", false); err == nil || !strings.Contains(err.Error(), "already exists") {
-			t.Errorf("SetPassword on a boxed store = %v, want the box-exists refusal — there is no password change here", err)
+		if err := s.SetPassword("op-second-passphrase", false); err == nil || !strings.Contains(err.Error(), "already set") {
+			t.Errorf("SetPassword on a sealed store = %v, want the sealed-row refusal — there is no password change here", err)
 		}
 	})
 
@@ -327,9 +333,9 @@ func TestSetPasswordAndUnlockRefusals(t *testing.T) {
 }
 
 // TestCipherToggleReSealsLegacyColumns pins the cipher toggle's pass: with
-// the toggle on, every legacy plaintext credential column is sealed at once
-// — the plaintext window closes at set time, not on each row's next
-// upsert; without it, the legacy rows ride the passthrough as before.
+// the toggle on, every legacy plaintext managed key is sealed at once —
+// seats are plaintext in the new model and are not re-sealed; without it,
+// the legacy rows ride the passthrough as before.
 func TestCipherToggleReSealsLegacyColumns(t *testing.T) {
 	seed := func(t *testing.T, cipher bool) string {
 		t.Helper()
@@ -357,13 +363,13 @@ func TestCipherToggleReSealsLegacyColumns(t *testing.T) {
 		return path
 	}
 
-	t.Run("the toggle on seals both columns at once", func(t *testing.T) {
+	t.Run("the toggle on seals the managed key at once", func(t *testing.T) {
 		path := seed(t, true)
 		if got := rawColumn(t, path, `SELECT key FROM managed_keys WHERE alias = 'k-legacy'`); !strings.HasPrefix(got, encPrefix) {
 			t.Errorf("managed_keys.key at rest = %q, want it re-sealed on the toggle's pass", got)
 		}
-		if got := rawColumn(t, path, `SELECT secret FROM seats WHERE name = 's-legacy'`); !strings.HasPrefix(got, encPrefix) {
-			t.Errorf("seats.secret at rest = %q, want it re-sealed on the toggle's pass", got)
+		if got := rawColumn(t, path, `SELECT secret FROM seats WHERE name = 's-legacy'`); got != "seat-legacy-secret-plaintext" {
+			t.Errorf("seats.secret at rest = %q, want plaintext (seats are not sealed)", got)
 		}
 		s, err := OpenStore(path, 0, "op-cipher-passphrase")
 		if err != nil {
@@ -384,68 +390,23 @@ func TestCipherToggleReSealsLegacyColumns(t *testing.T) {
 	})
 }
 
-// TestCorruptBoxFailsLoud pins the box parse's refusals: a truncated box
-// and a box with a mangled magic each fail the passworded boot naming the
-// corruption — neither can be told from a wrong password at unwrap time, so
-// the shape check must come first.
-func TestCorruptBoxFailsLoud(t *testing.T) {
+// TestLegacySidecarRefusesBootNamingResetPw pins the legacy sidecar
+// refusal: a pre-password .masterkey/.masterbox beside the db refuses the
+// boot loud, naming `daedalus dash restart --reset-pw` as the remedy.
+func TestLegacySidecarRefusesBootNamingResetPw(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "metrics.db")
-	const password = "op-corrupt-passphrase"
-	seededBoxedStore(t, path, password)
-	good, err := os.ReadFile(path + masterBoxSuffix)
-	if err != nil {
-		t.Fatalf("read the good box: %v", err)
+	s := openStoreAt(t, path, 0)
+	if err := s.Close(); err != nil {
+		t.Fatalf("close the seeding boot: %v", err)
 	}
-
-	t.Run("a truncated box refuses the boot", func(t *testing.T) {
-		if err := os.WriteFile(path+masterBoxSuffix, good[:len(good)-4], 0o600); err != nil {
-			t.Fatalf("truncate the box: %v", err)
-		}
-		_, err := OpenStore(path, 0, password)
-		if err == nil {
-			t.Fatal("OpenStore over a truncated box opened the store")
-		}
-		if !strings.Contains(err.Error(), "truncated") {
-			t.Errorf("OpenStore over a truncated box = %v, want the loud shape refusal", err)
-		}
-	})
-
-	t.Run("a box with a foreign magic refuses the boot", func(t *testing.T) {
-		mangled := append([]byte("not-the-magic"), good[len(boxMagic):]...)
-		if err := os.WriteFile(path+masterBoxSuffix, mangled, 0o600); err != nil {
-			t.Fatalf("mangle the box: %v", err)
-		}
-		_, err := OpenStore(path, 0, password)
-		if err == nil {
-			t.Fatal("OpenStore over a foreign-magic box opened the store")
-		}
-		if !strings.Contains(err.Error(), "magic") {
-			t.Errorf("OpenStore over a foreign-magic box = %v, want the magic refusal", err)
-		}
-	})
-}
-
-// TestBootTightensALooseBox pins the box's half of the permission pair: a
-// box some earlier tool wrote world-readable is tightened to operator-only
-// on the next boot, alongside the db and the keyfile.
-func TestBootTightensALooseBox(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "metrics.db")
-	const password = "op-loose-passphrase"
-	seededBoxedStore(t, path, password)
-	if err := os.Chmod(path+masterBoxSuffix, 0o644); err != nil {
-		t.Fatalf("loosen the box: %v", err)
+	if err := os.WriteFile(path+legacyMasterSuffix, []byte("stale key material"), 0o600); err != nil {
+		t.Fatalf("seed the legacy sidecar: %v", err)
 	}
-
-	s, err := OpenStore(path, 0, password)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
+	_, err := OpenStore(path, 0)
+	if err == nil {
+		t.Fatal("OpenStore over a legacy sidecar opened the store — the refusal never ran")
 	}
-	defer s.Close()
-	fi, err := os.Stat(path + masterBoxSuffix)
-	if err != nil {
-		t.Fatalf("stat the box: %v", err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Errorf("box mode after the boot = %v, want 0600", fi.Mode().Perm())
+	if !strings.Contains(err.Error(), "--reset-pw") {
+		t.Errorf("OpenStore over a legacy sidecar = %v, want the refusal naming --reset-pw", err)
 	}
 }

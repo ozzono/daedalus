@@ -1034,18 +1034,17 @@ metrics:
   # The shared metrics database file (storage_path). Unset =
   # ~/.config/daedalus/metrics.db; set it to relocate. Meaningless with
   # storage_backend: memory (a load error named together). The managed
-  # key pool's enrolled keys and the seat secrets rest AES-256-GCM
-  # encrypted in this file, under a master key kept beside it: raw
-  # (<path>.masterkey, 0600) until a dash password is set, then wrapped
-  # in <path>.masterbox under that password (PBKDF2-SHA256, 600k
-  # iterations) — the db file alone reads as noise either way. The dash
-  # password is chosen at "daedalus dash start"/"restart" (a hidden
-  # prompt; blank on a fresh store keeps the raw keyfile; --no-auth
-  # skips the ask), or set on the dash's keys screen (with a toggle to
-  # cipher pre-existing plaintext keys). Once set, every later start
-  # prompts for it, and workers spend keys only while the daemon runs
-  # unlocked. Losing both the password and the box loses the stored
-  # keys: re-enter them through the dashboard.
+  # key pool's enrolled keys rest AES-256-GCM encrypted in this file under
+  # sha256(dash password) — the password is the cipher key, no salt, no
+  # KDF, no master key, no sidecar files; the sealed state is two rows in
+  # a store_meta table inside the db. Seat secrets are plaintext columns.
+  # The dash password is chosen at "daedalus dash start"/"restart" (a
+  # hidden prompt; blank on a fresh store boots plaintext; --no-auth
+  # skips the ask; --reset-pw replaces it without asking for the old one,
+  # wiping the stored keys), or set on the dash's keys screen. Once set,
+  # every later start prompts for it, and workers spend keys only while
+  # the daemon runs unlocked. Losing the password loses the stored keys:
+  # re-enter them through the dashboard.
   # The relay ledger's retention (ledger_max_age): per-request rows older
   # than this are pruned, once an hour and once at daemon boot. Unset =
   # 720h (45 days); an explicit 0s keeps every row forever. Meaningless

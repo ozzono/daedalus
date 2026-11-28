@@ -961,7 +961,7 @@ func TestMetricsStartReexecArgv(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := captureStdout(t, func() {
-		if err := metricsStart(cfg, cfgPath); err != nil {
+		if err := metricsStart(cfg, cfgPath, false, false); err != nil {
 			t.Errorf("metricsStart: %v", err)
 		}
 	})

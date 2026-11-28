@@ -1725,6 +1725,12 @@ func (r *Relay) serveSeatProxy(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "metricsrelay: no such seat (or it is disabled)", http.StatusNotFound)
 		return
 	}
+	if st.BoundAlias == "" {
+		// A seat with no bound key cannot serve: refuse loud instead of
+		// letting an empty alias reach the pool as an unknown key.
+		http.Error(w, fmt.Sprintf("metricsrelay: seat %q has no bound key — bind one on the Keys screen", st.Name), http.StatusBadRequest)
+		return
+	}
 	if st.Secret != "" {
 		auth := req.Header.Get("Authorization")
 		bearer, _ := strings.CutPrefix(auth, "Bearer ")
@@ -2268,12 +2274,14 @@ func (r *Relay) serveSeatsCollection(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "metricsrelay: bad seat body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if _, found, err := r.pool.store.Key(up.BoundAlias); err != nil {
-			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
-			return
-		} else if !found {
-			http.Error(w, fmt.Sprintf("metricsrelay: seat %q cannot bind unknown key %q", up.Name, up.BoundAlias), http.StatusBadRequest)
-			return
+		if up.BoundAlias != "" {
+			if _, found, err := r.pool.store.Key(up.BoundAlias); err != nil {
+				http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+				return
+			} else if !found {
+				http.Error(w, fmt.Sprintf("metricsrelay: seat %q cannot bind unknown key %q", up.Name, up.BoundAlias), http.StatusBadRequest)
+				return
+			}
 		}
 		if up.Priority == 0 {
 			up.Priority = 1

@@ -479,7 +479,6 @@ func TestSeatStore(t *testing.T) {
 	}{
 		{"empty name", Seat{BoundAlias: "k-a", Priority: 1, Enabled: true}, "name must be non-empty"},
 		{"name with slash", Seat{Name: "a/b", BoundAlias: "k-a", Priority: 1, Enabled: true}, "name must be non-empty"},
-		{"no bound alias", Seat{Name: "s", Priority: 1, Enabled: true}, "bound key alias is required"},
 		{"priority zero", Seat{Name: "s", BoundAlias: "k-a", Priority: 0, Enabled: true}, "priority 0 out of range"},
 		{"priority four", Seat{Name: "s", BoundAlias: "k-a", Priority: 4, Enabled: true}, "priority 4 out of range"},
 	} {
