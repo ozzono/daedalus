@@ -235,7 +235,7 @@ func TestCotProgressLoopSignalsTranscriptAdvances(t *testing.T) {
 		// the live write's clock cannot be choreographed, the claim's can.
 		claimRound(ctx, wt, "claude", RoleDev, "")
 		st, path := readSessionState(wt)
-		st.Rounds[0].Started = base.Add(-2 * time.Hour)
+		st.Runs[runID].Rounds[0].Started = base.Add(-2 * time.Hour)
 		writeSessionState(path, st)
 		done := make(chan struct{})
 		var once sync.Once
