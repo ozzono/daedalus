@@ -1837,3 +1837,91 @@ func TestSlimWorkflowParseSalvageCeilingAndValidation(t *testing.T) {
 		}
 	})
 }
+
+// TestSlimWorkflowReviewerNoDeliverySalvageReplans pins the reviewer seat's
+// salvage at the workflow boundary: the reviewer activity judged a
+// no-delivery kill's captured prose itself and returned the synthetic
+// changes-requested result — NoVerdict kept (the verdictless strike budget
+// must see the round) with the repair layer's LikelyVerdict annotation — so
+// the flow treats it exactly like a parsed changes-requested round: the
+// planner re-plans in its own conversation (the slim-plan-reask stage), the
+// re-review converges, and the run completes. No park: the kill's
+// deliverable reached its judge.
+func TestSlimWorkflowReviewerNoDeliverySalvageReplans(t *testing.T) {
+	revisedPlan := "Sub-task 1 (implement, adder.go): add the adder — Add(2,2) returns 4.\nSub-task 2 (docs, README.md): document the adder."
+	env, agents, reviews, _, _ := stubSlimRun(t)
+	agents.script = []agentStep{
+		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+		{result: activities.AgentRunResult{Text: revisedPlan, SessionID: "dev-1"}},
+		{result: activities.AgentRunResult{Text: slimSalvageQueue, SessionID: "dev-2"}},
+		{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+	}
+	reviews.script = []reviewStep{
+		// The synthetic result the activity's salvage hook returns for a
+		// capture the repair layer classified at 0.8: changes-requested,
+		// annotated, NoVerdict kept for the strike budget.
+		{result: activities.ReviewResult{
+			Approved: false, NoVerdict: true,
+			LikelyVerdict: "CHANGES_REQUESTED", LikelyConfidence: 0.8,
+			Comments: "the plan skips the validation gate",
+		}},
+		{result: activities.ReviewResult{Approved: true}},
+	}
+	reviews.stub = []activities.ReviewResult{{Approved: true}}
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+
+	branch, err := runSlim(t, env)
+	if err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if branch != "daedalus/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name — no park on a salvaged changes-requested round", branch)
+	}
+	if len(reviews.inputs) != 3 {
+		t.Fatalf("reviewer ran %d times, want 3 (plan CR, re-review, sub-task)", len(reviews.inputs))
+	}
+	if len(agents.inputs) != 4 {
+		t.Fatalf("agent ran %d times, want 4 (plan, re-plan, parse, step)", len(agents.inputs))
+	}
+	replan := agents.inputs[1].Prompt
+	if !strings.Contains(replan, "The plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:") ||
+		!strings.Contains(replan, "the plan skips the validation gate") {
+		t.Errorf("re-plan prompt should carry the verdict and the salvaged review's comments, got:\n%s", replan)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestSlimWorkflowReviewerNoDeliveryFailOpenParks pins the fail-open at the
+// workflow boundary: a reviewer round that dies on the deliver contract with
+// the salvage envelope riding (the shape every activity-side fail-open
+// outcome crosses with — empty or colliding capture, unconfigured or failing
+// classify) parks the run, the stranded prose kept in the park reason for
+// the maintainer. The kill is never re-run.
+func TestSlimWorkflowReviewerNoDeliveryFailOpenParks(t *testing.T) {
+	env, agents, reviews, _, _ := stubSlimRun(t)
+	agents.script = []agentStep{
+		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
+	}
+	reviews.stubErr = errNoDeliveryStub
+
+	err := runSlimErr(t, env)
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"reviewer round killed on a no-delivery watchdog",
+		`focus "the plan for this run. The task:`,
+		errNoDeliveryStub.Error(),
+		slimSalvagePlanText,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err.Error(), want)
+		}
+	}
+	if len(reviews.inputs) != 1 {
+		t.Errorf("reviewer ran %d times, want 1 — the kill is never re-run", len(reviews.inputs))
+	}
+	if len(agents.inputs) != 1 {
+		t.Errorf("agent ran %d times, want 1 (the plan alone — the parse seat never transcribes an unapproved plan)", len(agents.inputs))
+	}
+	env.AssertExpectations(t)
+}

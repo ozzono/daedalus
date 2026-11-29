@@ -2360,7 +2360,9 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			// proven failure mode. The stranded prose does ride, as the
 			// salvage envelope (NoDeliveryCapturedText), so the slim
 			// planner seat can hand the killed round's plan text to the
-			// parse round instead of losing it; the envelope is omitted
+			// parse round instead of losing it, and the reviewer seat can
+			// likewise route it through the verdict parse → repair as a
+			// synthetic verdict; the envelope is omitted
 			// when the capture is empty or already carries a marker — a
 			// capture that could collide with the envelope degrades to
 			// unsalvageable, never to a mis-sliced plan.
@@ -3062,10 +3064,13 @@ var ErrAgentStuck = errors.New("jailed agent round stuck")
 // is the live-proven failure mode), not the killed face's continuation
 // reply. The workflow routes it like ErrAgentStuck — park, work preserved
 // on the aborted/ branch, operator restarts via `daedalus continue` —
-// with one exception: the slim planner seat salvages instead of parking,
+// with two exceptions: the slim planner seat salvages instead of parking,
 // feeding the stranded prose (the capture envelope below) to the parse
 // round, because a plan round's deliverable IS the prose and the kill did
-// not damage it. brokenResume excludes it like stuck: a no-delivery kill
+// not damage it; and the reviewer seat likewise — its captured prose rides
+// the verdict parse → repair into a synthetic verdict (fail-open), for the
+// same reason: a review's deliverable is the prose too. brokenResume
+// excludes it like stuck: a no-delivery kill
 // of a resumed round surfaces untouched instead of spending its one fresh
 // start re-entering the same contract kill. The class and reason still
 // reach the task log's round-exit dump and the park reason.

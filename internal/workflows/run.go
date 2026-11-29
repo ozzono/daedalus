@@ -1270,11 +1270,14 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			return result, r.park(fmt.Sprintf("reviewer round stuck (focus %q): %v", focus, err))
 		}
 		if !killed && isAgentNoDelivery(err) {
-			// Same park, same reasoning: a reviewer round killed on the
-			// deliver contract is terminal contract enforcement — no
-			// salvage seat exists on this path, so the park preserves the
-			// round for the operator instead of re-running it into the
-			// same kill.
+			// Same park for the fail-open residue only: the reviewer
+			// activity salvages a deliver-contract kill it can — the
+			// captured stranded prose rides the verdict parse → repair
+			// into a synthetic verdict — so this branch now sees just the
+			// unsalvageable shapes (a bare kill with no usable capture,
+			// or a verdict repair that is off, failing, or starved), and
+			// the park preserves the round for the operator instead of
+			// re-running it into the same kill.
 			return result, r.park(fmt.Sprintf("reviewer round killed on a no-delivery watchdog (focus %q): %v", focus, err))
 		}
 		if !killed && isPromptOverflow(err) {
