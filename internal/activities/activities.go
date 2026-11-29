@@ -701,6 +701,41 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		res, err = runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, agentArgs...)
 	}
 	if err != nil {
+		// A no-delivery kill with a salvageable capture is judged, not
+		// discarded: the stranded prose the kill wrapped (the salvage
+		// envelope, NoDeliveryCapturedText) is a complete review the
+		// deliver contract merely refused to route, so it rides the exact
+		// pipeline a completed marker-less round gets — parseReviewVerdict
+		// first (a capture whose last non-empty line is a marker parses
+		// with no endpoint call), then repairReviewVerdict on a NoVerdict
+		// parse (same classify-only call, same promotion rule, same
+		// annotation fields). The synthetic result keeps SessionID, Usage,
+		// Thinking, and DiffDigest zero: no round ran to completion, slim
+		// plan review never resumes reviewer sessions, and no-delivery
+		// rounds are already excluded from resume (brokenResume). The
+		// NoVerdict flag rides into the workflow untouched, so a
+		// repair-classified salvage counts against the verdictless strike
+		// budget exactly like a completed marker-less round — the bound
+		// that keeps a prose-never-parses reviewer from looping forever.
+		// Fail-open preserved verbatim: an empty or marker-colliding
+		// capture, an unconfigured or failing classify endpoint, or a
+		// budget-starved one all fall through to the wrap below — the
+		// park keeps the envelope, and with it the stranded prose, for
+		// the maintainer.
+		if errors.Is(err, ErrAgentNoDelivery) {
+			if text := NoDeliveryCapturedText(err); text != "" {
+				verdict := parseReviewVerdict(text)
+				if verdict.NoVerdict {
+					verdict = repairReviewVerdict(ctx, verdict)
+				}
+				if !verdict.NoVerdict || verdict.LikelyVerdict != "" {
+					activityLogger(ctx).Warn("Reviewer round killed on the deliver contract; salvaging the captured review prose",
+						"Chars", len(text), "NoVerdict", verdict.NoVerdict,
+						"Approved", verdict.Approved, "LikelyVerdict", verdict.LikelyVerdict)
+					return verdict, nil
+				}
+			}
+		}
 		// Same typed-kind ride as the agent rounds (see typedAPIError);
 		// the message text keeps its "review run: " prefix verbatim.
 		return ReviewResult{}, typedAPIError(fmt.Errorf("review run: %w", err))
