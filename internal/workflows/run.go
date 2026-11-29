@@ -224,6 +224,14 @@ type pipelineRun struct {
 	lastReviewDigest  map[activities.SessionRole]string
 	lastVerdictDigest map[reviewerKey]string
 
+	// lastVerdictReply is the implementing agent's reply the standing
+	// verdict answered, keyed by reviewer like the body: the swift carry
+	// requires the reply unchanged too — a changed reply over an unchanged
+	// diff is the implementer disputing the verdict, and it buys a full
+	// adjudication round instead of a carried repeat. Workflow-local like
+	// the maps above: replay re-derives it from recorded agent results.
+	lastVerdictReply map[reviewerKey]string
+
 	// lastVerdictRebuild records whether the reviewer's standing verdict
 	// body (lastVerdictBody) was a REBUILD: the swift path must carry the
 	// kind, not just the body — a carried changes-requested routes to the
@@ -407,6 +415,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		identicalVerdicts:        map[reviewerKey]int{},
 		lastReviewDigest:         map[activities.SessionRole]string{},
 		lastVerdictDigest:        map[reviewerKey]string{},
+		lastVerdictReply:         map[reviewerKey]string{},
 		lastVerdictRebuild:       map[reviewerKey]bool{},
 		consecutiveLiveBackoffs:  0,
 		guideCh:                  workflow.GetSignalChannel(ctx, "guide"),
@@ -1087,15 +1096,20 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	// The unchanged-diff swift review (probe once per round: no agent runs
 	// between this loop's retries, so the diff cannot change mid-round).
 	// When this reviewer's previous round ended changes-requested and the
-	// worktree's collected diff is byte-identical since, a full reviewer
-	// round can only repeat the standing verdict — the standing trio is
+	// worktree's collected diff is byte-identical since AND the
+	// implementer's reply is the one that verdict already answered, a
+	// full reviewer round can only repeat the standing verdict — the
+	// standing trio is
 	// keyed by reviewer (reviewerKey), so a verdict never answers a
 	// sibling reviewer's round — the review step takes the cheap path
 	// instead of the provider round: the previous verdict carries forward
 	// with the unchanged-state re-prompt, and the identical-verdict cap
 	// counts the carried repeat (it is the not-acting park this loop
 	// terminates on; unchanged diffs never feed the verdictless strike
-	// budget at all). Plan reviews are excluded outright: their rounds
+	// budget at all). A changed reply over the unchanged diff is the
+	// implementer arguing back, not staying silent — it takes the full
+	// round below, where the reviewer may accept the justification and
+	// approve. Plan reviews are excluded outright: their rounds
 	// iterate on the plan text, which never touches the worktree, so an
 	// unchanged digest is the normal state between a draft plan and its
 	// revision — carrying the draft's verdict over the revised plan would
@@ -1106,7 +1120,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			r.worktree.WorktreePath).Get(r.ctx, &digest); err != nil {
 			return activities.ReviewResult{}, fmt.Errorf("review change probe (focus %q): %w", focus, err)
 		}
-		if digest != "" && digest == r.lastVerdictDigest[key] {
+		if digest != "" && digest == r.lastVerdictDigest[key] && opts.agentReply == r.lastVerdictReply[key] {
 			body := r.lastVerdictBody[key]
 			r.identicalVerdicts[key]++
 			r.logger.Info("Swift review: worktree unchanged since this reviewer's standing verdict; carrying it forward",
@@ -1192,6 +1206,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 				// The role's loop ends on approval — progress by definition.
 				r.verdictlessReviews = 0
 				r.lastVerdictBody[key], r.identicalVerdicts[key] = "", 0
+				r.lastVerdictReply[key] = ""
 				return result, nil
 			}
 			if result.NoVerdict {
@@ -1250,6 +1265,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 				r.lastVerdictBody[key] = body
 				r.lastVerdictDigest[key] = result.DiffDigest
 				r.lastVerdictRebuild[key] = result.Rebuild
+				r.lastVerdictReply[key] = opts.agentReply
 				r.identicalVerdicts[key] = 1
 			}
 			if r.identicalVerdicts[key] >= maxIdenticalVerdicts {
