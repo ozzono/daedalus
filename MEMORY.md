@@ -1,1 +1,0 @@
-- [jailed-go-standalone-removal](Memory.md) — Fresh OpenCode rounds compatible with OpenCode 1.19.5 CLI; --standalone removed from jailedAgentCLI args; resumed rounds preserved via agentResumeArgs
