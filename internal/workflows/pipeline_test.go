@@ -5855,6 +5855,156 @@ func TestFeatureDevWorkflowSwiftCarryRefusedOnFallbackDigest(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenReplyChanged pins the
+// reply half of the swift-carry keying: the standing verdict answered one
+// implementer reply, and a changed reply over a byte-identical diff is the
+// implementer disputing it — the round must pay the full reviewer, which
+// can accept the justification and approve where a carried repeat never
+// could. The run completes on that approval: implement, one dispute fix,
+// the full round's approval, the tests round, the test review's approval.
+func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenReplyChanged(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	dispute := "no change needed: the caller already handles that error"
+	// Agent call order: implement, tests (it opens before the code gate),
+	// the dispute fix — only the dev rounds move devReply.
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output"}},
+		{result: activities.AgentRunResult{Text: "wrote the test suite"}},
+		{result: activities.AgentRunResult{Text: dispute}},
+	}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
+		{Approved: false, Comments: "fix the dropped error path", DiffDigest: "d1"},
+		{Approved: true},
+		{Approved: true},
+	}}
+	rev.record()
+	// Round two probes a byte-identical diff — only the reply differs from
+	// the one the standing verdict answered, so the carry must be refused.
+	probe := probeRecorderFor(env)
+	probe.script = []digestStep{{digest: "d1"}}
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "daedalus/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	// Two dev-review rounds — the verdict round and the dispute round the
+	// carry refused; the recorder also sees phase 2's test review, which
+	// the count answers only through the role filter.
+	if got := rev.devReviewCount(); got != 2 {
+		t.Errorf("dev review ran %d times, want 2 (the verdict round and the dispute round; the carry was refused)", got)
+	}
+	// The dispute round's reviewer input must carry the changed reply — a
+	// full round that re-read the old reply would defeat the keying's point.
+	if got := rev.inputs[1].AgentReply; got != dispute {
+		t.Errorf("dispute round reply = %q, want the implementer's changed reply", got)
+	}
+	if len(probe.probes) != 1 {
+		t.Errorf("change probe ran %d times, want 1 (the dispute round only — the approval cleared the standing verdict)", len(probe.probes))
+	}
+	if len(rec.inputs) != 3 {
+		t.Errorf("agent ran %d times, want 3 (implement, the dispute fix, tests)", len(rec.inputs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowSwiftReviewDisputeParksOnIdenticalCap pins the
+// dispute loop's bound: a changed reply over a frozen diff never carries,
+// so every round pays the full reviewer — and when the reviewer repeats the
+// standing verdict anyway, the identical-verdict cap parks the run exactly
+// as it does over silent non-action. The refusal must not open an
+// unbounded loop: the reviewer re-affirming over a disputing reply three
+// rounds in a row is the same not-acting park the carry counted toward.
+func TestFeatureDevWorkflowSwiftReviewDisputeParksOnIdenticalCap(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	dispute := "no change needed: the caller already handles that error"
+	// Agent call order: implement, tests, two dispute fixes — only the dev
+	// rounds move devReply.
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output"}},
+		{result: activities.AgentRunResult{Text: "wrote the test suite"}},
+		{result: activities.AgentRunResult{Text: dispute}},
+		{result: activities.AgentRunResult{Text: dispute}},
+	}}
+	rec.record()
+	// The recorder repeats its last stub when exhausted, so every full
+	// round repeats the standing verdict body.
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
+		{Approved: false, Comments: "fix the dropped error path", DiffDigest: "d1"},
+	}}
+	rev.record()
+	probe := probeRecorderFor(env)
+	probe.digest = "d1"
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	// If the cap regressed off the repeated verdicts, the loop would never
+	// park — bound the test so the regression fails fast instead of
+	// hanging until the go-test timeout.
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want workflow error from three identical verdicts across the dispute rounds")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"consecutive identical review verdicts",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	// Three dev-review rounds — every round paid the full reviewer; a
+	// carry anywhere would leave the count short.
+	if got := rev.devReviewCount(); got != 3 {
+		t.Errorf("dev review ran %d times, want 3 (a changed reply never carries, even on a frozen diff)", got)
+	}
+	for i := 1; i < len(rev.inputs) && i < 3; i++ {
+		if got := rev.inputs[i].AgentReply; got != dispute {
+			t.Errorf("dispute round %d reply = %q, want the implementer's changed reply", i, got)
+		}
+	}
+	if len(probe.probes) != 2 {
+		t.Errorf("change probe ran %d times, want 2 (rounds two and three)", len(probe.probes))
+	}
+	// The tests round opens before the code gate: implement, tests, the
+	// verdict round's fix, the first dispute round's fix — the park
+	// precedes a third fix round. A full round's verdict rides bare: the
+	// unchanged-state re-prompt belongs to carries only.
+	if len(rec.inputs) != 4 {
+		t.Errorf("agent ran %d times, want 4 (implement, tests, two dispute fixes; none after the park)", len(rec.inputs))
+	}
+	if got := rec.inputs[3].Prompt; !strings.Contains(got, "fix the dropped error path") {
+		t.Errorf("second fix prompt = %q, want the repeated verdict's comments", got)
+	} else if strings.Contains(got, unchangedDiffNote) {
+		t.Errorf("second fix prompt = %q, want no unchanged-diff re-prompt (it follows a full round, not a carry)", got)
+	}
+	env.AssertExpectations(t)
+}
+
 // TestFeatureDevWorkflowConfidentVerdictlessSkipsStrike pins the confident
 // half of the verdictless strike reform: a marker-less round the repair
 // layer classified at or above the skip threshold is a real review with a
