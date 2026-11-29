@@ -50,6 +50,12 @@ type WorktreeInput struct {
 	// file (the jail drops an empty untracked one into every worktree, so
 	// non-empty content is agent-authored).
 	TaskTouchesJail bool
+	// WorkflowID is the run's own Temporal execution id, set by the
+	// workflow from workflow.GetInfo — the aborted-work snapshot commit
+	// names it so `git log` on an aborted/ branch identifies the run that
+	// made it. Empty on legacy replayed inputs and direct test calls,
+	// which fall back to the id-less message.
+	WorkflowID string
 }
 
 // WorktreeOutput reports the location of a created worktree.
@@ -433,9 +439,13 @@ func preserveAbortedWork(ctx context.Context, input WorktreeInput, worktreePath 
 			return fmt.Errorf("preserve aborted work (stage): %w", err)
 		}
 	}
+	commitMsg := "daedalus: run closed without approval"
+	if input.WorkflowID != "" {
+		commitMsg = fmt.Sprintf("daedalus: workflow %s closed without approval", input.WorkflowID)
+	}
 	if out, err := runGit(ctx, append(commitAuthorArgs(input.Authorship),
 		"-C", worktreePath, "commit",
-		"-m", "daedalus: run closed without approval, work preserved for continue")...); err != nil {
+		"-m", commitMsg)...); err != nil {
 		// A clean tree reports "nothing to commit" — nothing to lose. Any
 		// other failure means the work was not saved; abort before any
 		// deletion step can run.

@@ -320,6 +320,9 @@ func TestTestOnlyWorkflowSuiteLoop(t *testing.T) {
 	if created.Flow != "test-only" || !strings.HasPrefix(created.BranchName, "feat/test-only-issue-42-") {
 		t.Errorf("WorktreeInput = %+v, want the flow-scoped names", created)
 	}
+	if created.WorkflowID != "default-test-workflow-id" {
+		t.Errorf("WorktreeInput WorkflowID = %q, want the run's execution id (the SDK suite's default here), so the preserve commit names the run", created.WorkflowID)
+	}
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (tests, tests-fix — no implementation round)", len(rec.inputs))
 	}

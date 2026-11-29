@@ -425,6 +425,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		BaseBranch:   input.BaseBranch,
 		Flow:         flowScope,
 		Authorship:   input.Authorship,
+		WorkflowID:   workflow.GetInfo(ctx).WorkflowExecution.ID,
 		// TaskTouchesJail stays false here: force-staging .ai-jail at
 		// finalize is opt-in per flow — only the workflows that unlock
 		// jail edits (feature-dev, dev-only) set it, so every other
