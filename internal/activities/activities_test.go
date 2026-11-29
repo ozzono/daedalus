@@ -435,9 +435,11 @@ exit 0`)
 	assertArgs(t, calls[0].Args, []string{"-C", "/repo", "branch", "--list", "daedalus/issue-42-*", "--format=%(refname:short)"}, "finalized check")
 	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "add", "-A"}, "preserve stage")
 	// Authorship defaults to false: the preserve commit carries the
-	// worker's git config, not a forced identity.
+	// worker's git config, not a forced identity. WorkflowID is unset here,
+	// so the commit carries the id-less fallback message — the workflow
+	// pins the id-bearing form.
 	assertArgs(t, calls[2].Args, []string{"-C", worktreePath,
-		"commit", "-m", "daedalus: run closed without approval, work preserved for continue"}, "preserve commit")
+		"commit", "-m", "daedalus: run closed without approval"}, "preserve commit")
 	assertArgs(t, calls[3].Args, []string{"-C", "/repo", "worktree", "list", "--porcelain"}, "aborted checkout probe")
 	assertArgs(t, calls[4].Args, []string{"-C", "/repo", "branch", "-D", "aborted/issue-42"}, "drop previous aborted")
 	assertArgs(t, calls[5].Args, []string{"-C", worktreePath, "branch", "-m", "aborted/issue-42"}, "preserve rename")
@@ -539,7 +541,7 @@ exit 0`)
 	// order-independent ahead of the subcommand.
 	assertArgs(t, calls[2].Args, append(append([]string{}, identity...),
 		"-C", worktreePath,
-		"commit", "-m", "daedalus: run closed without approval, work preserved for continue"), "preserve commit")
+		"commit", "-m", "daedalus: run closed without approval"), "preserve commit")
 
 	if _, err := FinalizeWorktreeActivity(context.Background(), in); err != nil {
 		t.Fatalf("FinalizeWorktreeActivity: %v", err)
@@ -660,7 +662,7 @@ func TestCleanupPreservesAbortedWork(t *testing.T) {
 		t.Fatalf("git called %d times, want 9 (list, add, commit, checkout probe, drop aborted, rename, remove, prune, sweep)", len(calls))
 	}
 	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "add", "-A"}, "preserve stage")
-	if !contains(calls[2].Args, "work preserved for continue") {
+	if !contains(calls[2].Args, "closed without approval") {
 		t.Errorf("commit %v should carry the preservation message", calls[2].Args)
 	}
 	assertArgs(t, calls[3].Args, []string{"-C", "/repo", "worktree", "list", "--porcelain"}, "aborted checkout probe")
@@ -669,6 +671,37 @@ func TestCleanupPreservesAbortedWork(t *testing.T) {
 	if _, err := os.Stat(worktreePath); !os.IsNotExist(err) {
 		t.Errorf("worktree dir should be removed after preservation (stat err = %v)", err)
 	}
+}
+
+// TestCleanupPreservesAbortedWorkWithWorkflowID pins the id-bearing
+// preservation message: when the input carries the run's workflow id (set
+// by the workflow from its own execution id), the preserve commit names it
+// so `git log` on an aborted/ branch identifies the run that made it. The
+// id is opaque text carried verbatim into a single -m argv element — it
+// never meets a shell or a path, so no escaping applies.
+func TestCleanupPreservesAbortedWorkWithWorkflowID(t *testing.T) {
+	home := fakeHome(t)
+	log := newStubLog(t)
+	stubBin(t, "git", "exit 0")
+	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
+	fakeGitWorktree(t, worktreePath)
+
+	if err := CleanupWorktreeActivity(context.Background(), WorktreeInput{
+		RepoPath:   "/repo",
+		TaskQueue:  "daedalus",
+		IssueID:    "42",
+		BranchName: "feat/issue-42-7",
+		WorkflowID: "feature-dev/issue-42-1",
+	}); err != nil {
+		t.Fatalf("CleanupWorktreeActivity: %v", err)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) != 9 {
+		t.Fatalf("git called %d times, want 9 (list, add, commit, checkout probe, drop aborted, rename, remove, prune, sweep)", len(calls))
+	}
+	assertArgs(t, calls[2].Args, []string{"-C", worktreePath, "commit",
+		"-m", "daedalus: workflow feature-dev/issue-42-1 closed without approval"}, "preserve commit")
 }
 
 // TestCleanupSkipsGitlessHusk pins the stale-husk contract: a worktree
