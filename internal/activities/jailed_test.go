@@ -3558,6 +3558,31 @@ func TestFinalOutputLine(t *testing.T) {
 	}
 }
 
+// TestFailureTail pins the rendered-failure trimming: output under the cap
+// rides verbatim; output over the cap answers the last maxFailureTailBytes
+// bytes advanced to the first newline so the first kept line is whole — the
+// multi-KB ai-jail access-report banner is head noise and never masks the
+// exit-time error line at the tail.
+func TestFailureTail(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		out  string
+		want string
+	}{
+		{"short output rides verbatim", "tiny", "tiny"},
+		{"empty output", "", ""},
+		{"exactly at the cap is unchanged", strings.Repeat("a", maxFailureTailBytes), strings.Repeat("a", maxFailureTailBytes)},
+		{"over the cap cut mid-line keeps the whole first kept line", strings.Repeat("z", maxFailureTailBytes) + "alpha\nbeta\n", "beta\n"},
+		{"over the cap with no newline returns the whole tail", strings.Repeat("w", maxFailureTailBytes+5), strings.Repeat("w", maxFailureTailBytes)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := failureTail(c.out); got != c.want {
+				t.Errorf("failureTail(%q) = %q, want %q", c.out, got, c.want)
+			}
+		})
+	}
+}
+
 // TestCodexRoundIntegrationClassification pins the local-integration face
 // of the plain-text classification: a round that ENDS on its MCP transport
 // death is ErrAgentIntegration — its own sentinel, no ErrAPIExhausted

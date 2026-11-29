@@ -2393,9 +2393,9 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			return res, apiIntegrationError(selected, out)
 		}
 		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
-			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, redactSecrets(out))
+			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, redactSecrets(failureTail(out)))
 		}
-		return res, fmt.Errorf("ai-jail agent run: %w: %s", err, redactSecrets(out))
+		return res, fmt.Errorf("ai-jail agent run: %w: %s", err, redactSecrets(failureTail(out)))
 	}
 	// A clean exit can still carry a structured api_error report (pi folds
 	// provider failures and exits 0) — same rescue routing as above.
@@ -2434,7 +2434,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			}
 			if matchesAny(last, apiErrorTextMarkers) {
 				return res, fmt.Errorf("%w: %s round reported an api error and exited clean: %s",
-					ErrAPIExhausted, selected, redactSecrets(out))
+					ErrAPIExhausted, selected, redactSecrets(failureTail(out)))
 			}
 		}
 	}
@@ -3123,6 +3123,29 @@ func NoDeliveryCapturedText(err error) string {
 	}
 	text, _, _ := strings.Cut(rest, noDeliveryCaptureEnd)
 	return strings.TrimSpace(text)
+}
+
+// maxFailureTailBytes caps the rendered failure message: ai-jail prints its
+// multi-KB access-report banner before exec'ing the agent, so the banner
+// dominates the message head and Temporal/UI truncation cuts the exit-time
+// error at the tail before anyone sees it. Carry the tail — the face that
+// names the death — instead, the same final-line rule finalOutputLine
+// (below) already applies to classification.
+const maxFailureTailBytes = 2000
+
+// failureTail returns out unchanged when it fits in maxFailureTailBytes,
+// otherwise the last maxFailureTailBytes bytes advanced to the first
+// newline at or after the cut so the first kept line is whole. The banner
+// head is noise; the tail carries the exit-time error line.
+func failureTail(out string) string {
+	if len(out) <= maxFailureTailBytes {
+		return out
+	}
+	tail := out[len(out)-maxFailureTailBytes:]
+	if i := strings.IndexByte(tail, '\n'); i >= 0 {
+		return tail[i+1:]
+	}
+	return tail
 }
 
 // finalOutputLine returns a round's captured output trimmed to its last
