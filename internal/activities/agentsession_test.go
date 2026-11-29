@@ -42,7 +42,7 @@ func TestSessionStateRoleAccessors(t *testing.T) {
 		RoleFinalReview: "fr",
 		RoleTriage:      "tg",
 	}
-	var st sessionState
+	var st runRecord
 	for role, id := range ids {
 		st.set(role, id)
 	}
@@ -93,7 +93,7 @@ func TestRecordedSessionOtherRunNeverResumes(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(sessionState{Worktree: wt, RunID: "run-1", Dev: "sess-1"})
+	data, err := json.Marshal(sessionState{Worktree: wt, Runs: map[string]runRecord{"run-1": {Dev: "sess-1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestRecordSessionCollisionResets(t *testing.T) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		t.Fatalf("parse record: %v", err)
 	}
-	if st.Worktree != wt || st.Dev != "sess-mine" || st.Test != "" {
+	if st.Worktree != wt || st.Runs[""].Dev != "sess-mine" || st.Runs[""].Test != "" {
 		t.Errorf("record after collision = %+v, want a fresh record for %s holding only sess-mine", st, wt)
 	}
 }

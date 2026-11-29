@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -74,10 +75,32 @@ const (
 	RoleTriage SessionRole = "triage"
 )
 
-// sessionState is the persisted record: one file per worktree, holding the
-// workflow run's conversation ids per role. Best-effort state — a lost or
-// corrupt file only costs a fresh start, never a failed round.
+// sessionState is the persisted per-worktree record, re-keyed per workflow
+// run id: Runs maps a workflow run id to that run's role slots. A record
+// from another run never resumes here (sessions do not cross runs), and a
+// lost or corrupt file only costs a fresh start, never a failed round.
 type sessionState struct {
+	Worktree string               `json:"worktree"`
+	Runs     map[string]runRecord `json:"runs,omitempty"`
+}
+
+// runRecord holds one workflow run's conversation ids per role within a
+// worktree, plus that run's round claims.
+type runRecord struct {
+	Dev         string             `json:"dev,omitempty"`
+	Test        string             `json:"test,omitempty"`
+	DevReview   string             `json:"dev_review,omitempty"`
+	TestReview  string             `json:"test_review,omitempty"`
+	FinalReview string             `json:"final_review,omitempty"`
+	Triage      string             `json:"triage,omitempty"`
+	Rounds      []RoundAttribution `json:"rounds,omitempty"`
+}
+
+// legacySessionState is the pre-fix single-run record shape: one RunID with
+// the role slots at the top level. readSessionState folds such records into
+// the per-run map keyed by run id, so a resume against an old binary's record
+// degrades to a fresh start for this run, never a failed round.
+type legacySessionState struct {
 	Worktree    string             `json:"worktree"`
 	RunID       string             `json:"run_id"`
 	Dev         string             `json:"dev,omitempty"`
@@ -118,25 +141,56 @@ const roundClaimCap = 16
 
 // readSessionState loads the worktree's session record, arbitrating the
 // file-name collision the path slug can produce (recordSession's rule: the
-// stored path arbitrates, and a collision restarts the record).
+// stored path arbitrates, and a collision restarts the record). Records
+// written by the old single-RunID binary are folded into the per-run map
+// keyed by their run id — a lost resume degrades to a fresh start for this
+// run, never a failed round.
 func readSessionState(worktree string) (sessionState, string) {
 	path, err := sessionStatePath(worktree)
 	if err != nil {
 		return sessionState{}, ""
 	}
-	var st sessionState
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &st)
+	data, err := os.ReadFile(path)
+	st := sessionState{Worktree: worktree}
+	if err != nil {
+		return st, path
 	}
-	if st.Worktree != "" && st.Worktree != worktree {
-		st = sessionState{}
+	if json.Unmarshal(data, &st) != nil {
+		st = sessionState{Worktree: worktree}
+	}
+	if st.Runs != nil {
+		// new per-run format
+		if st.Worktree != "" && st.Worktree != worktree {
+			st = sessionState{Worktree: worktree}
+		}
+		st.Worktree = worktree
+		return st, path
+	}
+	// compat: old single-run record (run_id + role slots at top level).
+	var legacy legacySessionState
+	if json.Unmarshal(data, &legacy) == nil && legacy.RunID != "" && legacy.Worktree == worktree {
+		st.Runs = map[string]runRecord{legacy.RunID: recordFromLegacy(legacy)}
+	}
+	if st.Runs == nil && json.Unmarshal(data, &legacy) == nil && legacy.Worktree == worktree && len(legacy.Rounds) > 0 {
+		// A flat single-run record with no run id: key each claim by its own
+		// run id so the per-run lookups find it as one run's claims.
+		st.Runs = map[string]runRecord{}
+		for _, r := range legacy.Rounds {
+			rec := st.Runs[r.RunID]
+			rec.Rounds = append(rec.Rounds, r)
+			st.Runs[r.RunID] = rec
+		}
 	}
 	st.Worktree = worktree
 	return st, path
 }
 
-// writeSessionState persists the record; best-effort like every writer of
-// this file — a failed write costs attribution, never a round.
+// writeSessionState persists the record atomically: marshal to a temp file
+// in the same directory, then rename over the path (atomic on POSIX). The
+// read-modify-write cycle that feeds it is guarded by sessionLock, so
+// concurrent writers cannot drop each other's claims or entries.
+// Best-effort like every writer of this file — a failed write costs
+// attribution, never a round.
 func writeSessionState(path string, st sessionState) {
 	if path == "" {
 		return
@@ -146,48 +200,106 @@ func writeSessionState(path string, st sessionState) {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	_ = os.WriteFile(path, data, 0o644)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
-func (s *sessionState) role(role SessionRole) string {
-	switch role {
-	case RoleTest:
-		return s.Test
-	case RoleDevReview:
-		return s.DevReview
-	case RoleTestReview:
-		return s.TestReview
-	case RoleFinalReview:
-		return s.FinalReview
-	case RoleTriage:
-		return s.Triage
-	default:
-		return s.Dev
+// sessionLockPath returns the lock file guarding one worktree's session
+// record next to the record itself.
+func sessionLockPath(path string) string {
+	return path + ".lock"
+}
+
+// lockSession takes an exclusive (blocking) flock on the worktree's record
+// lock file and returns the file to release it with. The flock is released
+// when the file is closed — also on process death, so a crashed holder
+// cannot wedge the record.
+func lockSession(path string) (*os.File, error) {
+	f, err := os.OpenFile(sessionLockPath(path), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func unlockSession(f *os.File) {
+	if f != nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
 	}
 }
 
-func (s *sessionState) set(role SessionRole, id string) {
+// mutateSessionState serializes concurrent read-modify-write cycles on one
+// worktree's session record: lock, read, apply fn, write atomically, unlock.
+// So a concurrent writer cannot drop another writer's claims or entries.
+func mutateSessionState(worktree string, fn func(sessionState) sessionState) {
+	path, err := sessionStatePath(worktree)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	lf, err := lockSession(path)
+	if err != nil {
+		return
+	}
+	defer unlockSession(lf)
+	st, _ := readSessionState(worktree)
+	if st.Runs == nil {
+		st.Runs = map[string]runRecord{}
+	}
+	st = fn(st)
+	writeSessionState(path, st)
+}
+
+func (r *runRecord) role(role SessionRole) string {
 	switch role {
 	case RoleTest:
-		s.Test = id
+		return r.Test
 	case RoleDevReview:
-		s.DevReview = id
+		return r.DevReview
 	case RoleTestReview:
-		s.TestReview = id
+		return r.TestReview
 	case RoleFinalReview:
-		// The slim flow never resumes a final review (fresh-review mode),
-		// but the transcript watcher records any tracked round: a slot of
-		// its own keeps the id out of the dev conversation's record — a
-		// dev retry resuming a reviewer's transcript would be a
-		// cross-role session leak.
-		s.FinalReview = id
+		return r.FinalReview
 	case RoleTriage:
-		// Same isolation: the classification is its own conversation, and
-		// a slot of its own keeps a dev retry out of it (and it out of
-		// the dev record).
-		s.Triage = id
+		return r.Triage
 	default:
-		s.Dev = id
+		return r.Dev
+	}
+}
+
+func (r *runRecord) set(role SessionRole, id string) {
+	switch role {
+	case RoleTest:
+		r.Test = id
+	case RoleDevReview:
+		r.DevReview = id
+	case RoleTestReview:
+		r.TestReview = id
+	case RoleFinalReview:
+		r.FinalReview = id
+	case RoleTriage:
+		r.Triage = id
+	default:
+		r.Dev = id
+	}
+}
+
+// recordFromLegacy converts a pre-fix single-run record into a runRecord.
+func recordFromLegacy(l legacySessionState) runRecord {
+	return runRecord{
+		Dev: l.Dev, Test: l.Test, DevReview: l.DevReview,
+		TestReview: l.TestReview, FinalReview: l.FinalReview,
+		Triage: l.Triage, Rounds: l.Rounds,
 	}
 }
 
@@ -285,68 +397,69 @@ func workflowRunID(ctx context.Context) (runID string) {
 }
 
 // recordSession stores the conversation id for this worktree, run, and
-// role. Best-effort: every failure is swallowed — a lost record costs a
-// fresh start on some future retry, never a failed round.
+// role — only the calling run's slots are touched, so a concurrent run's
+// record is never clobbered. Best-effort: every failure is swallowed — a
+// lost record costs a fresh start on some future retry, never a failed round.
 func recordSession(ctx context.Context, worktree string, role SessionRole, id string) {
-	st, path := readSessionState(worktree)
-	if path == "" {
-		return
-	}
-	st.RunID = workflowRunID(ctx)
-	st.set(role, id)
-	writeSessionState(path, st)
+	mutateSessionState(worktree, func(st sessionState) sessionState {
+		runID := workflowRunID(ctx)
+		run := st.Runs[runID]
+		run.set(role, id)
+		st.Runs[runID] = run
+		return st
+	})
 }
 
 // claimRound persists (or refreshes) the calling round's ownership claim
 // before the agent launches: the unique round id, the run that scheduled
 // it, the agent and role, and the launch instant bounding its transcript
-// window. A resumed round seeds its already-known session id, so the
-// freshness faces can attribute the resumed conversation's transcript from
-// its first write; a fresh round claims ownership alone — its session id is
-// correlated later, when the transcript watcher sees the session state the
-// CLI creates (recordClaimSession). A re-claim of the same round (a retry
-// re-enters the staging) refreshes the window and keeps a correlated id.
-// ponytail: the read-modify-write is unsynchronized — two runs staging
-// rounds in one worktree can lose one claim in the race, which degrades
-// that round's faces to the in-flight status line and never misattributes.
+// window. It rides the same per-run record as recordSession: a resumed round
+// seeds its already-known session id so the freshness faces can attribute the
+// resumed conversation's transcript from its first write; a fresh round
+// claims ownership alone — its session id is correlated later, when the
+// transcript watcher sees the session state the CLI creates (recordClaimSession).
+// A re-claim of the same round (a retry re-enters the staging) refreshes the
+// window and keeps a correlated id. The read-modify write is serialized by
+// sessionLock, so concurrent runs staging rounds in one worktree cannot lose
+// each other's claims.
 func claimRound(ctx context.Context, worktree, agent string, role SessionRole, sessionID string) {
-	st, path := readSessionState(worktree)
-	if path == "" {
-		return
-	}
-	workflowID, runID := taskLogIdentity(ctx)
-	activityID := metricsActivityID(ctx)
-	for i := range st.Rounds {
-		r := &st.Rounds[i]
-		if r.ActivityID == activityID && activityID != "" &&
-			(workflowID == "" || r.Workflow == workflowID) && (runID == "" || r.RunID == runID) {
-			r.Agent, r.Role, r.Started = agent, string(role), time.Now()
-			if sessionID != "" {
-				r.SessionID = sessionID
+	mutateSessionState(worktree, func(st sessionState) sessionState {
+		workflowID, runID := taskLogIdentity(ctx)
+		activityID := metricsActivityID(ctx)
+		run := st.Runs[runID]
+		for i := range run.Rounds {
+			r := &run.Rounds[i]
+			if r.ActivityID == activityID && activityID != "" &&
+				(workflowID == "" || r.Workflow == workflowID) && (runID == "" || r.RunID == runID) {
+				r.Agent, r.Role, r.Started = agent, string(role), time.Now()
+				if sessionID != "" {
+					r.SessionID = sessionID
+				}
+				st.Runs[runID] = run
+				return st
 			}
-			writeSessionState(path, st)
-			return
 		}
-	}
-	st.Rounds = append(st.Rounds, RoundAttribution{
-		ActivityID: activityID,
-		Workflow:   workflowID,
-		RunID:      runID,
-		Agent:      agent,
-		Role:       string(role),
-		Started:    time.Now(),
-		SessionID:  sessionID,
+		run.Rounds = append(run.Rounds, RoundAttribution{
+			ActivityID: activityID,
+			Workflow:   workflowID,
+			RunID:      runID,
+			Agent:      agent,
+			Role:       string(role),
+			Started:    time.Now(),
+			SessionID:  sessionID,
+		})
+		if len(run.Rounds) > roundClaimCap {
+			oldest := 0
+			for i, r := range run.Rounds {
+				if r.Started.Before(run.Rounds[oldest].Started) {
+					oldest = i
+				}
+			}
+			run.Rounds = append(run.Rounds[:oldest], run.Rounds[oldest+1:]...)
+		}
+		st.Runs[runID] = run
+		return st
 	})
-	if len(st.Rounds) > roundClaimCap {
-		oldest := 0
-		for i, r := range st.Rounds {
-			if r.Started.Before(st.Rounds[oldest].Started) {
-				oldest = i
-			}
-		}
-		st.Rounds = append(st.Rounds[:oldest], st.Rounds[oldest+1:]...)
-	}
-	writeSessionState(path, st)
 }
 
 // recordClaimSession correlates a round's native session id into its
@@ -360,24 +473,24 @@ func recordClaimSession(ctx context.Context, worktree, id string) {
 	if id == "" {
 		return
 	}
-	st, path := readSessionState(worktree)
-	if path == "" {
-		return
-	}
-	workflowID, runID := taskLogIdentity(ctx)
-	activityID := metricsActivityID(ctx)
-	if activityID == "" {
-		return
-	}
-	for i := range st.Rounds {
-		r := &st.Rounds[i]
-		if r.ActivityID == activityID &&
-			(workflowID == "" || r.Workflow == workflowID) && (runID == "" || r.RunID == runID) {
-			r.SessionID = id
-			writeSessionState(path, st)
-			return
+	mutateSessionState(worktree, func(st sessionState) sessionState {
+		workflowID, runID := taskLogIdentity(ctx)
+		activityID := metricsActivityID(ctx)
+		if activityID == "" {
+			return st
 		}
-	}
+		run := st.Runs[runID]
+		for i := range run.Rounds {
+			r := &run.Rounds[i]
+			if r.ActivityID == activityID &&
+				(workflowID == "" || r.Workflow == workflowID) && (runID == "" || r.RunID == runID) {
+				r.SessionID = id
+				st.Runs[runID] = run
+				return st
+			}
+		}
+		return st
+	})
 }
 
 // RoundAttributionFor returns the ownership claim matching a run's round in
@@ -394,18 +507,20 @@ func RoundAttributionFor(worktree, runPrefix, agent, role string) (RoundAttribut
 	st, _ := readSessionState(worktree)
 	var best RoundAttribution
 	found := false
-	for _, r := range st.Rounds {
-		if agent != "" && r.Agent != agent {
-			continue
-		}
-		if runPrefix != "" && !strings.HasPrefix(r.RunID, runPrefix) {
-			continue
-		}
-		if role != "" && r.Role != role {
-			continue
-		}
-		if !found || r.Started.After(best.Started) {
-			best, found = r, true
+	for _, run := range st.Runs {
+		for _, r := range run.Rounds {
+			if agent != "" && r.Agent != agent {
+				continue
+			}
+			if runPrefix != "" && !strings.HasPrefix(r.RunID, runPrefix) {
+				continue
+			}
+			if role != "" && r.Role != role {
+				continue
+			}
+			if !found || r.Started.After(best.Started) {
+				best, found = r, true
+			}
 		}
 	}
 	return best, found
@@ -422,7 +537,8 @@ func roundAttributionByID(ctx context.Context, worktree string) (RoundAttributio
 		return RoundAttribution{}, false
 	}
 	st, _ := readSessionState(worktree)
-	for _, r := range st.Rounds {
+	run := st.Runs[runID]
+	for _, r := range run.Rounds {
 		if r.ActivityID == activityID &&
 			(workflowID == "" || r.Workflow == workflowID) && (runID == "" || r.RunID == runID) {
 			return r, true
@@ -618,10 +734,11 @@ func recordedSessionCheck(ctx context.Context, worktree string, role SessionRole
 	if json.Unmarshal(data, &st) != nil {
 		return "", false
 	}
-	if st.Worktree != worktree || st.RunID != workflowRunID(ctx) {
+	if st.Worktree != worktree {
 		return "", false
 	}
-	id = st.role(role)
+	run := st.Runs[workflowRunID(ctx)]
+	id = run.role(role)
 	if id == "" {
 		return "", false
 	}
@@ -730,28 +847,33 @@ func claimStartedFloor(ctx context.Context, worktree string) (time.Time, bool) {
 	return claim.Started, ok
 }
 
-// siblingClaims reports the worktree record's other rounds' claims, split
-// the way the attribution gate needs: claimed holds every session id a
-// sibling round has correlated — someone else's session by definition,
-// whatever agent claims it — and uncorrelated holds the launch instants of
-// the same-agent rounds still uncorrelated, each the start of a window the
-// sibling's transcript could still land in. Same-agent is the ownership
-// scope because same-agent rounds share one transcript source; a
-// cross-agent sibling writes elsewhere and cannot own this round's
-// candidates.
+// siblingClaims reports the calling run's other rounds' claims, split the
+// way the attribution gate needs: claimed holds every session id a sibling
+// round has correlated — someone else's session by definition, whatever
+// agent claims it — and uncorrelated holds the launch instants of the same
+// agent's rounds still uncorrelated, each the start of a window the sibling's
+// transcript could still land in. Same-agent is the ownership scope because
+// same-agent rounds share one transcript source; a cross-agent sibling writes
+// elsewhere and cannot own this round's candidates.
 func siblingClaims(worktree, agent, ownActivityID string) (claimed map[string]bool, uncorrelated []time.Time) {
 	claimed = map[string]bool{}
 	st, _ := readSessionState(worktree)
-	for _, r := range st.Rounds {
-		if r.ActivityID == ownActivityID {
-			continue
-		}
-		if r.SessionID != "" {
-			claimed[r.SessionID] = true
-			continue
-		}
-		if r.Agent == agent {
-			uncorrelated = append(uncorrelated, r.Started)
+	// Sibling coverage is the record's, not the querying run's: a concurrent
+	// run's same-agent round in the same worktree shares one transcript
+	// source with this round's, so its launch instant can still cover this
+	// round's candidates. Scan every bucket, not just this run's.
+	for _, run := range st.Runs {
+		for _, r := range run.Rounds {
+			if r.ActivityID == ownActivityID {
+				continue
+			}
+			if r.SessionID != "" {
+				claimed[r.SessionID] = true
+				continue
+			}
+			if r.Agent == agent {
+				uncorrelated = append(uncorrelated, r.Started)
+			}
 		}
 	}
 	return claimed, uncorrelated

@@ -52,14 +52,14 @@ func inActivityEnv(t *testing.T, probe func(ctx context.Context) error) {
 // shape every claim lookup reads back. The record must not outlive the
 // test: it is keyed by the worktree path alone, so a leftover would leak
 // into later tests sharing the fake home.
-func seedClaims(t *testing.T, worktree string, claims ...RoundAttribution) {
+func seedClaims(t *testing.T, worktree, runID string, claims ...RoundAttribution) {
 	t.Helper()
 	path, err := sessionStatePath(worktree)
 	if err != nil {
 		t.Fatalf("sessionStatePath: %v", err)
 	}
 	t.Cleanup(func() { _ = os.Remove(path) })
-	writeSessionState(path, sessionState{Worktree: worktree, Rounds: claims})
+	writeSessionState(path, sessionState{Worktree: worktree, Runs: map[string]runRecord{runID: {Rounds: claims}}})
 }
 
 // claimBase is the launch instant the claim fixtures carry; every
@@ -101,10 +101,10 @@ func TestClaimRoundWithoutIdentityStillClaims(t *testing.T) {
 
 	claimRound(context.Background(), wt, "claude", RoleDev, "")
 	st, _ := readSessionState(wt)
-	if len(st.Rounds) != 1 {
-		t.Fatalf("record holds %d claims, want 1", len(st.Rounds))
+	if len(st.Runs[""].Rounds) != 1 {
+		t.Fatalf("record holds %d claims, want 1", len(st.Runs[""].Rounds))
 	}
-	c := st.Rounds[0]
+	c := st.Runs[""].Rounds[0]
 	if c.ActivityID != "" || c.Workflow != "" || c.RunID != "" {
 		t.Errorf("identity-less claim = %+v, want empty identity fields", c)
 	}
@@ -113,8 +113,8 @@ func TestClaimRoundWithoutIdentityStillClaims(t *testing.T) {
 	}
 
 	claimRound(context.Background(), wt, "claude", RoleTest, "")
-	if st, _ = readSessionState(wt); len(st.Rounds) != 2 {
-		t.Errorf("record holds %d claims, want 2 — no identity to refresh by", len(st.Rounds))
+	if st, _ = readSessionState(wt); len(st.Runs[""].Rounds) != 2 {
+		t.Errorf("record holds %d claims, want 2 — no identity to refresh by", len(st.Runs[""].Rounds))
 	}
 }
 
@@ -128,12 +128,13 @@ func TestClaimRoundPersistsAndRefreshes(t *testing.T) {
 
 	inActivityEnv(t, func(ctx context.Context) error {
 		info := activity.GetInfo(ctx)
+		runID := info.WorkflowExecution.RunID
 		claimRound(ctx, wt, "claude", RoleDev, "")
 		st, _ := readSessionState(wt)
-		if len(st.Rounds) != 1 {
-			return fmt.Errorf("record holds %d claims, want 1", len(st.Rounds))
+		if len(st.Runs[runID].Rounds) != 1 {
+			return fmt.Errorf("record holds %d claims, want 1", len(st.Runs[runID].Rounds))
 		}
-		c := st.Rounds[0]
+		c := st.Runs[runID].Rounds[0]
 		if c.ActivityID != info.ActivityID {
 			return fmt.Errorf("ActivityID = %q, want the activity's own %q", c.ActivityID, info.ActivityID)
 		}
@@ -150,22 +151,22 @@ func TestClaimRoundPersistsAndRefreshes(t *testing.T) {
 		first := c.Started
 		time.Sleep(2 * time.Millisecond)
 		claimRound(ctx, wt, "claude", RoleDev, "sess-resume")
-		if st, _ = readSessionState(wt); len(st.Rounds) != 1 || st.Rounds[0].SessionID != "sess-resume" {
-			return fmt.Errorf("re-claim = %+v, want one claim seeded with sess-resume", st.Rounds)
+		if st, _ = readSessionState(wt); len(st.Runs[runID].Rounds) != 1 || st.Runs[runID].Rounds[0].SessionID != "sess-resume" {
+			return fmt.Errorf("re-claim = %+v, want one claim seeded with sess-resume", st.Runs[runID].Rounds)
 		}
-		if !st.Rounds[0].Started.After(first) {
-			return fmt.Errorf("re-claim Started = %v, want it refreshed past %v", st.Rounds[0].Started, first)
+		if !st.Runs[runID].Rounds[0].Started.After(first) {
+			return fmt.Errorf("re-claim Started = %v, want it refreshed past %v", st.Runs[runID].Rounds[0].Started, first)
 		}
 
 		// A fresh-start retry re-claims with no seed: the window refreshes,
 		// the correlated id stays.
-		second := st.Rounds[0].Started
+		second := st.Runs[runID].Rounds[0].Started
 		time.Sleep(2 * time.Millisecond)
 		claimRound(ctx, wt, "claude", RoleDev, "")
 		st, _ = readSessionState(wt)
-		if len(st.Rounds) != 1 || st.Rounds[0].SessionID != "sess-resume" || !st.Rounds[0].Started.After(second) {
+		if len(st.Runs[runID].Rounds) != 1 || st.Runs[runID].Rounds[0].SessionID != "sess-resume" || !st.Runs[runID].Rounds[0].Started.After(second) {
 			return fmt.Errorf("third claim = %+v, want the window refreshed past %v with sess-resume kept",
-				st.Rounds, second)
+				st.Runs[runID].Rounds, second)
 		}
 		return nil
 	})
@@ -177,42 +178,43 @@ func TestClaimRoundCapEvictsOldest(t *testing.T) {
 	fakeHome(t)
 	wt := t.TempDir()
 
-	var claims []RoundAttribution
-	for i := 0; i < roundClaimCap; i++ {
-		claims = append(claims, RoundAttribution{
-			ActivityID: fmt.Sprintf("act-%02d", i),
-			Workflow:   "wf",
-			RunID:      fmt.Sprintf("run-%02d", i),
-			Agent:      "claude",
-			Role:       string(RoleDev),
-			Started:    claimBase.Add(time.Duration(i) * time.Minute),
-		})
-	}
-	seedClaims(t, wt, claims...)
-
 	inActivityEnv(t, func(ctx context.Context) error {
+		_, runID := taskLogIdentity(ctx)
+		var claims []RoundAttribution
+		for i := 0; i < roundClaimCap; i++ {
+			claims = append(claims, RoundAttribution{
+				ActivityID: fmt.Sprintf("act-%02d", i),
+				Workflow:   "wf",
+				RunID:      fmt.Sprintf("run-%02d", i),
+				Agent:      "claude",
+				Role:       string(RoleDev),
+				Started:    claimBase.Add(time.Duration(i) * time.Minute),
+			})
+		}
+		seedClaims(t, wt, runID, claims...)
+
 		claimRound(ctx, wt, "pi", RoleDev, "")
+
+		st, _ := readSessionState(wt)
+		if len(st.Runs[runID].Rounds) != roundClaimCap {
+			t.Fatalf("record holds %d claims, want the cap %d", len(st.Runs[runID].Rounds), roundClaimCap)
+		}
+		for _, r := range st.Runs[runID].Rounds {
+			if r.ActivityID == "act-00" {
+				t.Errorf("the oldest claim survived the eviction: %+v", r)
+			}
+		}
+		var landed bool
+		for _, r := range st.Runs[runID].Rounds {
+			if r.Agent == "pi" && r.ActivityID != "" {
+				landed = true
+			}
+		}
+		if !landed {
+			t.Errorf("the incoming claim never landed: %+v", st.Runs[runID].Rounds)
+		}
 		return nil
 	})
-
-	st, _ := readSessionState(wt)
-	if len(st.Rounds) != roundClaimCap {
-		t.Fatalf("record holds %d claims, want the cap %d", len(st.Rounds), roundClaimCap)
-	}
-	for _, r := range st.Rounds {
-		if r.ActivityID == "act-00" {
-			t.Errorf("the oldest claim survived the eviction: %+v", r)
-		}
-	}
-	var landed bool
-	for _, r := range st.Rounds {
-		if r.Agent == "pi" && r.ActivityID != "" {
-			landed = true
-		}
-	}
-	if !landed {
-		t.Errorf("the incoming claim never landed: %+v", st.Rounds)
-	}
 }
 
 // TestRoundAttributionForSelectsTheNewestMatchingClaim pins the CLI-side
@@ -224,7 +226,7 @@ func TestRoundAttributionForSelectsTheNewestMatchingClaim(t *testing.T) {
 	fakeHome(t)
 	wt := t.TempDir()
 
-	seedClaims(t, wt,
+	seedClaims(t, wt, "",
 		RoundAttribution{ActivityID: "1", Workflow: "wf", RunID: "11111111aaaa", Agent: "claude", Role: "dev", Started: claimBase},
 		RoundAttribution{ActivityID: "2", Workflow: "wf", RunID: "11111111bbbb", Agent: "claude", Role: "dev", Started: claimBase.Add(time.Minute)},
 		RoundAttribution{ActivityID: "3", Workflow: "other", RunID: "22222222cccc", Agent: "claude", Role: "dev", Started: claimBase.Add(2 * time.Minute)},
@@ -272,6 +274,7 @@ func TestRoundAttributionByIDMatchesOnlyThisRound(t *testing.T) {
 
 	inActivityEnv(t, func(ctx context.Context) error {
 		wt := t.TempDir()
+		_, runID := taskLogIdentity(ctx)
 		claimRound(ctx, wt, "claude", RoleDev, "")
 
 		claim, ok := roundAttributionByID(ctx, wt)
@@ -287,7 +290,7 @@ func TestRoundAttributionByIDMatchesOnlyThisRound(t *testing.T) {
 		// workflow's workflow id — never matches: the claim is scoped to
 		// the workflow execution too.
 		st, path := readSessionState(wt)
-		st.Rounds[0].Workflow = "someone-elses-workflow"
+		st.Runs[runID].Rounds[0].Workflow = "someone-elses-workflow"
 		writeSessionState(path, st)
 		if _, ok := roundAttributionByID(ctx, wt); ok {
 			return errors.New("a foreign workflow's claim matched this round's activity id")
@@ -316,43 +319,46 @@ func TestRecordClaimSessionCorrelatesByID(t *testing.T) {
 
 	inActivityEnv(t, func(ctx context.Context) error {
 		wt := t.TempDir()
+		_, runID := taskLogIdentity(ctx)
 		claimRound(ctx, wt, "claude", RoleDev, "")
 
 		// A concurrent run's claim shares the record; its correlation must
 		// never move when this round correlates.
 		st, path := readSessionState(wt)
-		st.Rounds = append(st.Rounds, RoundAttribution{
+		run := st.Runs[runID]
+		run.Rounds = append(run.Rounds, RoundAttribution{
 			ActivityID: "sibling", Workflow: "other-wf", RunID: "other-run",
 			Agent: "claude", Role: string(RoleDev), Started: time.Now(),
 		})
+		st.Runs[runID] = run
 		writeSessionState(path, st)
 
 		recordClaimSession(ctx, wt, "sess-live")
 		st, _ = readSessionState(wt)
-		if st.Rounds[0].SessionID != "sess-live" {
-			return fmt.Errorf("own claim SessionID = %q, want sess-live", st.Rounds[0].SessionID)
+		if st.Runs[runID].Rounds[0].SessionID != "sess-live" {
+			return fmt.Errorf("own claim SessionID = %q, want sess-live", st.Runs[runID].Rounds[0].SessionID)
 		}
-		if st.Rounds[1].SessionID != "" {
-			return fmt.Errorf("sibling claim correlated %q, want it untouched", st.Rounds[1].SessionID)
+		if st.Runs[runID].Rounds[1].SessionID != "" {
+			return fmt.Errorf("sibling claim correlated %q, want it untouched", st.Runs[runID].Rounds[1].SessionID)
 		}
 
 		// The round's own latest correlation wins.
 		recordClaimSession(ctx, wt, "sess-newer")
-		if st, _ = readSessionState(wt); st.Rounds[0].SessionID != "sess-newer" {
+		if st, _ = readSessionState(wt); st.Runs[runID].Rounds[0].SessionID != "sess-newer" {
 			return fmt.Errorf("own claim SessionID = %q, want the latest correlation sess-newer",
-				st.Rounds[0].SessionID)
+				st.Runs[runID].Rounds[0].SessionID)
 		}
 
 		// No identity, no correlation: outside this round nothing moves.
 		recordClaimSession(context.Background(), wt, "sess-outside")
-		if st, _ = readSessionState(wt); st.Rounds[0].SessionID != "sess-newer" || st.Rounds[1].SessionID != "" {
-			return fmt.Errorf("an identity-less correlation moved a claim: %+v", st.Rounds)
+		if st, _ = readSessionState(wt); st.Runs[runID].Rounds[0].SessionID != "sess-newer" || st.Runs[runID].Rounds[1].SessionID != "" {
+			return fmt.Errorf("an identity-less correlation moved a claim: %+v", st.Runs[runID].Rounds)
 		}
 
 		// An empty id is a no-op too.
 		recordClaimSession(ctx, wt, "")
-		if st, _ = readSessionState(wt); st.Rounds[0].SessionID != "sess-newer" {
-			return fmt.Errorf("an empty id clobbered the correlation to %q", st.Rounds[0].SessionID)
+		if st, _ = readSessionState(wt); st.Runs[runID].Rounds[0].SessionID != "sess-newer" {
+			return fmt.Errorf("an empty id clobbered the correlation to %q", st.Runs[runID].Rounds[0].SessionID)
 		}
 		return nil
 	})
@@ -500,7 +506,7 @@ func TestWindowTranscriptFor(t *testing.T) {
 		fakeHome(t)
 		wt := t.TempDir()
 		sibling := RoundAttribution{ActivityID: "sib", Agent: "pi", Role: "test", Started: claimBase, SessionID: "sess-fresh"}
-		seedClaims(t, wt, claim, sibling)
+		seedClaims(t, wt, "", claim, sibling)
 		stampAt(t, wt, "sess-fresh", fresh)
 		if _, _, _, ok := WindowTranscriptFor(claim, wt); ok {
 			t.Error("a sibling's correlated session rendered as this round's window, want not-ok")
@@ -513,7 +519,7 @@ func TestWindowTranscriptFor(t *testing.T) {
 		// The sibling started before the candidate: its window reaches
 		// forward over the candidate, so time alone cannot attribute it.
 		sibling := RoundAttribution{ActivityID: "sib", Agent: "claude", Role: "dev", Started: claimBase.Add(10 * time.Minute)}
-		seedClaims(t, wt, claim, sibling)
+		seedClaims(t, wt, "", claim, sibling)
 		stampAt(t, wt, "sess-fresh", fresh)
 		if _, _, _, ok := WindowTranscriptFor(claim, wt); ok {
 			t.Error("a candidate a same-agent sibling could own rendered as this round's, want not-ok")
@@ -522,7 +528,7 @@ func TestWindowTranscriptFor(t *testing.T) {
 		// Control: the sibling started after the candidate, its window
 		// cannot cover it, and the candidate stands.
 		later := RoundAttribution{ActivityID: "sib", Agent: "claude", Role: "dev", Started: claimBase.Add(50 * time.Minute)}
-		seedClaims(t, wt, claim, later)
+		seedClaims(t, wt, "", claim, later)
 		if _, _, _, ok := WindowTranscriptFor(claim, wt); !ok {
 			t.Error("a candidate no sibling could own was refused anyway, want the window")
 		}
@@ -571,7 +577,7 @@ func TestWindowTranscriptFor(t *testing.T) {
 		// it excluded and the own candidate stale, the window reports
 		// nothing rather than the sibling's session.
 		sibling := RoundAttribution{ActivityID: "sib", Agent: "codex", Role: "dev", Started: claimBase, SessionID: codexUUIDA}
-		seedClaims(t, wt, codexClaim, sibling)
+		seedClaims(t, wt, "", codexClaim, sibling)
 		if err := os.Chtimes(own, stale, stale); err != nil {
 			t.Fatal(err)
 		}
@@ -600,7 +606,7 @@ func TestWindowTranscriptFor(t *testing.T) {
 func TestSiblingClaimsSplit(t *testing.T) {
 	fakeHome(t)
 	wt := t.TempDir()
-	seedClaims(t, wt,
+	seedClaims(t, wt, "",
 		RoundAttribution{ActivityID: "own", Agent: "claude", Role: "dev", Started: claimBase, SessionID: "sess-own"},
 		RoundAttribution{ActivityID: "sib-corr", Workflow: "wf", RunID: "r1", Agent: "pi", Role: "test", Started: claimBase, SessionID: "sess-x"},
 		RoundAttribution{ActivityID: "sib-uncorr", Agent: "claude", Role: "dev", Started: claimBase.Add(time.Minute)},
@@ -712,12 +718,13 @@ func TestRecordNewTranscriptCorrelatesTheClaim(t *testing.T) {
 	known := map[string]bool{"sess-old": true}
 
 	inActivityEnv(t, func(ctx context.Context) error {
+		_, runID := taskLogIdentity(ctx)
 		claimRound(ctx, wt, "claude", RoleDev, "")
 		// Rewind the window to a fixed past instant: the fixtures' stamps
 		// then clear it deterministically, whatever the filesystem's
 		// timestamp granularity.
 		st, path := readSessionState(wt)
-		st.Rounds[0].Started = claimBase
+		st.Runs[runID].Rounds[0].Started = claimBase
 		writeSessionState(path, st)
 
 		plantTranscript(t, wt, "sess-new")
@@ -792,7 +799,7 @@ func TestRoundTranscriptMtime(t *testing.T) {
 	t.Run("no identity is nothing", func(t *testing.T) {
 		fakeHome(t)
 		wt := t.TempDir()
-		seedClaims(t, wt, RoundAttribution{ActivityID: "someone-else", Agent: "claude", Role: "dev", Started: claimBase})
+		seedClaims(t, wt, "", RoundAttribution{ActivityID: "someone-else", Agent: "claude", Role: "dev", Started: claimBase})
 		if _, ok := roundTranscriptMtime(context.Background(), wt); ok {
 			t.Error("roundTranscriptMtime answered outside an activity context, want not-ok")
 		}
@@ -802,12 +809,13 @@ func TestRoundTranscriptMtime(t *testing.T) {
 		fakeHome(t)
 		wt := t.TempDir()
 		inActivityEnv(t, func(ctx context.Context) error {
+			_, runID := taskLogIdentity(ctx)
 			claimRound(ctx, wt, "claude", RoleDev, "sess-live")
 			stampAt(t, wt, "sess-live", claimBase.Add(time.Minute))
 			// Rewind the claim's start under the fixture stamp so the
 			// resolution is deterministic on any filesystem.
 			st, path := readSessionState(wt)
-			st.Rounds[0].Started = claimBase
+			st.Runs[runID].Rounds[0].Started = claimBase
 			writeSessionState(path, st)
 
 			at, ok := roundTranscriptMtime(ctx, wt)
@@ -822,9 +830,10 @@ func TestRoundTranscriptMtime(t *testing.T) {
 		fakeHome(t)
 		wt := t.TempDir()
 		inActivityEnv(t, func(ctx context.Context) error {
+			_, runID := taskLogIdentity(ctx)
 			claimRound(ctx, wt, "pi", RoleTest, "")
 			st, path := readSessionState(wt)
-			st.Rounds[0].Started = claimBase
+			st.Runs[runID].Rounds[0].Started = claimBase
 			writeSessionState(path, st)
 			plantPiSession(t, wt, "sess-pi-win")
 
@@ -839,9 +848,10 @@ func TestRoundTranscriptMtime(t *testing.T) {
 		fakeHome(t)
 		wt := t.TempDir()
 		inActivityEnv(t, func(ctx context.Context) error {
+			_, runID := taskLogIdentity(ctx)
 			claimRound(ctx, wt, "claude", RoleDev, "")
 			st, path := readSessionState(wt)
-			st.Rounds[0].Started = claimBase
+			st.Runs[runID].Rounds[0].Started = claimBase
 			writeSessionState(path, st)
 			stampAt(t, wt, "sess-a", claimBase.Add(time.Minute))
 			stampAt(t, wt, "sess-b", claimBase.Add(2*time.Minute))
@@ -1047,11 +1057,11 @@ func TestRunJailedAgentActivityAttributionPreflight(t *testing.T) {
 		// exactly that seeded claim, and it carries no session id —
 		// nothing the refused round could have attributed.
 		st, _ := readSessionState(wt)
-		if len(st.Rounds) != 1 {
-			t.Fatalf("the refused round left %d claim(s) on record, want the one caller-seeded claim", len(st.Rounds))
+		if len(st.Runs[""].Rounds) != 1 {
+			t.Fatalf("the refused round left %d claim(s) on record, want the one caller-seeded claim", len(st.Runs[""].Rounds))
 		}
-		if st.Rounds[0].SessionID != "" {
-			t.Errorf("the refused round claimed session %q, want none", st.Rounds[0].SessionID)
+		if st.Runs[""].Rounds[0].SessionID != "" {
+			t.Errorf("the refused round claimed session %q, want none", st.Runs[""].Rounds[0].SessionID)
 		}
 		for _, call := range readCalls(t, log) {
 			if len(call.Args) > 0 && call.Args[0] == "--worktree" {
