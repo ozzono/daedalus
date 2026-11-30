@@ -51,7 +51,8 @@ Flag reference:
 | `-p, --prefix <prefix>` | fresh `run` | Name the preserved branch `<prefix>/issue-<id>-<timestamp>`, overriding the config's `branch_prefix` |
 | `-cli, --cli <agent>` | fresh `run` | Jailed agent for this run: `claude`, `opencode`, `amp`, `pi`, `aider` (deprecated), `codex` |
 | `-folder, --folder <path>` | fresh `run` (repeatable) | Grant the run read-write access to a host folder, mounted at `.daedalus-folders/<basename>` |
-| `-dep, --depends <workflow-id>` | fresh `run` | Chain the run behind another; it starts from the dependency's preserved branch once that finishes approved. When the dependency stops without approval, the `dependency` config decides: refuse (the default) or release onto `dependency.fallback_branch` when the stopped state is skip-listed |
+| `-dep, --depends <workflow-id>` | fresh `run` | Chain the run behind another; it starts from the dependency's preserved branch once that finishes approved. When the dependency stops without approval, the `dependency` config decides: refuse (the default, parked included) or release onto `dependency.fallback_branch` when the stopped state is skip-listed |
+| `-dep-force, --dep-force` | fresh `run` (with `-dep`) | Release this one chain past a dependency that already stopped without approval — parked, failed, timed out, canceled, terminated — whatever the config's skip flags say. A vanished dependency id still refuses, and the flag is rejected without `-dep/--depends` |
 | `-f, --file <path>` | `run` (fresh and `-a`) | Read the task description from a file (glob-expandable); replaces the `"<prompt>"` argument |
 | `-a, --append <id>` | `run` | Append mode: fold the prompt into an already-running pipeline's next fix round |
 | `--status` | `log` | Print a maintainer-facing status brief instead of the raw log |

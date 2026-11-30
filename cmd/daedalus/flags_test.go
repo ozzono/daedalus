@@ -320,6 +320,61 @@ func TestParseFlagsSkipPreflight(t *testing.T) {
 	}
 }
 
+// TestParseFlagsDepForce pins the forced-release flag's surface: both
+// spellings parse into depForce on a fresh run carrying -dep/--depends, it
+// stays off by default, a fresh run without a dependency is refused (the
+// force means nothing without the chain it forces past), and every other
+// command shape — append mode (the dependency was already resolved or
+// never existed there), a continue, and the non-run commands — is rejected
+// at parse time instead of silently dropping the flag.
+func TestParseFlagsDepForce(t *testing.T) {
+	for _, args := range [][]string{
+		{"--dep-force", "run", "/repo", "42", "-dep", "wf-1", "do it"},
+		{"run", "--dep-force", "/repo", "42", "-dep", "wf-1", "do it"},
+		{"run", "-dep", "wf-1", "-dep-force", "/repo", "42", "do it"},
+	} {
+		f, rest, err := parseFlags(args)
+		if err != nil {
+			t.Errorf("parseFlags(%v): %v", args, err)
+			continue
+		}
+		if !f.depForce {
+			t.Errorf("parseFlags(%v) depForce = false, want true", args)
+		}
+		if !reflect.DeepEqual(rest, []string{"run", "/repo", "42", "do it"}) {
+			t.Errorf("parseFlags(%v) rest = %v, want [run /repo 42 do it]", args, rest)
+		}
+	}
+
+	f, _, err := parseFlags([]string{"run", "/repo", "42", "-dep", "wf-1", "do it"})
+	if err != nil || f.depForce {
+		t.Errorf("parseFlags(run without --dep-force): depForce = %v, err = %v, want false/nil", f.depForce, err)
+	}
+
+	const freshRun = "--dep-force only applies to a fresh run"
+	for _, args := range [][]string{
+		{"run", "-a", "wf-1", "--dep-force", "steer it"},
+		{"--dep-force", "run", "-a", "wf-1", "steer it"},
+		{"continue", "--dep-force", "wf-1", "resume it"},
+		{"--dep-force", "list"},
+		{"log", "--status", "--dep-force", "daedalus-issue-42"},
+	} {
+		if _, _, err := parseFlags(args); err == nil || err.Error() != freshRun {
+			t.Errorf("parseFlags(%v) err = %v, want %q", args, err, freshRun)
+		}
+	}
+
+	const alongside = "--dep-force only applies alongside -dep/--depends"
+	for _, args := range [][]string{
+		{"run", "/repo", "42", "--dep-force", "do it"},
+		{"--dep-force", "run", "/repo", "42", "do it"},
+	} {
+		if _, _, err := parseFlags(args); err == nil || err.Error() != alongside {
+			t.Errorf("parseFlags(%v) err = %v, want %q", args, err, alongside)
+		}
+	}
+}
+
 // TestParseFlagsFolder pins the folder-grant flag surface: -folder/--folder
 // is repeatable and accumulates in argument order (the "=" spelling
 // included), a missing value is a parse error, and the grants are refused

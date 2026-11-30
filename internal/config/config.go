@@ -970,9 +970,12 @@ type DependencyConfig struct {
 	FallbackBranch string `yaml:"fallback_branch"`
 	// SkipParked releases a run past a dependency that ended in a park
 	// (preserved on its aborted branch, resumable with `daedalus
-	// continue`). Default true — a parked dependency is the one stopped
-	// state whose work survives, so its dependent is routinely started
-	// rather than stranded; tri-state like Enabled for the same reason.
+	// continue`). Default false, like every other skip flag: a parked
+	// origin released its dependent onto the fallback branch no approved
+	// dependency delivered (the branch-tail-fmt release, 2026-11-29), so
+	// moving past a park — even one whose work survives — is an explicit
+	// choice: the config flag, or the per-run `-dep-force`. Tri-state
+	// like Enabled for the same reason.
 	SkipParked *bool `yaml:"skip_parked,omitempty"`
 	// SkipFailed releases past a dependency whose workflow failed. Default
 	// false: a failed dependency produced nothing to build on.
@@ -991,10 +994,11 @@ func (d DependencyConfig) EnabledOrDefault() bool {
 	return d.Enabled == nil || *d.Enabled
 }
 
-// SkipParkedOrDefault reports the effective skip_parked: true unless an
-// explicit false was loaded (the default — nil — is on).
+// SkipParkedOrDefault reports the effective skip_parked: false unless an
+// explicit true was loaded (the default — nil — is off, like every other
+// skip flag).
 func (d DependencyConfig) SkipParkedOrDefault() bool {
-	return d.SkipParked == nil || *d.SkipParked
+	return d.SkipParked != nil && *d.SkipParked
 }
 
 // ReleasePosture reports whether the section can release a dependent run

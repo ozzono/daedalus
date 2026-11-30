@@ -1540,13 +1540,22 @@ func (r *pipelineRun) finalize() (string, error) {
 // dependencyReleases reports whether a dependency that stopped in state —
 // the gate's probe status, "parked" for a completed workflow carrying the
 // park marker — releases the waiting run onto the fallback branch instead
-// of failing it. The section must be in release posture (enabled, a
-// fallback branch resolved at start — the zero value keeps the historical
-// refusal, replay-safe) and the state in the skip set the section's flags
-// select. A paused dependency is outside every skip set: it has not
-// stopped, so the gate keeps waiting; a vanished id ("not found") is a
-// broken submit, never a state to release past.
-func dependencyReleases(d config.DependencyConfig, state string) bool {
+// of failing it. Without force, the section must be in release posture
+// (enabled, a fallback branch resolved at start — the zero value keeps the
+// historical refusal, replay-safe) and the state in the skip set the
+// section's flags select. Under force (`run -dep-force`, the per-run
+// override) every stopped state releases whatever the section says; a
+// paused dependency and a vanished id ("not found") stay outside even the
+// force set — paused has not stopped, and a vanished id is a broken
+// submit, never a state to release past.
+func dependencyReleases(d config.DependencyConfig, state string, force bool) bool {
+	if force {
+		switch state {
+		case "parked", "failed", "timed out", "canceled", "terminated":
+			return true
+		}
+		return false
+	}
 	if !d.ReleasePosture() {
 		return false
 	}
@@ -1635,10 +1644,13 @@ func (r *pipelineRun) awaitDependency() error {
 				if probe.Completed {
 					state = "parked"
 				}
-				if dependencyReleases(r.input.Dependency, state) {
+				if dependencyReleases(r.input.Dependency, state, r.input.DepForce) {
+					if r.input.Dependency.FallbackBranch == "" {
+						return fmt.Errorf("dependency %s %s — the forced release has nowhere to land: dependency.fallback_branch is empty and none was resolved at submit; set dependency.fallback_branch and re-submit", dep, state)
+					}
 					r.setStatus(StatusRunning)
 					r.logger.Info("Dependency stopped without approval; releasing onto the fallback branch",
-						"Dependency", dep, "State", state, "FallbackBranch", r.input.Dependency.FallbackBranch)
+						"Dependency", dep, "State", state, "FallbackBranch", r.input.Dependency.FallbackBranch, "Forced", r.input.DepForce)
 					r.worktreeInput.BaseBranch = r.input.Dependency.FallbackBranch
 					return nil
 				}

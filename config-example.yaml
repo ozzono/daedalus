@@ -911,21 +911,25 @@ ai_memory:
 # and names this key as the fix); an explicitly set branch is verified to
 # exist at submit, so a typo fails the run before the dependency gate
 # instead of after it; the resolved name is frozen into the run,
-# so a config edit cannot retarget an in-flight chain. skip_parked defaults
-# true: a parked dependency is the one stopped state whose work survives on
-# its aborted branch (resumable with "daedalus continue"), so its
-# dependent routinely starts rather than strands. skip_failed, skip_stuck
-# (the dependency ran past its timeouts and was killed), and skip_canceled
-# (canceled or terminated) default false — a dependency that died those
-# ways produced nothing to build on, and releasing past one is an explicit
-# choice. A paused dependency is outside every skip set: it has not
+# so a config edit cannot retarget an in-flight chain. Every skip flag —
+# skip_parked included — defaults false: a dependency that stopped without
+# approval refuses the chain by default, even a parked one whose work
+# survives on its aborted branch (resumable with "daedalus continue") —
+# a dependent released past a park starts from a fallback branch no
+# approved dependency delivered. Moving past one anyway is an explicit
+# choice: the flags here, or the per-run "-dep-force", which releases a
+# single chain past any stopped state whatever this section says.
+# skip_failed, skip_stuck (the dependency ran past its timeouts and was
+# killed), and skip_canceled (canceled or terminated) default false for
+# the same reason — a dependency that died those ways produced nothing to
+# build on. A paused dependency is outside every skip set: it has not
 # stopped, so the gate waits and logs the unpause line
 # ("temporal workflow unpause"). enabled: false restores the unconditional
 # refusal whatever the other fields say.
 dependency:
   enabled: true
   fallback_branch: ""
-  skip_parked: true
+  skip_parked: false
   skip_failed: false
   skip_stuck: false
   skip_canceled: false

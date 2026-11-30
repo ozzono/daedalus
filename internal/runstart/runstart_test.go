@@ -532,6 +532,34 @@ func TestStartDispatch(t *testing.T) {
 		}
 	})
 
+	t.Run("a forced chain resolves the fallback even with the section disabled", func(t *testing.T) {
+		// `run -dep-force` must release past a stop with somewhere to land,
+		// so the submit resolves the invocation branch whatever the section
+		// says — and the force flag itself travels in the workflow input,
+		// where the gate applies it.
+		repo := gitRepo(t, "main")
+		fake := &fakeFrontend{describes: map[string]*workflowservice.DescribeWorkflowExecutionResponse{
+			"startq-dep": describeRunning("startq-dep", "startq"),
+		}}
+		cfg := startFake(t, fake)
+		disabled := false
+		cfg.Dependency.Enabled = &disabled
+
+		req := valid(repo)
+		req.Depends = "startq-dep"
+		req.DepForce = true
+		if _, err := Start(cfg, req); err != nil {
+			t.Fatalf("Start(forced dep): %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if !in.DepForce {
+			t.Error("input DepForce = false, want the submit's force carried into the workflow")
+		}
+		if in.Dependency.FallbackBranch != "main" {
+			t.Errorf("input fallback branch = %q, want the invocation branch main — a forced release needs somewhere to land", in.Dependency.FallbackBranch)
+		}
+	})
+
 	t.Run("an explicit fallback branch is verified before dispatch", func(t *testing.T) {
 		repo := gitRepo(t, "main")
 		fake := &fakeFrontend{}
@@ -902,10 +930,13 @@ func describeRunning(id, queue string) *workflowservice.DescribeWorkflowExecutio
 // latter — and only that — as ErrDependencyNotFound); a foreign-queue id is
 // refused; anything in flight (running, continued, paused) passes; an
 // approved completion passes; a terminal stop without approval is the
-// broken-chain refusal unless the config is in release posture; a parked
-// completion is broken in gate posture even though Temporal calls it
-// Completed; and a server failure that is not absence comes back plainly,
-// never dressed as the usage error.
+// broken-chain refusal unless the config is in release posture or the
+// submit carries `run -dep-force` (which waives the already-broken
+// refusals but is not a license for a broken submit — an absent id and a
+// foreign queue refuse under force too); a parked completion is broken in
+// gate posture even though Temporal calls it Completed; and a server
+// failure that is not absence comes back plainly, never dressed as the
+// usage error.
 func TestPreflightDependency(t *testing.T) {
 	parkedResult := workflows.ParkedResult("reviewer halted the run")
 
@@ -944,20 +975,27 @@ func TestPreflightDependency(t *testing.T) {
 		status    enums.WorkflowExecutionStatus
 		result    string
 		release   bool // cfg.Dependency.FallbackBranch preset → release posture
+		force     bool // the submit's -dep-force
 		wantErr   string
 		wantUsage bool // ErrDependencyNotFound expected
 	}{
-		{"a running dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", false, "", false},
-		{"a continued dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, "", false, "", false},
-		{"a paused dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_PAUSED, "", false, "", false},
-		{"an approved completion passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, "main", false, "", false},
-		{"a parked completion is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, false, "completed parked", false},
-		{"a parked completion releases in release posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, true, "", false},
-		{"a failed dependency is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", false, "Failed", false},
-		{"a failed dependency releases in release posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", true, "", false},
-		{"a canceled dependency is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", false, "Canceled", false},
-		{"a foreign-queue dependency is refused", "startq-dep", "otherq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", true, "task queue", false},
-		{"an absent dependency is the usage error", "startq-dep", "", 0, "", false, "not found", true},
+		{"a running dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", false, false, "", false},
+		{"a continued dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, "", false, false, "", false},
+		{"a paused dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_PAUSED, "", false, false, "", false},
+		{"an approved completion passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, "main", false, false, "", false},
+		{"a parked completion is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, false, false, "completed parked", false},
+		{"a parked completion releases in release posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, true, false, "", false},
+		{"a failed dependency is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", false, false, "Failed", false},
+		{"a failed dependency releases in release posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", true, false, "", false},
+		{"a canceled dependency is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", false, false, "Canceled", false},
+		{"a foreign-queue dependency is refused", "startq-dep", "otherq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", true, false, "task queue", false},
+		{"an absent dependency is the usage error", "startq-dep", "", 0, "", false, false, "not found", true},
+		{"force releases a parked completion in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, false, true, "", false},
+		{"force releases a failed dependency in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", false, true, "", false},
+		{"force releases a canceled dependency in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", false, true, "", false},
+		{"force releases a timed-out dependency in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, "", false, true, "", false},
+		{"force does not license an absent id", "startq-dep", "", 0, "", false, true, "not found", true},
+		{"force does not license a foreign queue", "startq-dep", "otherq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", false, true, "task queue", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -975,7 +1013,7 @@ func TestPreflightDependency(t *testing.T) {
 				cfg.Dependency.FallbackBranch = "main"
 			}
 
-			err := PreflightDependency(mustClient(t, cfg), cfg, "startq-new", "startq-dep")
+			err := PreflightDependency(mustClient(t, cfg), cfg, "startq-new", "startq-dep", c.force)
 			if c.wantErr == "" {
 				if err != nil {
 					t.Fatalf("PreflightDependency() = %v, want nil", err)
@@ -994,7 +1032,7 @@ func TestPreflightDependency(t *testing.T) {
 	t.Run("a run cannot depend on itself", func(t *testing.T) {
 		fake := &fakeFrontend{}
 		cfg := startFake(t, fake)
-		err := PreflightDependency(mustClient(t, cfg), cfg, "startq-self", "startq-self")
+		err := PreflightDependency(mustClient(t, cfg), cfg, "startq-self", "startq-self", false)
 		if err == nil || !strings.Contains(err.Error(), "own id") {
 			t.Fatalf("PreflightDependency(self) = %v, want the self-reference refusal", err)
 		}
@@ -1010,7 +1048,7 @@ func TestPreflightDependency(t *testing.T) {
 		// that just failed.
 		fake := &fakeFrontend{describeFailure: status.Error(codes.Unavailable, "frontend down")}
 		cfg := startFake(t, fake)
-		err := PreflightDependency(mustClient(t, cfg), cfg, "startq-new", "startq-dep")
+		err := PreflightDependency(mustClient(t, cfg), cfg, "startq-new", "startq-dep", false)
 		if err == nil {
 			t.Fatal("PreflightDependency(failing server) = nil, want an error")
 		}

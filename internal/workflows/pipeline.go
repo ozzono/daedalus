@@ -185,6 +185,16 @@ type PipelineInput struct {
 	// the empty FallbackBranch refuses, replay-safe in the loud direction
 	// like every zero-value fallback here.
 	Dependency config.DependencyConfig
+	// DepForce, set by `run -dep-force` on a fresh run, releases this run
+	// past a dependency that already stopped without approval — parked,
+	// failed, timed out, canceled, terminated — whatever the section's
+	// skip flags say (dependencyReleases' force set); a vanished
+	// dependency id ("not found") still fails the run, and so does a
+	// forced release with no fallback branch to land on. The decision is
+	// made once, at the fresh run's start, and travels with the run like
+	// the skip flags. False — every run before the field existed, and
+	// every run without the flag — keeps the skip-flag table, replay-safe.
+	DepForce bool
 	// SlimParseSalvageTimeout bounds the slim parse-salvage activity —
 	// both its Temporal StartToCloseTimeout and, carried on the activity
 	// input, the parsing-AI HTTP request deadline, so the outer window is

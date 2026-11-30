@@ -138,12 +138,13 @@ func TestStageHandsProviderUnstageableShapes(t *testing.T) {
 
 // TestStageHandsProviderStagesOpenaiConfig pins the openai-wire bridge:
 // any openai export selects the openai wire and stages a provider-only
-// config into the worktree scratch — with the /v1 tail stripped so hands
-// (which appends /v1/chat/completions itself) dials the same URL the
-// SDK-convention agents dial from the shared section, the key landing
-// literally (hands shows no env-template expansion — the exposure is the
-// 0600 git-excluded scratch file, never a review diff), and hands's own
-// `config init` defaults for the numeric knobs.
+// config into the worktree scratch — with the url staged verbatim (hands
+// dials <base>/chat/completions on a version-rooted base, so the shared
+// openai.url needs no surgery: stripping the /v1 tail would strand a
+// /v1-tailed provider with a bare base), the key landing literally (hands
+// shows no env-template expansion — the exposure is the 0600 git-excluded
+// scratch file, never a review diff), and hands's own `config init`
+// defaults for the numeric knobs.
 func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 	t.Run("keyed backend stages the literal key and hands's own defaults", func(t *testing.T) {
 		wt := gitRepo(t)
@@ -158,8 +159,8 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 		if f.Provider.Type != "openai" {
 			t.Errorf("provider.type = %q, want openai", f.Provider.Type)
 		}
-		if f.Provider.URL != "https://llm.example" {
-			t.Errorf("provider.url = %q, want the /v1 tail stripped", f.Provider.URL)
+		if f.Provider.URL != "https://llm.example/v1" {
+			t.Errorf("provider.url = %q, want it staged verbatim — the version-rooted base hands appends /chat/completions to", f.Provider.URL)
 		}
 		if f.Provider.Key != "sk-secret-do-not-stage" {
 			t.Errorf("provider.key = %q, want the literal value — hands has no env-template expansion", f.Provider.Key)
@@ -231,8 +232,8 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 			t.Fatalf("stageHandsProvider: %v", err)
 		}
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.URL != "http://localhost:4000" {
-			t.Errorf("provider.url = %q, want OPENAI_API_BASE's value with the /v1 tail stripped", f.Provider.URL)
+		if f.Provider.URL != "http://localhost:4000/v1" {
+			t.Errorf("provider.url = %q, want OPENAI_API_BASE's value staged verbatim", f.Provider.URL)
 		}
 	})
 
@@ -246,7 +247,7 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 			t.Fatalf("stageHandsProvider: %v", err)
 		}
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.URL != "https://primary.example" {
+		if f.Provider.URL != "https://primary.example/v1" {
 			t.Errorf("provider.url = %q, want OPENAI_BASE_URL's value", f.Provider.URL)
 		}
 	})
@@ -265,7 +266,7 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("a trailing slash before the /v1 tail still strips", func(t *testing.T) {
+	t.Run("a trailing slash stages verbatim too", func(t *testing.T) {
 		wt := gitRepo(t)
 		if err := stageHandsProvider(handsEnv(
 			"OPENAI_BASE_URL=https://llm.example/v1/",
@@ -274,8 +275,36 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 			t.Fatalf("stageHandsProvider: %v", err)
 		}
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.URL != "https://llm.example" {
-			t.Errorf("provider.url = %q, want https://llm.example", f.Provider.URL)
+		if f.Provider.URL != "https://llm.example/v1/" {
+			t.Errorf("provider.url = %q, want it staged verbatim — no trimming of any kind", f.Provider.URL)
+		}
+	})
+
+	// The named provider shapes of the verbatim contract — a version root
+	// sitting mid-path, a compatibility endpoint, an export already
+	// carrying the method path, and a multi-segment relay path: hands
+	// appends /chat/completions to whatever base the env supplies, so
+	// none of these may be trimmed, rewritten, or re-rooted.
+	t.Run("named provider shapes stage verbatim", func(t *testing.T) {
+		for _, url := range []string{
+			"https://api.z.ai/api/coding/paas/v4",
+			"https://api.cohere.com/compatibility/v1",
+			"https://relay.example/v1/chat/completions",
+			"http://127.0.0.1:9000/relay/worker/openai/api/coding/paas/v4",
+		} {
+			t.Run(url, func(t *testing.T) {
+				wt := gitRepo(t)
+				if err := stageHandsProvider(handsEnv(
+					"OPENAI_BASE_URL="+url,
+					"OPENAI_MODEL=glm",
+				), wt); err != nil {
+					t.Fatalf("stageHandsProvider: %v", err)
+				}
+				f, _ := readStagedHandsConfig(t, wt)
+				if f.Provider.URL != url {
+					t.Errorf("provider.url = %q, want %q staged verbatim", f.Provider.URL, url)
+				}
+			})
 		}
 	})
 
@@ -284,9 +313,8 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 	// is the whitespace-preceded '#' (binary-probed 2026-10-25 —
 	// https://llm.example/v1 #frag loads as https://llm.example/v1) and
 	// other structure-significant characters, while a bare mid-word '#'
-	// does not truncate. The /v1 strip is a suffix match and cannot fire
-	// once a fragment trails the /v1, so the staged value carries the
-	// tail verbatim.
+	// does not truncate. The staged value carries the tail and the
+	// fragment verbatim.
 	t.Run("a fragment-bearing url stages quoted", func(t *testing.T) {
 		wt := gitRepo(t)
 		if err := stageHandsProvider(handsEnv(
@@ -308,8 +336,7 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 	// unquoted writer emits a plain scalar whose ' #' starts a comment —
 	// hands's loader loads it as https://llm.example/v1, fragment gone
 	// (binary-probed 2026-10-25) — so the decoded assertion alone fails
-	// on a revert, while the quoted writer passes both halves. The value
-	// ends in '#frag', so the /v1 suffix strip cannot fire here either.
+	// on a revert, while the quoted writer passes both halves.
 	t.Run("a whitespace-preceded fragment stages quoted and decodes whole", func(t *testing.T) {
 		wt := gitRepo(t)
 		if err := stageHandsProvider(handsEnv(
@@ -327,8 +354,8 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 		}
 	})
 
-	// The strip composes on the URL only — a slashed model id must stage
-	// verbatim or hands would select a model that does not exist.
+	// A slashed model id must stage verbatim or hands would select a
+	// model that does not exist.
 	t.Run("slashed model id survives", func(t *testing.T) {
 		wt := gitRepo(t)
 		if err := stageHandsProvider(handsEnv(
@@ -358,7 +385,7 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 			t.Fatalf("stageHandsProvider: %v", err)
 		}
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.Type != "openai" || f.Provider.URL != "https://open.example" || f.Provider.Model != "glm" {
+		if f.Provider.Type != "openai" || f.Provider.URL != "https://open.example/v1" || f.Provider.Model != "glm" {
 			t.Errorf("staged provider = %+v, want the openai family's values", f.Provider)
 		}
 		if f.Provider.Key == "sk-a" {
@@ -859,10 +886,11 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 		if !slices.Equal(argvRiders, roundEnvRiders(calls[0].Env)) {
 			t.Errorf("hands rider segment %v, want the generic vouched riders %v exactly", argvRiders, roundEnvRiders(calls[0].Env))
 		}
-		// The bytes the jailed hands would read carry the bridge, with
-		// the /v1 tail stripped.
+		// The bytes the jailed hands would read carry the bridge, the url
+		// verbatim (the version-rooted base hands appends /chat/completions
+		// to).
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example" || f.Provider.Key != "sk-local" || f.Provider.Model != "glm-selfhost" {
+		if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example/v1" || f.Provider.Key != "sk-local" || f.Provider.Model != "glm-selfhost" {
 			t.Errorf("staged provider = %+v, want the round's openai wiring", f.Provider)
 		}
 		assertHandsScratchExcluded(t, wt)
@@ -915,7 +943,7 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 			},
 		), "ai-jail")
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example" {
+		if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example/v1" {
 			t.Errorf("staged provider = %+v, want the resumed round staged too", f.Provider)
 		}
 	})
