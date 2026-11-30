@@ -533,13 +533,14 @@ func (r *Registry) Views() []RegistrationView {
 
 // Relay is the loopback proxy: the metrics daemon owns its lifecycle.
 type Relay struct {
-	ledger   *Ledger
-	registry *Registry
-	captures Captures
-	pool     *Pool // nil = no managed pool wired; every pool face answers off
-	started  time.Time
-	srv      *http.Server
-	listener net.Listener
+	ledger     *Ledger
+	registry   *Registry
+	captures   Captures
+	pool       *Pool // nil = no managed pool wired; every pool face answers off
+	rotateKeys bool  // the --rotate-keys drain ordering, propagated to a wired pool at Start
+	started    time.Time
+	srv        *http.Server
+	listener   net.Listener
 }
 
 // Option is a Start extension.
@@ -551,6 +552,16 @@ type Option func(*Relay)
 // is the pre-pool relay, byte for byte (D2 default off).
 func WithPool(p *Pool) Option {
 	return func(r *Relay) { r.pool = p }
+}
+
+// WithRotateKeys turns the pool's window-drain ordering on (the dash's
+// --rotate-keys): acquire serves the eligible key nearest its declared
+// quota boundary first — use-it-or-lose-it draining toward the refresh —
+// instead of the preferred head + redirect ladder. No pool wired, it is
+// the same no-op WithPool's absence is; off (the default) the pool keeps
+// today's order exactly.
+func WithRotateKeys(enabled bool) Option {
+	return func(r *Relay) { r.rotateKeys = enabled }
 }
 
 // Start binds the relay on 127.0.0.1:port and serves it until Close. The
@@ -579,8 +590,10 @@ func Start(port int, ledger *Ledger, registry *Registry, opts ...Option) (*Relay
 	}
 	// The relay owns the dry state (D25), so the relay runs the reprobe
 	// loop when a pool is wired — started with the listener, stopped at
-	// close.
+	// close. The rotate option propagates here, after every option has
+	// landed, so the two options' order on the Start call never matters.
 	if r.pool != nil {
+		r.pool.rotateKeys = r.rotateKeys
 		r.pool.beginProbes()
 	}
 	// Close goes through the server so Serve exits on http.ErrServerClosed

@@ -400,6 +400,14 @@ func main() {
 		// are contradictory and cannot be combined.
 		noAuth := false
 		resetPw := false
+		// --rotate-keys (parsed above, dash-scoped) is a daemon-boot flag:
+		// start/restart hand it to the detached child's argv so the
+		// flag survives the re-exec, and foreground passes it straight
+		// through — anywhere else it would silently no-op.
+		var childFlags []string
+		if configPath.rotateKeys {
+			childFlags = append(childFlags, "--rotate-keys")
+		}
 		if action == "start" || action == "restart" {
 			for _, a := range args[min(2, len(args)):] {
 				switch a {
@@ -426,7 +434,7 @@ func main() {
 		}
 		switch action {
 		case "start":
-			if err := metricsStart(cfg, configPath.configPath, noAuth, resetPw); err != nil {
+			if err := metricsStart(cfg, configPath.configPath, noAuth, resetPw, childFlags...); err != nil {
 				fail("dash start", err)
 			}
 		case "stop":
@@ -434,7 +442,7 @@ func main() {
 				fail("dash stop", err)
 			}
 		case "restart":
-			if err := metricsRestart(cfg, configPath.configPath, noAuth, resetPw); err != nil {
+			if err := metricsRestart(cfg, configPath.configPath, noAuth, resetPw, childFlags...); err != nil {
 				fail("dash restart", err)
 			}
 		case "status":
@@ -448,7 +456,7 @@ func main() {
 		case "foreground":
 			// Run attached to this terminal — the daemon child's mode, and
 			// the way to debug a daemon that will not start.
-			if err := runMetricsDaemon(cfg); err != nil {
+			if err := runMetricsDaemon(cfg, configPath.rotateKeys); err != nil {
 				fail("dash", err)
 			}
 			if os.Getenv(daemonEnv) == "1" {
