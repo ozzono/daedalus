@@ -247,8 +247,9 @@ func parsePiUsage(stdout string) (usage Usage) {
 // so nothing the model says can forge it), usage (one per provider
 // request), tool_call, tool_result, delivered / partial (payload.payload —
 // the forced delivery tool's arguments), and failed (class retriable /
-// no-delivery / terminal + reason). partial's exact payload shape is
-// probe-owed (never observed live); it decodes through the same delivery
+// stuck / no-delivery / delivery-invalid / terminal + reason). partial's
+// exact payload shape is probe-owed (never observed live); it decodes
+// through the same delivery
 // struct, and a shape drift degrades to an empty summary — the caller's
 // raw-stdout fallback — never a wrong one.
 type handsEvent struct {
@@ -294,6 +295,18 @@ type handsDelivery struct {
 	Summary      string   `json:"summary"`
 	FilesChanged []string `json:"files_changed"`
 	Content      string   `json:"content"`
+}
+
+// handsToolCall is the kind "tool_call" payload: the call envelope with
+// the invoked tool's name and its raw arguments object (shape
+// probe-settled from the 2026-11-30 delivery-invalid strand:
+// {"call":{"id":"...","name":"deliver","args":{...}}}). Args stays raw —
+// each consumer decodes only the fields it needs.
+type handsToolCall struct {
+	Call struct {
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
+	} `json:"call"`
 }
 
 // parseHandsStream is parseAgentStream for hands's --format json event
@@ -390,9 +403,9 @@ func parseRoundOutput(agent, stdout string) (thinking, text, session string, usa
 // per request under a persistent 500 and under a mid-stream connection
 // drop alike, emits no failed event at all; a refused connection or an
 // exhausted-retry 500 surfaces as class retriable; the other observed
-// classes are round-level — "no-delivery" (handsNoDelivery), the loop
-// guard (handsStuck), and "terminal", a response hands could not use —
-// and stay off the api-error report). One rider reclassifies at this
+// classes are round-level — "no-delivery" and "delivery-invalid"
+// (handsNoDelivery), the loop guard (handsStuck), and "terminal", a
+// response hands could not use — and stay off the api-error report). One rider reclassifies at this
 // boundary: a non-retriable failed event whose reason carries a transient
 // provider serving signature (transientProviderReason) reports anyway —
 // the harness cannot know a serving stack's transient vocabulary, and the
@@ -646,7 +659,8 @@ func authConfigRejection(reason string) bool {
 // totality reason: a failed event is stream-terminal (the process exits
 // right after it), so no later clean event can exist to clear it. Every
 // other class stays untracked here: retriable belongs to agentAPIError,
-// no-delivery to handsNoDelivery, the rest to the generic failure path.
+// no-delivery and delivery-invalid to handsNoDelivery, the rest to the
+// generic failure path.
 func handsStuck(stdout string) string {
 	reason := ""
 	for line := range strings.SplitSeq(stdout, "\n") {
@@ -661,18 +675,27 @@ func handsStuck(stdout string) string {
 	return reason
 }
 
-// handsNoDelivery is handsStuck for the deliver contract's other watchdog
-// class: the failed event carrying class "no-delivery" — hands's verdict
+// handsNoDelivery is handsStuck for the deliver contract's watchdog
+// family: the failed event carrying class "no-delivery" — hands's verdict
 // that every model turn completed but none ended in the forced delivery
 // tool call, so its no-tool-call strike budget killed the round with the
 // turns' prose stranded in the stream (the strike count rides the
-// reason). Same composite, same parse-from-the-class-field shape, same
-// last-wins totality argument as handsStuck — a failed event is
-// stream-terminal, so nothing can clear it. The classes are mutually
-// exclusive (one class per terminal event), so a stream can never hit
-// both parsers. Every other class stays untracked here: stuck belongs to
-// handsStuck, retriable to agentAPIError, the rest to the generic failure
-// path.
+// reason) — or the same family's schema-refusal face, class
+// "delivery-invalid": the delivery came but violated the deliver
+// contract's schema, and the second refusal is terminal (live-proven
+// 2026-11-30 on a "payload.files_changed is not a array" fumble), the
+// provider healthy throughout, the round's prose stranded in the stream
+// the same way. Both classes mean the model's output never made it
+// through the delivery contract, so they mint the same sentinel
+// (ErrAgentNoDelivery, wrapped unchanged by the caller — every existing
+// consumer fires) with the same composite, "class <matched class>:
+// <reason>", the matched class named verbatim so the logs stay truthful.
+// Same parse-from-the-class-field shape, same last-wins totality argument
+// as handsStuck — a failed event is stream-terminal, so nothing can clear
+// it. The classes are mutually exclusive (one class per terminal event),
+// so a stream can never hit both parsers. Every other class stays
+// untracked here: stuck belongs to handsStuck, retriable to
+// agentAPIError, the rest to the generic failure path.
 func handsNoDelivery(stdout string) string {
 	reason := ""
 	for line := range strings.SplitSeq(stdout, "\n") {
@@ -680,23 +703,29 @@ func handsNoDelivery(stdout string) string {
 		if json.Unmarshal([]byte(line), &e) != nil {
 			continue
 		}
-		if e.Kind == "failed" && e.Payload.Class == "no-delivery" {
-			reason = "class no-delivery: " + e.Payload.Reason
+		if e.Kind == "failed" && (e.Payload.Class == "no-delivery" || e.Payload.Class == "delivery-invalid") {
+			reason = "class " + e.Payload.Class + ": " + e.Payload.Reason
 		}
 	}
 	return reason
 }
 
-// handsTextEvents returns the text of a hands round's last text event —
-// the prose turns the deliver contract refused, which survive only in the
-// stream when the watchdog kills the round before any delivery (the
-// stranded plan a salvage feeds onward; parseHandsStream never surfaces
-// it, its text return being the delivered summary alone). The last
-// non-empty event wins, never a concatenation: the strikes regenerate the
-// same prose (live-proven byte-identical across a watchdog's two
-// strikes), so joining them would hand the consumer a duplicated plan,
-// and the final turn is the round's last word under the recovery nudge.
-// The payload shape is probe-settled live: the prose rides flat on the
+// handsTextEvents returns the text of a hands round's last substantive
+// output — the prose the deliver contract refused, which survives only in
+// the stream when the kill lands before any accepted delivery (the
+// stranded plan or review a salvage feeds onward; parseHandsStream never
+// surfaces it, its text return being the delivered summary alone). The
+// candidates are the text events' prose (payload.text) and the refused
+// deliver tool calls' passthrough content (payload.call.args.content — a
+// delivery-invalid kill's authoritative deliverable rides the delivery
+// the contract rejected, not the narration around it), and the last
+// candidate non-blank after trimming wins, never a concatenation: the
+// strikes regenerate the same prose (live-proven byte-identical across a
+// watchdog's two strikes), so joining them would hand the consumer a
+// duplicated plan, and the winner is the round's last word. Blank-only
+// events never win — the live delivery-invalid kill's last text event was
+// bare whitespace over the refused delivery's full review. The text
+// payload shape is probe-settled live: the prose rides flat on the
 // payload (payload.text, the level failed carries class and reason at),
 // decoded first; the deeper shapes — the body under a nested payload
 // key, then a bare JSON string payload — stay as drift fallbacks, and a
@@ -709,26 +738,63 @@ func handsTextEvents(stdout string) string {
 	text := ""
 	for line := range strings.SplitSeq(stdout, "\n") {
 		var e handsEvent
-		if json.Unmarshal([]byte(line), &e) != nil || e.Kind != "text" {
+		if json.Unmarshal([]byte(line), &e) != nil {
 			continue
 		}
-		// The probe-proven shape: the prose flat on the payload.
-		if e.Payload.Text != "" {
-			text = e.Payload.Text
+		var candidate string
+		switch e.Kind {
+		case "text":
+			// The probe-proven shape: the prose flat on the payload.
+			candidate = e.Payload.Text
+			// The drift fallbacks: the body one nesting level deeper,
+			// then a bare JSON string payload.
+			if candidate == "" {
+				var body struct {
+					Text string `json:"text"`
+				}
+				if err := json.Unmarshal(e.Payload.Payload, &body); err == nil && body.Text != "" {
+					candidate = body.Text
+				}
+			}
+			if candidate == "" {
+				var s string
+				if err := json.Unmarshal(e.Payload.Payload, &s); err == nil {
+					candidate = s
+				}
+			}
+		case "tool_call":
+			// A refused delivery is salvage prose only when it is the
+			// forced deliver tool's call. The call rides flat on the
+			// payload object ({"kind":"tool_call","payload":{"call":
+			// {...}}}, probe-settled), not under a nested payload key,
+			// so the raw payload bytes come from a re-unmarshal of the
+			// line — the typed struct has no RawMessage at this level.
+			var envelope struct {
+				Payload json.RawMessage `json:"payload"`
+			}
+			var tc handsToolCall
+			if json.Unmarshal([]byte(line), &envelope) != nil ||
+				json.Unmarshal(envelope.Payload, &tc) != nil ||
+				tc.Call.Name != "deliver" {
+				continue
+			}
+			// Content-only decode: the refused args can carry
+			// schema-invalid siblings (the live kill's files_changed
+			// was a string where the contract wants an array — the
+			// field that triggered the class), and the full
+			// handsDelivery decode errors on exactly that field.
+			var d struct {
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(tc.Call.Args, &d) == nil {
+				candidate = d.Content
+			}
+		default:
 			continue
 		}
-		// The drift fallbacks: the body one nesting level deeper, then a
-		// bare JSON string payload.
-		var body struct {
-			Text string `json:"text"`
-		}
-		if err := json.Unmarshal(e.Payload.Payload, &body); err == nil && body.Text != "" {
-			text = body.Text
-			continue
-		}
-		var s string
-		if err := json.Unmarshal(e.Payload.Payload, &s); err == nil && s != "" {
-			text = s
+		// Last non-blank candidate wins, by stream position.
+		if strings.TrimSpace(candidate) != "" {
+			text = candidate
 		}
 	}
 	return text
