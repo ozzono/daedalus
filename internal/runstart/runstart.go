@@ -106,6 +106,15 @@ type Request struct {
 	// unset — opting a form submit into an unvalidated baseline is a
 	// deliberate act that belongs on the command line.
 	SkipPreflight bool
+	// DepForce carries `run -dep-force`: the run releases past a
+	// dependency that already stopped without approval — parked, failed,
+	// timed out, canceled, terminated — whatever the config's skip flags say (the
+	// fallback branch is resolved even with the section disabled, since a
+	// forced release needs somewhere to land). A vanished dependency id
+	// still refuses. The dashboard leaves it unset — moving a chain past
+	// a stopped dependency is a deliberate act that belongs on the
+	// command line.
+	DepForce bool
 }
 
 // Run names the execution a Start started.
@@ -347,16 +356,18 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		workflowID = fmt.Sprintf("%s-%s-%s", cfg.Temporal.TaskQueue, req.WorkflowName, req.IssueID)
 	}
 	if req.Depends != "" {
-		// Resolve the release-with-fallback default once, at submit: an
-		// enabled section without an explicit fallback_branch releases onto
-		// the invocation branch, and the resolved name travels in the
-		// workflow input — a config edit mid-run cannot retarget an
+		// The section is resolved — fallback branch defaulted or
+		// verified — whenever it is enabled (the release-with-fallback
+		// default, resolved once at submit: the resolved name travels in
+		// the workflow input, so a config edit mid-run cannot retarget an
 		// in-flight chain, and replay re-executes the gate against the
-		// exact branch the live run saw. cfg is a value copy, so the
-		// mutation here never writes back to the caller's config. An
-		// explicitly set branch is verified to exist here — bad input
-		// failing at submit, not after the dependency has been waited out.
-		if cfg.Dependency.EnabledOrDefault() {
+		// exact branch the live run saw; cfg is a value copy, so the
+		// mutation here never writes back to the caller's config) or the
+		// submit forces the release: a forced past-a-stop release needs
+		// somewhere to land even with the section disabled. An explicitly
+		// set branch is verified to exist here — bad input failing at
+		// submit, not after the dependency has been waited out.
+		if cfg.Dependency.EnabledOrDefault() || req.DepForce {
 			if cfg.Dependency.FallbackBranch == "" {
 				b, err := InvocationBranch(repoPath)
 				if err != nil {
@@ -367,7 +378,7 @@ func Start(cfg config.Config, req Request) (Run, error) {
 				return Run{}, err
 			}
 		}
-		if err := PreflightDependency(c, cfg, workflowID, req.Depends); err != nil {
+		if err := PreflightDependency(c, cfg, workflowID, req.Depends, req.DepForce); err != nil {
 			return Run{}, err
 		}
 	}
@@ -416,6 +427,7 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		Dependency:        cfg.Dependency,
 		ReviewSkillList:   cfg.ReviewSkillList,
 		SkipPreflight:     req.SkipPreflight,
+		DepForce:          req.DepForce,
 	})
 	if err != nil {
 		return Run{}, fmt.Errorf("start workflow: %w", err)
@@ -508,13 +520,16 @@ var ErrDependencyNotFound = errors.New("not found")
 // release posture (cfg.Dependency, with the fallback branch already
 // resolved by Start), in which case the dispatch goes ahead
 // and the workflow gate applies the skip flags with the same resolved
-// section. A paused dependency passes through unconditionally: it is
+// section, or the submit carries `run -dep-force` (force), which waives
+// both already-broken refusals the same way — the workflow gate applies
+// the force. A paused dependency passes through unconditionally: it is
 // resumable (`temporal workflow unpause`), not broken, and the gate waits
 // for it. Terminal-approved passes straight through — the workflow's first
 // probe sees the approved completion and skips the wait (idempotent
 // re-submits). Anything still in flight dispatches and lets the workflow
-// gate block.
-func PreflightDependency(c client.Client, cfg config.Config, workflowID, depID string) error {
+// gate block. A vanished id refuses under every posture: it is a broken
+// submit, not a state to move past.
+func PreflightDependency(c client.Client, cfg config.Config, workflowID, depID string, force bool) error {
 	if depID == workflowID {
 		return fmt.Errorf("dependency %s is this run's own id — a run cannot depend on itself", depID)
 	}
@@ -546,13 +561,13 @@ func PreflightDependency(c client.Client, cfg config.Config, workflowID, depID s
 		if err := c.GetWorkflow(context.Background(), depID, "").Get(context.Background(), &result); err != nil {
 			return fmt.Errorf("read result of dependency %s: %w", depID, err)
 		}
-		if workflows.IsParkedResult(result) && !cfg.Dependency.ReleasePosture() {
+		if workflows.IsParkedResult(result) && !cfg.Dependency.ReleasePosture() && !force {
 			return fmt.Errorf("dependency %s completed parked — the chain is already broken; resume it with `daedalus continue %s \"<prompt>\"` first",
 				depID, depID)
 		}
 		return nil
 	default:
-		if cfg.Dependency.ReleasePosture() {
+		if cfg.Dependency.ReleasePosture() || force {
 			return nil
 		}
 		return fmt.Errorf("dependency %s is %s — the chain is already broken; resolve it first (closed sessions resume with: daedalus continue %s \"<prompt>\")",

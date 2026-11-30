@@ -2127,8 +2127,9 @@ prompt: overrides/
 		t.Errorf("RenderYAML round-trip =\n%s\nwant\n%s", roundTrip, out)
 	}
 	// The explicit non-defaults survive un-defaulted: the tri-state flags
-	// keep their explicit false (nil would default to true), and the plain
-	// flags and branch name arrive verbatim.
+	// keep their explicit false (and the plain flags and branch name
+	// arrive verbatim) — the pointer decode is what the round-trip pins,
+	// not the effective default.
 	if back.Dependency.EnabledOrDefault() || back.Dependency.SkipParkedOrDefault() {
 		t.Errorf("RenderYAML round-trip defaulted the explicit tri-state dependency flags: %+v", back.Dependency)
 	}
@@ -2939,8 +2940,9 @@ func TestLoadSharedTestQueue(t *testing.T) {
 // TestLoadDependency pins the dependency section's decode and tri-state
 // defaults: an absent section is the historical refusal posture (enabled,
 // but with no fallback branch there is nowhere to release to), only an
-// explicit false disables, and skip_parked is the one skip flag defaulted
-// on — the stopped state whose work survives on its aborted branch.
+// explicit false disables, and every skip flag — skip_parked included —
+// defaults off: moving past any stopped state, even a park whose work
+// survives, is an explicit choice.
 func TestLoadDependency(t *testing.T) {
 	t.Run("absent section is enabled with no fallback", func(t *testing.T) {
 		cfg, err := Load(writeConfig(t, ""))
@@ -2950,8 +2952,8 @@ func TestLoadDependency(t *testing.T) {
 		if !cfg.Dependency.EnabledOrDefault() {
 			t.Error("EnabledOrDefault() = false on an absent section, want true")
 		}
-		if !cfg.Dependency.SkipParkedOrDefault() {
-			t.Error("SkipParkedOrDefault() = false on an absent section, want true")
+		if cfg.Dependency.SkipParkedOrDefault() {
+			t.Error("SkipParkedOrDefault() = true on an absent section, want false — the skip-parked default rides with every other skip flag now")
 		}
 		if cfg.Dependency.ReleasePosture() {
 			t.Error("ReleasePosture() = true with no fallback_branch, want false — a release with nowhere to land is the refusal")
@@ -2987,6 +2989,25 @@ func TestLoadDependency(t *testing.T) {
 		}
 		if !cfg.Dependency.ReleasePosture() {
 			t.Error("ReleasePosture() = false, want true (enabled with a fallback branch)")
+		}
+	})
+
+	t.Run("an explicit skip_parked true is the one on position", func(t *testing.T) {
+		// The default flipped off, so an explicit true is the only way the
+		// parked skip can fire — the tri-state must still decode it.
+		cfg, err := Load(writeConfig(t, ""+
+			"dependency:\n"+
+			"  enabled: true\n"+
+			"  fallback_branch: release-base\n"+
+			"  skip_parked: true\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Dependency.SkipParked == nil || !*cfg.Dependency.SkipParked {
+			t.Errorf("SkipParked = %v, want the explicit true decoded into the pointer", cfg.Dependency.SkipParked)
+		}
+		if !cfg.Dependency.SkipParkedOrDefault() {
+			t.Error("SkipParkedOrDefault() = false on an explicit true, want true")
 		}
 	})
 

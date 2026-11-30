@@ -83,6 +83,13 @@ type flags struct {
 	// proceeds — a red baseline is the submitter's stated premise, and
 	// the flow's own suite gating is the expected route for the fix.
 	skipPreflight bool
+	// depForce, set via -dep-force/--dep-force on `run` alongside
+	// -dep/--depends, releases this single chain past a dependency that
+	// already stopped without approval — parked, failed, timed out,
+	// canceled, terminated — whatever the config's skip flags say. A vanished
+	// dependency id still refuses: that is a broken submit, not a state
+	// to move past.
+	depForce bool
 	// status, set via --status on `log`, prints the task's status brief
 	// instead of the raw log.
 	status bool
@@ -148,6 +155,8 @@ var flagTable = map[string]flagSpec{
 	"-d":               {name: "detach"},
 	"--detach":         {name: "detach"},
 	"--skip-preflight": {name: "skip-preflight"},
+	"-dep-force":       {name: "dep-force"},
+	"--dep-force":      {name: "dep-force"},
 	"--yes":            {name: "yes"},
 	"--status":         {name: "status"},
 	"-cot":             {name: "cot"},
@@ -260,6 +269,8 @@ parse:
 			f.detach = true
 		case "skip-preflight":
 			f.skipPreflight = true
+		case "dep-force":
+			f.depForce = true
 		case "yes":
 			f.yes = true
 		case "force":
@@ -329,6 +340,17 @@ parse:
 	// was validated or skipped before it existed.
 	if f.skipPreflight && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
 		return f, nil, errors.New("--skip-preflight only applies to a fresh run")
+	}
+	// Likewise --dep-force: the forced release rides the workflow input,
+	// decided once at the fresh run's start, so only a fresh `run` can
+	// carry it — append mode steers a pipeline whose dependency was
+	// already resolved or never existed.
+	if f.depForce && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+		return f, nil, errors.New("--dep-force only applies to a fresh run")
+	}
+	// And it means nothing without the chain it forces past.
+	if f.depForce && f.depends == "" {
+		return f, nil, errors.New("--dep-force only applies alongside -dep/--depends")
 	}
 	// The record-driven worker commands (`worker restart all`, `worker
 	// restart <name>`, `worker status`) work from the recorded configs

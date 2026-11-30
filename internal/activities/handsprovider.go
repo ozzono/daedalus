@@ -28,11 +28,14 @@ import (
 // provider families are exported (the staged-config-agent convention —
 // pi, codex, opencode, and aider all stage from it); the anthropic family
 // serves when no openai endpoint exists, because hands speaks both wires
-// itself (provider.type, probed live: the openai face dials
-// <url>/v1/chat/completions, the anthropic face <url>/v1/messages — both
-// on a /v1-less base, so an openai URL staged from the shared section is
-// stripped of its /v1 tail, the shape the pi-style convention carries, to
-// keep every openai-wire agent dialing the same URL from one config).
+// itself (provider.type: the openai face dials <base>/chat/completions on
+// a version-rooted base — hands's SDK-convention URL (commit 3c95691),
+// the shape pi and opencode already stage; maintainer ruling D1 — and the
+// anthropic face <url>/v1/messages). The shared openai.url therefore
+// stages verbatim: the base carries the version root hands appends the
+// method path to, so every openai-wire agent dials the same URL from one
+// config — stripping the tail (surgery for hands's former /v1-appending
+// face) would strand a /v1-tailed provider with a bare base.
 
 // handsScratchDir is the worktree scratch dir holding the staged config
 // and hands's session store (<dir>/.config/hands/); excludeAgentArtifacts
@@ -96,15 +99,6 @@ func stageHandsProvider(env []string, worktreePath string) error {
 		}
 	} else if url == "" || model == "" {
 		return fmt.Errorf("hands round: the openai section is half-specified (url %q, model %q) — it cannot be staged and the round would fail at launch; set openai.url and openai.model, or unset the ambient OPENAI_* exports", url, model)
-	}
-	if wire == "openai" {
-		// hands appends /v1/chat/completions to its base; the shared
-		// openai.url carries the /v1 tail for the SDK-convention agents
-		// (pi, aider). Strip one tail so every openai-wire agent dials the
-		// same URL from one config. The relay composes correctly: its
-		// staged prefix already carries the path, and the path hands
-		// appends is what the relay forwards upstream.
-		url = strings.TrimSuffix(strings.TrimRight(url, "/"), "/v1")
 	}
 	timeout := handsDefaultTimeoutMS
 	if n, err := strconv.Atoi(strings.TrimSpace(envLookup(env, "API_TIMEOUT_MS"))); err == nil && n > 0 {

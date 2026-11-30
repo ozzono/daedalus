@@ -254,7 +254,7 @@ FLAGS
                           (default: the branch you submitted from; an
                           explicitly named branch is verified to exist at
                           submit) plus the
-                          skip flags (skip_parked on by default) turn that
+                          skip flags (each off by default) turn that
                           refusal into a release onto the fallback branch; a
                           paused dependency is never skipped — the gate waits
                           ("temporal workflow unpause" resumes it). Chains
@@ -270,6 +270,16 @@ FLAGS
                           a raw git error (its preserved branch exists only
                           in its own repo).
                           Fresh runs only — rejected in append mode.
+  -dep-force, --dep-force Release this one chain past a dependency that
+                          already stopped without approval — parked, failed,
+                          timed out, canceled, terminated — whatever the
+                          config's skip flags say (the fallback branch is
+                          resolved even with the dependency section disabled,
+                          since a forced release needs somewhere to land). A
+                          vanished dependency id still refuses — that is a
+                          broken submit, not a state to move past. Requires
+                          -dep/--depends; fresh runs only — rejected in
+                          append mode.
   --skip-preflight        Open the run even when the preflight gate's baseline
                           suite is red: the suite still runs and the red result
                           stays on record (task log + history), but the run

@@ -250,13 +250,19 @@ func TestRunMainWithinDeadline(t *testing.T) {
 			syscall.Kill(p, syscall.SIGKILL)
 		}
 	})
+	// Identity by cmdline, not the stat state letter: /proc/<pid>/stat
+	// "not Z" cannot tell the killed stub from a pid the kernel handed a
+	// fresh process in the window after the group kill — an unrelated
+	// process then held the wait open and failed the test. cmdline
+	// vanishes with the stub (empty for a zombie, ENOENT once reaped) and
+	// names the exec'd image, so anything else wearing the pid reads
+	// dead.
 	alive := func() bool {
-		b, err := os.ReadFile("/proc/" + pid + "/stat")
+		b, err := os.ReadFile("/proc/" + pid + "/cmdline")
 		if err != nil {
-			return false // gone
+			return false // gone or unreadable
 		}
-		fields := strings.Fields(string(b))
-		return len(fields) >= 3 && fields[2] != "Z"
+		return string(b) == "sleep\x0060\x00"
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for alive() && time.Now().Before(deadline) {
