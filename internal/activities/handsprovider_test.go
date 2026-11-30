@@ -1360,6 +1360,86 @@ exit 1`)
 	})
 }
 
+// TestHandsRoundDeliveryInvalidKillClassifies pins the deliver contract's
+// schema-refusal face at the round boundary: a hands round whose refused
+// deliver tool call carries the authoritative deliverable in
+// payload.call.args.content, whose last text event is bare whitespace (the
+// live 2026-11-30 kill shape — a complete review ending in a bare
+// CHANGES_REQUESTED marker, files_changed a string where the schema wants
+// an array, the field that triggered the class), and whose terminal failed
+// event declares class "delivery-invalid" (non-zero exit) wraps
+// ErrAgentNoDelivery — the same sentinel the no-delivery face mints, so
+// every existing consumer (reviewer salvage, per-seat routing) fires
+// unchanged — with the matched class named verbatim in the wrap and the
+// refused content riding as the salvage envelope, the blank text event
+// never blanking the capture. handsStuck stays deaf to the class, and a
+// stuck-class stream still routes the stuck face (one class per terminal
+// event, the faces mutually exclusive).
+func TestHandsRoundDeliveryInvalidKillClassifies(t *testing.T) {
+	deliveryInvalidStream := `printf '%s\n' \
+  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-2a8464029e36"}}' \
+  '{"round_id":"r-1","seq":1,"kind":"tool_call","payload":{"call":{"id":"call_04012700","name":"deliver","args":{"summary":"Plan review complete","files_changed":"","content":"# Plan Review — Bootstrap Terminal Dino (Phase 1)\n\nthe adder overflows on large inputs\n\nCHANGES_REQUESTED"}}}}' \
+  '{"round_id":"r-1","seq":2,"kind":"text","payload":{"text":"\n\n"}}' \
+  '{"round_id":"r-1","seq":3,"kind":"failed","payload":{"class":"delivery-invalid","reason":"the delivery violates the schema again: payload.files_changed is not a array"}}'
+exit 1`
+
+	t.Run("kill classifies with the salvage envelope from the refused deliver", func(t *testing.T) {
+		handsNoDeliveryRoundEnv(t)
+		wt := gitRepo(t)
+		newStubLog(t)
+		stubBin(t, "ai-jail", deliveryInvalidStream)
+
+		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "review the plan",
+		})
+		if !errors.Is(err, ErrAgentNoDelivery) {
+			t.Fatalf("error = %v, want ErrAgentNoDelivery — the schema-refusal face mints the same sentinel", err)
+		}
+		if errors.Is(err, ErrAPIExhausted) {
+			t.Errorf("error %v rides the exhaustion family, want the no-delivery face — the provider was healthy throughout (only the delivery contract refused)", err)
+		}
+		for _, want := range []string{
+			"hands round died on a no-delivery kill",
+			"class delivery-invalid: the delivery violates the schema again: payload.files_changed is not a array",
+			noDeliveryCaptureBegin,
+			noDeliveryCaptureEnd,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q should contain %q", err, want)
+			}
+		}
+		wantCapture := "# Plan Review — Bootstrap Terminal Dino (Phase 1)\n\nthe adder overflows on large inputs\n\nCHANGES_REQUESTED"
+		if got := NoDeliveryCapturedText(err); got != wantCapture {
+			t.Errorf("NoDeliveryCapturedText = %q, want the refused deliver content (the blank text event never wins)", got)
+		}
+	})
+
+	t.Run("a stuck-class stream still routes the stuck face", func(t *testing.T) {
+		handsNoDeliveryRoundEnv(t)
+		wt := gitRepo(t)
+		newStubLog(t)
+		stubBin(t, "ai-jail", `printf '%s\n' \
+  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-stuck"}}' \
+  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"stuck","reason":"no wire events for 14m0s"}}'
+exit 1`)
+
+		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+		})
+		if !errors.Is(err, ErrAgentStuck) {
+			t.Fatalf("error = %v, want ErrAgentStuck — the stuck routing must not regress", err)
+		}
+		if errors.Is(err, ErrAgentNoDelivery) {
+			t.Errorf("error %v also carries the no-delivery face, want the stuck face alone", err)
+		}
+		if !strings.Contains(err.Error(), "class stuck: no wire events for 14m0s") {
+			t.Errorf("error %q should contain the stuck composite", err)
+		}
+	})
+}
+
 // TestHandsRoundTransient409ReclassifiesToRescue pins the serving-stack
 // wedge at the round boundary: a hands round the harness declared terminal
 // — a 409 "busy; unload is pending" serving state, observed live to clear

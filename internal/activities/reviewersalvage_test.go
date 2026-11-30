@@ -62,6 +62,80 @@ func assertSalvageEnvelopeCarried(t *testing.T, err error) {
 	}
 }
 
+// reviewerDeliveryInvalidStream is a jailed hands reviewer round killed on
+// the deliver contract's schema-refusal face — the live 2026-11-30 shape:
+// the complete review rides the refused deliver tool call's args.content
+// (the delivery the contract rejected, its files_changed a string where
+// the schema wants an array — the field that triggered the class), the
+// last text event is bare whitespace, and the terminal failed event
+// carries class "delivery-invalid" (non-zero exit). Empty content keeps
+// the deliver call off the stream: the kill ships bare.
+func reviewerDeliveryInvalidStream(content string) string {
+	stream := `printf '%s\n' \
+  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-2a8464029e36"}}'`
+	if content != "" {
+		stream += ` \
+  '{"round_id":"r-1","seq":1,"kind":"tool_call","payload":{"call":{"id":"call_04012700","name":"deliver","args":{"summary":"Plan review complete","files_changed":"","content":"` + strings.ReplaceAll(content, "\n", `\n`) + `"}}}}'`
+	}
+	stream += ` \
+  '{"round_id":"r-1","seq":2,"kind":"text","payload":{"text":"\n\n"}}' \
+  '{"round_id":"r-1","seq":3,"kind":"failed","payload":{"class":"delivery-invalid","reason":"the delivery violates the schema again: payload.files_changed is not a array"}}'
+exit 1`
+	return stream
+}
+
+// salvageDeliveryInvalidReviewerRound stages RunJailedReviewerActivity for
+// a hands round killed on the schema-refusal face: the same scaffolding
+// salvageReviewerRound stages, with the refused deliver call carrying the
+// review instead of a text event.
+func salvageDeliveryInvalidReviewerRound(t *testing.T, content string) {
+	t.Helper()
+	handsNoDeliveryRoundEnv(t)
+	newStubLog(t)
+	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
+exit 0`)
+	stubBin(t, "ai-jail", reviewerDeliveryInvalidStream(content))
+}
+
+// TestRunJailedReviewerActivityDeliveryInvalidSalvage pins the end-to-end
+// recovery on the live 2026-11-30 kill shape: a reviewer round whose
+// refused deliver call carries the complete review ending in a bare
+// CHANGES_REQUESTED marker, whose last text event is bare whitespace, and
+// whose terminal failed event declares class "delivery-invalid" returns
+// the synthetic verdict parsed from the marker — the capture is exactly
+// the deliver content the contract rejected, the blank text event never
+// blanks it, and the marker parse needs no classify endpoint call.
+func TestRunJailedReviewerActivityDeliveryInvalidSalvage(t *testing.T) {
+	salvageDeliveryInvalidReviewerRound(t,
+		"# Plan Review\n\nthe adder overflows on large inputs\n\nCHANGES_REQUESTED")
+	cs := newClassifyServer(t, "APPROVED", 0.99)
+	armVerdictRepair(t, cs, "")
+
+	res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+	if err != nil {
+		t.Fatalf("RunJailedReviewerActivity: %v", err)
+	}
+	if res.Approved || res.NeedsMaintainer || res.Rebuild {
+		t.Errorf("verdict = %+v, want the parsed CHANGES_REQUESTED (no lifecycle flag)", res)
+	}
+	if res.NoVerdict {
+		t.Error("NoVerdict = true, want the marker parse")
+	}
+	if res.Comments != "# Plan Review\n\nthe adder overflows on large inputs" {
+		t.Errorf("Comments = %q, want the refused deliver content above the marker line", res.Comments)
+	}
+	if res.LikelyVerdict != "" || res.LikelyConfidence != 0 {
+		t.Errorf("annotation = %q %.2f, want zero — the parse alone decided", res.LikelyVerdict, res.LikelyConfidence)
+	}
+	if res.SessionID != "" || (res.Usage != Usage{}) || res.Thinking != "" || res.DiffDigest != "" {
+		t.Errorf("synthetic fields = session %q usage %+v thinking %q digest %q, want all zero — no round ran to completion",
+			res.SessionID, res.Usage, res.Thinking, res.DiffDigest)
+	}
+	if got := cs.count(); got != 0 {
+		t.Errorf("decision endpoint dialed %d times, want 0 — a parsed capture needs no classify call", got)
+	}
+}
+
 // TestRunJailedReviewerActivityNoDeliverySalvage pins the reviewer seat's
 // salvage hook: a no-delivery kill whose envelope carries a complete review
 // is judged with the exact pipeline a completed round gets — parseReviewVerdict
