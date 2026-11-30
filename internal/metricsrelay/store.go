@@ -66,10 +66,11 @@ CREATE TABLE IF NOT EXISTS relay_captures (
     task TEXT NOT NULL,
     role TEXT NOT NULL,
     round TEXT NOT NULL,
+    run TEXT NOT NULL,
     at INTEGER NOT NULL,
     prompt TEXT NOT NULL,
     response TEXT NOT NULL,
-    PRIMARY KEY (task, role, round)
+    PRIMARY KEY (task, role, round, run)
 );
 CREATE INDEX IF NOT EXISTS idx_relay_captures_at ON relay_captures(at);
 CREATE TABLE IF NOT EXISTS managed_keys (
@@ -401,6 +402,76 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	rows, err = s.db.Query(`PRAGMA table_info(relay_captures)`)
+	if err != nil {
+		return err
+	}
+	hasRun := false
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull, pk int
+			dflt        any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "run" {
+			hasRun = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	// The run column postdates the table: the capture key gained the
+	// Temporal run id so concurrent executions of one workflow stop
+	// overwriting each other's captures. A bare ADD COLUMN cannot serve
+	// here — the primary key itself changed to (task, role, round, run),
+	// and sqlite has no ALTER for a key. putCapture's upsert targets the
+	// four-column key, a constraint a standing table does not carry, so
+	// the standing table is rebuilt: rows copied across (run '' — the
+	// pre-run rows were one per keyed round), old table dropped. The
+	// relay_captures_at index dies with the dropped table and is remade.
+	if !hasRun {
+		// One transaction: a crash mid-rebuild must roll back to the
+		// intact legacy table so the next open re-runs the migration —
+		// committed piecemeal, the dropped legacy table would strand its
+		// rows in the orphaned relay_captures_run forever.
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`
+			DROP TABLE IF EXISTS relay_captures_run;
+			CREATE TABLE relay_captures_run (
+				task TEXT NOT NULL,
+				role TEXT NOT NULL,
+				round TEXT NOT NULL,
+				run TEXT NOT NULL,
+				at INTEGER NOT NULL,
+				prompt TEXT NOT NULL,
+				response TEXT NOT NULL,
+				PRIMARY KEY (task, role, round, run)
+			);
+			INSERT INTO relay_captures_run (task, role, round, run, at, prompt, response)
+				SELECT task, role, round, '', at, prompt, response FROM relay_captures;
+			DROP TABLE relay_captures;
+			ALTER TABLE relay_captures_run RENAME TO relay_captures;
+		`); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_relay_captures_at ON relay_captures(at)`); err != nil {
+			return err
+		}
+	}
 	rows, err = s.db.Query(`PRAGMA table_info(managed_keys)`)
 	if err != nil {
 		return err
@@ -533,14 +604,15 @@ func (s *Store) prune(now time.Time) {
 
 // putCapture writes one round's capture through to the relay_captures
 // table — the upsert is the capture's last-write-wins, one row per keyed
-// round. Same best-effort posture as Append: a failed write is logged,
-// never fatal (the capture is observability).
-func (s *Store) putCapture(task, role, round string, cr CapturedRound) {
-	_, err := s.db.Exec(`INSERT INTO relay_captures (task, role, round, at, prompt, response)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(task, role, round) DO UPDATE SET
+// round plus run (the Temporal run id keeps concurrent executions of one
+// workflow on distinct rows). Same best-effort posture as Append: a
+// failed write is logged, never fatal (the capture is observability).
+func (s *Store) putCapture(task, role, round, run string, cr CapturedRound) {
+	_, err := s.db.Exec(`INSERT INTO relay_captures (task, role, round, run, at, prompt, response)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(task, role, round, run) DO UPDATE SET
 			at = excluded.at, prompt = excluded.prompt, response = excluded.response`,
-		task, role, round, cr.At.UnixNano(), cr.Prompt, cr.Response)
+		task, role, round, run, cr.At.UnixNano(), cr.Prompt, cr.Response)
 	if err != nil {
 		log.Printf("metricsrelay: capture insert: %v", err)
 	}
@@ -553,11 +625,11 @@ func (s *Store) putCapture(task, role, round string, cr CapturedRound) {
 // on the latter. The error is logged at the source, once for both faces.
 // At carries no zone of its own in sqlite — time.Unix reconstitutes local
 // time, as the entries' scan does.
-func (s *Store) getCapture(task, role, round string) (cr CapturedRound, found bool, err error) {
+func (s *Store) getCapture(task, role, round, run string) (cr CapturedRound, found bool, err error) {
 	var at int64
 	err = s.db.QueryRow(`SELECT at, prompt, response FROM relay_captures
-		WHERE task = ? AND role = ? AND round = ?`,
-		task, role, round).Scan(&at, &cr.Prompt, &cr.Response)
+		WHERE task = ? AND role = ? AND round = ? AND run = ?`,
+		task, role, round, run).Scan(&at, &cr.Prompt, &cr.Response)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CapturedRound{}, false, nil
 	}

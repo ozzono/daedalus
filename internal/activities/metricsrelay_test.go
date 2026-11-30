@@ -231,10 +231,11 @@ func TestMetricsRelayEnvStagesKeyed(t *testing.T) {
 }
 
 // TestMetricsAttributionKey pins the key's shape at its source: the
-// workflow id scrubbed of the parse anchors, the role part, and the
-// activity id as the round number — the anchors metricsrelay's
-// parseAttribution splits on. Outside an activity context there is no
-// identity, and the key is "" — the unkeyed round's staging.
+// workflow id scrubbed of the parse anchors, the role part, the activity
+// id as the round number, and the workflow's run id as the -run- segment —
+// the anchors metricsrelay's parseAttribution splits on. Outside an
+// activity context there is no identity, and the key is "" — the unkeyed
+// round's staging.
 func TestMetricsAttributionKey(t *testing.T) {
 	if got := metricsAttributionKey(context.Background(), RoleDev); got != "" {
 		t.Errorf("metricsAttributionKey(outside an activity) = %q, want empty (unkeyed round)", got)
@@ -242,10 +243,11 @@ func TestMetricsAttributionKey(t *testing.T) {
 
 	keyedRoundEnv(t, func(ctx context.Context) []string {
 		workflowID, activityID := activityIdentity(ctx)
+		_, runID := taskLogIdentity(ctx)
 		want := "task-" + strings.NewReplacer("-role-", "_role_", "-round-", "_round_").Replace(workflowID) +
-			"-role-dev-round-" + activityID
+			"-role-dev-round-" + activityID + "-run-" + runID
 		if got := metricsAttributionKey(ctx, RoleDev); got != want {
-			t.Errorf("metricsAttributionKey = %q, want %q (task-<workflow>-role-dev-round-<activity>)", got, want)
+			t.Errorf("metricsAttributionKey = %q, want %q (task-<workflow>-role-dev-round-<activity>-run-<run>)", got, want)
 		}
 		return nil
 	})

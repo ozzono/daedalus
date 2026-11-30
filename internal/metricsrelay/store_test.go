@@ -1,6 +1,7 @@
 package metricsrelay
 
 import (
+	"database/sql"
 	"math"
 	"path/filepath"
 	"testing"
@@ -202,17 +203,17 @@ func TestStorePrune(t *testing.T) {
 		seed := openStoreAt(t, path, 0) // no retention: both captures persist
 		now := time.Now()
 		c := &Captures{store: seed}
-		c.Put("wf", "dev", "1", CapturedRound{At: now.Add(-3 * time.Hour), Prompt: "aged"})
-		c.Put("wf", "dev", "2", CapturedRound{At: now, Prompt: "fresh"})
+		c.Put("wf", "dev", "1", "run-1", CapturedRound{At: now.Add(-3 * time.Hour), Prompt: "aged"})
+		c.Put("wf", "dev", "2", "run-2", CapturedRound{At: now, Prompt: "fresh"})
 		seed.Close()
 
 		// Reads go through fresh captures over the reopened store — the
 		// restarted daemon's shape, the table the only survivor.
 		s := openStoreAt(t, path, time.Hour)
-		if got, ok := (&Captures{store: s}).Get("wf", "dev", "2"); !ok || got.Prompt != "fresh" {
+		if got, ok := (&Captures{store: s}).Get("wf", "dev", "2", "run-2"); !ok || got.Prompt != "fresh" {
 			t.Errorf("fresh capture = (%+v, %v), want it through the boot prune", got, ok)
 		}
-		if _, ok := (&Captures{store: s}).Get("wf", "dev", "1"); ok {
+		if _, ok := (&Captures{store: s}).Get("wf", "dev", "1", "run-1"); ok {
 			t.Error("the aged capture survived the boot prune")
 		}
 	})
@@ -220,11 +221,11 @@ func TestStorePrune(t *testing.T) {
 	t.Run("the hourly ride-along prunes the captures too", func(t *testing.T) {
 		s := openTempStore(t, time.Hour) // the boot prune stores this hour's bucket
 		c := &Captures{store: s}
-		c.Put("wf", "dev", "1", CapturedRound{At: time.Now().Add(-3 * time.Hour), Prompt: "aged"})
+		c.Put("wf", "dev", "1", "run-1", CapturedRound{At: time.Now().Add(-3 * time.Hour), Prompt: "aged"})
 		// Table reads, not c's own (the memory map always answers for what
 		// it just filed): a fresh capture consults the store on its miss.
 		read := func() bool {
-			_, ok := (&Captures{store: s}).Get("wf", "dev", "1")
+			_, ok := (&Captures{store: s}).Get("wf", "dev", "1", "run-1")
 			return ok
 		}
 		s.Append(Entry{At: time.Now(), Worker: "w"}) // mid-hour: the throttle holds the prune
@@ -420,5 +421,77 @@ func TestPutKeyDerivesSubscription(t *testing.T) {
 	mustPutKey(t, s, k)
 	if got, _, _ := s.Key("k-derived"); got.Subscription || got.QuotaFormat != "" {
 		t.Errorf("cleared provider = (format %q, subscription %v), want both off", got.QuotaFormat, got.Subscription)
+	}
+}
+
+// TestOpenStoreMigratesLegacyCaptures pins the standing-file migration on
+// relay_captures: a table written before the run id joined the key (the
+// three-column primary key) opens clean, the pre-run row carries across
+// under the empty run — the old three-part key's slot, the lookup a
+// pre-run reader still makes — and the migrated table takes the
+// four-column key: the same task/role/round under a real run files its own
+// row beside the legacy one, and each slot's upsert stays last-write-wins.
+// sqlite has no ALTER for a key, so the migrate rebuilds the table; this
+// pins the rebuild's copy, not just the column's presence.
+func TestOpenStoreMigratesLegacyCaptures(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	// The pre-run relay_captures: no run column, three-column key.
+	if _, err := db.Exec(`CREATE TABLE relay_captures (
+		task TEXT NOT NULL, role TEXT NOT NULL, round TEXT NOT NULL,
+		at INTEGER NOT NULL, prompt TEXT NOT NULL, response TEXT NOT NULL,
+		PRIMARY KEY (task, role, round))`); err != nil {
+		t.Fatalf("legacy schema: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_relay_captures_at ON relay_captures(at)`); err != nil {
+		t.Fatalf("legacy index: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO relay_captures (task, role, round, at, prompt, response)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		"wf", "dev", "1", time.Unix(1700000000, 0).UnixNano(), "legacy prompt", "legacy answer"); err != nil {
+		t.Fatalf("legacy row: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	s := openStoreAt(t, path, 0) // migrates on open
+
+	// The legacy row survives the rebuild under the empty run.
+	if cr, ok := (&Captures{store: s}).Get("wf", "dev", "1", ""); !ok ||
+		cr.Prompt != "legacy prompt" || cr.Response != "legacy answer" {
+		t.Fatalf("legacy row = (%+v, %v), want it carried across under the empty run", cr, ok)
+	}
+
+	// The migrated table carries the run column, NOT NULL.
+	var notnull int
+	if err := s.db.QueryRow(`SELECT "notnull" FROM pragma_table_info('relay_captures')
+		WHERE name = 'run'`).Scan(&notnull); err != nil {
+		t.Fatalf("pragma after migrate: %v", err)
+	}
+	if notnull != 1 {
+		t.Errorf("run column notnull = %d, want 1 (the fresh declaration's shape)", notnull)
+	}
+
+	// The four-column key stands: a real run files beside the legacy row
+	// instead of overwriting it.
+	c := &Captures{store: s}
+	c.Put("wf", "dev", "1", "run-b", CapturedRound{Prompt: "run prompt", Response: "run answer"})
+	if got, ok := c.Get("wf", "dev", "1", "run-b"); !ok || got.Response != "run answer" {
+		t.Fatalf("run row = (%+v, %v), want it filed beside the legacy row", got, ok)
+	}
+	if got, ok := c.Get("wf", "dev", "1", ""); !ok || got.Response != "legacy answer" {
+		t.Errorf("legacy row after the run write = (%+v, %v), want it standing untouched", got, ok)
+	}
+	var rows int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM relay_captures
+		WHERE task = ? AND role = ? AND round = ?`, "wf", "dev", "1").Scan(&rows); err != nil {
+		t.Fatalf("count after migrate: %v", err)
+	}
+	if rows != 2 {
+		t.Errorf("relay_captures holds %d rows for the shared task/role/round, want the legacy row plus the run row", rows)
 	}
 }

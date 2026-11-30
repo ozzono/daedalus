@@ -215,7 +215,7 @@ func cotSectionsWith(c client.Client, workflowID string, runs []string, src stri
 		}
 		return cotHeader(n, string(sr.role), sr.agent, runID, at) + "\n" +
 			face + "\n" +
-			cotRoundBody(src, &live, otel, ledgerTaskID(workflowID), roleName, sr.activityID, "")
+			cotRoundBody(src, &live, otel, ledgerTaskID(workflowID), roleName, sr.activityID, runID, "")
 	}
 	var sections []string
 	for _, runID := range runs {
@@ -347,7 +347,7 @@ func cotSectionsWith(c client.Client, workflowID string, runs []string, src stri
 			if roleName == "" {
 				roleName = "none"
 			}
-			b.WriteString(cotRoundBody(src, &live, otel, ledgerTaskID(workflowID), roleName, sr.activityID, cot))
+			b.WriteString(cotRoundBody(src, &live, otel, ledgerTaskID(workflowID), roleName, sr.activityID, runID, cot))
 			sections = append(sections, b.String())
 		}
 	}
@@ -446,9 +446,10 @@ func cotOtelUsage(root string) (map[string]otelUsage, bool) {
 // answered-but-not-served status, which degrades this round to the next
 // source rather than failing the dump; up is false only when the daemon
 // is unreachable, which flips the whole dump's liveness off.
-func fetchCotCapture(root, task, role, round string) (cr metricsrelay.CapturedRound, found, up bool) {
+func fetchCotCapture(root, task, role, round, run string) (cr metricsrelay.CapturedRound, found, up bool) {
 	resp, err := metricsHTTP.Get(root + "/capture?task=" + url.QueryEscape(task) +
-		"&role=" + url.QueryEscape(role) + "&round=" + url.QueryEscape(round))
+		"&role=" + url.QueryEscape(role) + "&round=" + url.QueryEscape(round) +
+		"&run=" + url.QueryEscape(run))
 	if err != nil {
 		return cr, false, false
 	}
@@ -471,7 +472,7 @@ func fetchCotCapture(root, task, role, round string) (cr metricsrelay.CapturedRo
 // !*live, or a daemon that died mid-dump, which flips *live off — is the
 // pre-capture body byte-for-byte, so a daemon-less dump renders exactly
 // today's walk.
-func cotRoundBody(src string, live *bool, otel map[string]otelUsage, task, role, round, temporal string) string {
+func cotRoundBody(src string, live *bool, otel map[string]otelUsage, task, role, round, run, temporal string) string {
 	unstamped := func() string {
 		if temporal == "" {
 			return "no CoT captured for this round\n"
@@ -481,7 +482,7 @@ func cotRoundBody(src string, live *bool, otel map[string]otelUsage, task, role,
 	if !*live {
 		return unstamped()
 	}
-	cr, found, up := fetchCotCapture(src, task, role, round)
+	cr, found, up := fetchCotCapture(src, task, role, round, run)
 	if !up {
 		*live = false
 		return unstamped()

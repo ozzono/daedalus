@@ -1693,7 +1693,7 @@ func TestManagedProxyEndToEnd(t *testing.T) {
 		t.Errorf("entry JSON = %s, want the consumer type carried", raw)
 	}
 
-	captured, ok := r.captures.Get("w1", "dev", "1")
+	captured, ok := r.captures.Get("w1", "dev", "1", "")
 	if !ok {
 		t.Fatal("the keyed managed round filed no capture")
 	}

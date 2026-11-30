@@ -13,22 +13,25 @@ import (
 )
 
 // TestCapturesRing pins the capture store's discipline: a record files
-// under its task/role/round key, a repeat Put replaces rather than appends
-// without refreshing the eviction order (last write wins, oldest-insert
-// evicts), the cap evicts oldest-first, and a key with no per-round
-// attribution — an empty task or round — files nothing.
+// under its task/role/round/run key, a repeat Put replaces rather than
+// appends without refreshing the eviction order (last write wins,
+// oldest-insert evicts), the cap evicts oldest-first, and a key with no
+// per-round attribution — an empty task or round — files nothing. One run
+// value throughout: the run segment's key-splitting is
+// TestCapturesRunSplitsTheKey's.
 func TestCapturesRing(t *testing.T) {
+	run := "run-ring"
 	var c Captures
-	if _, ok := c.Get("t1", "dev", "1"); ok {
+	if _, ok := c.Get("t1", "dev", "1", run); ok {
 		t.Errorf("zero-value Captures answered a Get with a record")
 	}
 
-	c.Put("t1", "dev", "1", CapturedRound{Prompt: "p1", Response: "r1"})
-	got, ok := c.Get("t1", "dev", "1")
+	c.Put("t1", "dev", "1", run, CapturedRound{Prompt: "p1", Response: "r1"})
+	got, ok := c.Get("t1", "dev", "1", run)
 	if !ok || got.Prompt != "p1" || got.Response != "r1" {
 		t.Errorf("Get = (%+v, %v), want the stored record", got, ok)
 	}
-	if _, ok := c.Get("t1", "test", "1"); ok {
+	if _, ok := c.Get("t1", "test", "1", run); ok {
 		t.Errorf("a different role answered for t1's record")
 	}
 
@@ -37,33 +40,57 @@ func TestCapturesRing(t *testing.T) {
 	// holds t1 and t0, so the insert that crosses the cap evicts t1 and
 	// the next one evicts t0 in its original position, never the record
 	// written most recently.
-	c.Put("t0", "dev", "0", CapturedRound{Prompt: "old"})
-	c.Put("t0", "dev", "0", CapturedRound{Prompt: "new"})
+	c.Put("t0", "dev", "0", run, CapturedRound{Prompt: "old"})
+	c.Put("t0", "dev", "0", run, CapturedRound{Prompt: "new"})
 	for i := 1; i <= captureCap-2; i++ {
-		c.Put("t", "dev", strconv.Itoa(i), CapturedRound{})
+		c.Put("t", "dev", strconv.Itoa(i), run, CapturedRound{})
 	}
-	c.Put("t", "dev", strconv.Itoa(captureCap-1), CapturedRound{})
-	if _, ok := c.Get("t1", "dev", "1"); ok {
+	c.Put("t", "dev", strconv.Itoa(captureCap-1), run, CapturedRound{})
+	if _, ok := c.Get("t1", "dev", "1", run); ok {
 		t.Fatalf("the oldest record survived the insert that crossed the cap")
 	}
-	if got, ok := c.Get("t0", "dev", "0"); !ok || got.Prompt != "new" {
+	if got, ok := c.Get("t0", "dev", "0", run); !ok || got.Prompt != "new" {
 		t.Fatalf("replaced record = (%+v, %v), want the last write still resident", got, ok)
 	}
 	// The next insert evicts t0's slot — its original position, proving
 	// the replacement did not buy it a fresh lease.
-	c.Put("t", "dev", strconv.Itoa(captureCap), CapturedRound{})
-	if _, ok := c.Get("t0", "dev", "0"); ok {
+	c.Put("t", "dev", strconv.Itoa(captureCap), run, CapturedRound{})
+	if _, ok := c.Get("t0", "dev", "0", run); ok {
 		t.Errorf("the replaced record survived past the cap; want oldest-insert eviction")
 	}
-	if _, ok := c.Get("t", "dev", "1"); !ok {
+	if _, ok := c.Get("t", "dev", "1", run); !ok {
 		t.Errorf("the second-oldest record was evicted early")
 	}
 
 	for _, key := range [][3]string{{"", "dev", "1"}, {"t1", "dev", ""}} {
-		c.Put(key[0], key[1], key[2], CapturedRound{Prompt: "homeless"})
-		if _, ok := c.Get(key[0], key[1], key[2]); ok {
+		c.Put(key[0], key[1], key[2], run, CapturedRound{Prompt: "homeless"})
+		if _, ok := c.Get(key[0], key[1], key[2], run); ok {
 			t.Errorf("Put with task=%q round=%q filed a record; an unattributable round has nothing to file under", key[0], key[2])
 		}
+	}
+}
+
+// TestCapturesRunSplitsTheKey pins the run segment's part in the key: two
+// executions of one workflow share the task, the role, and the round (the
+// activity id is per-schedule), so only the run id keeps both runs'
+// captures standing — each run's record answers only its own lookup, the
+// pre-run empty-run key stays its own slot beside them, and an unknown run
+// reads absent.
+func TestCapturesRunSplitsTheKey(t *testing.T) {
+	var c Captures
+	c.Put("wf", "dev", "1", "run-a", CapturedRound{Prompt: "a prompt", Response: "a answer"})
+	c.Put("wf", "dev", "1", "run-b", CapturedRound{Prompt: "b prompt", Response: "b answer"})
+	if got, ok := c.Get("wf", "dev", "1", "run-a"); !ok || got.Response != "a answer" || got.Prompt != "a prompt" {
+		t.Errorf("Get(run a) = (%+v, %v), want run a's record standing beside run b's", got, ok)
+	}
+	if got, ok := c.Get("wf", "dev", "1", "run-b"); !ok || got.Response != "b answer" || got.Prompt != "b prompt" {
+		t.Errorf("Get(run b) = (%+v, %v), want run b's record standing beside run a's", got, ok)
+	}
+	if _, ok := c.Get("wf", "dev", "1", ""); ok {
+		t.Errorf("the empty-run key answered for a run-filed capture; want it its own slot")
+	}
+	if _, ok := c.Get("wf", "dev", "1", "run-c"); ok {
+		t.Errorf("an unknown run answered Get")
 	}
 }
 
@@ -76,11 +103,12 @@ func TestCapturesRing(t *testing.T) {
 // over empty is the plain last write (the newer call's prompt side is the
 // fresher record).
 func TestCapturesEmptyResponseGuard(t *testing.T) {
+	run := "run-guard"
 	t.Run("an empty response never replaces a stored text-bearing one", func(t *testing.T) {
 		var c Captures
-		c.Put("wf", "dev", "1", CapturedRound{At: time.Unix(1, 0), Prompt: "prose prompt", Response: "the answer"})
-		c.Put("wf", "dev", "1", CapturedRound{At: time.Unix(2, 0), Prompt: "tool-call prompt"})
-		got, ok := c.Get("wf", "dev", "1")
+		c.Put("wf", "dev", "1", run, CapturedRound{At: time.Unix(1, 0), Prompt: "prose prompt", Response: "the answer"})
+		c.Put("wf", "dev", "1", run, CapturedRound{At: time.Unix(2, 0), Prompt: "tool-call prompt"})
+		got, ok := c.Get("wf", "dev", "1", run)
 		if !ok || got.Response != "the answer" || got.Prompt != "prose prompt" || !got.At.Equal(time.Unix(1, 0)) {
 			t.Errorf("capture = (%+v, %v), want the text-bearing record kept whole", got, ok)
 		}
@@ -88,9 +116,9 @@ func TestCapturesEmptyResponseGuard(t *testing.T) {
 
 	t.Run("prose files over an earlier empty turn", func(t *testing.T) {
 		var c Captures
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "tool-call prompt"})
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "prose prompt", Response: "the answer"})
-		got, ok := c.Get("wf", "dev", "1")
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "tool-call prompt"})
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "prose prompt", Response: "the answer"})
+		got, ok := c.Get("wf", "dev", "1", run)
 		if !ok || got.Response != "the answer" || got.Prompt != "prose prompt" {
 			t.Errorf("capture = (%+v, %v), want the prose turn filed over the tool-call turn", got, ok)
 		}
@@ -98,9 +126,9 @@ func TestCapturesEmptyResponseGuard(t *testing.T) {
 
 	t.Run("empty over empty is the plain last write", func(t *testing.T) {
 		var c Captures
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "first"})
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "second"})
-		got, ok := c.Get("wf", "dev", "1")
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "first"})
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "second"})
+		got, ok := c.Get("wf", "dev", "1", run)
 		if !ok || got.Prompt != "second" {
 			t.Errorf("capture = (%+v, %v), want the newer call's record", got, ok)
 		}
@@ -119,18 +147,19 @@ func openCaptures(t *testing.T, maxAge time.Duration) (*Captures, *Store) {
 // TestCapturesStoreMode pins the sqlite-mode capture: a Put writes through
 // to the relay_captures table, a fresh Captures over the same store — the
 // restarted daemon's shape — reads the record back whole (nanosecond At
-// included), the keyed upsert is one row per round with the last write
-// standing, role splits the key as it does in memory, and a round the
-// table holds none of reads back absent.
+// included), the keyed upsert is one row per task/role/round/run with the
+// last write standing, role splits the key as it does in memory, and a
+// round the table holds none of reads back absent.
 func TestCapturesStoreMode(t *testing.T) {
+	run := "run-store"
 	c, s := openCaptures(t, 0)
 	at := time.Unix(1700000000, 123456789)
-	c.Put("wf-1", "dev", "3", CapturedRound{At: at, Prompt: "the prompt", Response: "the answer"})
+	c.Put("wf-1", "dev", "3", run, CapturedRound{At: at, Prompt: "the prompt", Response: "the answer"})
 
 	// The restarted daemon's memory map starts empty; the record survives
 	// in the table and Get reads it back through the store.
 	fresh := &Captures{store: s}
-	got, ok := fresh.Get("wf-1", "dev", "3")
+	got, ok := fresh.Get("wf-1", "dev", "3", run)
 	if !ok {
 		t.Fatal("the store-backed capture did not survive the restart")
 	}
@@ -139,32 +168,72 @@ func TestCapturesStoreMode(t *testing.T) {
 	}
 
 	// Last write wins in the table too: the keyed upsert is one row per
-	// round, never a second appended row.
-	c.Put("wf-1", "dev", "3", CapturedRound{At: at.Add(time.Minute), Prompt: "newer prompt", Response: "newer answer"})
+	// task/role/round/run, never a second appended row.
+	c.Put("wf-1", "dev", "3", run, CapturedRound{At: at.Add(time.Minute), Prompt: "newer prompt", Response: "newer answer"})
 	var rows int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM relay_captures
-		WHERE task = ? AND role = ? AND round = ?`, "wf-1", "dev", "3").Scan(&rows); err != nil {
+		WHERE task = ? AND role = ? AND round = ? AND run = ?`, "wf-1", "dev", "3", run).Scan(&rows); err != nil {
 		t.Fatalf("count relay_captures: %v", err)
 	}
 	if rows != 1 {
 		t.Errorf("relay_captures holds %d rows for one keyed round, want the upsert's single row", rows)
 	}
-	if got, ok := fresh.Get("wf-1", "dev", "3"); !ok || got.Response != "newer answer" {
+	if got, ok := fresh.Get("wf-1", "dev", "3", run); !ok || got.Response != "newer answer" {
 		t.Errorf("restarted Get = (%+v, %v), want the last write standing", got, ok)
 	}
 
 	// Role splits the key: the reviewer round's record never answers for
 	// the dev round's.
-	c.Put("wf-1", "test", "3", CapturedRound{Response: "reviewer words"})
-	if got, ok := fresh.Get("wf-1", "test", "3"); !ok || got.Response != "reviewer words" {
+	c.Put("wf-1", "test", "3", run, CapturedRound{Response: "reviewer words"})
+	if got, ok := fresh.Get("wf-1", "test", "3", run); !ok || got.Response != "reviewer words" {
 		t.Errorf("Get(role test) = (%+v, %v), want the roles kept apart", got, ok)
 	}
-	if got, ok := fresh.Get("wf-1", "dev", "3"); !ok || got.Response != "newer answer" {
+	if got, ok := fresh.Get("wf-1", "dev", "3", run); !ok || got.Response != "newer answer" {
 		t.Errorf("Get(role dev) after the test-role write = (%+v, %v), want the dev record untouched", got, ok)
 	}
 
-	if _, ok := fresh.Get("wf-1", "dev", "99"); ok {
+	if _, ok := fresh.Get("wf-1", "dev", "99", run); ok {
 		t.Error("a round the table holds none of answered Get")
+	}
+}
+
+// TestCapturesStoreModeKeepsRunsApart pins the run segment's part in the
+// table — the overwrite the store used to have: two executions of one
+// workflow share the task, the role, and the round, and the pre-run
+// three-column key let the later run's upsert wipe the earlier run's row.
+// Two runs file two rows, each reads back whole after a restart, and the
+// per-run upsert's last write wins within its run only.
+func TestCapturesStoreModeKeepsRunsApart(t *testing.T) {
+	c, s := openCaptures(t, 0)
+	at := time.Unix(1700000000, 0)
+	c.Put("wf", "dev", "1", "run-a", CapturedRound{At: at, Prompt: "a prompt", Response: "a answer"})
+	c.Put("wf", "dev", "1", "run-b", CapturedRound{At: at, Prompt: "b prompt", Response: "b answer"})
+
+	var rows int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM relay_captures
+		WHERE task = ? AND role = ? AND round = ?`, "wf", "dev", "1").Scan(&rows); err != nil {
+		t.Fatalf("count relay_captures: %v", err)
+	}
+	if rows != 2 {
+		t.Fatalf("relay_captures holds %d rows for the shared task/role/round, want one per run", rows)
+	}
+
+	fresh := &Captures{store: s}
+	if got, ok := fresh.Get("wf", "dev", "1", "run-a"); !ok || got.Response != "a answer" {
+		t.Errorf("restarted Get(run a) = (%+v, %v), want run a's row standing beside run b's", got, ok)
+	}
+	if got, ok := fresh.Get("wf", "dev", "1", "run-b"); !ok || got.Response != "b answer" {
+		t.Errorf("restarted Get(run b) = (%+v, %v), want run b's row standing beside run a's", got, ok)
+	}
+
+	// The upsert targets the four-column key: run b's second write
+	// replaces run b's row and leaves run a's untouched.
+	c.Put("wf", "dev", "1", "run-b", CapturedRound{At: at.Add(time.Minute), Prompt: "b2 prompt", Response: "b2 answer"})
+	if got, ok := fresh.Get("wf", "dev", "1", "run-a"); !ok || got.Response != "a answer" {
+		t.Errorf("Get(run a) after run b's rewrite = (%+v, %v), want run a's row untouched", got, ok)
+	}
+	if got, ok := fresh.Get("wf", "dev", "1", "run-b"); !ok || got.Response != "b2 answer" || got.Prompt != "b2 prompt" {
+		t.Errorf("Get(run b) after the rewrite = (%+v, %v), want run b's last write standing", got, ok)
 	}
 }
 
@@ -178,13 +247,14 @@ func TestCapturesStoreMode(t *testing.T) {
 // — and a consult that fails leaves the guard blind: it files nothing,
 // rather than upsert blind over a row it could not see.
 func TestCapturesStoreModeEmptyGuard(t *testing.T) {
+	run := "run-guard"
 	t.Run("a post-restart tool-call turn cannot clobber the stored prose", func(t *testing.T) {
 		c, s := openCaptures(t, 0)
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "prose prompt", Response: "the answer"})
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "prose prompt", Response: "the answer"})
 
 		restarted := &Captures{store: s}
-		restarted.Put("wf", "dev", "1", CapturedRound{Prompt: "tool-call prompt"})
-		got, ok := restarted.Get("wf", "dev", "1")
+		restarted.Put("wf", "dev", "1", run, CapturedRound{Prompt: "tool-call prompt"})
+		got, ok := restarted.Get("wf", "dev", "1", run)
 		if !ok || got.Response != "the answer" || got.Prompt != "prose prompt" {
 			t.Errorf("capture = (%+v, %v), want the stored prose still standing and served", got, ok)
 		}
@@ -192,12 +262,12 @@ func TestCapturesStoreModeEmptyGuard(t *testing.T) {
 
 	t.Run("the same-process guard spares the table row too", func(t *testing.T) {
 		c, s := openCaptures(t, 0)
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "prose prompt", Response: "the answer"})
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "tool-call prompt"})
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "prose prompt", Response: "the answer"})
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "tool-call prompt"})
 		// The guard fired off the memory record; the write-through must
 		// have been refused with it, or the restart would read the
 		// clobbered row.
-		got, ok := (&Captures{store: s}).Get("wf", "dev", "1")
+		got, ok := (&Captures{store: s}).Get("wf", "dev", "1", run)
 		if !ok || got.Response != "the answer" {
 			t.Errorf("restarted Get = (%+v, %v), want the table's prose un-upserted", got, ok)
 		}
@@ -205,8 +275,8 @@ func TestCapturesStoreModeEmptyGuard(t *testing.T) {
 
 	t.Run("an empty first turn files when the table holds none", func(t *testing.T) {
 		c, s := openCaptures(t, 0)
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "tool-call prompt"})
-		got, ok := (&Captures{store: s}).Get("wf", "dev", "1")
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "tool-call prompt"})
+		got, ok := (&Captures{store: s}).Get("wf", "dev", "1", run)
 		if !ok || got.Prompt != "tool-call prompt" {
 			t.Errorf("capture = (%+v, %v), want the empty record filed (nothing to guard)", got, ok)
 		}
@@ -217,7 +287,7 @@ func TestCapturesStoreModeEmptyGuard(t *testing.T) {
 		c := &Captures{store: s}
 		s.Close() // every consult now fails: the guard cannot see the table
 
-		c.Put("wf", "dev", "1", CapturedRound{Prompt: "tool-call prompt"})
+		c.Put("wf", "dev", "1", run, CapturedRound{Prompt: "tool-call prompt"})
 		// Get is blind on the same dead store, so the memory map is the
 		// one observable: the suppressed record is an empty one, nothing
 		// -cot would have rendered, and filing it would shadow the row
@@ -225,15 +295,15 @@ func TestCapturesStoreModeEmptyGuard(t *testing.T) {
 		if len(c.m) != 0 {
 			t.Errorf("the blind guard filed %d memory records, want none", len(c.m))
 		}
-		if _, ok := c.Get("wf", "dev", "1"); ok {
+		if _, ok := c.Get("wf", "dev", "1", run); ok {
 			t.Error("Get answered through a dead store")
 		}
 		// A text-bearing write needs no consult: it files in memory even
 		// though the table write fails with it — the capture is
 		// best-effort, and the memory record is the freshest thing Get can
 		// serve.
-		c.Put("wf", "dev", "2", CapturedRound{Prompt: "p", Response: "text"})
-		if got, ok := c.Get("wf", "dev", "2"); !ok || got.Response != "text" {
+		c.Put("wf", "dev", "2", run, CapturedRound{Prompt: "p", Response: "text"})
+		if got, ok := c.Get("wf", "dev", "2", run); !ok || got.Response != "text" {
 			t.Errorf("capture = (%+v, %v), want the memory record served past the failed table write", got, ok)
 		}
 	})
@@ -242,13 +312,15 @@ func TestCapturesStoreModeEmptyGuard(t *testing.T) {
 // TestServeCaptureEndpoint pins the -cot reader's endpoint: a stored round
 // answers 200 with the CapturedRound's JSON wire shape (the CLI decodes
 // those field names), an absent one answers 404 — the capture-absent case
-// the reader degrades on, never an error shape.
+// the reader degrades on, never an error shape — and the run parameter
+// threads the lookup: the record answers only its own run id, so a lookup
+// without the run, or with another run's, misses too.
 func TestServeCaptureEndpoint(t *testing.T) {
 	r, root := startRelay(t, &Ledger{}, NewRegistry(time.Minute))
 	at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
-	r.captures.Put("wf-1", "dev", "3", CapturedRound{At: at, Prompt: "the prompt", Response: "the answer"})
+	r.captures.Put("wf-1", "dev", "3", "run-aaaa", CapturedRound{At: at, Prompt: "the prompt", Response: "the answer"})
 
-	resp, err := http.Get(root + "/capture?task=wf-1&role=dev&round=3")
+	resp, err := http.Get(root + "/capture?task=wf-1&role=dev&round=3&run=run-aaaa")
 	if err != nil {
 		t.Fatalf("GET /capture: %v", err)
 	}
@@ -264,13 +336,21 @@ func TestServeCaptureEndpoint(t *testing.T) {
 		t.Errorf("capture = %+v, want the stored record on the documented wire shape", cr)
 	}
 
-	resp2, err := http.Get(root + "/capture?task=wf-1&role=dev&round=9")
-	if err != nil {
-		t.Fatalf("GET absent /capture: %v", err)
-	}
-	defer resp2.Body.Close()
-	if resp2.StatusCode != http.StatusNotFound {
-		t.Errorf("GET absent /capture = %d, want 404 (the degrade-on case)", resp2.StatusCode)
+	for _, c := range []struct {
+		name, query string
+	}{
+		{"absent round", "task=wf-1&role=dev&round=9&run=run-aaaa"},
+		{"no run parameter", "task=wf-1&role=dev&round=3"},
+		{"another run's", "task=wf-1&role=dev&round=3&run=run-bbbb"},
+	} {
+		resp, err := http.Get(root + "/capture?" + c.query)
+		if err != nil {
+			t.Fatalf("GET /capture (%s): %v", c.name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET /capture (%s) = %d, want 404 (the degrade-on case)", c.name, resp.StatusCode)
+		}
 	}
 }
 
@@ -447,7 +527,7 @@ func TestProxyCaptureTeesKeyedRounds(t *testing.T) {
 		if len(reqs) != 1 || !bytes.Equal(reqs[0].Body, prompt) {
 			t.Fatalf("upstream body = %s, want the client's whole request teed through untouched", reqs[0].Body)
 		}
-		cr, ok := r.captures.Get("w1", "dev", "3")
+		cr, ok := r.captures.Get("w1", "dev", "3", "")
 		if !ok {
 			t.Fatal("no capture filed for the keyed round")
 		}
@@ -480,7 +560,7 @@ func TestProxyCaptureTeesKeyedRounds(t *testing.T) {
 		if status, body := postRelay(t, stagedURL+"/chat/completions", h, prompt); status != http.StatusOK || !bytes.Equal(body, []byte(sse)) {
 			t.Fatalf("relayed reply = (%d) %s, want the stream bytes verbatim", status, body)
 		}
-		if cr, ok := r.captures.Get("w2", "test", "1"); !ok || cr.Response != "hello" {
+		if cr, ok := r.captures.Get("w2", "test", "1", ""); !ok || cr.Response != "hello" {
 			t.Errorf("capture = (%+v, %v), want the stream concatenated into one run", cr, ok)
 		}
 	})
@@ -498,7 +578,7 @@ func TestProxyCaptureTeesKeyedRounds(t *testing.T) {
 		if status, _ := postRelay(t, stagedURL+"/v1/messages", h, prompt); status != http.StatusOK {
 			t.Fatalf("status = %d, want the forward through", status)
 		}
-		if cr, ok := r.captures.Get("w3", "review", "2"); !ok || cr.Response != "what\n\nwhy" {
+		if cr, ok := r.captures.Get("w3", "review", "2", ""); !ok || cr.Response != "what\n\nwhy" {
 			t.Errorf("capture = (%+v, %v), want thinking and text joined in arrival order", cr, ok)
 		}
 	})
@@ -527,7 +607,7 @@ func TestProxyCaptureTeesKeyedRounds(t *testing.T) {
 		// embeddings POST is not an inspected shape: neither may file a
 		// capture under any key.
 		for _, key := range [][3]string{{"", "", ""}, {"w", "", ""}} {
-			if _, ok := r.captures.Get(key[0], key[1], key[2]); ok {
+			if _, ok := r.captures.Get(key[0], key[1], key[2], ""); ok {
 				t.Errorf("a capture leaked under the (%q %q %q) key", key[0], key[1], key[2])
 			}
 		}
@@ -545,7 +625,7 @@ func TestProxyCaptureTeesKeyedRounds(t *testing.T) {
 		if status, _ := postRelay(t, staged(root, "w", WireOpenAI, up.URL+"/v1")+"/chat/completions", h, prompt); status != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401", status)
 		}
-		if _, ok := r.captures.Get("w4", "dev", "1"); ok {
+		if _, ok := r.captures.Get("w4", "dev", "1", ""); ok {
 			t.Errorf("the refused round filed a capture")
 		}
 		if got := len(rec.all()); got != 0 {
@@ -568,9 +648,47 @@ func TestProxyCaptureTeesKeyedRounds(t *testing.T) {
 				t.Fatalf("call %d status = %d, want the forward through", i+1, status)
 			}
 		}
-		cr, ok := r.captures.Get("w5", "dev", "9")
+		cr, ok := r.captures.Get("w5", "dev", "9", "")
 		if !ok || cr.Prompt != string(prompt) || cr.Response != "second" {
 			t.Errorf("capture = (%+v, %v), want the last call's record whole", cr, ok)
+		}
+	})
+
+	// The run segment rides the staged key into the capture lookup: two
+	// calls under one task/role/round, distinguished only by their -run-
+	// segments, file two records — neither answers for the other, and the
+	// run-less lookup misses both.
+	t.Run("the run segment splits the capture key", func(t *testing.T) {
+		rec := &recorder{}
+		up := stubUpstream(rec, http.StatusOK, []byte(`{"choices":[{"message":{"content":"per-run"}}]}`))
+		defer up.Close()
+
+		r, root := startRelay(t, &Ledger{}, NewRegistry(time.Minute))
+		registerRelay(t, root, "w6", map[string]string{"openai": up.URL + "/v1"}, nil, nil)
+		stagedURL := staged(root, "w6", WireOpenAI, up.URL+"/v1")
+		bodyA := []byte(`{"model":"glm-4","messages":[{"role":"user","content":"first run"}]}`)
+		bodyB := []byte(`{"model":"glm-4","messages":[{"role":"user","content":"second run"}]}`)
+		for _, c := range []struct {
+			run  string
+			body []byte
+		}{
+			{"aaaa", bodyA},
+			{"bbbb", bodyB},
+		} {
+			h := http.Header{}
+			h.Set("Authorization", "Bearer task-w6-role-dev-round-1-run-"+c.run+"-rk-"+testToken)
+			if status, _ := postRelay(t, stagedURL+"/chat/completions", h, c.body); status != http.StatusOK {
+				t.Fatalf("run %s: status = %d, want the forward through", c.run, status)
+			}
+		}
+		if cr, ok := r.captures.Get("w6", "dev", "1", "aaaa"); !ok || cr.Prompt != string(bodyA) {
+			t.Errorf("capture(run a) = (%+v, %v), want the first run's call filed under its run", cr, ok)
+		}
+		if cr, ok := r.captures.Get("w6", "dev", "1", "bbbb"); !ok || cr.Prompt != string(bodyB) {
+			t.Errorf("capture(run b) = (%+v, %v), want the second run's call filed under its run", cr, ok)
+		}
+		if _, ok := r.captures.Get("w6", "dev", "1", ""); ok {
+			t.Errorf("the run-less lookup answered for a run-filed capture")
 		}
 	})
 }
@@ -616,7 +734,7 @@ func TestProxyCapturePersistsAcrossRestart(t *testing.T) {
 	if status, _ := postRelay(t, staged(root1, "w", WireOpenAI, up.URL+"/v1")+"/chat/completions", h, prosePrompt); status != http.StatusOK {
 		t.Fatalf("prose turn status = %d, want the forward through", status)
 	}
-	if cr, ok := r1.captures.Get("wf1", "dev", "3"); !ok || cr.Response != "the answer" {
+	if cr, ok := r1.captures.Get("wf1", "dev", "3", ""); !ok || cr.Response != "the answer" {
 		t.Fatalf("first boot capture = (%+v, %v), want the prose filed", cr, ok)
 	}
 

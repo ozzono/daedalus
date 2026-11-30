@@ -657,14 +657,14 @@ func TestCotRoundBody(t *testing.T) {
 
 	t.Run("capture wins, empty sides omitted", func(t *testing.T) {
 		live := true
-		got := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "1", "walk text")
+		got := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "1", "", "walk text")
 		if want := "source: relay\n--- prompt ---\np1\n--- response ---\nr1\n"; got != want {
 			t.Errorf("body = %q, want %q", got, want)
 		}
 		if !live {
 			t.Errorf("a served capture must not flip the dump's liveness off")
 		}
-		got = cotRoundBody(stub.URL, &live, otel, "wf", "dev", "2", "walk text")
+		got = cotRoundBody(stub.URL, &live, otel, "wf", "dev", "2", "", "walk text")
 		if got != "source: relay\n" {
 			t.Errorf("body = %q, want the bare stamp for a capture with no content", got)
 		}
@@ -672,12 +672,12 @@ func TestCotRoundBody(t *testing.T) {
 
 	t.Run("otel usage stamps the walk's text", func(t *testing.T) {
 		live := true
-		got := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "4", "walk text")
+		got := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "4", "", "walk text")
 		if want := "source: otel\nusage: in 10, out 5, cache read 2/write 1\nwalk text\n"; got != want {
 			t.Errorf("body = %q, want the usage stamp over the walk", got)
 		}
 		// Without Temporal text the stamp is all there is.
-		got = cotRoundBody(stub.URL, &live, otel, "wf", "dev", "4", "")
+		got = cotRoundBody(stub.URL, &live, otel, "wf", "dev", "4", "", "")
 		if want := "source: otel\nusage: in 10, out 5, cache read 2/write 1\n"; got != want {
 			t.Errorf("body = %q, want the usage stamp alone", got)
 		}
@@ -685,10 +685,10 @@ func TestCotRoundBody(t *testing.T) {
 
 	t.Run("the walk alone stamps temporal", func(t *testing.T) {
 		live := true
-		if got, want := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "9", "walk text"), "source: temporal\nwalk text\n"; got != want {
+		if got, want := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "9", "", "walk text"), "source: temporal\nwalk text\n"; got != want {
 			t.Errorf("body = %q, want %q", got, want)
 		}
-		if got, want := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "9", ""), "source: temporal\nno CoT captured for this round\n"; got != want {
+		if got, want := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "9", "", ""), "source: temporal\nno CoT captured for this round\n"; got != want {
 			t.Errorf("body = %q, want %q", got, want)
 		}
 	})
@@ -700,7 +700,7 @@ func TestCotRoundBody(t *testing.T) {
 		deadURL := dead.URL
 		dead.Close()
 		live := true
-		got := cotRoundBody(deadURL, &live, otel, "wf", "dev", "1", "walk text")
+		got := cotRoundBody(deadURL, &live, otel, "wf", "dev", "1", "", "walk text")
 		if got != "walk text\n" {
 			t.Errorf("body = %q, want the unstamped walk for the dying daemon", got)
 		}
@@ -708,7 +708,7 @@ func TestCotRoundBody(t *testing.T) {
 			t.Fatalf("the death must flip the dump's liveness off")
 		}
 		// The next round renders unstamped without another dial.
-		if got := cotRoundBody(deadURL, &live, otel, "wf", "dev", "2", ""); got != "no CoT captured for this round\n" {
+		if got := cotRoundBody(deadURL, &live, otel, "wf", "dev", "2", "", ""); got != "no CoT captured for this round\n" {
 			t.Errorf("body = %q, want the unstamped no-CoT note after the death", got)
 		}
 	})
@@ -722,7 +722,7 @@ func TestCotRoundBody(t *testing.T) {
 		// The failed capture fetch falls to the next source — the otel
 		// map (absent here), then the stamped walk — never to the
 		// unstamped shape, and never off.
-		if got := cotRoundBody(flaky.URL, &live, otel, "wf", "dev", "1", "walk text"); got != "source: temporal\nwalk text\n" {
+		if got := cotRoundBody(flaky.URL, &live, otel, "wf", "dev", "1", "", "walk text"); got != "source: temporal\nwalk text\n" {
 			t.Errorf("body = %q, want the walk from the next source for the failing round", got)
 		}
 		if !live {
@@ -732,10 +732,10 @@ func TestCotRoundBody(t *testing.T) {
 
 	t.Run("a daemon-less dump is the pre-capture shape", func(t *testing.T) {
 		live := false
-		if got := cotRoundBody("", &live, otel, "wf", "dev", "1", "walk text"); got != "walk text\n" {
+		if got := cotRoundBody("", &live, otel, "wf", "dev", "1", "", "walk text"); got != "walk text\n" {
 			t.Errorf("body = %q, want the unstamped walk", got)
 		}
-		if got := cotRoundBody("", &live, otel, "wf", "dev", "1", ""); got != "no CoT captured for this round\n" {
+		if got := cotRoundBody("", &live, otel, "wf", "dev", "1", "", ""); got != "no CoT captured for this round\n" {
 			t.Errorf("body = %q, want the unstamped no-CoT note", got)
 		}
 	})
@@ -763,25 +763,25 @@ func TestFetchCotCapture(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cr, found, up := fetchCotCapture(srv.URL, "wf one", "dev", "1")
+	cr, found, up := fetchCotCapture(srv.URL, "wf one", "dev", "1", "01234567-89ab-cdef")
 	if !found || !up || cr.Prompt != "p" || cr.Response != "r" {
 		t.Errorf("fetch = (%+v, %v, %v), want the record found on a live daemon", cr, found, up)
 	}
-	if seen.Get("task") != "wf one" || seen.Get("role") != "dev" || seen.Get("round") != "1" {
+	if seen.Get("task") != "wf one" || seen.Get("role") != "dev" || seen.Get("round") != "1" || seen.Get("run") != "01234567-89ab-cdef" {
 		t.Errorf("query = %v, want the escaped parts landing whole", seen)
 	}
 
-	if _, found, up = fetchCotCapture(srv.URL, "wf", "dev", "2"); found || !up {
+	if _, found, up = fetchCotCapture(srv.URL, "wf", "dev", "2", ""); found || !up {
 		t.Errorf("absent capture = (found %v, up %v), want found=false up=true", found, up)
 	}
-	if _, found, up = fetchCotCapture(srv.URL, "wf", "dev", "5"); found || !up {
+	if _, found, up = fetchCotCapture(srv.URL, "wf", "dev", "5", ""); found || !up {
 		t.Errorf("erroring capture = (found %v, up %v), want found=false up=true", found, up)
 	}
 
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	deadURL := dead.URL
 	dead.Close()
-	if _, _, up = fetchCotCapture(deadURL, "wf", "dev", "1"); up {
+	if _, _, up = fetchCotCapture(deadURL, "wf", "dev", "1", ""); up {
 		t.Errorf("an unreachable daemon read as up; only unreachability flips the dump's liveness")
 	}
 }

@@ -40,8 +40,10 @@ const contentCap = 1 << 20
 const captureCap = 2048
 
 // captureKey is one jailed round's attribution: the parts the synthetic
-// attribution key encodes, split by the relay's parse.
-type captureKey struct{ task, role, round string }
+// attribution key encodes, split by the relay's parse. Run is the
+// Temporal run id — two executions of one workflow share the task, role,
+// and round (the activity id), so only it keeps both runs' captures.
+type captureKey struct{ task, role, round, run string }
 
 // CapturedRound is one keyed round's wire record. Prompt is the request
 // body of the round's latest filed provider call (the empty-response guard
@@ -76,11 +78,11 @@ type Captures struct {
 // the guard reading the table for a pre-restart record the restarted
 // memory map has not seen. A failed consult files nothing: the guard
 // cannot see the table, so it must not act on it.
-func (c *Captures) Put(task, role, round string, cr CapturedRound) {
+func (c *Captures) Put(task, role, round, run string, cr CapturedRound) {
 	if task == "" || round == "" {
 		return // no per-round attribution, nothing to file the capture under
 	}
-	k := captureKey{task, role, round}
+	k := captureKey{task, role, round, run}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prev, seen := c.m[k]
@@ -88,7 +90,7 @@ func (c *Captures) Put(task, role, round string, cr CapturedRound) {
 		// Memory starts empty after a restart; the stored text capture —
 		// what the guard exists to protect — reads back from the table.
 		var err error
-		prev, seen, err = c.store.getCapture(task, role, round)
+		prev, seen, err = c.store.getCapture(task, role, round, run)
 		if err != nil {
 			// The guard is blind: it cannot tell whether a text row
 			// survives, so file nothing — the memory map included, or it
@@ -115,7 +117,7 @@ func (c *Captures) Put(task, role, round string, cr CapturedRound) {
 		c.m[k] = cr
 	}
 	if c.store != nil {
-		c.store.putCapture(task, role, round, cr)
+		c.store.putCapture(task, role, round, run, cr)
 	}
 }
 
@@ -125,14 +127,14 @@ func (c *Captures) Put(task, role, round string, cr CapturedRound) {
 // relay_captures table when the in-memory map misses; a failed read
 // degrades to capture-absent (logged at the source), as it reads without
 // a store.
-func (c *Captures) Get(task, role, round string) (CapturedRound, bool) {
+func (c *Captures) Get(task, role, round, run string) (CapturedRound, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cr, ok := c.m[captureKey{task, role, round}]
+	cr, ok := c.m[captureKey{task, role, round, run}]
 	if ok || c.store == nil {
 		return cr, ok
 	}
-	cr, found, _ := c.store.getCapture(task, role, round)
+	cr, found, _ := c.store.getCapture(task, role, round, run)
 	return cr, found
 }
 
@@ -193,7 +195,7 @@ func (r *Relay) serveLatestCapture(w http.ResponseWriter, req *http.Request) {
 // an error shape — is the capture-absent case the caller degrades on.
 func (r *Relay) serveCapture(w http.ResponseWriter, req *http.Request) {
 	q := req.URL.Query()
-	cr, ok := r.captures.Get(q.Get("task"), q.Get("role"), q.Get("round"))
+	cr, ok := r.captures.Get(q.Get("task"), q.Get("role"), q.Get("round"), q.Get("run"))
 	if !ok {
 		http.Error(w, "metricsrelay: no capture for that round", http.StatusNotFound)
 		return

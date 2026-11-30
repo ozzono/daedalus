@@ -145,7 +145,7 @@ func metricsRoundEnv(ctx context.Context, env []string, role SessionRole, agent 
 	if (metricsRelayRoot(env) == "" || len(managedWiresOf(env)) == 0) && agentOTelCapable(agent) {
 		if agent == "claude" {
 			worker := envLookup(env, "DAEDALUS_WORKER_NAME")
-			task, roleName, round := metricsAttributionParts(ctx, role)
+			task, roleName, round, _ := metricsAttributionParts(ctx, role)
 			return claudeOtelEnv(env, endpoint, worker, task, roleName, round), nil, endpoint
 		}
 		return env, codexOtelArgs(endpoint), endpoint
@@ -417,38 +417,43 @@ var AttributionScrub = strings.NewReplacer("-role-", "_role_", "-round-", "_roun
 // because the suite pins the scrub under this name.
 var attributionScrub = AttributionScrub
 
-// metricsAttributionParts returns the synthetic attribution's three parts
+// metricsAttributionParts returns the synthetic attribution's four parts
 // — the workflow id scrubbed of the parse anchors, the role (empty named
-// none, matching the key's naming), and the activity id as the round
-// number — the shape both the attribution key and the otel resource
-// attributes carry. Empty task/round outside a real activity context
-// (tests): the key is "" and staged resource attributes classify as
-// foreign at the receiver.
-func metricsAttributionParts(ctx context.Context, role SessionRole) (task, roleName, round string) {
-	workflowID, _ := taskLogIdentity(ctx)
+// none, matching the key's naming), the activity id as the round number,
+// and the Temporal run id — the shape both the attribution key and the
+// otel resource attributes carry. The run id disambiguates the relay's
+// per-round capture: two executions of one workflow share the workflow id
+// and the first RunJailedAgentActivity's activity id, so only the run id
+// keeps both runs' captures standing. Empty task/round outside a real
+// activity context (tests): the key is "" and staged resource attributes
+// classify as foreign at the receiver.
+func metricsAttributionParts(ctx context.Context, role SessionRole) (task, roleName, round, run string) {
+	workflowID, runID := taskLogIdentity(ctx)
 	task = AttributionScrub.Replace(workflowID)
 	round = metricsActivityID(ctx)
 	roleName = string(role)
 	if roleName == "" {
 		roleName = "none"
 	}
-	return task, roleName, round
+	return task, roleName, round, runID
 }
 
 // metricsAttributionKey builds the synthetic per-round API key the relay
 // parses for the ledger. The activity id is Temporal's per-schedule id —
-// stable across retries, unique per round, so it is the round number.
-// "" when identity is unavailable (outside a real activity context —
-// tests): the round then stages the relay path only and attributes at
-// worker level.
+// stable across retries, unique per round, so it is the round number;
+// the run id rides the -run- segment, ahead of the optional -rk- token
+// tail (the relay splits the token off first, then cuts on -run-) so
+// concurrent executions of one workflow file distinct captures. "" when
+// identity is unavailable (outside a real activity context — tests): the
+// round then stages the relay path only and attributes at worker level.
 func metricsAttributionKey(ctx context.Context, role SessionRole) string {
-	task, roleName, round := metricsAttributionParts(ctx, role)
-	if task == "" || round == "" {
+	task, roleName, round, run := metricsAttributionParts(ctx, role)
+	if task == "" || round == "" || run == "" {
 		return ""
 	}
 	// The delimiters are the relay's parse anchors (see
 	// metricsrelay.parseAttribution).
-	return "task-" + task + "-role-" + roleName + "-round-" + round
+	return "task-" + task + "-role-" + roleName + "-round-" + round + "-run-" + run
 }
 
 // metricsActivityID recovers the scheduled activity's id; "" outside an
