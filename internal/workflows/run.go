@@ -420,7 +420,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		consecutiveLiveBackoffs:  0,
 		guideCh:                  workflow.GetSignalChannel(ctx, "guide"),
 		wakeupCh:                 workflow.GetSignalChannel(ctx, "wakeup"),
-		branchName:               fmt.Sprintf("feat/%sissue-%s-%d", branchScope, input.IssueID, workflow.Now(ctx).Unix()),
+		branchName:               fmt.Sprintf("feat/%sissue-%s-%s", branchScope, input.IssueID, workflow.Now(ctx).Format("20060102-1504")),
 		// One reviewer conversation per skill review, per phase.
 		skillDevReviewSessions:  make([]string, len(input.ReviewSkillList)),
 		skillTestReviewSessions: make([]string, len(input.ReviewSkillList)),
