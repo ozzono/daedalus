@@ -113,6 +113,14 @@ type flags struct {
 	// there -f re-scopes from run's --file to force; everywhere else -f
 	// keeps its global meaning and --force is unknown.
 	force bool
+	// rotateKeys, set via --rotate-keys on `dash`, orders the daemon's
+	// managed key pool by ascending time to each key's declared quota
+	// boundary — use-it-or-lose-it draining toward the refresh (the
+	// metricsrelay rotateKeys posture) — instead of the tier/LRU ladder.
+	// A daemon-boot flag like --no-auth's scope: the detached child
+	// re-parses it from its spawn argv (metricsStart's childFlags), and
+	// record-driven dash actions and every other subcommand reject it.
+	rotateKeys bool
 }
 
 // flagSpec is one command-line flag: its semantic name (value-taking flags
@@ -163,6 +171,7 @@ var flagTable = map[string]flagSpec{
 	"--cot":            {name: "cot"},
 	"-cot-n":           {name: "cot-n", value: true},
 	"--cot-n":          {name: "cot-n", value: true},
+	"--rotate-keys":    {name: "rotate-keys"},
 }
 
 // parseFlags extracts -c/--config and -w/--workflow (which may appear
@@ -279,6 +288,8 @@ parse:
 			f.status = true
 		case "cot":
 			f.cot = true
+		case "rotate-keys":
+			f.rotateKeys = true
 		}
 	}
 	// -p/--prefix only means anything on a fresh `run`; reject it elsewhere —
@@ -429,6 +440,16 @@ parse:
 	// destructive-erase confirmation and has no meaning anywhere else.
 	if f.yes && len(rest) > 0 && rest[0] != "wipe" {
 		return f, nil, errors.New("--yes only applies to daedalus wipe <workflow-id>")
+	}
+	// And --rotate-keys is the dash boot's switch: it shapes the managed
+	// key pool's serving order inside the daemon process, so every other
+	// subcommand could only parse it to drop it — reject it instead of
+	// accepting a silent no-op (the same posture as -t/--type's sweeps
+	// above; the record-driven dash actions take the daemon's own argv
+	// face and no flags of their own, so dash status, stop, and list
+	// reject it here via the same isMetricsRecordRead sweep -c uses).
+	if f.rotateKeys && (len(rest) == 0 || rest[0] != "dash" || isMetricsRecordRead(rest)) {
+		return f, nil, errors.New("--rotate-keys only applies to daedalus dash")
 	}
 	return f, rest, nil
 }

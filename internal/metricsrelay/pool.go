@@ -293,6 +293,43 @@ func anchorWeekDay(s string) (time.Weekday, bool) {
 	return 0, false
 }
 
+// keyWindowRemaining scores one entry's wall-clock distance to its
+// declared quota window's next refill boundary — the --rotate-keys drain
+// ordering's primary key (D2/D5: time only, never QuotaUsedPercentage).
+// The boundary follows the same D2 precedence the refill paths already
+// read the quota triple with: a provider-stated QuotaResetTimestamp while
+// it still lies ahead, else the declared anchor's next boundary — a stale
+// stamp falls through to the anchor, exactly as declaredWindowMark and
+// recheckResetFor demote it. Only the rotating windows participate (D3):
+// a declared 5h, an unknown window member, or a window with no decidable
+// boundary — no stamp ahead and no derivable anchor (D4) — scores false
+// and takes the +∞ tail in acquire's rotation. The exact tie scores
+// false too (D6): a boundary landing on now is a just-refilled window —
+// its quota already reset — so it collapses to base priority (fraction
+// 1) and rides the default ordering with the undecided tail, never
+// ahead of a key with positive remaining.
+func keyWindowRemaining(k *ManagedKey, now time.Time) (remaining time.Duration, scored bool) {
+	switch k.QuotaWindow {
+	case "24h", "weekly", "monthly":
+	default:
+		return 0, false // "" and 5h and unknown members never rotate (D3/D4)
+	}
+	if !k.QuotaResetTimestamp.IsZero() && k.QuotaResetTimestamp.After(now) {
+		return k.QuotaResetTimestamp.Sub(now), true // the provider's word beats the declared anchor (D2)
+	}
+	if k.QuotaWindowAnchor == "" {
+		return 0, false // no stamp ahead, no anchor — undecidable (D4)
+	}
+	b, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, now)
+	if !ok {
+		return 0, false
+	}
+	if r := b.Sub(now); r > 0 {
+		return r, true
+	}
+	return 0, false // the exact tie: a just-refilled window collapses to base priority (D6)
+}
+
 // recheckResetFor resolves the refill-recheck boundary one check response
 // stamps (Q3 as flipped by D2): a provider-stated reset rules — the
 // recheck rides the stated reset whenever the response carried one — else
@@ -539,6 +576,15 @@ type Pool struct {
 	// boundary — the probe re-classifies the very mark the 429 set —
 	// unlike the refill-anchored rechecks, which wait the boundary out.
 	pending429Probes map[string]bool
+
+	// rotateKeys is the --rotate-keys window-drain ordering (D1/D2): when
+	// set, acquire orders the eligible candidates by ascending time to
+	// each key's declared quota boundary — tier → last-used → alias as
+	// the tie-break — so the wire drains the key nearest its refill
+	// before the provider wipes that quota. The zero value (the default,
+	// the wired posture without the dash flag) keeps today's preferred
+	// head + redirect ladder byte for byte.
+	rotateKeys bool
 }
 
 // NewPool returns the pool over store. The store is the pool's persistent
@@ -680,6 +726,36 @@ func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, pri
 		}
 		return x.Alias < y.Alias
 	})
+	// --rotate-keys (D2/D9): when the pool rotates, the whole candidate
+	// list — the preferred head included, the binding staying a
+	// preference, not a reservation — re-orders time-primary: ascending
+	// distance to each key's declared quota boundary, so the wire
+	// converges on the nearest-refill key and burns its quota down
+	// before the provider wipes it at the refresh boundary. Keys with no
+	// decidable boundary sort last (D4), behind every decided key, and
+	// the ladder above is the tie-break throughout — lexicographic, no
+	// synthetic base number (D9). Off — the zero value — nothing here
+	// runs and the order above stands exactly as before.
+	if p.rotateKeys {
+		sort.Slice(cands, func(a, b int) bool {
+			x, y := cands[a], cands[b]
+			rx, ox := keyWindowRemaining(x, now)
+			ry, oy := keyWindowRemaining(y, now)
+			if ox != oy {
+				return ox // a decided boundary drains ahead of the +∞ tail (D4)
+			}
+			if ox && rx != ry {
+				return rx < ry // the nearest boundary serves first (D2)
+			}
+			if x.Tier != y.Tier {
+				return x.Tier < y.Tier
+			}
+			if !x.LastUsed.Equal(y.LastUsed) {
+				return x.LastUsed.Before(y.LastUsed)
+			}
+			return x.Alias < y.Alias
+		})
+	}
 	if len(cands) == 0 {
 		return nil, nil, p.classifyRefusal(keys, wire, model, now)
 	}

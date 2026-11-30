@@ -175,8 +175,11 @@ func metricsGateCheck(cfg config.Config) error {
 // the --no-auth skip (locked boot); resetPw is --reset-pw: the new dash
 // password is prompted twice in this parent, the store is reset/sealed
 // here before the child boots, and the password travels to the child as
-// config.DashKeyEnv — never a flag, never on argv.
-func metricsStart(cfg config.Config, configPath string, noAuth, resetPw bool) error {
+// config.DashKeyEnv — never a flag, never on argv. childFlags are the
+// extra boot flags the child re-parses on its own argv (today only
+// --rotate-keys): a detached daemon's options must survive the re-exec,
+// or the invoking flag would silently no-op.
+func metricsStart(cfg config.Config, configPath string, noAuth, resetPw bool, childFlags ...string) error {
 	pidFile, logFile, _ := metricsPaths()
 	if pid, ok := readLivePid(pidFile); ok {
 		return fmt.Errorf("already running (pid %d) — use 'daedalus dash restart' or 'stop'", pid)
@@ -204,7 +207,8 @@ func metricsStart(cfg config.Config, configPath string, noAuth, resetPw bool) er
 		// this process's environ, never logged.
 		childEnv = []string{config.DashKeyEnv + "=" + pw}
 	}
-	pid, err := spawnDaemonEnv(pidFile, logFile, childEnv, "dash", "foreground", "-c", configPath)
+	childArgs := append([]string{"dash", "foreground", "-c", configPath}, childFlags...)
+	pid, err := spawnDaemonEnv(pidFile, logFile, childEnv, childArgs...)
 	if err != nil {
 		return err
 	}
@@ -457,12 +461,13 @@ func isDashForegroundArgv(args []string) bool {
 // metricsRestart cycles the daemon with the invoking command's config —
 // the serving ports re-read from disk on every restart, like the worker's.
 // no-auth is --no-auth (locked boot); reset-pw is --reset-pw (seal fresh
-// in the parent before the child starts).
-func metricsRestart(cfg config.Config, configPath string, noAuth, resetPw bool) error {
+// in the parent before the child starts). childFlags pass through to the
+// fresh child's argv, exactly as metricsStart spawns them.
+func metricsRestart(cfg config.Config, configPath string, noAuth, resetPw bool, childFlags ...string) error {
 	if err := metricsStop(); err != nil {
 		return err
 	}
-	return metricsStart(cfg, configPath, noAuth, resetPw)
+	return metricsStart(cfg, configPath, noAuth, resetPw, childFlags...)
 }
 
 // metricsStatusDoc is the JSON document the daemon publishes to
@@ -503,7 +508,10 @@ func metricsStatus() error {
 // runMetricsDaemon is the foreground process: the relay listener, the UI
 // mux, the status publisher, and a signal-driven shutdown. In-flight
 // requests are not drained — the lifecycle contract is the worker's.
-func runMetricsDaemon(cfg config.Config) error {
+// The optional rotateKeys variadic carries the --rotate-keys boot flag —
+// the detached child and an operator's foreground run alike pass it, the
+// zero-arg face (the tests' and the plain boot's) keeps today's ordering.
+func runMetricsDaemon(cfg config.Config, rotateKeys ...bool) error {
 	// The ledger's home: sqlite mode (the default) persists the rows to
 	// the shared metrics database — the same file the golens roll-ups and
 	// the price table use; memory mode keeps them in-process, no file at
@@ -579,6 +587,11 @@ func runMetricsDaemon(cfg config.Config) error {
 	relayOpts := []metricsrelay.Option{}
 	if pool != nil {
 		relayOpts = append(relayOpts, metricsrelay.WithPool(pool))
+	}
+	// --rotate-keys: the window-drain ordering rides the boot flag into
+	// the pool — off (the default), the relay wires exactly as before.
+	if len(rotateKeys) > 0 && rotateKeys[0] {
+		relayOpts = append(relayOpts, metricsrelay.WithRotateKeys(true))
 	}
 	relay, err := metricsrelay.Start(cfg.Metrics.RelayPort, ledger, registry, relayOpts...)
 	if err != nil {
