@@ -26,9 +26,9 @@ func TestCapturesGetLatestMemory(t *testing.T) {
 
 	old := time.Unix(1700000000, 0)
 	new := time.Unix(1700000600, 0)
-	c.Put("wf-1", "dev", "3", CapturedRound{At: new, Prompt: "newer prompt", Response: "newer answer"})
-	c.Put("wf-1", "test", "4", CapturedRound{At: old, Prompt: "older stamp, later round", Response: "later words"})
-	c.Put("other", "dev", "1", CapturedRound{At: new.Add(time.Hour), Response: "not this task"})
+	c.Put("wf-1", "dev", "3", "run-3", CapturedRound{At: new, Prompt: "newer prompt", Response: "newer answer"})
+	c.Put("wf-1", "test", "4", "run-4", CapturedRound{At: old, Prompt: "older stamp, later round", Response: "later words"})
+	c.Put("other", "dev", "1", "run-1", CapturedRound{At: new.Add(time.Hour), Response: "not this task"})
 
 	// Recency is insertion order, not the stamp: the round filed second is
 	// the latest for the task even though its stamp is older.
@@ -39,7 +39,7 @@ func TestCapturesGetLatestMemory(t *testing.T) {
 
 	// A replacement files into the same slot: the recency order is
 	// untouched, so the later-filed round is still the latest.
-	c.Put("wf-1", "dev", "3", CapturedRound{At: old.Add(time.Hour), Prompt: "replaced", Response: "replaced answer"})
+	c.Put("wf-1", "dev", "3", "run-3", CapturedRound{At: old.Add(time.Hour), Prompt: "replaced", Response: "replaced answer"})
 	if got, ok = c.GetLatest("wf-1"); !ok || got.Response != "later words" {
 		t.Errorf("GetLatest after a replacement = (%+v, %v), want the later-filed round still", got, ok)
 	}
@@ -64,9 +64,9 @@ func TestCapturesGetLatestStore(t *testing.T) {
 	// Insert the newer-stamped round FIRST: after a restart the memory map
 	// is empty and the table orders by stamp, so the newer stamp must win
 	// even though it was filed first.
-	c.Put("wf-1", "dev", "3", CapturedRound{At: newer, Prompt: "stamped newer", Response: "newer answer"})
-	c.Put("wf-1", "test", "4", CapturedRound{At: older, Prompt: "stamped older", Response: "older answer"})
-	c.Put("other", "dev", "1", CapturedRound{At: newer.Add(time.Hour), Response: "not this task"})
+	c.Put("wf-1", "dev", "3", "run-3", CapturedRound{At: newer, Prompt: "stamped newer", Response: "newer answer"})
+	c.Put("wf-1", "test", "4", "run-4", CapturedRound{At: older, Prompt: "stamped older", Response: "older answer"})
+	c.Put("other", "dev", "1", "run-1", CapturedRound{At: newer.Add(time.Hour), Response: "not this task"})
 
 	fresh := &Captures{store: s}
 	got, ok := fresh.GetLatest("wf-1")
@@ -82,7 +82,7 @@ func TestCapturesGetLatestStore(t *testing.T) {
 
 	// A write on the restarted instance files in memory and the table; the
 	// memory scan sees it first, and the record is the same either way.
-	fresh.Put("wf-1", "dev", "5", CapturedRound{At: newer.Add(time.Minute), Response: "freshest"})
+	fresh.Put("wf-1", "dev", "5", "run-5", CapturedRound{At: newer.Add(time.Minute), Response: "freshest"})
 	got, ok = fresh.GetLatest("wf-1")
 	if !ok || got.Response != "freshest" {
 		t.Errorf("GetLatest after a fresh write = (%+v, %v), want the new record", got, ok)
@@ -127,8 +127,11 @@ func TestServeLatestCaptureEndpoint(t *testing.T) {
 		t.Errorf("GET a task with no records = %d, want 404", resp.StatusCode)
 	}
 
-	r.captures.Put("wf-1", "dev", "3", CapturedRound{At: at, Prompt: "the prompt", Response: "the answer"})
-	r.captures.Put("wf-1", "dev", "4", CapturedRound{At: at.Add(time.Minute), Response: "the newest answer"})
+	// The live face stays task-scoped: each round files under its own run
+	// id (the per-round face's key), and the newest insert for the task is
+	// still the one served whatever run filed it.
+	r.captures.Put("wf-1", "dev", "3", "run-3", CapturedRound{At: at, Prompt: "the prompt", Response: "the answer"})
+	r.captures.Put("wf-1", "dev", "4", "run-4", CapturedRound{At: at.Add(time.Minute), Response: "the newest answer"})
 
 	resp, err = http.Get(root + "/capture/latest?task=wf-1")
 	if err != nil {

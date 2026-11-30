@@ -1143,35 +1143,45 @@ func TestStatusAndLedgerEndpoints(t *testing.T) {
 }
 
 // TestParseAttribution pins the synthetic key's parse: the task-, -role-,
-// -round- anchors split in order, the -rk- tail is split off last (a round
-// part containing -rk- still parses), and anything not the shape — an
-// OAuth bearer, a plain key, a truncated form, an empty part — is unkeyed.
+// -round- anchors split in order, the -run- segment (the Temporal run id)
+// rides after the round and before the -rk- tail — optional, so a key
+// staged by a pre-run worker binary still parses under the empty run, and
+// a dash-carrying (UUID-shaped) run id reads back whole — the -rk- tail is
+// split off last (a round or run part containing -rk- still parses), and
+// anything not the shape — an OAuth bearer, a plain key, a truncated form,
+// an empty part — is unkeyed.
 func TestParseAttribution(t *testing.T) {
 	for _, c := range []struct {
-		name, key                string
-		task, role, round, token string
-		keyed                    bool
+		name, key                     string
+		task, role, round, run, token string
+		keyed                         bool
 	}{
-		{"full shape", "task-w1-role-dev-round-3", "w1", "dev", "3", "", true},
-		{"with token tail", "task-w1-role-dev-round-3-rk-" + testToken, "w1", "dev", "3", testToken, true},
+		{"full shape", "task-w1-role-dev-round-3", "w1", "dev", "3", "", "", true},
+		{"pre-run worker key (no run segment)", "task-w1-role-dev-round-3-rk-" + testToken, "w1", "dev", "3", "", testToken, true},
+		{"with run segment", "task-w1-role-dev-round-3-run-8ff8ca8c", "w1", "dev", "3", "8ff8ca8c", "", true},
+		{"run segment then token tail", "task-w1-role-dev-round-3-run-8ff8ca8c-rk-" + testToken, "w1", "dev", "3", "8ff8ca8c", testToken, true},
+		// Temporal run ids are UUIDs; the dashes inside the run part stay
+		// in it — the parse anchors never split them.
+		{"uuid run id keeps its dashes", "task-w1-role-dev-round-3-run-8ff8ca8c-5c48-4d97-9a97-3e4ae3fec204-rk-" + testToken,
+			"w1", "dev", "3", "8ff8ca8c-5c48-4d97-9a97-3e4ae3fec204", testToken, true},
 		// The slim terminal review's role carries a hyphen; the anchor
 		// split must not mistake it for a delimiter.
-		{"hyphenated role", "task-w1-role-final-review-round-2", "w1", "final-review", "2", "", true},
-		{"role none", "task-w1-role-none-round-0", "w1", "none", "0", "", true},
-		{"round part carrying -rk- still parses", "task-w1-role-dev-round-3-rk-inner-rk-tok", "w1", "dev", "3-rk-inner", "tok", true},
-		{"not the shape", "sk-plain-key", "", "", "", "", false},
-		{"oauth bearer", "eyJhbGciOi.eyJzdWIi.TOKEN", "", "", "", "", false},
-		{"missing role", "task-w1-round-3", "", "", "", "", false},
-		{"missing round", "task-w1-role-dev", "", "", "", "", false},
-		{"empty task", "task--role-dev-round-3", "", "", "", "", false},
-		{"empty role", "task-w1-role--round-3", "", "", "", "", false},
-		{"empty round", "task-w1-role-dev-round-", "", "", "", "", false},
-		{"bare prefix", "task-", "", "", "", "", false},
+		{"hyphenated role", "task-w1-role-final-review-round-2", "w1", "final-review", "2", "", "", true},
+		{"role none", "task-w1-role-none-round-0", "w1", "none", "0", "", "", true},
+		{"round part carrying -rk- still parses", "task-w1-role-dev-round-3-rk-inner-rk-tok", "w1", "dev", "3-rk-inner", "", "tok", true},
+		{"not the shape", "sk-plain-key", "", "", "", "", "", false},
+		{"oauth bearer", "eyJhbGciOi.eyJzdWIi.TOKEN", "", "", "", "", "", false},
+		{"missing role", "task-w1-round-3", "", "", "", "", "", false},
+		{"missing round", "task-w1-role-dev", "", "", "", "", "", false},
+		{"empty task", "task--role-dev-round-3", "", "", "", "", "", false},
+		{"empty role", "task-w1-role--round-3", "", "", "", "", "", false},
+		{"empty round", "task-w1-role-dev-round-", "", "", "", "", "", false},
+		{"bare prefix", "task-", "", "", "", "", "", false},
 	} {
-		task, role, round, token, keyed := parseAttribution(c.key)
-		if task != c.task || role != c.role || round != c.round || token != c.token || keyed != c.keyed {
-			t.Errorf("%s: parseAttribution(%q) = (%q,%q,%q,%q,%v), want (%q,%q,%q,%q,%v)",
-				c.name, c.key, task, role, round, token, keyed, c.task, c.role, c.round, c.token, c.keyed)
+		task, role, round, run, token, keyed := parseAttribution(c.key)
+		if task != c.task || role != c.role || round != c.round || run != c.run || token != c.token || keyed != c.keyed {
+			t.Errorf("%s: parseAttribution(%q) = (%q,%q,%q,%q,%q,%v), want (%q,%q,%q,%q,%q,%v)",
+				c.name, c.key, task, role, round, run, token, keyed, c.task, c.role, c.round, c.run, c.token, c.keyed)
 		}
 	}
 }

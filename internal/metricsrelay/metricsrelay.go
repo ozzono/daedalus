@@ -1243,7 +1243,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	// — it decides the credential handling, the ledger entry, and whether
 	// the request side joins the content capture. Parsed before the
 	// upstream request is built, so the tee below can consult it.
-	task, role, round, token, keyed := parseAttribution(attributionKey(req, wire))
+	task, role, round, run, token, keyed := parseAttribution(attributionKey(req, wire))
 	// Inspect exactly the two provider-call shapes, whichever upstream
 	// path prefix the staged URL carried.
 	inspect := req.Method == http.MethodPost &&
@@ -1352,7 +1352,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 		// Keyed rounds capture content beside usage: the round's last
 		// provider call carries the whole conversation its -cot renders.
 		if keyed {
-			r.captures.Put(task, role, round, CapturedRound{
+			r.captures.Put(task, role, round, run, CapturedRound{
 				At:       start,
 				Prompt:   reqCap.String(),
 				Response: assistantText(buf.Bytes()),
@@ -1386,7 +1386,7 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 	// behind it (a managed worker registers no local key to pass
 	// through), so it answers unauthorized rather than spend a pool key
 	// ungated.
-	task, role, round, token, keyed := parseAttribution(attributionKey(req, wire))
+	task, role, round, run, token, keyed := parseAttribution(attributionKey(req, wire))
 	if !keyed || !tokenPresented(token, regToken) {
 		http.Error(w, "metricsrelay: managed wire presents no valid registration token", http.StatusUnauthorized)
 		return
@@ -1473,6 +1473,7 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 		task:     task,
 		role:     role,
 		round:    round,
+		run:      run,
 		keyed:    true,
 		inspect:  inspect,
 		reqCap:   reqCap,
@@ -1492,6 +1493,7 @@ type managedRecord struct {
 	task     string
 	role     string
 	round    string
+	run      string
 	keyed    bool
 	inspect  bool
 	reqCap   *cappedBuffer
@@ -1620,7 +1622,7 @@ func (r *Relay) observeManaged(wire string, k *ManagedKey, rec managedRecord, st
 		if rec.keyed {
 			// Keyed rounds capture content beside usage: the round's last
 			// provider call carries the whole conversation its -cot renders.
-			r.captures.Put(rec.task, rec.role, rec.round, CapturedRound{
+			r.captures.Put(rec.task, rec.role, rec.round, rec.run, CapturedRound{
 				At:       start,
 				Prompt:   rec.reqCap.String(),
 				Response: assistantText(fr.body),
@@ -1895,31 +1897,37 @@ func setCredential(h http.Header, wire, key string) {
 }
 
 // parseAttribution splits the worker's synthetic per-round key
-// (task-<id>-role-<role>-round-<n>, optionally -rk-<token> staged by the
-// worker) into its parts; keyed is false for anything that is not that
-// shape — an OAuth bearer, a plain API key, garbage. The task id's
-// sanitization (worker-side) excludes "-" for exactly this parse: the
-// first "-role-" always starts the role part. The token is the split-off
-// tail, restore-gating in serveProxy; the round part stays clean of it
-// for the ledger. Last split: the token (hex) never carries the marker,
-// so an activity id containing "-rk-" still parses.
-func parseAttribution(key string) (task, role, round, token string, keyed bool) {
+// (task-<id>-role-<role>-round-<n>[-run-<runID>], optionally -rk-<token>
+// staged by the worker) into its parts; keyed is false for anything that
+// is not that shape — an OAuth bearer, a plain API key, garbage. The task
+// id's sanitization (worker-side) excludes "-" for exactly this parse:
+// the first "-role-" always starts the role part. The -run- segment (the
+// Temporal run id — a UUID, dashes and all) is optional so a key staged
+// by a pre-run worker binary still parses — it files under an empty run,
+// the old three-part behavior. The token is the split-off tail,
+// restore-gating in serveProxy; the round and run parts stay clean of it
+// for the capture key. Split order: the -rk- cut runs first (the token
+// is hex and never carries the marker, so an activity id containing
+// "-rk-" still parses), and the -run- cut is last, taking the remainder
+// whole — the run id's dashes survive it.
+func parseAttribution(key string) (task, role, round, run, token string, keyed bool) {
 	rest, ok := strings.CutPrefix(key, "task-")
 	if !ok {
-		return "", "", "", "", false
+		return "", "", "", "", "", false
 	}
 	taskPart, rest2, ok := strings.Cut(rest, "-role-")
 	if !ok {
-		return "", "", "", "", false
+		return "", "", "", "", "", false
 	}
 	rolePart, roundPart, ok := strings.Cut(rest2, "-round-")
 	if !ok || taskPart == "" || rolePart == "" || roundPart == "" {
-		return "", "", "", "", false
+		return "", "", "", "", "", false
 	}
 	if i := strings.LastIndex(roundPart, "-rk-"); i >= 0 {
 		token, roundPart = roundPart[i+len("-rk-"):], roundPart[:i]
 	}
-	return taskPart, rolePart, roundPart, token, true
+	roundPart, run, _ = strings.Cut(roundPart, "-run-")
+	return taskPart, rolePart, roundPart, run, token, true
 }
 
 // wireUsage is either wire's usage block: the anthropic field names are

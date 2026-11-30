@@ -248,7 +248,7 @@ func TestMetricsRoundEnvClaudeStagesTheWorker(t *testing.T) {
 
 	env := append(metricsRoundBaseEnv(), config.MetricsOtelEndpointEnv+"=http://127.0.0.1:7778/v1/metrics")
 	keyedRoundEnv(t, func(ctx context.Context) []string {
-		task, roleName, round := metricsAttributionParts(ctx, RoleDev)
+		task, roleName, round, _ := metricsAttributionParts(ctx, RoleDev)
 		got, args, _ := metricsRoundEnv(ctx, slices.Clone(env), RoleDev, "claude")
 		if args != nil {
 			t.Errorf("otel args = %v, want none (claude stages env, not argv)", args)
@@ -280,32 +280,34 @@ func TestCodexOtelArgsStagesTheOverrides(t *testing.T) {
 	}
 }
 
-// TestMetricsAttributionParts pins the attribution's three parts at their
+// TestMetricsAttributionParts pins the attribution's four parts at their
 // shared source: the workflow id scrubbed of the parse anchors, the role
-// named (an empty one as none, matching the key's naming), and the
-// activity id as the round number — the shape both the synthetic key and
-// the otel resource attributes carry. Outside a real activity context the
-// task and round are empty: the key is "" and staged resource attributes
-// classify as foreign at the receiver.
+// named (an empty one as none, matching the key's naming), the activity id
+// as the round number, and the workflow's Temporal run id — the shape the
+// synthetic key encodes (the otel resource attributes carry the first
+// three). Outside a real activity context the task, round, and run are
+// empty: the key is "" and staged resource attributes classify as foreign
+// at the receiver.
 func TestMetricsAttributionParts(t *testing.T) {
 	if got := attributionScrub.Replace("task-x-role-y-round-z"); got != "task-x_role_y_round_z" {
 		t.Errorf("attributionScrub = %q, want the parse anchors rewritten", got)
 	}
 
-	task, roleName, round := metricsAttributionParts(context.Background(), RoleDev)
-	if task != "" || round != "" {
-		t.Errorf("outside an activity: task=%q round=%q, want empty", task, round)
+	task, roleName, round, run := metricsAttributionParts(context.Background(), RoleDev)
+	if task != "" || round != "" || run != "" {
+		t.Errorf("outside an activity: task=%q round=%q run=%q, want empty", task, round, run)
 	}
 	if roleName != "dev" {
 		t.Errorf("roleName = %q, want dev", roleName)
 	}
-	if _, roleName, _ := metricsAttributionParts(context.Background(), ""); roleName != "none" {
+	if _, roleName, _, _ := metricsAttributionParts(context.Background(), ""); roleName != "none" {
 		t.Errorf("empty role named %q, want none", roleName)
 	}
 
 	keyedRoundEnv(t, func(ctx context.Context) []string {
 		workflowID, activityID := activityIdentity(ctx)
-		task, roleName, round := metricsAttributionParts(ctx, RoleTest)
+		_, runID := taskLogIdentity(ctx)
+		task, roleName, round, run := metricsAttributionParts(ctx, RoleTest)
 		if task != attributionScrub.Replace(workflowID) {
 			t.Errorf("task = %q, want the workflow id scrubbed of the parse anchors", task)
 		}
@@ -315,9 +317,13 @@ func TestMetricsAttributionParts(t *testing.T) {
 		if round != activityID {
 			t.Errorf("round = %q, want the activity id %q", round, activityID)
 		}
-		// The otel attributes and the synthetic key encode the same parts.
-		if key := metricsAttributionKey(ctx, RoleTest); key != "task-"+task+"-role-"+roleName+"-round-"+round {
-			t.Errorf("key %q diverges from the parts (%q %q %q)", key, task, roleName, round)
+		if run != runID {
+			t.Errorf("run = %q, want the workflow's run id %q", run, runID)
+		}
+		// The synthetic key encodes the parts, the run segment last before
+		// any -rk- tail the staging appends.
+		if key := metricsAttributionKey(ctx, RoleTest); key != "task-"+task+"-role-"+roleName+"-round-"+round+"-run-"+run {
+			t.Errorf("key %q diverges from the parts (%q %q %q %q)", key, task, roleName, round, run)
 		}
 		return nil
 	})
