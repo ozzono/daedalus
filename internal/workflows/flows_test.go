@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -129,8 +130,8 @@ func TestInvestigateWorkflowHappyPath(t *testing.T) {
 	if created.Flow != "investigate" {
 		t.Errorf("WorktreeInput.Flow = %q, want investigate", created.Flow)
 	}
-	if !strings.HasPrefix(created.BranchName, "feat/investigate-issue-42-") {
-		t.Errorf("BranchName = %q, want the flow-scoped in-flight branch", created.BranchName)
+	if ok, err := regexp.MatchString(`^feat/investigate-issue-42-\d{8}-\d{4}$`, created.BranchName); err != nil || !ok {
+		t.Errorf("BranchName = %q, want the flow-scoped in-flight branch with the now-f timestamp tail (YYYYMMDD-HHMM)", created.BranchName)
 	}
 	if len(rec.inputs) != 1 {
 		t.Fatalf("agent ran %d times, want 1 (investigate)", len(rec.inputs))
