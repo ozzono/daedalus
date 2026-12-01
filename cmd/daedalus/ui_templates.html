@@ -951,7 +951,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <div id="seat-form-slot" class="mt-4">{{template "frag_seat_form" .SeatForm}}</div>
  <div id="decision-api" class="mt-4">
   <div class="mb-1 font-medium">Decision API</div>
-  <p class="text-xs text-slate-500 mb-2">The marker-less review verdict repair's endpoint (the <span class="mono">/v1</span> base, systemone decision contract): the config's <span class="mono">verdict_repair</span> section, exported at worker boot under the env names below — the source the review activity reads.</p>
+   <p class="text-xs text-slate-500 mb-2">The marker-less review verdict repair's endpoint (the <span class="mono">/v1</span> base, systemone decision contract), exported at worker boot under the env names below — the source the review activity reads. {{if .Decision.Managed}}These are the dash-managed entry's values (alias <span class="mono">verdict_repair</span>, wire <span class="mono">decision</span>) — a saved entry overrides the config's <span class="mono">verdict_repair</span> section at worker boot{{if .Decision.Sealed}} only while the store is unsealed; this store is password-sealed and workers hold no dash password, so their boots read it locked and the config's section stands{{end}}.{{else}}These are the config's <span class="mono">verdict_repair</span> section's values; a dash-managed entry, once saved{{if .DecisionForm.Open}} below{{end}}, overrides them at worker boot{{if .Decision.Sealed}} only while the store is unsealed — this store is password-sealed and workers hold no dash password, so their boots would read it locked and keep this section{{end}}.{{end}}</p>
   <div class="card overflow-x-auto mb-4">
    <table class="w-full text-sm text-left">
     <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
@@ -966,8 +966,9 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
      </tr>
     </tbody>
    </table>
-   {{if not .Decision.Set}}<div class="p-3 text-xs text-amber-700 dark:text-amber-400 border-t border-slate-200 dark:border-slate-800">Not configured — the repair layer is off, and every marker-less review verdict parks unrouted. Set the <span class="mono">verdict_repair</span> section (url, model, optional key) in the config.</div>{{end}}
+   {{if not .Decision.Set}}<div class="p-3 text-xs text-amber-700 dark:text-amber-400 border-t border-slate-200 dark:border-slate-800">Not configured — the repair layer is off, and every marker-less review verdict parks unrouted. {{if .DecisionForm.Open}}Save the entry below (url and model required, key optional).{{else}}Set the <span class="mono">verdict_repair</span> section (url, model, optional key) in the config{{if .View.Locked}}, or unlock the store above to edit the entry here{{end}}.{{end}}</div>{{end}}
   </div>
+  {{if .DecisionForm.Open}}{{template "frag_decision_form" .DecisionForm}}{{else if .DecisionForm.Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.DecisionForm.Err}}</div>{{end}}
  </div>
 </main>
 {{template "foot"}}
@@ -1371,4 +1372,44 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "frag_flash"}}
 <div class="card p-3 text-sm">{{.}}</div>
+{{end}}
+
+{{define "frag_decision_form"}}{{/* the Decision API entry's inline form (D6/D10): url and model required — the repair layer's own on-rule — and the key write-only optional. The Probe button dials the entered endpoint once (the systemone classify contract) without persisting anything; the save rides POST /keys on the kind field (D11). */}}
+<div id="decision-form" class="card p-5">
+ <div class="font-medium mb-1">{{if .Editing}}Edit the Decision API entry{{else}}Configure the Decision API{{end}}</div>
+ <p class="text-xs text-slate-500 mb-3">Stored as the single <span class="mono">verdict_repair</span> entry (wire <span class="mono">decision</span>) beside the pool keys, sealed under the dash password — a saved entry overrides the config's <span class="mono">verdict_repair</span> section at worker boot{{if .Sealed}} only while the store is unsealed; a password-sealed store boots locked for workers (they hold no dash password), so the config's section stands{{end}}.</p>
+ {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
+ <form hx-post="/keys" hx-target="#decision-form" hx-swap="outerHTML">
+  <input type="hidden" name="kind" value="decision">
+  <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+   <div>
+    <label class="lbl" for="df-url">URL <span class="font-normal">(required)</span></label>
+    <input id="df-url" name="url" class="inp mono" placeholder="http://127.0.0.1:11434/v1" value="{{.URL}}">
+    <p class="text-xs text-slate-500 mt-1">The <span class="mono">/v1</span> base — the repair call posts <span class="mono">/systemone</span> beside it.</p>
+    {{if .Errors.url}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.url}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="df-model">Model <span class="font-normal">(required)</span></label>
+    <input id="df-model" name="model" class="inp mono" placeholder="tev1:latest" value="{{.Model}}">
+    {{if .Errors.model}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.model}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="df-key">API key <span class="font-normal">(optional)</span></label>
+    <input id="df-key" name="key" type="password" class="inp mono" placeholder="{{if .HasKey}}saved ({{.KeyMasked}}) — retype to change{{else}}unset — a local relay needs none{{end}}" autocomplete="new-password">
+    <p class="text-xs text-slate-500 mt-1">Write-only: {{if .Editing}}blank keeps the saved key{{else}}stored once, never rendered back{{end}}; sent as the Bearer material when set.</p>
+   </div>
+  </div>
+  <div class="mt-5 flex items-center gap-3 flex-wrap">
+   <button type="submit" class="btn-p">{{if .Editing}}Save Decision API{{else}}Configure{{end}}</button>
+   <button type="button" class="btn" hx-post="/keys/decision/probe" hx-target="#decision-probe-verdict" hx-swap="innerHTML" hx-include="closest form" hx-disabled-elt="this">Probe</button>
+   <span id="decision-probe-verdict" class="text-xs"></span>
+  </div>
+ </form>
+</div>
+{{end}}
+
+{{define "frag_decision_probe"}}{{/* the Decision API form's Probe verdict (D10): compact text beside the save button — one live classify call against the entered endpoint, nothing persisted. Green on a decision-capable answer, red on a refusal, transport error, or malformed answer. */}}
+{{if .Err}}<span class="text-red-600 dark:text-red-400">probe failed — {{.Err}}{{if .Status}} (status <span class="mono">{{.Status}}</span>){{end}} at {{.At}}</span>
+{{else}}<span class="text-emerald-700 dark:text-emerald-400">endpoint live — classify answered, status <span class="mono">{{.Status}}</span> at {{.At}}</span>
+{{end}}
 {{end}}

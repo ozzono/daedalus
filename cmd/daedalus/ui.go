@@ -245,7 +245,12 @@ func (s *uiServer) routes() http.Handler {
 	// themselves on a field error; the buttons answer flash fragments.
 	mux.HandleFunc("GET /keys", s.pageKeys)
 	mux.HandleFunc("GET /keys/body", s.fragKeys)
+	// The entry form and the Decision API form (D11) share the save route,
+	// dispatched on the submission's kind field; the Decision API form's
+	// Probe button (D10) posts beside the key form's Check — one live
+	// classify call against the entered endpoint, nothing persisted.
 	mux.HandleFunc("POST /keys", s.saveKey)
+	mux.HandleFunc("POST /keys/decision/probe", s.decisionProbe)
 	// The create form's Check button (CK-E): the pasted field values
 	// verified before anything is saved — the ad-hoc check persists
 	// nothing, the verdict renders inline in the form's action row.

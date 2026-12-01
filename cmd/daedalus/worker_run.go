@@ -119,6 +119,37 @@ func runWorker(cfg config.Config, workerType string) error {
 			}
 		}
 	}
+	// The dash-managed Decision API entry overrides the config's
+	// verdict_repair section at boot (D7/D8): the stored row is the whole
+	// config — url, model, and the optional Bearer key re-export from it,
+	// an absent field unset, so a config value can never survive beside a
+	// saved entry. The names ride the literals, not the config constants —
+	// this package's export sites name scrub-list members by literal
+	// value (the managed-wires export's convention); the scrub-list scan
+	// resolves them against config.AllWorkerEnvVars.
+	if vr, ok := decisionManagedOverride(cfg); ok {
+		if vr.URL != "" {
+			if err := os.Setenv("DAEDALUS_VERDICT_REPAIR_URL", vr.URL); err != nil {
+				return fmt.Errorf("set %s: %w", config.VerdictRepairURLEnv, err)
+			}
+		} else if err := os.Unsetenv(config.VerdictRepairURLEnv); err != nil {
+			return fmt.Errorf("unset %s: %w", config.VerdictRepairURLEnv, err)
+		}
+		if vr.Model != "" {
+			if err := os.Setenv("DAEDALUS_VERDICT_REPAIR_MODEL", vr.Model); err != nil {
+				return fmt.Errorf("set %s: %w", config.VerdictRepairModelEnv, err)
+			}
+		} else if err := os.Unsetenv(config.VerdictRepairModelEnv); err != nil {
+			return fmt.Errorf("unset %s: %w", config.VerdictRepairModelEnv, err)
+		}
+		if vr.Key != "" {
+			if err := os.Setenv("DAEDALUS_VERDICT_REPAIR_KEY", vr.Key); err != nil {
+				return fmt.Errorf("set %s: %w", config.VerdictRepairKeyEnv, err)
+			}
+		} else if err := os.Unsetenv(config.VerdictRepairKeyEnv); err != nil {
+			return fmt.Errorf("unset %s: %w", config.VerdictRepairKeyEnv, err)
+		}
+	}
 	// The reviewer section's model override rides the same channel as the
 	// endpoint override above, but as literal Setenv sites here rather
 	// than an AgentEnv key family: AgentEnv's key-site scan is a pinned
