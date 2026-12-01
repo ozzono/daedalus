@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/metricsrelay"
 )
 
@@ -546,9 +547,62 @@ type keysPageData struct {
 	View      uiKeysView
 	KeyForm   uiKeyForm
 	SeatForm  uiSeatForm
+	Decision  uiDecisionRow
 	Auth      uiKeyAuth
 	Flash     string
 	Collision []string
+}
+
+// uiDecisionRow is the Decision API row's display face: the serving
+// config's verdict_repair section — the endpoint the review activity's
+// marker-less verdict repair dials (the /v1 base, systemone decision
+// contract). These are the exact values a worker boot exports as
+// DAEDALUS_VERDICT_REPAIR_URL/MODEL/KEY (config.AgentEnv), the env
+// repairConfigured reads; an empty url/model is the not-configured face.
+type uiDecisionRow struct {
+	URL    string // the endpoint base, "—" when unset
+	Model  string // the decision model, "—" when unset
+	Key    string // masked, "—" when unset — the material is never rendered
+	Export string // the env names a worker boot exports, "—" when none
+	Set    bool   // url and model both set — the repair layer's own on-rule
+}
+
+// decisionRow folds the serving config's verdict_repair section into the
+// row. The export list mirrors AgentEnv's only-explicitly-set rule against
+// the same section, so the row cannot claim an export the boot skips.
+func (s *uiServer) decisionRow() uiDecisionRow {
+	vr := s.cfg.VerdictRepair
+	row := uiDecisionRow{
+		URL:   vr.URL,
+		Model: vr.Model,
+		Key:   "—",
+		Set:   vr.URL != "" && vr.Model != "",
+	}
+	if row.URL == "" {
+		row.URL = "—"
+	}
+	if row.Model == "" {
+		row.Model = "—"
+	}
+	if vr.Key != "" {
+		row.Key = metricsrelay.MaskKey(vr.Key)
+	}
+	add := func(name string, set bool) {
+		if !set {
+			return
+		}
+		if row.Export != "" {
+			row.Export += " · "
+		}
+		row.Export += name
+	}
+	add(config.VerdictRepairURLEnv, vr.URL != "")
+	add(config.VerdictRepairModelEnv, vr.Model != "")
+	add(config.VerdictRepairKeyEnv, vr.Key != "")
+	if row.Export == "" {
+		row.Export = "—"
+	}
+	return row
 }
 
 // keyAuthState folds the store's at-rest face into the password form's
@@ -645,6 +699,7 @@ func (s *uiServer) keysPageData(req *http.Request) keysPageData {
 		View:     s.keysView(),
 		KeyForm:  s.keyFormFor(req.URL.Query().Get("edit")),
 		SeatForm: s.seatFormFor(req.URL.Query().Get("seat")),
+		Decision: s.decisionRow(),
 		Auth:     s.keyAuthState(),
 	}
 	switch req.URL.Query().Get("auth") {
@@ -1360,6 +1415,7 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 				View:     s.keysView(),
 				SeatForm: s.seatFormFor(seatName),
 				KeyForm:  s.keyFormFor(editAlias),
+				Decision: s.decisionRow(),
 				Auth:     s.keyAuthState(),
 			})
 		} else {
@@ -1368,6 +1424,7 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 				View:     s.keysView(),
 				SeatForm: form,
 				KeyForm:  s.keyFormFor(editAlias),
+				Decision: s.decisionRow(),
 				Auth:     s.keyAuthState(),
 			})
 		}

@@ -1233,3 +1233,109 @@ func TestManagedFold(t *testing.T) {
 		}
 	})
 }
+
+// TestKeysDecisionAPIRow pins the keys screen's Decision API row (the
+// serving config's verdict_repair section): the endpoint the review
+// activity's marker-less verdict repair dials, exported at worker boot
+// under the env names the row itself lists — the row displays the exact
+// values config.AgentEnv exports, the key masked through the pool's one
+// mask rule, never the material. An unset section (and a key-only one:
+// url and model are the repair layer's own on-rule) renders the
+// not-configured face, and a partial export names only what a boot
+// actually exports.
+func TestKeysDecisionAPIRow(t *testing.T) {
+	decisionHarness := func(t *testing.T, vr config.VerdictRepairConfig) *keysHarness {
+		t.Helper()
+		h := &keysHarness{s: newUIServer(config.Config{VerdictRepair: vr}, &metricsrelay.Ledger{}, nil, nil)}
+		h.srv = httptest.NewServer(h.s.routes())
+		t.Cleanup(h.srv.Close)
+		return h
+	}
+
+	t.Run("the configured row renders the endpoint, the masked key, and the boot export", func(t *testing.T) {
+		vr := config.VerdictRepairConfig{URL: "http://127.0.0.1:11434/v1", Model: "tev1:latest", Key: "sk-decision-material"}
+		page := decisionHarness(t, vr).get(t, "/keys")
+		if !strings.Contains(page, "Decision API") {
+			t.Fatalf("the keys page carries no Decision API section:\n%s", page)
+		}
+		for _, want := range []string{
+			vr.URL,
+			vr.Model,
+			// The masked key, under the same mask rule the entry table uses.
+			metricsrelay.MaskKey(vr.Key),
+			// The export list rides the config's own env-name constants —
+			// the names a worker boot actually exports — never literals.
+			config.VerdictRepairURLEnv + " · " + config.VerdictRepairModelEnv + " · " + config.VerdictRepairKeyEnv,
+		} {
+			if !strings.Contains(page, want) {
+				t.Errorf("the Decision API row lost %q:\n%s", want, page)
+			}
+		}
+		if strings.Contains(page, vr.Key) {
+			t.Errorf("the Decision API row rendered key material:\n%s", page)
+		}
+		if strings.Contains(page, "Not configured") {
+			t.Errorf("the fully-set section rendered the not-configured face:\n%s", page)
+		}
+		// The row's whole claim is "the values a worker boot exports": the
+		// same section must carry exactly those names with the row's own
+		// values through config.AgentEnv.
+		env := strings.Join(config.Config{VerdictRepair: vr}.AgentEnv(), "\n")
+		for _, kv := range []string{
+			config.VerdictRepairURLEnv + "=" + vr.URL,
+			config.VerdictRepairModelEnv + "=" + vr.Model,
+			config.VerdictRepairKeyEnv + "=" + vr.Key,
+		} {
+			if !strings.Contains(env, kv) {
+				t.Errorf("AgentEnv = %q, want the row's exported %q", env, kv)
+			}
+		}
+	})
+
+	t.Run("an unset section renders the not-configured face", func(t *testing.T) {
+		page := decisionHarness(t, config.VerdictRepairConfig{}).get(t, "/keys")
+		if !strings.Contains(page, "Decision API") {
+			t.Fatalf("the keys page carries no Decision API section:\n%s", page)
+		}
+		if !strings.Contains(page, "Not configured") {
+			t.Errorf("the unset section lost its not-configured face:\n%s", page)
+		}
+		// Every cell is the explicit dash — including the export list: no
+		// env name may render for a section nothing exports.
+		for _, env := range []string{config.VerdictRepairURLEnv, config.VerdictRepairModelEnv, config.VerdictRepairKeyEnv} {
+			if strings.Contains(page, env) {
+				t.Errorf("the unset section rendered the export name %q:\n%s", env, page)
+			}
+		}
+		if got := strings.Count(page, "<td class=\"p-3 mono text-xs\">—</td>"); got != 1 {
+			t.Errorf("url dash cells = %d, want 1:\n%s", got, page)
+		}
+	})
+
+	t.Run("a key-only section exports only the key name", func(t *testing.T) {
+		vr := config.VerdictRepairConfig{Key: "sk-decision-only-key"}
+		page := decisionHarness(t, vr).get(t, "/keys")
+		if !strings.Contains(page, "Decision API") {
+			t.Fatalf("the keys page carries no Decision API section:\n%s", page)
+		}
+		// The key alone does not arm the repair layer: url and model are
+		// the on-rule, so the not-configured face stays.
+		if !strings.Contains(page, "Not configured") {
+			t.Errorf("the key-only section lost its not-configured face:\n%s", page)
+		}
+		if !strings.Contains(page, metricsrelay.MaskKey(vr.Key)) {
+			t.Errorf("the key-only section lost its masked key cell:\n%s", page)
+		}
+		if strings.Contains(page, vr.Key) {
+			t.Errorf("the Decision API row rendered key material:\n%s", page)
+		}
+		if !strings.Contains(page, config.VerdictRepairKeyEnv) {
+			t.Errorf("the key-only section lost its export name %q:\n%s", config.VerdictRepairKeyEnv, page)
+		}
+		for _, env := range []string{config.VerdictRepairURLEnv, config.VerdictRepairModelEnv} {
+			if strings.Contains(page, env) {
+				t.Errorf("the key-only section claimed an export the boot skips (%q):\n%s", env, page)
+			}
+		}
+	})
+}

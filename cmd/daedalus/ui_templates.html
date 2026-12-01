@@ -949,6 +949,26 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <div id="key-test" class="mb-4"></div>
  <div id="key-form-slot">{{template "frag_key_form" .KeyForm}}</div>
  <div id="seat-form-slot" class="mt-4">{{template "frag_seat_form" .SeatForm}}</div>
+ <div id="decision-api" class="mt-4">
+  <div class="mb-1 font-medium">Decision API</div>
+  <p class="text-xs text-slate-500 mb-2">The marker-less review verdict repair's endpoint (the <span class="mono">/v1</span> base, systemone decision contract): the config's <span class="mono">verdict_repair</span> section, exported at worker boot under the env names below — the source the review activity reads.</p>
+  <div class="card overflow-x-auto mb-4">
+   <table class="w-full text-sm text-left">
+    <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+     <tr><th scope="col" class="p-3">URL</th><th scope="col">Model</th><th scope="col">Key</th><th scope="col">Boot export</th></tr>
+    </thead>
+    <tbody>
+     <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 align-top">
+      <td class="p-3 mono text-xs">{{.Decision.URL}}</td>
+      <td class="mono text-xs pt-3">{{.Decision.Model}}</td>
+      <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.Decision.Key}}</td>
+      <td class="mono text-xs pt-3">{{.Decision.Export}}</td>
+     </tr>
+    </tbody>
+   </table>
+   {{if not .Decision.Set}}<div class="p-3 text-xs text-amber-700 dark:text-amber-400 border-t border-slate-200 dark:border-slate-800">Not configured — the repair layer is off, and every marker-less review verdict parks unrouted. Set the <span class="mono">verdict_repair</span> section (url, model, optional key) in the config.</div>{{end}}
+  </div>
+ </div>
 </main>
 {{template "foot"}}
 {{end}}
@@ -1327,7 +1347,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 {{define "frag_key_check"}}{{/* the create-form Check button's inline verdict (CK-E): compact text beside the Add key submit — click and verdict in one line, never a card. Green (the ui's own emerald) on a 2xx live answer, red on a refusal, transport error, or not-wired face; the quota face rides plain beside it when a provider read ran. data-live marks the 2xx live answer alone — the page's once-only fingerprint keys off it. */}}
 {{if .Err}}<span class="text-red-600 dark:text-red-400">{{.Err}}{{if .Quota}} · {{.Quota}}{{end}} — {{.At}}</span>
 {{else if .Skipped}}<span class="text-emerald-700 dark:text-emerald-400">live verified — fields unchanged</span>
-{{else if .Live}}<span class="text-emerald-700 dark:text-emerald-400" data-live="1">key live — status <span class="mono">{{.Status}}</span> at {{.At}}{{if .Quota}} · {{.Quota}}{{end}}</span>
+{{else if .Live}}<span class="text-emerald-700 dark:text-emerald-400"{{if and (ge .Status 200) (le .Status 299)}} data-live="1"{{end}}>key live — status <span class="mono">{{.Status}}</span> at {{.At}}{{if .Quota}} · {{.Quota}}{{end}}</span>
 {{else if .QuotaRan}}<span class="text-emerald-700 dark:text-emerald-400">quota refreshed{{if .Quota}} — {{.Quota}}{{end}} — {{.At}}</span>
 {{else}}<span class="text-red-600 dark:text-red-400">key refused — {{if .Status}}status <span class="mono">{{.Status}}</span>{{else}}no answer{{end}} at {{.At}}{{if .Quota}} · {{.Quota}}{{end}}</span>
 {{end}}

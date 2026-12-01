@@ -1699,6 +1699,230 @@ func TestFeatureDevWorkflowTriageInconclusiveParks(t *testing.T) {
 	}
 }
 
+// TestFeatureDevWorkflowTriageRepairRouting pins the classification's
+// repair routing: a marker-less triage round the repair layer classified
+// above repairRoutingConfidence (0.8) routes exactly like the parsed
+// marker would — changes to the tester's fix round (the comments and the
+// repair layer's verdict note riding it), rebuild back into the dev loop
+// (the finding carrying, the gate re-arming fresh), maintainer to the
+// halt park — while the boundary stays closed (confidence exactly 0.8
+// parks inconclusive, the annotation riding the park record), a promoted
+// approval (Approved over NoVerdict) parks as an approval of a red suite,
+// and the pre-rebuild fail-open is preserved for the unclassified shapes.
+// The routing cases are discriminate-or-fail: before the routing block
+// every classified shape parked, so the completing runs and the carried
+// prompts cannot pass against it.
+func TestFeatureDevWorkflowTriageRepairRouting(t *testing.T) {
+	changes := activities.ReviewResult{
+		Approved: false, NoVerdict: true,
+		LikelyVerdict: "CHANGES_REQUESTED", LikelyConfidence: 0.85,
+		Comments: "TestCeiling is intended-new: update the assertion.",
+	}
+	for _, c := range []struct {
+		name    string
+		verdict activities.ReviewResult // the entry classification's repair-classified outcome
+		// Route continuation: the reviewer, agent, and suite rounds after
+		// the classification. Empty scripts are the park shape: the park
+		// precedes any fix, rebuild, or second classification.
+		reviews []reviewStep
+		agents  []agentStep
+		suites  []suiteStep
+		// park, when non-empty, names the park face's message parts; the
+		// run must halt with all of them. Empty means the classification
+		// routes and the run completes.
+		park []string
+	}{
+		{
+			name:    "a confident changes classification rides the tester's fix round",
+			verdict: changes,
+			reviews: []reviewStep{{result: activities.ReviewResult{Approved: true}}, {result: activities.ReviewResult{Approved: true}}},
+			agents:  []agentStep{{result: activities.AgentRunResult{Text: "updated the stale assertion", SessionID: "test-s1"}}},
+			suites:  []suiteStep{{result: activities.TestResult{Passed: true, Logs: "ok"}}},
+		},
+		{
+			name: "a classified rebuild re-enters the dev loop",
+			verdict: activities.ReviewResult{
+				Approved: false, NoVerdict: true,
+				LikelyVerdict: "REBUILD", LikelyConfidence: 0.85,
+				Comments: "TestReal is not allowed: rebuild the handler away.",
+			},
+			reviews: []reviewStep{
+				{result: changes}, // the re-armed gate's fresh classification
+				{result: activities.ReviewResult{Approved: true}},
+				{result: activities.ReviewResult{Approved: true}},
+			},
+			agents: []agentStep{
+				{result: activities.AgentRunResult{Text: "rebuilt the handler", SessionID: "dev-s1"}},
+				{result: activities.AgentRunResult{Text: "updated the stale test", SessionID: "test-s1"}},
+			},
+			suites: []suiteStep{
+				{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestStale"}},
+				{result: activities.TestResult{Passed: true, Logs: "ok"}},
+			},
+		},
+		{
+			name: "a classified maintainer halt parks",
+			verdict: activities.ReviewResult{
+				Approved: false, NoVerdict: true,
+				LikelyVerdict: "NEEDS_MAINTAINER", LikelyConfidence: 0.85,
+				Comments: "the intent is stated nowhere",
+			},
+			park: []string{
+				"test-phase entry classification halted the run",
+				"the intent is stated nowhere",
+			},
+		},
+		{
+			name: "the boundary is closed — a classification at exactly the threshold parks",
+			verdict: activities.ReviewResult{
+				Approved: false, NoVerdict: true,
+				LikelyVerdict: "CHANGES_REQUESTED", LikelyConfidence: 0.8,
+				Comments: "TestCeiling is intended-new: update the assertion.",
+			},
+			park: []string{
+				"test-phase entry classification was inconclusive",
+				"emitted no verdict",
+				// The near-miss classification rides the park record: a
+				// maintainer arbitrating sees what the repair layer saw.
+				"most likely CHANGES_REQUESTED",
+			},
+		},
+		{
+			name: "a promoted approval parks",
+			verdict: activities.ReviewResult{
+				Approved: true, NoVerdict: true,
+				LikelyVerdict: "APPROVED", LikelyConfidence: 0.95,
+				Comments: "the classifier promoted its own approval",
+			},
+			park: []string{
+				"test-phase entry classification was inconclusive",
+				"approved a red suite",
+				"the classifier promoted its own approval",
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+				Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+			rec := &agentRecorder{env: env, script: append([]agentStep{
+				{result: activities.AgentRunResult{Text: "stub agent output", SessionID: "dev-s1"}},
+				{result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}},
+			}, c.agents...)}
+			rec.record()
+			rev := &reviewerRecorder{env: env, script: append([]reviewStep{
+				{result: c.verdict},
+			}, c.reviews...), stub: []activities.ReviewResult{c.verdict}}
+			rev.record()
+
+			_, suiteRec := stubTestPhase(env)
+			suiteRec.script = append([]suiteStep{
+				{result: activities.TestResult{Passed: true, Logs: "ok"}},
+				{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestCeiling"}},
+			}, c.suites...)
+
+			var cleanupCount int
+			env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) { cleanupCount++ }).
+				Return(nil).Once()
+			routed := c.park == nil
+			if routed {
+				env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+					Return("daedalus/issue-42-1", nil).Once()
+			}
+
+			env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+			err := env.GetWorkflowError()
+			if routed {
+				if err != nil {
+					t.Fatalf("workflow error: %v", err)
+				}
+				var branch string
+				if err := env.GetWorkflowResult(&branch); err != nil {
+					t.Fatalf("workflow result: %v", err)
+				}
+				if branch != "daedalus/issue-42-1" {
+					t.Errorf("workflow result = %q, want the preserved branch name", branch)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("want workflow error from the unrouted classification")
+				}
+				want := append([]string{ErrAwaitingMaintainer.Error()}, c.park...)
+				for _, w := range want {
+					if !strings.Contains(err.Error(), w) {
+						t.Errorf("park error %q should contain %q", err, w)
+					}
+				}
+			}
+			if got := rev.inputs[0]; got.Role != activities.RoleTriage || !got.Triage {
+				t.Errorf("first classification = %+v, want the triage framing", got)
+			}
+			if got := rev.inputs[0].TestLogs; got != "--- FAIL: TestCeiling" {
+				t.Errorf("classification TestLogs = %q, want the entry red's output", got)
+			}
+			if !routed {
+				// The park is the run's last round: the classified shape
+				// changed the wording, not the shape — no tester fix, no
+				// rebuild, no second classification, the attempt preserved.
+				if len(rec.inputs) != 2 {
+					t.Errorf("agent ran %d times, want 2 (implement, tests; the park precedes any fix)", len(rec.inputs))
+				}
+				if len(rev.inputs) != 1 {
+					t.Errorf("reviewer ran %d times, want exactly the one classification", len(rev.inputs))
+				}
+				if len(suiteRec.runs) != 2 {
+					t.Errorf("suite ran %d times, want 2 (baseline, the classified red)", len(suiteRec.runs))
+				}
+				if cleanupCount != 1 {
+					t.Errorf("cleanup ran %d times, want 1 (the attempt's work is preserved)", cleanupCount)
+				}
+				env.AssertExpectations(t)
+				return
+			}
+			if len(c.agents) > 0 && c.agents[0].result.SessionID == "dev-s1" {
+				// The rebuild routing: the classified REBUILD spent a dev
+				// round carrying the finding, and the re-armed gate ruled
+				// fresh on the post-rebuild red before the tester's fix.
+				rebuild := rec.inputs[2]
+				if got := rebuild.Role; got != activities.RoleDev {
+					t.Errorf("rebuild round Role = %q, want %q", got, activities.RoleDev)
+				}
+				if rebuild.SessionID != "dev-s1" {
+					t.Errorf("rebuild round SessionID = %q, want the dev session resumed", rebuild.SessionID)
+				}
+				if !strings.Contains(rebuild.Prompt, "rebuild the handler away") {
+					t.Errorf("rebuild prompt %q should carry the classified finding", rebuild.Prompt)
+				}
+				second := rev.inputs[1]
+				if second.Role != activities.RoleTriage || second.SessionID != "" || second.TestLogs != "--- FAIL: TestStale" || second.AgentReply != "rebuilt the handler" {
+					t.Errorf("second classification = %+v, want a fresh triage round on the post-rebuild red carrying the rebuild round's reply", second)
+				}
+			} else {
+				// The changes routing: the classified round's comments and
+				// the repair layer's verdict note ride the tester's fix
+				// prompt — the classified verdict delivered exactly like a
+				// parsed one's.
+				fix := rec.inputs[2]
+				if got := fix.Role; got != activities.RoleTest {
+					t.Errorf("fix round Role = %q, want %q", got, activities.RoleTest)
+				}
+				for _, want := range []string{"TestCeiling is intended-new", "classified it as most likely CHANGES_REQUESTED"} {
+					if !strings.Contains(fix.Prompt, want) {
+						t.Errorf("fix prompt %q should carry %q", fix.Prompt, want)
+					}
+				}
+			}
+			if cleanupCount != 1 {
+				t.Errorf("cleanup ran %d times, want 1", cleanupCount)
+			}
+			env.AssertExpectations(t)
+		})
+	}
+}
+
 // TestFeatureDevWorkflowTimedOutRedSkipsTriage pins the gate's verdict-less
 // carve-out and the baseline face's unavailability rule. A timed-out suite
 // produced no failure inventory to classify, so it routes straight to the

@@ -249,6 +249,14 @@ const maxVerdictlessReviews = 3
 // spares the strike budget.
 const confidentVerdictlessSkip = 0.9
 
+// repairRoutingConfidence is the confidence a repair classification of a
+// marker-less triage round must exceed before classifyEntry routes on it:
+// above it the classified marker routes exactly like a parsed one, below
+// it (and with an empty annotation, and for every APPROVED classification —
+// acceptance is the repair layer's own >= 0.9 promotion) the round stays
+// inconclusive and parks, the fail-open the pre-repair behavior pinned.
+const repairRoutingConfidence = 0.8
+
 // unchangedDiffNote is the re-prompt appended to a review round's comments
 // when the worktree's diff is unchanged since the reviewer's previous
 // round (the swift path carries it under the standing verdict; the
@@ -962,7 +970,12 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	// skill chain): the classification round disarms the gate and routes
 	// its verdict. REBUILD restarts the dev loop and re-arms the gate;
 	// changes-requested rides the tester's fix round; anything else
-	// parks. Both continue-actions re-enter the phase at the top, exactly
+	// parks. A marker-less round the repair layer classified above
+	// repairRoutingConfidence routes like its classified marker instead
+	// of parking (a confident classification is a real verdict with a
+	// missed marker); only an unclassified or under-threshold round —
+	// or any approval, promoted or classified — stays inconclusive.
+	// Both continue-actions re-enter the phase at the top, exactly
 	// like the red-first path. Reports whether the red was routed and the
 	// caller must re-enter its loop at the top; false carries the run's
 	// outcome (a park or a failure) in err.
@@ -984,6 +997,33 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 			run.logger.Info("Test-phase entry classification halted the run for maintainer input")
 			return false, run.park(fmt.Sprintf("test-phase entry classification halted the run — the task cannot be completed as stated: %s",
 				verdict.Comments))
+		}
+		// The repair layer's classification of a marker-less round is a
+		// real verdict with a missed marker (the strike reform's premise):
+		// above repairRoutingConfidence it routes exactly like the parsed
+		// marker would — maintainer to the park above, rebuild to dev,
+		// changes to the tester's fix round (the note rides testFixPrompt).
+		// An empty annotation, an under-threshold one, and every APPROVED
+		// classification fall through to the inconclusive park below —
+		// the fail-open, and an unrouted red may not proceed.
+		if verdict.NoVerdict && verdict.LikelyConfidence > repairRoutingConfidence {
+			switch verdict.LikelyVerdict {
+			case "NEEDS_MAINTAINER":
+				run.logger.Info("Test-phase entry classification halted the run for maintainer input")
+				return false, run.park(fmt.Sprintf("test-phase entry classification halted the run — the task cannot be completed as stated: %s",
+					verdict.Comments))
+			case "REBUILD":
+				restart, rerr := rebuildRound(verdict.Comments)
+				if !restart {
+					return false, rerr
+				}
+				return true, nil
+			case "CHANGES_REQUESTED":
+				if err := testFixRound(result, verdict); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
 		}
 		if verdict.Approved || verdict.NoVerdict {
 			what := "emitted no verdict"
