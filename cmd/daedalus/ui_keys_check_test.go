@@ -95,6 +95,27 @@ func TestKeysCheckFormFaces(t *testing.T) {
 		}
 	})
 
+	t.Run("a shape-rejection live face carries no data-live", func(t *testing.T) {
+		// probeLive reads 400/404/422 as live — the key passed auth, the
+		// request shape was the problem — but the once-only fingerprint
+		// arms on the 2xx face alone (CK-C): the verdict says live and
+		// names the status, yet renders no data-live, so a re-click
+		// re-probes instead of posting skip_live=1.
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"type":"invalid_request_error"}}`))
+		}))
+		defer up.Close()
+		form := url.Values{"wire": {"anthropic"}, "url": {up.URL}, "key": {"sk-shape-material"}}
+		_, _, body := h.postForm(t, "/keys/check", form)
+		if !strings.Contains(body, "key live — status") || !strings.Contains(body, "400") {
+			t.Errorf("verdict = %q, want the live face naming the shape-rejection status", body)
+		}
+		if strings.Contains(body, "data-live") {
+			t.Errorf("verdict = %q, want no data-live — a non-2xx live face never arms the skip", body)
+		}
+	})
+
 	t.Run("a header-less live key renders no quota face at all", func(t *testing.T) {
 		// The probe answers 2xx but states nothing: the format-less
 		// face's quota read must answer the unknown face, and the
