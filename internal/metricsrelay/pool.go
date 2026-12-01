@@ -127,9 +127,12 @@ var quotaUsageHeaderPairs = [][2]string{
 // else the quota triple's stated reset (the UQ9 refresh: header and
 // endpoint stamps the observation persisted), else the declared anchor's
 // next boundary (Q3's anchor rules, demoted to the default by D2), else
-// the window's own length — instead of the undeclared 5h/7d defaults.
-// The window/week threshold is an undeclared entry's rule: a declared 5h
-// entry stays dry-window however far its stated reset rides. Window-less
+// the window's own length — instead of the undeclared 5h/7d defaults. A
+// second declared window (Q2) extends only that default: the mark rides
+// the farther of the two anchors' boundaries, the key standing dry until
+// both windows have refilled. The window/week threshold is an undeclared
+// entry's rule: a declared 5h entry stays dry-window however far its
+// stated reset rides. Window-less
 // entries and permanent marks (never auto-revive) keep the classifier's
 // word, as does every transient (D5): a rate-limit blip takes its own
 // minutes-scale mark — Retry-After when the response carried one, else
@@ -160,10 +163,23 @@ func declaredWindowMark(k *ManagedKey, kind string, until, now time.Time) (strin
 	if !k.QuotaResetTimestamp.IsZero() && k.QuotaResetTimestamp.After(now) {
 		return windowKind, k.QuotaResetTimestamp // the triple's provider-stated reset (D2)
 	}
+	// Declared boundaries (Q3's anchor rules, the default under D2): the
+	// primary window's anchor boundary — and when a second window rides
+	// (Q2, the 5h pairing), the farther of the two, the key standing dry
+	// until every declared window has refilled.
+	mark, have := time.Time{}, false
 	if k.QuotaWindowAnchor != "" {
 		if b, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, now); ok {
-			return windowKind, b // the declared anchor: the default boundary (D2)
+			mark, have = b, true // the declared anchor: the default boundary (D2)
 		}
+	}
+	if k.QuotaWindow2 != "" && k.QuotaWindowAnchor2 != "" {
+		if b, ok := NextQuotaBoundary(k.QuotaWindow2, k.QuotaWindowAnchor2, now); ok && (!have || b.After(mark)) {
+			mark, have = b, true
+		}
+	}
+	if have {
+		return windowKind, mark
 	}
 	return windowKind, now.Add(span) // else the window's own length
 }
@@ -172,45 +188,54 @@ func declaredWindowMark(k *ManagedKey, kind string, until, now time.Time) (strin
 // after now from its anchor (Q1/Q2): the anchor is the boundary time the
 // operator declared — HH:MM for the 5h/24h shapes, day@HH:MM (weekday +
 // time) for weekly, day-of-month@HH:MM for monthly — entered and
-// interpreted in server-local time. 5h windows ride wall-clock boundaries
-// at anchor+5h·k; 24h and weekly step whole days, so a DST edge keeps the
-// declared wall clock; monthly steps whole months, the declared day
-// clamped to the month's length (a declared 31st reads as the month's
-// last day in a 30-day month). ok is false for an unknown window member
-// or a malformed anchor — the derivation never guesses a boundary the
-// declaration does not parse to.
+// interpreted in server-local time. The time slot is optional for every
+// shape: an omitted HH:MM (an empty anchor on the 5h/24h forms, a day
+// without @ on the weekly/monthly ones) reads as 12:00 server-local
+// (Q1=A). Weekly reads its day as a weekday word or the stored number
+// 1..7, Sunday=1 (Q3); monthly reads a day-of-month 1..31 (Q4) — the day
+// is required, there is no default day. 5h windows ride wall-clock
+// boundaries at anchor+5h·k; 24h and weekly step whole days, so a DST
+// edge keeps the declared wall clock; monthly steps whole months, the
+// declared day clamped to the month's length (a declared 31st reads as
+// the month's last day in a 30-day month). ok is false for an unknown
+// window member or a malformed anchor — a weekly/monthly anchor without
+// its day, a 5h/24h anchor carrying a day component, an unparsable clock
+// — the derivation never guesses a boundary the declaration does not
+// parse to.
 func NextQuotaBoundary(window, anchor string, now time.Time) (time.Time, bool) {
 	anchor = strings.TrimSpace(anchor)
+	h, m := 12, 0 // the omitted time slot: 12:00 server-local (Q1)
 	day := -1
 	monthDay := 0
-	if window == "weekly" {
-		d, rest, found := strings.Cut(anchor, "@")
-		if !found {
+	switch window {
+	case "weekly":
+		d, rest, _ := strings.Cut(anchor, "@")
+		if wd, ok := anchorWeekDay(d); ok {
+			day = int(wd)
+		} else if n, err := strconv.Atoi(strings.TrimSpace(d)); err == nil && n >= 1 && n <= 7 {
+			day = n - 1 // the stored weekday number 1..7, Sunday=1 (Q3)
+		} else {
 			return time.Time{}, false
 		}
-		wd, ok := anchorWeekDay(d)
-		if !ok {
-			return time.Time{}, false
-		}
-		day = int(wd)
 		anchor = rest
-	} else if window == "monthly" {
-		d, rest, found := strings.Cut(anchor, "@")
-		if !found {
-			return time.Time{}, false
-		}
+	case "monthly":
+		d, rest, _ := strings.Cut(anchor, "@")
 		n, err := strconv.Atoi(strings.TrimSpace(d))
 		if err != nil || n < 1 || n > 31 {
 			return time.Time{}, false
 		}
 		monthDay = n
 		anchor = rest
-	} else if window != "5h" && window != "24h" {
+	case "5h", "24h":
+		// the anchor is the clock alone — no day component
+	default:
 		return time.Time{}, false
 	}
-	h, m, ok := parseClock(anchor)
-	if !ok {
-		return time.Time{}, false
+	if anchor != "" {
+		var ok bool
+		if h, m, ok = parseClock(anchor); !ok {
+			return time.Time{}, false
+		}
 	}
 	if window == "monthly" {
 		y, mo := now.Year(), now.Month()
@@ -308,19 +333,40 @@ func anchorWeekDay(s string) (time.Weekday, bool) {
 // its quota already reset — so it collapses to base priority (fraction
 // 1) and rides the default ordering with the undecided tail, never
 // ahead of a key with positive remaining.
+//
+// A 5h primary itself never rotates (D3); its second window (Q2), when
+// declared, scores instead — the secondary weekly/monthly boundary is
+// then the entry's rotation position.
 func keyWindowRemaining(k *ManagedKey, now time.Time) (remaining time.Duration, scored bool) {
 	switch k.QuotaWindow {
 	case "24h", "weekly", "monthly":
+		return windowRemaining(k.QuotaWindow, k.QuotaWindowAnchor, k.QuotaResetTimestamp, now)
+	case "5h":
+		return windowRemaining(k.QuotaWindow2, k.QuotaWindowAnchor2, k.QuotaResetTimestamp, now)
 	default:
-		return 0, false // "" and 5h and unknown members never rotate (D3/D4)
+		return 0, false // "" and unknown members never rotate (D3/D4)
 	}
-	if !k.QuotaResetTimestamp.IsZero() && k.QuotaResetTimestamp.After(now) {
-		return k.QuotaResetTimestamp.Sub(now), true // the provider's word beats the declared anchor (D2)
+}
+
+// windowRemaining scores one declared window for the rotation ordering:
+// the provider-stated reset while it lies ahead, else the declared
+// anchor's next boundary (D2). scored is false for a non-rotating member,
+// an undecidable boundary — no stamp ahead and no derivable anchor (D4)
+// — and the exact tie: a boundary landing on now is a just-refilled
+// window (D6), collapsed to base priority by the caller.
+func windowRemaining(window, anchor string, reset, now time.Time) (remaining time.Duration, scored bool) {
+	switch window {
+	case "24h", "weekly", "monthly":
+	default:
+		return 0, false
 	}
-	if k.QuotaWindowAnchor == "" {
+	if !reset.IsZero() && reset.After(now) {
+		return reset.Sub(now), true // the provider's word beats the declared anchor (D2)
+	}
+	if anchor == "" {
 		return 0, false // no stamp ahead, no anchor — undecidable (D4)
 	}
-	b, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, now)
+	b, ok := NextQuotaBoundary(window, anchor, now)
 	if !ok {
 		return 0, false
 	}
@@ -328,6 +374,42 @@ func keyWindowRemaining(k *ManagedKey, now time.Time) (remaining time.Duration, 
 		return r, true
 	}
 	return 0, false // the exact tie: a just-refilled window collapses to base priority (D6)
+}
+
+// normalizeQuotaAnchor canonicalizes a declared anchor for storage (Q1):
+// an anchor-less 5h/24h declaration persists the 12:00 server-local
+// default, and a weekly/monthly anchor given without a time stores with
+// the @12:00 default filled — the stored row always carries the explicit
+// default when the operator omitted it. The day components store as
+// typed (the weekday word or its 1..7 number, the day-of-month). ok is
+// false for a malformed anchor or an unknown window member — the same
+// parse NextQuotaBoundary schedules through, so a refused face never
+// reaches a row.
+func normalizeQuotaAnchor(window, anchor string) (string, bool) {
+	anchor = strings.TrimSpace(anchor)
+	switch window {
+	case "5h", "24h":
+		if anchor == "" {
+			return "12:00", true
+		}
+		if _, _, ok := parseClock(anchor); !ok {
+			return "", false
+		}
+		return anchor, true
+	case "weekly", "monthly":
+		if anchor == "" {
+			return "", true // no anchor declared — the window rides its own length
+		}
+		if _, ok := NextQuotaBoundary(window, anchor, time.Now()); !ok {
+			return "", false
+		}
+		day, rest, found := strings.Cut(anchor, "@")
+		if !found || strings.TrimSpace(rest) == "" {
+			return day + "@12:00", true
+		}
+		return anchor, true
+	}
+	return "", false
 }
 
 // recheckResetFor resolves the refill-recheck boundary one check response

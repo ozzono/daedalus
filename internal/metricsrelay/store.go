@@ -96,6 +96,10 @@ CREATE TABLE IF NOT EXISTS managed_keys (
     -- The window anchor (p6): the declared window's refill boundary,
     -- server-local — HH:MM for 5h/24h, day@HH:MM for weekly; NULL = none.
     quota_window_anchor TEXT,
+    -- The second window (Q2): weekly/monthly beside a 5h primary, its
+    -- anchor under the same day-required/time-optional rules; NULL = none.
+    quota_window_2 TEXT,
+    quota_window_anchor_2 TEXT,
     -- The quota-state triple postdates the table; the DEFAULT keeps this
     -- face fresh-loadable while migrate's ALTERs below cover standing
     -- files (-1 reads as the triple's "unknown" percentage).
@@ -476,7 +480,7 @@ func (s *Store) migrate() error {
 	if err != nil {
 		return err
 	}
-	var hasQwt, hasQup, hasQrt, hasQf, hasSub, hasQw, hasQwa bool
+	var hasQwt, hasQup, hasQrt, hasQf, hasSub, hasQw, hasQwa, hasQw2, hasQwa2 bool
 	for rows.Next() {
 		var (
 			cid         int
@@ -503,6 +507,10 @@ func (s *Store) migrate() error {
 			hasQw = true
 		case "quota_window_anchor":
 			hasQwa = true
+		case "quota_window_2":
+			hasQw2 = true
+		case "quota_window_anchor_2":
+			hasQwa2 = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -547,6 +555,16 @@ func (s *Store) migrate() error {
 	}
 	if !hasQwa {
 		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_window_anchor TEXT`); err != nil {
+			return err
+		}
+	}
+	if !hasQw2 {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_window_2 TEXT`); err != nil {
+			return err
+		}
+	}
+	if !hasQwa2 {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_window_anchor_2 TEXT`); err != nil {
 			return err
 		}
 	}
@@ -823,10 +841,21 @@ type ManagedKey struct {
 	// QuotaWindowAnchor is the declared window's refill-boundary anchor
 	// (p6, Q1/Q2): "" = none; HH:MM for the 5h/24h shapes, day@HH:MM for
 	// weekly, day-of-month@HH:MM for monthly — entered and interpreted
-	// in server-local time. The engine derives the next refill boundary
-	// from it as the default: a provider-stated reset rules the recheck
-	// instead whenever one is stated (D2).
+	// in server-local time, the time slot optional (a save persists the
+	// omitted time as the 12:00 server-local default, Q1). The engine
+	// derives the next refill boundary from it as the default: a
+	// provider-stated reset rules the recheck instead whenever one is
+	// stated (D2).
 	QuotaWindowAnchor string
+	// QuotaWindow2 is the optional second window (Q2): weekly/monthly
+	// beside a 5h primary — a second refill boundary a dried key stands
+	// down past (declaredWindowMark) and, alone, the 5h entry's rotation
+	// score (keyWindowRemaining). "" = none.
+	QuotaWindow2 string
+	// QuotaWindowAnchor2 is the second window's anchor, the same rules
+	// as QuotaWindowAnchor: the weekly weekday / monthly day-of-month
+	// required, the HH:MM optional (12:00 server-local when omitted).
+	QuotaWindowAnchor2 string
 	// Quota-state triple (UQ7/UQ9): computed by checks and header
 	// observation, persisted alongside dry state for keys-screen display.
 	// All fields are nullable — absent fields never guessed.
@@ -859,7 +888,8 @@ func (k ManagedKey) ServesModel(model string) bool {
 const managedKeyCols = `alias, wire, url, key, models, tier, max_workers,
 	max_runs, enabled, dry_until, dry_kind, dry_since, last_used, expires_at,
 	created_at, updated_at, quota_format, subscription, quota_window,
-	quota_window_anchor, quota_window_type, quota_used_percentage, quota_reset_timestamp`
+	quota_window_anchor, quota_window_type, quota_used_percentage, quota_reset_timestamp,
+	quota_window_2, quota_window_anchor_2`
 
 // NormalizeEntryURL stores what the operator pasted as the base the
 // composition dials (BP-D): one trailing "/" stripped, then — the smart
@@ -920,13 +950,38 @@ func (s *Store) PutKey(k ManagedKey) error {
 	if k.MaxWorkers < 0 || k.MaxRuns < 0 {
 		return fmt.Errorf("managed key %q: negative max_workers/max_runs", k.Alias)
 	}
-	// The window anchor (p6): it only parses beside a window kind it
-	// fits — the same derivation the engine schedules through is the
-	// validation, so a malformed anchor never reaches a row.
-	if k.QuotaWindowAnchor != "" {
-		if _, ok := NextQuotaBoundary(k.QuotaWindow, k.QuotaWindowAnchor, time.Now()); !ok {
-			return fmt.Errorf("managed key %q: quota_window_anchor %q needs a quota window (5h/24h/weekly/monthly) and an HH:MM anchor (day@HH:MM for weekly, day-of-month@HH:MM for monthly)", k.Alias, k.QuotaWindowAnchor)
+	// The window anchors (p6, Q1/Q3/Q4): beside a window kind the anchor
+	// is required to parse and stores canonical — the omitted time
+	// filled as 12:00 server-local, an anchor-less 5h/24h declaration
+	// persisting the bare default. The same derivation the engine
+	// schedules through is the validation, so a malformed anchor never
+	// reaches a row.
+	if k.QuotaWindow != "" {
+		a, ok := normalizeQuotaAnchor(k.QuotaWindow, k.QuotaWindowAnchor)
+		if !ok {
+			return fmt.Errorf("managed key %q: quota_window_anchor %q does not fit quota_window %q — a weekday for weekly, a day-of-month for monthly, HH:MM for 5h/24h (the time optional, 12:00 server-local default)", k.Alias, k.QuotaWindowAnchor, k.QuotaWindow)
 		}
+		k.QuotaWindowAnchor = a
+	} else if k.QuotaWindowAnchor != "" {
+		return fmt.Errorf("managed key %q: quota_window_anchor %q needs a quota window (5h/24h/weekly/monthly)", k.Alias, k.QuotaWindowAnchor)
+	}
+	// The second window (Q2): weekly/monthly beside a 5h primary, its
+	// anchor under the same rules — a malformed secondary anchor errors
+	// loud exactly like the primary's.
+	switch k.QuotaWindow2 {
+	case "", "weekly", "monthly":
+	default:
+		return fmt.Errorf("managed key %q: quota_window_2 %q is weekly or monthly — empty for none", k.Alias, k.QuotaWindow2)
+	}
+	if k.QuotaWindowAnchor2 != "" {
+		if k.QuotaWindow2 == "" {
+			return fmt.Errorf("managed key %q: quota_window_anchor_2 %q needs a quota_window_2 (weekly/monthly)", k.Alias, k.QuotaWindowAnchor2)
+		}
+		a, ok := normalizeQuotaAnchor(k.QuotaWindow2, k.QuotaWindowAnchor2)
+		if !ok {
+			return fmt.Errorf("managed key %q: quota_window_anchor_2 %q does not fit quota_window_2 %q — a weekday for weekly, a day-of-month for monthly (the time optional, 12:00 server-local default)", k.Alias, k.QuotaWindowAnchor2, k.QuotaWindow2)
+		}
+		k.QuotaWindowAnchor2 = a
 	}
 	models, err := json.Marshal(k.Models)
 	if err != nil { // unreachable: []string always marshals
@@ -952,7 +1007,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 		return fmt.Errorf("metricsrelay: managed key %q: %w", k.Alias, err)
 	}
 	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
-		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(alias) DO UPDATE SET
 			wire = excluded.wire, url = excluded.url, key = excluded.key,
 			models = excluded.models, tier = excluded.tier,
@@ -967,14 +1022,17 @@ func (s *Store) PutKey(k ManagedKey) error {
 			quota_window_anchor = excluded.quota_window_anchor,
 			quota_window_type = excluded.quota_window_type,
 			quota_used_percentage = excluded.quota_used_percentage,
-			quota_reset_timestamp = excluded.quota_reset_timestamp`,
+			quota_reset_timestamp = excluded.quota_reset_timestamp,
+			quota_window_2 = excluded.quota_window_2,
+			quota_window_anchor_2 = excluded.quota_window_anchor_2`,
 		k.Alias, k.Wire, k.URL, key, string(models), k.Tier,
 		k.MaxWorkers, k.MaxRuns, boolInt(k.Enabled), unixNano(k.DryUntil),
 		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
 		k.CreatedAt.UnixNano(), k.UpdatedAt.UnixNano(),
 		k.QuotaFormat, boolInt(k.Subscription), k.QuotaWindow,
 		k.QuotaWindowAnchor,
-		k.QuotaWindowType, k.QuotaUsedPercentage, reset)
+		k.QuotaWindowType, k.QuotaUsedPercentage, reset,
+		k.QuotaWindow2, k.QuotaWindowAnchor2)
 	if err != nil {
 		return fmt.Errorf("metricsrelay: managed key upsert %q: %w", k.Alias, err)
 	}
@@ -1045,10 +1103,12 @@ func (s *Store) scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	var qwt sql.NullString
 	var qup sql.NullFloat64
 	var qrt sql.NullInt64
+	var qw2 sql.NullString
+	var qwa2 sql.NullString
 	if err := rows.Scan(&k.Alias, &k.Wire, &k.URL, &k.Key, &models, &k.Tier,
 		&k.MaxWorkers, &k.MaxRuns, &enabled, &dryUntil, &k.DryKind,
 		&drySince, &lastUsed, &exp, &created, &updated, &qf, &sub, &qw,
-		&qwa, &qwt, &qup, &qrt); err != nil {
+		&qwa, &qwt, &qup, &qrt, &qw2, &qwa2); err != nil {
 		return ManagedKey{}, fmt.Errorf("metricsrelay: managed key scan: %w", err)
 	}
 	_ = json.Unmarshal([]byte(models), &k.Models)
@@ -1066,7 +1126,9 @@ func (s *Store) scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	k.Subscription = sub != 0
 	k.QuotaWindow = qw.String        // empty / null = not set
 	k.QuotaWindowAnchor = qwa.String // empty / null = no anchor declared
-	k.QuotaWindowType = qwt.String   // empty / null = not set
+	k.QuotaWindow2 = qw2.String      // empty / null = no second window
+	k.QuotaWindowAnchor2 = qwa2.String
+	k.QuotaWindowType = qwt.String // empty / null = not set
 	if qup.Valid {
 		k.QuotaUsedPercentage = qup.Float64
 	} else {

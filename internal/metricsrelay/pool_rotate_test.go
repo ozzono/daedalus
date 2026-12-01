@@ -36,10 +36,12 @@ func rotatingKey(alias string, stampIn time.Duration) ManagedKey {
 // rotating members (24h, weekly, monthly) score their wall-clock distance
 // to the next refill boundary — a provider-stated QuotaResetTimestamp
 // while it lies ahead rules, a stale one falls through to the declared
-// anchor's next boundary, and neither derivable means unscored; "", 5h,
-// and unknown window members never score (D3), and a boundary reached
-// exactly at now is unscored too (D6 — just-refilled, it collapses to
-// base priority and rides the undecided tail).
+// anchor's next boundary, and neither derivable means unscored; a 5h
+// primary never scores itself but its declared second window (Q2) scores
+// instead under the same precedence, while "", and unknown window
+// members never score (D3); a boundary reached exactly at now is
+// unscored too (D6 — just-refilled, it collapses to base priority and
+// rides the undecided tail).
 func TestKeyWindowRemaining(t *testing.T) {
 	// 2026-11-22 is a Sunday (the weekly case leans on that), 10:30 local.
 	now := localAt(2026, time.November, 22, 10, 30)
@@ -48,27 +50,37 @@ func TestKeyWindowRemaining(t *testing.T) {
 	monthBoundary := localAt(2026, time.November, 25, 9, 0)
 
 	for _, c := range []struct {
-		name       string
-		window     string
-		anchor     string
-		stamp      time.Time
-		want       time.Duration
-		wantScored bool
+		name             string
+		window, anchor   string
+		window2, anchor2 string
+		stamp            time.Time
+		want             time.Duration
+		wantScored       bool
 	}{
-		{"24h anchor ahead", "24h", "12:00", time.Time{}, dayBoundary.Sub(now), true},
-		{"weekly anchor ahead", "weekly", "sat@09:00", time.Time{}, weekBoundary.Sub(now), true},
-		{"monthly anchor ahead", "monthly", "25@09:00", time.Time{}, monthBoundary.Sub(now), true},
-		{"a stamp ahead rules over the anchor", "24h", "12:00", now.Add(2 * time.Hour), 2 * time.Hour, true},
-		{"weekly rides a stamp too", "weekly", "sat@09:00", now.Add(30 * time.Minute), 30 * time.Minute, true},
-		{"a stale stamp falls to the anchor", "24h", "12:00", now.Add(-time.Hour), dayBoundary.Sub(now), true},
-		{"a stamp exactly at now is not ahead", "24h", "12:00", now, dayBoundary.Sub(now), true},
-		{"no stamp and no anchor is undecided", "24h", "", time.Time{}, 0, false},
-		{"the exact tie collapses to base priority", "24h", "10:30", time.Time{}, 0, false},
-		{"5h never rotates", "5h", "12:00", now.Add(time.Hour), 0, false},
-		{"an unknown member never rotates", "daily", "12:00", now.Add(time.Hour), 0, false},
-		{"no window never rotates", "", "", now.Add(time.Hour), 0, false},
+		{"24h anchor ahead", "24h", "12:00", "", "", time.Time{}, dayBoundary.Sub(now), true},
+		{"weekly anchor ahead", "weekly", "sat@09:00", "", "", time.Time{}, weekBoundary.Sub(now), true},
+		{"monthly anchor ahead", "monthly", "25@09:00", "", "", time.Time{}, monthBoundary.Sub(now), true},
+		{"a stamp ahead rules over the anchor", "24h", "12:00", "", "", now.Add(2 * time.Hour), 2 * time.Hour, true},
+		{"weekly rides a stamp too", "weekly", "sat@09:00", "", "", now.Add(30 * time.Minute), 30 * time.Minute, true},
+		{"a stale stamp falls to the anchor", "24h", "12:00", "", "", now.Add(-time.Hour), dayBoundary.Sub(now), true},
+		{"a stamp exactly at now is not ahead", "24h", "12:00", "", "", now, dayBoundary.Sub(now), true},
+		{"no stamp and no anchor is undecided", "24h", "", "", "", time.Time{}, 0, false},
+		{"the exact tie collapses to base priority", "24h", "10:30", "", "", time.Time{}, 0, false},
+		{"5h never rotates on its own face", "5h", "12:00", "", "", now.Add(time.Hour), 0, false},
+		// The 5h primary's second window (Q2) scores instead — its
+		// weekly/monthly boundary is the entry's rotation position, under
+		// the same stamp-over-anchor precedence.
+		{"5h: the second window scores instead", "5h", "", "weekly", "sat@09:00", time.Time{}, weekBoundary.Sub(now), true},
+		{"5h: a monthly second window scores", "5h", "", "monthly", "25@09:00", time.Time{}, monthBoundary.Sub(now), true},
+		{"5h: the second window rides a stamp too", "5h", "", "weekly", "sat@09:00", now.Add(2 * time.Hour), 2 * time.Hour, true},
+		{"5h: a stale stamp falls to the second anchor", "5h", "", "monthly", "25@09:00", now.Add(-time.Hour), monthBoundary.Sub(now), true},
+		{"5h: a second window without its anchor is undecided", "5h", "12:00", "weekly", "", time.Time{}, 0, false},
+		{"5h: the exact second-window tie collapses", "5h", "", "weekly", "sun@10:30", time.Time{}, 0, false},
+		{"an unknown member never rotates", "daily", "12:00", "", "", now.Add(time.Hour), 0, false},
+		{"no window never rotates", "", "", "", "", now.Add(time.Hour), 0, false},
 	} {
-		k := ManagedKey{QuotaWindow: c.window, QuotaWindowAnchor: c.anchor, QuotaResetTimestamp: c.stamp}
+		k := ManagedKey{QuotaWindow: c.window, QuotaWindowAnchor: c.anchor,
+			QuotaWindow2: c.window2, QuotaWindowAnchor2: c.anchor2, QuotaResetTimestamp: c.stamp}
 		got, scored := keyWindowRemaining(&k, now)
 		if scored != c.wantScored || got != c.want {
 			t.Errorf("%s: keyWindowRemaining(window %q, anchor %q) = (%v, %v), want (%v, %v)",

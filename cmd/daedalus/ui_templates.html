@@ -1181,7 +1181,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
    </div>
    <div>
     <label class="lbl" for="kf-qwin">Refresh window <span class="font-normal">(optional)</span></label>
-    <select id="kf-qwin" name="quota_window" class="inp mono" onchange="var a=document.getElementById('kf-qanchor-wrap');if(a)a.style.display=this.value?'':'none';">
+    <select id="kf-qwin" name="quota_window" class="inp mono" onchange="var a=document.getElementById('kf-qanchor-wrap');if(a)a.style.display=this.value?'':'none';var s=document.getElementById('kf-qwin2-wrap');if(s)s.style.display=this.value==='5h'?'':'none';">
      <option value="" {{if eq .QuotaWindow ""}}selected{{end}}>not set</option>
      <option value="5h" {{if eq .QuotaWindow "5h"}}selected{{end}}>5h</option>
      <option value="weekly" {{if eq .QuotaWindow "weekly"}}selected{{end}}>weekly</option>
@@ -1192,10 +1192,26 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     {{if .Errors.quota_window}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window}}</p>{{end}}
    </div>
    <div id="kf-qanchor-wrap"{{if and (not .QuotaWindow) (not .Errors.quota_window_anchor)}} style="display:none"{{end}}>
-    <label class="lbl" for="kf-qanchor">Refresh time <span class="font-normal">(optional, server-local)</span></label>
-    <input id="kf-qanchor" name="quota_window_anchor" class="inp mono" placeholder="{{if eq .QuotaWindow "weekly"}}sat@09:00{{else if eq .QuotaWindow "monthly"}}15@09:00{{else}}03:00{{end}}" value="{{.QuotaWindowAnchor}}">
-    <p class="text-xs text-slate-500 mt-1">The declared refresh boundary the key revives on: HH:MM for 5h/24h, day@HH:MM for weekly, day-of-month@HH:MM for monthly. A provider-stated boundary overrules it.</p>
+    <label class="lbl" for="kf-qanchor">Refresh anchor <span class="font-normal">(optional, server-local)</span></label>
+    <input id="kf-qanchor" name="quota_window_anchor" class="inp mono" placeholder="{{if eq .QuotaWindow "weekly"}}Saturday@09:00{{else if eq .QuotaWindow "monthly"}}15@09:00{{else}}03:00{{end}}" value="{{.QuotaWindowAnchor}}">
+    <p class="text-xs text-slate-500 mt-1">The declared refresh boundary the key revives on: day@HH:MM — a weekday (or 1-7, Sunday=1) for weekly, a day-of-month for monthly, the day required and the HH:MM optional (12:00 server-local default); HH:MM alone for 5h/24h. A provider-stated boundary overrules it.</p>
     {{if .Errors.quota_window_anchor}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window_anchor}}</p>{{end}}
+   </div>
+   <div id="kf-qwin2-wrap"{{if ne .QuotaWindow "5h"}} style="display:none"{{end}}>
+    <label class="lbl" for="kf-qwin2">Second window <span class="font-normal">(optional — 5h keys)</span></label>
+    <select id="kf-qwin2" name="quota_window_2" class="inp mono" onchange="var a=document.getElementById('kf-qanchor2-wrap');if(a)a.style.display=this.value?'':'none';">
+     <option value="" {{if eq .QuotaWindow2 ""}}selected{{end}}>not set</option>
+     <option value="weekly" {{if eq .QuotaWindow2 "weekly"}}selected{{end}}>weekly</option>
+     <option value="monthly" {{if eq .QuotaWindow2 "monthly"}}selected{{end}}>monthly</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">A second refill boundary beside the 5h window: a dried key stands down past both windows' next refills, and the rotation ordering rides the second window's boundary.</p>
+    {{if .Errors.quota_window_2}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window_2}}</p>{{end}}
+   </div>
+   <div id="kf-qanchor2-wrap"{{if and (not .QuotaWindow2) (not .Errors.quota_window_anchor_2)}} style="display:none"{{end}}>
+    <label class="lbl" for="kf-qanchor2">Second refresh anchor <span class="font-normal">(optional, server-local)</span></label>
+    <input id="kf-qanchor2" name="quota_window_anchor_2" class="inp mono" placeholder="{{if eq .QuotaWindow2 "weekly"}}Saturday@09:00{{else if eq .QuotaWindow2 "monthly"}}15@09:00{{end}}" value="{{.QuotaWindowAnchor2}}">
+    <p class="text-xs text-slate-500 mt-1">A weekday (or 1-7, Sunday=1) for weekly, a day-of-month for monthly — the day is required; the HH:MM is optional and defaults to 12:00 server-local. A provider-stated boundary overrules it.</p>
+    {{if .Errors.quota_window_anchor_2}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window_anchor_2}}</p>{{end}}
    </div>
    <div class="flex items-end pb-1">
     <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" class="h-4 w-4"{{if .Enabled}} checked{{end}}> Enabled</label>

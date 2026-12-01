@@ -104,8 +104,11 @@ func TestKeyFromFormAnchor(t *testing.T) {
 			{"24h", "9:05"},
 			{"weekly", "sat@09:00"},
 			{"weekly", "Saturday@09:00"},
+			{"weekly", "7@09:00"}, // the stored number, Sunday=1 (Q3)
+			{"weekly", "sat"},     // the time omitted — the store fills the 12:00 default
 			{"monthly", "15@09:00"},
 			{"monthly", "31@09:00"},
+			{"monthly", "15"}, // day alone — the time optional (Q1)
 		} {
 			f := valid
 			f.QuotaWindow = c.window

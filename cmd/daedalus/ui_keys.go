@@ -490,9 +490,15 @@ type uiKeyForm struct {
 	QuotaFormat       string
 	QuotaWindow       string
 	QuotaWindowAnchor string
-	Enabled           bool
-	DryKind           string
-	Expired           bool
+	// QuotaWindow2 is the second window (Q2): weekly/monthly, offered
+	// only beside a 5h primary — the form drops a stale pick when the
+	// primary moves off 5h. QuotaWindowAnchor2 rides the same rules as
+	// QuotaWindowAnchor: weekday/day-of-month required, time optional.
+	QuotaWindow2       string
+	QuotaWindowAnchor2 string
+	Enabled            bool
+	DryKind            string
+	Expired            bool
 	// SubmitConfirm is the edit submit's hx-confirm text (D18) — empty on
 	// a create, where no confirm is due.
 	SubmitConfirm string
@@ -786,6 +792,8 @@ func (s *uiServer) keyFormFor(alias string) uiKeyForm {
 	form.QuotaFormat = k.QuotaFormat
 	form.QuotaWindow = k.QuotaWindow
 	form.QuotaWindowAnchor = k.QuotaWindowAnchor
+	form.QuotaWindow2 = k.QuotaWindow2
+	form.QuotaWindowAnchor2 = k.QuotaWindowAnchor2
 	form.Enabled = k.Enabled
 	form.DryKind = k.DryKind
 	form.Expired = k.Expired(time.Now())
@@ -907,19 +915,21 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		stored, found = metricsrelay.ManagedKey{}, false
 	}
 	form := uiKeyForm{
-		Editing:           found,
-		Alias:             alias,
-		Wire:              req.FormValue("wire"),
-		URL:               strings.TrimSpace(req.FormValue("url")),
-		Models:            req.FormValue("models"),
-		MaxWorkers:        strings.TrimSpace(req.FormValue("max_workers")),
-		MaxRuns:           strings.TrimSpace(req.FormValue("max_runs")),
-		Expires:           strings.TrimSpace(req.FormValue("expires")),
-		QuotaFormat:       strings.TrimSpace(req.FormValue("quota_format")),
-		QuotaWindow:       strings.TrimSpace(req.FormValue("quota_window")),
-		QuotaWindowAnchor: strings.TrimSpace(req.FormValue("quota_window_anchor")),
-		Enabled:           req.FormValue("enabled") != "",
-		Errors:            map[string]string{},
+		Editing:            found,
+		Alias:              alias,
+		Wire:               req.FormValue("wire"),
+		URL:                strings.TrimSpace(req.FormValue("url")),
+		Models:             req.FormValue("models"),
+		MaxWorkers:         strings.TrimSpace(req.FormValue("max_workers")),
+		MaxRuns:            strings.TrimSpace(req.FormValue("max_runs")),
+		Expires:            strings.TrimSpace(req.FormValue("expires")),
+		QuotaFormat:        strings.TrimSpace(req.FormValue("quota_format")),
+		QuotaWindow:        strings.TrimSpace(req.FormValue("quota_window")),
+		QuotaWindowAnchor:  strings.TrimSpace(req.FormValue("quota_window_anchor")),
+		QuotaWindow2:       strings.TrimSpace(req.FormValue("quota_window_2")),
+		QuotaWindowAnchor2: strings.TrimSpace(req.FormValue("quota_window_anchor_2")),
+		Enabled:            req.FormValue("enabled") != "",
+		Errors:             map[string]string{},
 	}
 	if found {
 		form.KeyMasked = metricsrelay.MaskKey(stored.Key)
@@ -1061,7 +1071,27 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 		if form.QuotaWindow == "" {
 			errs["quota_window_anchor"] = "the refresh time rides a window kind — pick 5h, weekly, 24h, or monthly first."
 		} else if _, ok := metricsrelay.NextQuotaBoundary(form.QuotaWindow, form.QuotaWindowAnchor, time.Now()); !ok {
-			errs["quota_window_anchor"] = "the refresh time is HH:MM (day@HH:MM for weekly, day-of-month@HH:MM for monthly), interpreted server-local."
+			errs["quota_window_anchor"] = "the refresh time is HH:MM — a weekly anchor needs its weekday (or 1-7, Sunday=1), a monthly anchor its day-of-month; the time is optional and defaults to 12:00 server-local."
+		}
+	}
+	// The second window (Q2): offered beside a 5h primary only, so a
+	// primary that moved off 5h drops the stale pick rather than storing
+	// a second window the form no longer shows. Its anchor rides the
+	// same rules as the primary's — the day required, the time optional
+	// (the store persists the 12:00 default when omitted).
+	if form.QuotaWindow != "5h" {
+		form.QuotaWindow2, form.QuotaWindowAnchor2 = "", ""
+	}
+	switch form.QuotaWindow2 {
+	case "", "weekly", "monthly":
+	default:
+		errs["quota_window_2"] = "the second window is weekly or monthly — empty for none."
+	}
+	if form.QuotaWindowAnchor2 != "" {
+		if form.QuotaWindow2 == "" {
+			errs["quota_window_anchor_2"] = "the second refresh time rides a second window — pick weekly or monthly first."
+		} else if _, ok := metricsrelay.NextQuotaBoundary(form.QuotaWindow2, form.QuotaWindowAnchor2, time.Now()); !ok {
+			errs["quota_window_anchor_2"] = "the second refresh time is day@HH:MM — a weekday for weekly, a day-of-month for monthly; the time is optional and defaults to 12:00 server-local."
 		}
 	}
 	if found {
@@ -1082,6 +1112,8 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 	k.Subscription = form.QuotaFormat != "" // derived state (D1)
 	k.QuotaWindow = form.QuotaWindow
 	k.QuotaWindowAnchor = form.QuotaWindowAnchor
+	k.QuotaWindow2 = form.QuotaWindow2
+	k.QuotaWindowAnchor2 = form.QuotaWindowAnchor2
 	k.Enabled = form.Enabled
 	return k, errs
 }
