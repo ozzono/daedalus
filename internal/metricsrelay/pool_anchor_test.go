@@ -28,8 +28,11 @@ func localAt(y int, mo time.Month, d, h, mi int) time.Time {
 // anchor+5h·k chain through today's earlier slots; 24h and weekly step
 // whole days from the declared wall clock; monthly steps whole months
 // with the declared day clamped to the month's length; the boundary is
-// at-or-after now; a malformed anchor or an unknown window member derives
-// nothing (ok=false — the derivation never guesses).
+// at-or-after now; the time slot is optional — an omitted HH:MM reads
+// 12:00 server-local (Q1) — and the weekly day reads as a weekday word
+// or its stored number 1..7, Sunday=1 (Q3); a malformed anchor or an
+// unknown window member derives nothing (ok=false — the derivation never
+// guesses).
 func TestNextQuotaBoundary(t *testing.T) {
 	// 2026-11-22 is a Sunday; the weekly cases lean on that.
 	now := localAt(2026, time.November, 22, 10, 30)
@@ -59,6 +62,21 @@ func TestNextQuotaBoundary(t *testing.T) {
 		{"monthly: February clamps the declared day", "monthly", "30@09:00", localAt(2027, time.February, 15, 10, 0), localAt(2027, time.February, 28, 9, 0), true},
 		{"5h: unpadded clock tolerated", "5h", "9:05", now, localAt(2026, time.November, 22, 14, 5), true},
 		{"anchor whitespace trimmed", "5h", " 12:00 ", now, localAt(2026, time.November, 22, 12, 0), true},
+		// The omitted time slot reads 12:00 server-local (Q1) — an empty
+		// anchor on every shape, a day-only anchor on weekly/monthly.
+		{"5h: an empty anchor reads 12:00", "5h", "", now, localAt(2026, time.November, 22, 12, 0), true},
+		{"24h: an empty anchor reads 12:00", "24h", "", now, localAt(2026, time.November, 22, 12, 0), true},
+		{"weekly: the day alone reads 12:00", "weekly", "sat", now, localAt(2026, time.November, 28, 12, 0), true},
+		{"monthly: the day alone reads 12:00", "monthly", "25", now, localAt(2026, time.November, 25, 12, 0), true},
+		// The weekly day also reads as the stored number 1..7, Sunday=1 (Q3).
+		{"weekly: number 1 is Sunday", "weekly", "1@09:00", now, localAt(2026, time.November, 29, 9, 0), true},
+		{"weekly: number 7 is Saturday", "weekly", "7@09:00", now, localAt(2026, time.November, 28, 9, 0), true},
+		{"weekly: the number alone reads 12:00", "weekly", "6", now, localAt(2026, time.November, 27, 12, 0), true},
+		{"weekly: number 0 is no day", "weekly", "0@09:00", now, time.Time{}, false},
+		{"weekly: number 8 is no day", "weekly", "8@09:00", now, time.Time{}, false},
+		// The 5h/24h anchor is the clock alone — a day component is no clock.
+		{"5h: a day component is no clock", "5h", "sat@09:00", now, time.Time{}, false},
+		{"24h: a day component is no clock", "24h", "15@09:00", now, time.Time{}, false},
 		{"weekly needs the @day", "weekly", "09:00", now, time.Time{}, false},
 		{"weekly rejects an unknown day", "weekly", "funday@09:00", now, time.Time{}, false},
 		{"monthly needs the @day", "monthly", "09:00", now, time.Time{}, false},
@@ -71,7 +89,6 @@ func TestNextQuotaBoundary(t *testing.T) {
 		{"no colon", "5h", "1000", now, time.Time{}, false},
 		{"three-digit hour", "5h", "009:00", now, time.Time{}, false},
 		{"seconds form is no clock", "5h", "09:00:00", now, time.Time{}, false},
-		{"empty anchor", "5h", "", now, time.Time{}, false},
 		{"unknown window member", "daily", "09:00", now, time.Time{}, false},
 		{"no window at all", "", "09:00", now, time.Time{}, false},
 	} {
@@ -89,37 +106,49 @@ func TestNextQuotaBoundary(t *testing.T) {
 // the declared anchor's next boundary (the anchor is the default now, not
 // the ruler), else the window's own length; a declared window's shape
 // rules the kind, the monthly member riding the weekly kind over a
-// 30-day span. Transients and permanents keep the classifier's word (D5)
-// — a rate-limit blip takes its own minutes-scale mark even on an
-// anchored entry.
+// 30-day span. A second declared window (Q2) extends only that default:
+// the mark rides the farther of the two anchors' boundaries. Transients
+// and permanents keep the classifier's word (D5) — a rate-limit blip
+// takes its own minutes-scale mark even on an anchored entry.
 func TestDeclaredWindowMarkPrecedence(t *testing.T) {
 	now := localAt(2026, time.November, 22, 10, 30)
 	dayBoundary := localAt(2026, time.November, 23, 3, 30) // the 03:30 anchor's next boundary at now
 	stated := now.Add(3 * time.Hour)
 	for _, c := range []struct {
-		name           string
-		window, anchor string
-		kind           string
-		until          time.Time
-		tripleReset    time.Time
-		wantKind       string
-		wantUntil      time.Time
+		name             string
+		window, anchor   string
+		kind             string
+		until            time.Time
+		tripleReset      time.Time
+		window2, anchor2 string
+		wantKind         string
+		wantUntil        time.Time
 	}{
-		{"anchored: the response's stated reset rules over the anchor", "24h", "03:30", DryWindow, stated, time.Time{}, DryWindow, stated},
-		{"anchored weekly: the response's stated reset rules", "weekly", "sat@09:00", DryWeek, stated, time.Time{}, DryWeek, stated},
-		{"anchored: the triple's stated reset is the next word", "24h", "03:30", DryWindow, time.Time{}, now.Add(2 * time.Hour), DryWindow, now.Add(2 * time.Hour)},
-		{"anchored: no stated reset still lands the boundary", "24h", "03:30", DryWindow, time.Time{}, time.Time{}, DryWindow, dayBoundary},
-		{"a week-kind mark on a 24h entry takes the declared shape", "24h", "03:30", DryWeek, time.Time{}, time.Time{}, DryWindow, dayBoundary},
-		{"monthly: its day boundary is the default", "monthly", "25@09:00", DryWindow, time.Time{}, time.Time{}, DryWeek, localAt(2026, time.November, 25, 9, 0)},
-		{"monthly: window-length default stands", "monthly", "", DryWindow, time.Time{}, time.Time{}, DryWeek, now.Add(30 * 24 * time.Hour)},
-		{"unanchored: the stated reset wins as before", "24h", "", DryWindow, stated, time.Time{}, DryWindow, stated},
-		{"no window: untouched", "", "", DryWindow, stated, time.Time{}, DryWindow, stated},
-		{"unknown window member: untouched", "6h", "03:30", DryWindow, stated, time.Time{}, DryWindow, stated},
-		{"a marker-less transient keeps its own word (D5)", "24h", "03:30", DryTransient, now.Add(dryTransientDefault), time.Time{}, DryTransient, now.Add(dryTransientDefault)},
-		{"a transient with its own word keeps it", "24h", "03:30", DryTransient, now.Add(2 * time.Hour), time.Time{}, DryTransient, now.Add(2 * time.Hour)},
-		{"permanent is never rewritten", "24h", "03:30", DryPermanent, time.Time{}, time.Time{}, DryPermanent, time.Time{}},
+		{"anchored: the response's stated reset rules over the anchor", "24h", "03:30", DryWindow, stated, time.Time{}, "", "", DryWindow, stated},
+		{"anchored weekly: the response's stated reset rules", "weekly", "sat@09:00", DryWeek, stated, time.Time{}, "", "", DryWeek, stated},
+		{"anchored: the triple's stated reset is the next word", "24h", "03:30", DryWindow, time.Time{}, now.Add(2 * time.Hour), "", "", DryWindow, now.Add(2 * time.Hour)},
+		{"anchored: no stated reset still lands the boundary", "24h", "03:30", DryWindow, time.Time{}, time.Time{}, "", "", DryWindow, dayBoundary},
+		{"a week-kind mark on a 24h entry takes the declared shape", "24h", "03:30", DryWeek, time.Time{}, time.Time{}, "", "", DryWindow, dayBoundary},
+		{"monthly: its day boundary is the default", "monthly", "25@09:00", DryWindow, time.Time{}, time.Time{}, "", "", DryWeek, localAt(2026, time.November, 25, 9, 0)},
+		{"monthly: window-length default stands", "monthly", "", DryWindow, time.Time{}, time.Time{}, "", "", DryWeek, now.Add(30 * 24 * time.Hour)},
+		{"unanchored: the stated reset wins as before", "24h", "", DryWindow, stated, time.Time{}, "", "", DryWindow, stated},
+		{"no window: untouched", "", "", DryWindow, stated, time.Time{}, "", "", DryWindow, stated},
+		{"unknown window member: untouched", "6h", "03:30", DryWindow, stated, time.Time{}, "", "", DryWindow, stated},
+		// Q2 beside the 5h primary: the mark rides the farther of the two
+		// declared boundaries — the key stands dry until both windows have
+		// refilled — while an absent or malformed secondary never moves the
+		// primary's mark and a stated reset still rules over both (D2).
+		{"Q2: the farther boundary extends the mark", "5h", "12:00", DryWindow, time.Time{}, time.Time{}, "weekly", "sat@09:00", DryWindow, localAt(2026, time.November, 28, 9, 0)},
+		{"Q2: an earlier secondary yields to the primary's", "5h", "12:00", DryWindow, time.Time{}, time.Time{}, "weekly", "sun@11:00", DryWindow, localAt(2026, time.November, 22, 12, 0)},
+		{"Q2: no secondary anchor rides the primary alone", "5h", "12:00", DryWindow, time.Time{}, time.Time{}, "weekly", "", DryWindow, localAt(2026, time.November, 22, 12, 0)},
+		{"Q2: a malformed secondary anchor is ignored", "5h", "12:00", DryWindow, time.Time{}, time.Time{}, "weekly", "funday@09:00", DryWindow, localAt(2026, time.November, 22, 12, 0)},
+		{"Q2: the stated reset still rules over both", "5h", "12:00", DryWindow, time.Time{}, now.Add(2 * time.Hour), "weekly", "sat@09:00", DryWindow, now.Add(2 * time.Hour)},
+		{"a marker-less transient keeps its own word (D5)", "24h", "03:30", DryTransient, now.Add(dryTransientDefault), time.Time{}, "", "", DryTransient, now.Add(dryTransientDefault)},
+		{"a transient with its own word keeps it", "24h", "03:30", DryTransient, now.Add(2 * time.Hour), time.Time{}, "", "", DryTransient, now.Add(2 * time.Hour)},
+		{"permanent is never rewritten", "24h", "03:30", DryPermanent, time.Time{}, time.Time{}, "", "", DryPermanent, time.Time{}},
 	} {
-		k := &ManagedKey{QuotaWindow: c.window, QuotaWindowAnchor: c.anchor, QuotaResetTimestamp: c.tripleReset}
+		k := &ManagedKey{QuotaWindow: c.window, QuotaWindowAnchor: c.anchor,
+			QuotaResetTimestamp: c.tripleReset, QuotaWindow2: c.window2, QuotaWindowAnchor2: c.anchor2}
 		gotKind, gotUntil := declaredWindowMark(k, c.kind, c.until, now)
 		if gotKind != c.wantKind || !gotUntil.Equal(c.wantUntil) {
 			t.Errorf("%s: declaredWindowMark = (%s, %v), want (%s, %v)",
@@ -199,11 +228,52 @@ func TestManagedKeyAnchorRoundTrip(t *testing.T) {
 		t.Errorf("monthly anchor = (window %q, anchor %q), want the pair carried", got.QuotaWindow, got.QuotaWindowAnchor)
 	}
 
-	// Clearing the anchor persists; the window stays.
+	// Clearing the anchor persists; the window stays — a weekly/monthly
+	// window rides its own length when no anchor is declared.
 	k.QuotaWindowAnchor = ""
 	mustPutKey(t, s, k)
 	if got, _, _ = s.Key("k-anchor"); got.QuotaWindowAnchor != "" || got.QuotaWindow != "monthly" {
 		t.Errorf("cleared anchor = (window %q, anchor %q), want the anchor gone and the window kept", got.QuotaWindow, got.QuotaWindowAnchor)
+	}
+
+	// The omitted time stores as the 12:00 server-local default (Q1): an
+	// anchor-less 5h/24h declaration persists the bare default, and a
+	// weekly/monthly anchor given without its time gains @12:00 — the
+	// stored row always carries the explicit default when the operator
+	// omitted it. The day components store as typed.
+	k.QuotaWindow = "5h"
+	k.QuotaWindowAnchor = ""
+	mustPutKey(t, s, k)
+	if got, _, _ = s.Key("k-anchor"); got.QuotaWindow != "5h" || got.QuotaWindowAnchor != "12:00" {
+		t.Errorf("anchor-less 5h = (window %q, anchor %q), want the 12:00 default stored", got.QuotaWindow, got.QuotaWindowAnchor)
+	}
+	k.QuotaWindow = "weekly"
+	k.QuotaWindowAnchor = "sat"
+	mustPutKey(t, s, k)
+	if got, _, _ = s.Key("k-anchor"); got.QuotaWindowAnchor != "sat@12:00" {
+		t.Errorf("day-only weekly anchor = %q, want sat@12:00 stored", got.QuotaWindowAnchor)
+	}
+	k.QuotaWindowAnchor = "1@09:00" // the weekday number stores as typed
+	mustPutKey(t, s, k)
+	if got, _, _ = s.Key("k-anchor"); got.QuotaWindowAnchor != "1@09:00" {
+		t.Errorf("numbered weekly anchor = %q, want 1@09:00 stored verbatim", got.QuotaWindowAnchor)
+	}
+
+	// The second window rides the same store face (Q2): declared beside
+	// the 5h primary it round-trips — its anchor through the same Q1
+	// default — and clearing it persists.
+	k.QuotaWindow = "5h"
+	k.QuotaWindowAnchor = "03:30"
+	k.QuotaWindow2 = "weekly"
+	k.QuotaWindowAnchor2 = "sat"
+	mustPutKey(t, s, k)
+	if got, _, _ = s.Key("k-anchor"); got.QuotaWindow2 != "weekly" || got.QuotaWindowAnchor2 != "sat@12:00" {
+		t.Errorf("Q2 pair = (window2 %q, anchor2 %q), want weekly with the 12:00 default stored", got.QuotaWindow2, got.QuotaWindowAnchor2)
+	}
+	k.QuotaWindow2, k.QuotaWindowAnchor2 = "", ""
+	mustPutKey(t, s, k)
+	if got, _, _ = s.Key("k-anchor"); got.QuotaWindow2 != "" || got.QuotaWindowAnchor2 != "" {
+		t.Errorf("cleared Q2 = (window2 %q, anchor2 %q), want the pair gone", got.QuotaWindow2, got.QuotaWindowAnchor2)
 	}
 
 	// An anchor-less entry is untouched by the validation.
@@ -213,31 +283,41 @@ func TestManagedKeyAnchorRoundTrip(t *testing.T) {
 }
 
 // TestManagedKeyAnchorValidation pins PutKey's loud refusals: an anchor
-// without a window kind, a weekly/monthly anchor without its day, and a
-// clock the derivation cannot parse all refuse — a malformed anchor never
-// reaches a row.
+// without a window kind, a weekly/monthly anchor without its day, a clock
+// the derivation cannot parse, and the second window's own refusals — a
+// member outside weekly/monthly, an anchor_2 riding no second window, a
+// malformed secondary anchor — a malformed pair never reaches a row.
 func TestManagedKeyAnchorValidation(t *testing.T) {
 	s := openTempStore(t, 0)
 	for _, c := range []struct {
-		name           string
-		window, anchor string
+		name             string
+		window, anchor   string
+		window2, anchor2 string
+		wantField        string
 	}{
-		{"anchor without a window", "", "03:30"},
-		{"weekly anchor without the day", "weekly", "09:00"},
-		{"monthly anchor without the day", "monthly", "09:00"},
-		{"monthly day out of range", "monthly", "32@09:00"},
-		{"hour out of range", "5h", "24:00"},
-		{"minute out of range", "24h", "10:60"},
-		{"garbage clock", "5h", "soon"},
-		{"unknown window member", "daily", "09:00"},
+		{"anchor without a window", "", "03:30", "", "", "quota_window_anchor"},
+		{"weekly anchor without the day", "weekly", "09:00", "", "", "quota_window_anchor"},
+		{"monthly anchor without the day", "monthly", "09:00", "", "", "quota_window_anchor"},
+		{"monthly day out of range", "monthly", "32@09:00", "", "", "quota_window_anchor"},
+		{"hour out of range", "5h", "24:00", "", "", "quota_window_anchor"},
+		{"minute out of range", "24h", "10:60", "", "", "quota_window_anchor"},
+		{"garbage clock", "5h", "soon", "", "", "quota_window_anchor"},
+		{"unknown window member", "daily", "09:00", "", "", "quota_window_anchor"},
+		{"Q2 member out of the set", "5h", "", "daily", "", "quota_window_2"},
+		{"anchor_2 without a second window", "5h", "", "", "sat@09:00", "quota_window_anchor_2"},
+		{"Q2 anchor without its day", "5h", "", "weekly", "09:00", "quota_window_anchor_2"},
+		{"Q2 monthly day out of range", "5h", "", "monthly", "32@09:00", "quota_window_anchor_2"},
+		{"Q2 garbage clock", "5h", "", "weekly", "sat@25:00", "quota_window_anchor_2"},
 	} {
 		k := poolKey("k-bad", WireOpenAI, "http://127.0.0.1:9003")
 		k.QuotaWindow = c.window
 		k.QuotaWindowAnchor = c.anchor
+		k.QuotaWindow2 = c.window2
+		k.QuotaWindowAnchor2 = c.anchor2
 		if err := s.PutKey(k); err == nil {
 			t.Errorf("%s: PutKey = nil, want the anchor refused", c.name)
-		} else if !strings.Contains(err.Error(), "quota_window_anchor") {
-			t.Errorf("%s: PutKey error = %v, want it naming quota_window_anchor", c.name, err)
+		} else if !strings.Contains(err.Error(), c.wantField) {
+			t.Errorf("%s: PutKey error = %v, want it naming %s", c.name, err, c.wantField)
 		}
 	}
 }
@@ -294,20 +374,26 @@ func TestOpenStoreMigratesLegacyManagedKeys(t *testing.T) {
 		t.Fatalf("Key(k-legacy) = (%v, %v, %v)", got, found, err)
 	}
 	if got.QuotaWindowAnchor != "" || got.QuotaWindow != "" || got.QuotaFormat != "" ||
-		got.QuotaWindowType != "" || got.QuotaUsedPercentage != -1 || !got.QuotaResetTimestamp.IsZero() {
-		t.Errorf("legacy row = (anchor %q, window %q, format %q, type %q, pct %g, reset %v), want every quota face at its default",
-			got.QuotaWindowAnchor, got.QuotaWindow, got.QuotaFormat, got.QuotaWindowType, got.QuotaUsedPercentage, got.QuotaResetTimestamp)
+		got.QuotaWindowType != "" || got.QuotaUsedPercentage != -1 || !got.QuotaResetTimestamp.IsZero() ||
+		got.QuotaWindow2 != "" || got.QuotaWindowAnchor2 != "" {
+		t.Errorf("legacy row = (anchor %q, window %q, format %q, type %q, pct %g, reset %v, window2 %q, anchor2 %q), want every quota face at its default",
+			got.QuotaWindowAnchor, got.QuotaWindow, got.QuotaFormat, got.QuotaWindowType, got.QuotaUsedPercentage, got.QuotaResetTimestamp,
+			got.QuotaWindow2, got.QuotaWindowAnchor2)
 	}
 
-	// The migrated table takes the full p6 declaration and reads it back.
+	// The migrated table takes the full p6 declaration and reads it back —
+	// the Q2 pair (Q2) riding the 5h-style primary beside the anchor.
 	fresh := poolKey("k-fresh", WireOpenAI, "http://127.0.0.1:9002")
 	fresh.Subscription = true
 	fresh.QuotaFormat = QuotaFormatOpenRouterKey
 	fresh.QuotaWindow = "weekly"
 	fresh.QuotaWindowAnchor = "sat@09:00"
+	fresh.QuotaWindow2 = "monthly"
+	fresh.QuotaWindowAnchor2 = "20@09:00"
 	mustPutKey(t, s, fresh)
 	if got, found, err = s.Key("k-fresh"); err != nil || !found ||
-		got.QuotaWindowAnchor != "sat@09:00" || got.QuotaWindow != "weekly" || !got.Subscription {
+		got.QuotaWindowAnchor != "sat@09:00" || got.QuotaWindow != "weekly" || !got.Subscription ||
+		got.QuotaWindow2 != "monthly" || got.QuotaWindowAnchor2 != "20@09:00" {
 		t.Fatalf("Key(k-fresh) = (%+v, %v, %v), want the anchor declaration carried", got, found, err)
 	}
 
