@@ -246,9 +246,17 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("GET /keys", s.pageKeys)
 	mux.HandleFunc("GET /keys/body", s.fragKeys)
 	mux.HandleFunc("POST /keys", s.saveKey)
+	// The create form's Check button (CK-E): the pasted field values
+	// verified before anything is saved — the ad-hoc check persists
+	// nothing, the verdict renders inline in the form's action row.
+	mux.HandleFunc("POST /keys/check", s.checkKeyForm)
 	mux.HandleFunc("POST /keys/{alias}/delete", s.deleteKey)
 	mux.HandleFunc("POST /keys/{alias}/test", s.testKey)
 	mux.HandleFunc("POST /keys/{alias}/reenable", s.reenableKey)
+	// The row's Check Now button (CK-G): the stored entry's quota check
+	// through the standing QuotaCheck — persistence intended — the
+	// refreshed triple flashed.
+	mux.HandleFunc("POST /keys/{alias}/check", s.checkKeyRow)
 	mux.HandleFunc("POST /seats", s.saveSeat)
 	mux.HandleFunc("POST /seats/{name}/delete", s.deleteSeat)
 	// The dash key's password face: unlock a locked store, or set the

@@ -153,7 +153,7 @@ func TestProbeKeyFaces(t *testing.T) {
 			t.Fatalf("ProbeKey: %v", err)
 		}
 		got := rec.all()
-		if len(got) != 2 || got[0].Path != "/chat/completions" || got[1].Path != "/v1/models" {
+		if len(got) != 2 || got[0].Path != "/v1/chat/completions" || got[1].Path != "/v1/models" {
 			t.Fatalf("requests = %v, want the openai probe path then the models listing", got)
 		}
 		for i, rr := range got {

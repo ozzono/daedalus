@@ -294,6 +294,14 @@ func TestKeyDisplayHelpers(t *testing.T) {
 	if got := urlHost("https://relay.example.net:8443"); got != "relay.example.net:8443" {
 		t.Errorf("urlHost(origin) = %q", got)
 	}
+	// A base-path entry renders host plus path — two distinct base-path
+	// entries never share an identity (BP-D).
+	if got := urlHost("https://api.z.ai/api/paas/v4"); got != "api.z.ai/api/paas/v4" {
+		t.Errorf("urlHost(base path) = %q, want host plus path", got)
+	}
+	if got := urlHost("https://relay.example/v1/"); got != "relay.example/v1" {
+		t.Errorf("urlHost(trailing slash) = %q, want the slash-free face", got)
+	}
 	if got := urlHost("not a url"); got != "not a url" {
 		t.Errorf("urlHost(garbage) = %q, want the raw string", got)
 	}
@@ -374,6 +382,15 @@ func TestKeyFromForm(t *testing.T) {
 		t.Errorf("ExpiresAt = %v, want nil (empty is no expiration)", k.ExpiresAt)
 	}
 
+	// A base path composes now (BP-A): the form's url gate demands only a
+	// scheme and a host — the store owns the query/fragment refusal.
+	basePath := valid
+	basePath.URL = "https://api.z.ai/api/paas/v4"
+	basePath.Errors = map[string]string{}
+	if _, errs := keyFromForm(basePath, "sk-material", "2", metricsrelay.ManagedKey{}, false); len(errs) != 0 {
+		t.Errorf("keyFromForm(base-path url) errors = %v, want none", errs)
+	}
+
 	t.Run("the inline error set", func(t *testing.T) {
 		for _, c := range []struct {
 			name        string
@@ -386,7 +403,6 @@ func TestKeyFromForm(t *testing.T) {
 			{"alias no slash", "", "2", func(f *uiKeyForm) { f.Alias = "a/b" }, "alias"},
 			{"wire required", "", "2", func(f *uiKeyForm) { f.Wire = "http" }, "wire"},
 			{"url needs scheme and host", "", "2", func(f *uiKeyForm) { f.URL = "u.example" }, "url"},
-			{"url is a bare origin", "", "2", func(f *uiKeyForm) { f.URL = "https://u.example/v1" }, "url"},
 			{"a create needs key material", "", "2", func(f *uiKeyForm) {}, "key"},
 			{"tier is 1-3", "", "4", func(f *uiKeyForm) {}, "tier"},
 			{"tier is a number", "", "abc", func(f *uiKeyForm) {}, "tier"},
