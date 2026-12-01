@@ -272,9 +272,9 @@ func TestManagedKeyStoreCRUD(t *testing.T) {
 
 // TestManagedKeyStoreValidation pins the one write path's refusals: an
 // enrollment that would sit unused or misroute every request is rejected
-// loud — empty or path-bearing alias, unknown wire, scheme-less or
-// path-bearing url, missing key material, tier out of range, negative
-// caps.
+// loud — empty or path-bearing alias, unknown wire, scheme-less url, a
+// query or fragment riding the url, missing key material, tier out of
+// range, negative caps.
 func TestManagedKeyStoreValidation(t *testing.T) {
 	s := openTempStore(t, 0)
 	for _, c := range []struct {
@@ -286,7 +286,8 @@ func TestManagedKeyStoreValidation(t *testing.T) {
 		{"alias with slash", poolKey("a/b", WireOpenAI, "http://h"), "alias must be non-empty"},
 		{"unknown wire", poolKey("k", "grpc", "http://h"), "unknown wire"},
 		{"scheme-less url", poolKey("k", WireOpenAI, "h.example"), "no scheme/host"},
-		{"path-bearing url", poolKey("k", WireOpenAI, "http://h.example/v1"), "carries a path"},
+		{"url with query", poolKey("k", WireOpenAI, "http://h.example/v1?model=m"), "query or fragment"},
+		{"url with fragment", poolKey("k", WireOpenAI, "http://h.example/v1#frag"), "query or fragment"},
 		{"no key material", func() ManagedKey { k := poolKey("k", WireOpenAI, "http://h"); k.Key = ""; return k }(), "key material is required"},
 		{"tier zero", func() ManagedKey { k := poolKey("k", WireOpenAI, "http://h"); k.Tier = 0; return k }(), "tier 0 out of range"},
 		{"tier four", func() ManagedKey { k := poolKey("k", WireOpenAI, "http://h"); k.Tier = 4; return k }(), "tier 4 out of range"},
@@ -296,6 +297,14 @@ func TestManagedKeyStoreValidation(t *testing.T) {
 		if err := s.PutKey(c.k); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: PutKey = %v, want an error naming %q", c.name, err, c.want)
 		}
+	}
+	// A base path composes (BP-A): it stores, exactly as the operator
+	// pasted it when nothing needs trimming.
+	if err := s.PutKey(poolKey("k", WireOpenAI, "http://h.example/v1")); err != nil {
+		t.Errorf("PutKey(base-path url) = %v, want accepted", err)
+	}
+	if got, found, _ := s.Key("k"); !found || got.URL != "http://h.example/v1" {
+		t.Errorf("stored url = %q (found %v), want the base path carried", got.URL, found)
 	}
 	// A trailing-slash origin is the bare-origin shape — accepted.
 	if err := s.PutKey(poolKey("k", WireOpenAI, "http://h.example/")); err != nil {

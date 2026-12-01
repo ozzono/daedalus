@@ -861,6 +861,25 @@ const managedKeyCols = `alias, wire, url, key, models, tier, max_workers,
 	created_at, updated_at, quota_format, subscription, quota_window,
 	quota_window_anchor, quota_window_type, quota_used_percentage, quota_reset_timestamp`
 
+// NormalizeEntryURL stores what the operator pasted as the base the
+// composition dials (BP-D): one trailing "/" stripped, then — the smart
+// trim — the wire's generation endpoint suffix trimmed once when the path
+// ends in it, so a verbatim docs paste (…/v4/chat/completions on the
+// openai wire, …/v1/messages on the anthropic) stores as its provider
+// base. The suffix set is exactly those two generation tails — never
+// /models or /responses (the relay serves the two generation wires; the
+// models listing is dialed by daedalus, never pasted), and never the
+// version slot itself: trimming only the endpoint suffix leaves any /v1
+// riding the entry's path alone.
+func NormalizeEntryURL(wire, raw string) string {
+	out := strings.TrimSuffix(raw, "/")
+	suffix := "/messages"
+	if wire == WireOpenAI {
+		suffix = "/chat/completions"
+	}
+	return strings.TrimSuffix(out, suffix)
+}
+
 // PutKey upserts one entry by alias. CreatedAt survives an update (the
 // alias's enrollment age); everything else takes the stored struct's
 // values, dry state included — a caller that means to keep the dry state
@@ -876,18 +895,21 @@ func (s *Store) PutKey(k ManagedKey) error {
 	if k.Wire != WireAnthropic && k.Wire != WireOpenAI {
 		return fmt.Errorf("managed key %q: unknown wire %q", k.Alias, k.Wire)
 	}
+	// Entries are scheme://host[/base-path] (BP-A), stored normalized: a
+	// pasted provider endpoint's tail (trailing slash, the wire's
+	// generation path) is trimmed so verbatim docs pastes store as the
+	// base entryForward, probeOnce, and the models listing compose on.
+	k.URL = NormalizeEntryURL(k.Wire, k.URL)
 	u, err := url.Parse(k.URL)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("managed key %q: url %q has no scheme/host", k.Alias, k.URL)
 	}
-	// Entries are bare origins: the request path rides each worker's
-	// staged relay path (the forward composes scheme://host plus that
-	// path alone), so a path-bearing url would sit on the entry unused
-	// by the forward — rejected loud here rather than misrouting every
-	// managed request to a bare-origin endpoint the operator never
-	// configured while the probe certifies the path-prefixed one live.
-	if u.Path != "" && u.Path != "/" {
-		return fmt.Errorf("managed key %q: url %q carries a path — entries are bare origins (scheme://host); the request path comes from the staged relay path", k.Alias, k.URL)
+	// A query or fragment is refused loud: the composition forwards the
+	// staged remainder's own query alone, so one riding the entry would
+	// sit on the url unused — the same silent-drop face the old bare-
+	// origins rejection existed for, answered the same way.
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("managed key %q: url %q carries a query or fragment — entries store scheme://host plus an optional base path", k.Alias, k.URL)
 	}
 	if k.Key == "" {
 		return fmt.Errorf("managed key %q: key material is required", k.Alias)

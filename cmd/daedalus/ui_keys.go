@@ -381,11 +381,12 @@ func capCell(override, effective int) string {
 	return strconv.Itoa(effective) + " (tier default)"
 }
 
-// urlHost renders an entry's bare origin as its host — the identity
-// column's endpoint face.
+// urlHost renders an entry's endpoint identity — host plus base path
+// (BP-D): a bare host would render two distinct base-path entries
+// identically.
 func urlHost(raw string) string {
 	if u, err := url.Parse(raw); err == nil && u.Host != "" {
-		return u.Host
+		return strings.TrimSuffix(u.Host+u.Path, "/")
 	}
 	return raw
 }
@@ -657,6 +658,9 @@ func (s *uiServer) keysPageData(req *http.Request) keysPageData {
 	}
 	if saved := req.URL.Query().Get("saved"); saved != "" {
 		d.Flash = "saved key " + saved + "."
+		if req.URL.Query().Get("trimmed") != "" {
+			d.Flash += " Trimmed the endpoint tail (a trailing slash included) from the url — the entry stores the provider base the composition dials."
+		}
 		if k, found, err := s.mstoreKey(saved); err == nil && found {
 			d.Collision = s.aliasCollision(saved, k.Wire)
 		}
@@ -895,7 +899,14 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	s.golensSyncLayout()
-	s.seeOtherKeys(w, req, "/keys?saved="+url.QueryEscape(k.Alias))
+	// BP-D: PutKey stores the url normalized (trailing slash, the wire's
+	// endpoint tail trimmed) — a stored value that differs from the typed
+	// one never passes silently.
+	loc := "/keys?saved=" + url.QueryEscape(k.Alias)
+	if k.URL != form.URL {
+		loc += "&trimmed=1"
+	}
+	s.seeOtherKeys(w, req, loc)
 }
 
 // keyFromForm validates the submitted fields — the inline-error set — and
@@ -909,9 +920,12 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrelay.ManagedKey, found bool) (metricsrelay.ManagedKey, map[string]string) {
 	errs := map[string]string{}
 	k := metricsrelay.ManagedKey{
-		Alias:     form.Alias,
-		Wire:      form.Wire,
-		URL:       form.URL,
+		Alias: form.Alias,
+		Wire:  form.Wire,
+		// BP-D: the paste stores trimmed, and the save flash says so —
+		// normalize here so k.URL differs from the typed one exactly when
+		// a tail was trimmed (PutKey's own trim is idempotent on this).
+		URL:       metricsrelay.NormalizeEntryURL(form.Wire, form.URL),
 		Models:    splitModels(form.Models),
 		UpdatedAt: time.Now(),
 	}
@@ -925,10 +939,11 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 	default:
 		errs["wire"] = "pick a wire."
 	}
+	// The url's loud gate is the store's: a base path composes (BP-A), a
+	// query/fragment rides nowhere — PutKey refuses those, and the save
+	// renders its refusal as the form error.
 	if u, err := url.Parse(k.URL); err != nil || u.Scheme == "" || u.Host == "" {
 		errs["url"] = "the upstream url needs a scheme and a host."
-	} else if u.Path != "" && u.Path != "/" {
-		errs["url"] = "entries are bare origins (scheme://host) — the request path comes from the staged relay path."
 	}
 	// Write-only key: re-submitted only on change — blank on an edit keeps
 	// the stored material; a create needs it.
@@ -1121,6 +1136,168 @@ func (s *uiServer) testKey(w http.ResponseWriter, req *http.Request) {
 		out.Err = err.Error()
 	}
 	s.render(w, http.StatusOK, "frag_key_test", out)
+}
+
+// checkKeyForm is POST /keys/check — the create face's Check button
+// (CK-A…CK-E): the pasted field values are verified before anything is
+// saved. The ad-hoc check persists nothing (CK-D); the verdict renders
+// inline in the form's action row. A malformed field answers the loud
+// form-error face — the same gates keyFromForm applies, here to values no
+// store row backs (an empty key material included: no client gating, the
+// server speaks).
+func (s *uiServer) checkKeyForm(w http.ResponseWriter, req *http.Request) {
+	fail := func(msg string) {
+		s.render(w, http.StatusOK, "frag_key_check", uiKeyCheck{Err: msg, At: time.Now().Format("15:04:05")})
+	}
+	if s.pool == nil {
+		fail("the managed pool is not wired")
+		return
+	}
+	if err := req.ParseForm(); err != nil {
+		fail("read form: " + err.Error())
+		return
+	}
+	k := metricsrelay.ManagedKey{
+		Alias: "form-check", // never stored — names the entry in the check's error faces alone
+		Wire:  req.FormValue("wire"),
+		// BP-B: the check certifies the exact path serving dials — the
+		// paste stores normalized (BP-D), so the check dials the same
+		// normalized base, never the raw paste with its endpoint tail.
+		URL:               metricsrelay.NormalizeEntryURL(req.FormValue("wire"), strings.TrimSpace(req.FormValue("url"))),
+		Key:               req.FormValue("key"),
+		Models:            splitModels(req.FormValue("models")),
+		QuotaFormat:       strings.TrimSpace(req.FormValue("quota_format")),
+		QuotaWindow:       strings.TrimSpace(req.FormValue("quota_window")),
+		QuotaWindowAnchor: strings.TrimSpace(req.FormValue("quota_window_anchor")),
+	}
+	switch k.Wire {
+	case metricsrelay.WireAnthropic, metricsrelay.WireOpenAI:
+	default:
+		fail("pick a wire.")
+		return
+	}
+	if u, err := url.Parse(k.URL); err != nil || u.Scheme == "" || u.Host == "" {
+		fail("the upstream url needs a scheme and a host.")
+		return
+	}
+	if k.Key == "" {
+		fail("paste the key material to check.")
+		return
+	}
+	// The provider enum's unknown member is a loud form error, never a
+	// silently invented quota face: an unvalidated member would reach
+	// CheckAdHoc outside every format case and render a struct-zero 0%
+	// beside the verdict.
+	switch k.QuotaFormat {
+	case "", metricsrelay.QuotaFormatPlanQuota, metricsrelay.QuotaFormatOpenRouterKey,
+		metricsrelay.QuotaFormatClaude, metricsrelay.QuotaFormatOpenAI:
+	default:
+		fail("the quota provider is plan-quota, openrouter-key, claude, openai, or empty for off.")
+		return
+	}
+	skipLive := req.FormValue("skip_live") == "1"
+	out := s.pool.CheckAdHoc(&k, skipLive)
+	face := uiKeyCheck{
+		Live:   out.Live,
+		Status: out.Status,
+		// CK-E: the green quota-refresh face is the skip_live path's
+		// alone — a live leg that ran and came back refused answers the
+		// red face, quota riding beside it through the Quota face below.
+		QuotaRan: out.QuotaRan && skipLive,
+		Skipped:  skipLive && !out.QuotaRan,
+		At:       time.Now().Format("15:04:05"),
+	}
+	switch {
+	case out.QuotaErr != "":
+		face.Err = "quota read failed — " + out.QuotaErr
+	case out.Err != "":
+		face.Err = "check failed — " + out.Err
+	}
+	// The quota face rides beside the verdict when a provider read ran
+	// (the endpoint formats) or the key answered live (the reactive
+	// formats' probe IS the read) — never on the skipped or refused-only
+	// faces, where it would render a row of dashes.
+	if out.QuotaRan || out.Live {
+		face.Quota = quotaFaceText(k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
+	}
+	s.render(w, http.StatusOK, "frag_key_check", face)
+}
+
+// checkKeyRow is POST /keys/{alias}/check — the row's Check Now button
+// (CK-G), joined to the per-row action family: the stored entry's quota
+// check through the standing QuotaCheck — persistence intended, the
+// triple and recheck schedule refresh exactly the QA1 save-time posture —
+// with the refreshed triple flashed into #keys-flash. Not-wired,
+// unknown-alias, and expired reuse the row family's loud answers — an
+// expired entry runs no provider traffic (D23, the same edit-only rule
+// ProbeKey refuses on).
+func (s *uiServer) checkKeyRow(w http.ResponseWriter, req *http.Request) {
+	alias := req.PathValue("alias")
+	flash := func(msg string) {
+		s.render(w, http.StatusOK, "frag_flash", msg)
+	}
+	if s.pool == nil || s.mstore == nil {
+		flash("the managed pool is not wired")
+		return
+	}
+	k, found, err := s.mstore.Key(alias)
+	if err != nil {
+		flash("read key: " + err.Error())
+		return
+	}
+	if !found {
+		flash("no such key " + alias)
+		return
+	}
+	if k.Expired(time.Now()) {
+		flash("key " + alias + " is expired — revival is the expiry edit, not a check")
+		return
+	}
+	if k.QuotaFormat == "" {
+		flash("no quota provider declared for " + alias + " — pick one on the entry to enable checks")
+		return
+	}
+	if err := s.pool.QuotaCheck(&k); err != nil {
+		flash("quota check " + alias + " failed — " + err.Error())
+		return
+	}
+	msg := "quota checked " + alias
+	if face := quotaFaceText(k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp); face != "" {
+		msg += " — " + face
+	}
+	flash(msg)
+}
+
+// quotaFaceText renders the quota triple's plain text face — used
+// percentage and humanized reset, the "—" unknown idiom throughout, the
+// window type prefixed when one stands. A triple with nothing stated
+// renders "" — the callers' guards drop it, never a row of dashes beside
+// a verdict. The inline check verdict's and the Check Now flash's shared
+// formatter.
+func quotaFaceText(windowType string, usedPct float64, reset time.Time) string {
+	if windowType == "" && usedPct < 0 && reset.IsZero() {
+		return ""
+	}
+	face := quotaPctCell(usedPct) + " · " + quotaResetCell(reset, time.Now())
+	if windowType != "" {
+		face = windowType + " · " + face
+	}
+	return face
+}
+
+// uiKeyCheck is the create-form Check button's inline verdict fragment
+// (CK-E): compact text in the form's action row, never a card. The
+// fragment carries data-live on the 2xx live face alone — the page's
+// once-only fingerprint keys off it (CK-C), so a refused or skipped
+// answer never arms the skip.
+type uiKeyCheck struct {
+	Err      string // the loud refusal face: not wired, form error, transport, or quota-leg failure
+	Live     bool
+	Status   int
+	Skipped  bool   // the once-only rule's unchanged-fields face
+	QuotaRan bool   // the green quota-refresh face — the skip_live path's alone (a refused live leg answers red, quota riding beside)
+	Quota    string // the quota triple's plain text, "" when none
+	At       string
 }
 
 // reenableKey is the dry re-enable (D18/D23): clears the dry state and

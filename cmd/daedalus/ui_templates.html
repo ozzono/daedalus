@@ -971,7 +971,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card overflow-x-auto mb-4">
  <table class="w-full text-sm text-left min-w-[1360px]">
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-    <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL host</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Quota</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th><th scope="col">Actions</th></tr>
+    <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Quota</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th><th scope="col">Actions</th></tr>
   </thead>
   <tbody>
   {{range .Rows}}
@@ -1005,7 +1005,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
      {{if .Dryable}}<button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>{{end}}
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button>
      {{if and (not .Expired) (ne .DryKind "dry-permanent")}}
-     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/pool/check" hx-target="#keys-flash" hx-swap="innerHTML">Check Now</button>
+     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/check" hx-target="#keys-flash" hx-swap="innerHTML">Check Now</button>
      {{end}}
     </td>
    </tr>
@@ -1095,8 +1095,21 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
    <div>
     <label class="lbl" for="kf-url">Upstream url</label>
     <input id="kf-url" name="url" class="inp mono" placeholder="https://relay.example.net" value="{{.URL}}">
-    <p class="text-xs text-slate-500 mt-1">A bare origin — the request path comes from the staged relay path.</p>
+    <p class="text-xs text-slate-500 mt-1">scheme://host with an optional base path — the path composes before the wire's provider path, replacing its version slot; a pasted endpoint tail (<span class="mono">/chat/completions</span>, <span class="mono">/messages</span>) is trimmed.</p>
     {{if .Errors.url}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.url}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-preset">Provider preset <span class="font-normal">(optional)</span></label>
+    <select id="kf-preset" class="inp mono" onchange="kfPresetFill()">
+     <option value="" selected>— none —</option>
+     <option value="zai-payg">Z.AI PaYG</option>
+     <option value="zai-plan">Z.AI Plan</option>
+     <option value="openrouter">OpenRouter</option>
+     <option value="cohere">Cohere</option>
+     <option value="anthropic">Anthropic</option>
+     <option value="openai">OpenAI</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Fills the url for the picked provider on this form's wire — a pair the provider does not document fills nothing, and the field stays yours to edit.</p>
    </div>
    <div>
     <label class="lbl" for="kf-key">API key</label>
@@ -1178,10 +1191,70 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
    {{end}}
   </div>
   {{end}}
-  <div class="mt-5 flex items-center gap-3">
+  <div class="mt-5 flex items-center gap-3 flex-wrap">
    <button type="submit" class="btn-p">{{if .Editing}}Save key{{else}}Add key{{end}}</button>
-   <span class="text-xs text-slate-500">Saving never interrupts a worker — a shrink rebalances on the pool's own cadence, excess workers sleeping at the gate.</span>
+   {{if not .Editing}}
+   <button type="button" id="kf-check" class="btn" hx-post="/keys/check" hx-target="#key-check-verdict" hx-swap="innerHTML" hx-include="closest form" hx-disabled-elt="this">Check key</button>
+   <span id="key-check-verdict" class="text-xs"></span>
+   {{end}}
   </div>
+  <p class="text-xs text-slate-500 mt-1">Saving never interrupts a worker — a shrink rebalances on the pool's own cadence, excess workers sleeping at the gate.</p>
+  <script>
+  /* the provider preset's fill table (BP-G): provider × wire → the
+     format-correct entry url; an undocumented pair fills nothing — the
+     wire is the operator's pick, presets never switch it. */
+  function kfPresetFill(){
+   var t = {
+    'zai-payg':    {openai: 'https://api.z.ai/api/paas/v4'},
+    'zai-plan':    {openai: 'https://api.z.ai/api/coding/paas/v4', anthropic: 'https://api.z.ai/api/anthropic/v1'},
+    'openrouter':  {openai: 'https://openrouter.ai/api/v1'},
+    'cohere':      {openai: 'https://api.cohere.ai/compatibility/v1'},
+    'anthropic':   {anthropic: 'https://api.anthropic.com'},
+    'openai':      {openai: 'https://api.openai.com/v1'}
+   };
+   var p = document.getElementById('kf-preset'), w = document.getElementById('kf-wire'), u = document.getElementById('kf-url');
+   if (!p || !w || !u || !p.value) return;
+   var url = t[p.value] && t[p.value][w.value];
+   if (url) u.value = url;
+  }
+  </script>
+  {{if not .Editing}}
+  <script>
+  /* the Check button's once-only live leg (CK-C): a 2xx live answer arms
+     a fingerprint of the fields that shape the requests; any input on the
+     form clears it (and dims a standing verdict as stale), an unchanged
+     re-click posts skip_live=1 so the server runs the quota leg only.
+     data-live rides the 2xx face alone — refusals never arm the skip. */
+  (function(){
+   var form = document.querySelector('#key-form form'), btn = document.getElementById('kf-check'), v = document.getElementById('key-check-verdict');
+   if (!form || !btn || !v) return;
+   var fields = ['wire','url','key','models','quota_format','quota_window','quota_window_anchor'], done = '';
+   var fp = function(){
+    return fields.map(function(n){ var e = form.querySelector('[name="'+n+'"]'); return e ? e.value : ''; }).join('\n');
+   };
+   var stale = function(){
+    done = '';
+    if (v.textContent.trim() && !v.dataset.stale) {
+     v.classList.add('opacity-50');
+     v.dataset.stale = '1';
+     v.textContent += ' — stale';
+    }
+   };
+   form.addEventListener('input', stale);
+   form.addEventListener('change', stale);
+   btn.addEventListener('htmx:configRequest', function(evt){
+    if (done !== '' && done === fp()) evt.detail.parameters.set('skip_live', '1');
+   });
+   v.addEventListener('htmx:afterSwap', function(){
+    if (v.querySelector('[data-live]')) {
+     done = fp();
+     v.classList.remove('opacity-50');
+     delete v.dataset.stale;
+    }
+   });
+  })();
+  </script>
+  {{end}}
  </form>
 </div>
 {{end}}
@@ -1248,6 +1321,15 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 </div>
 {{else}}
 <div class="card p-3 text-sm text-amber-700 dark:text-amber-400">key refused — status <span class="mono">{{.Status}}</span> at {{.At}}. Diagnostic only: the standing dry state is untouched — the reprobe loop owns it.</div>
+{{end}}
+{{end}}
+
+{{define "frag_key_check"}}{{/* the create-form Check button's inline verdict (CK-E): compact text beside the Add key submit — click and verdict in one line, never a card. Green (the ui's own emerald) on a 2xx live answer, red on a refusal, transport error, or not-wired face; the quota face rides plain beside it when a provider read ran. data-live marks the 2xx live answer alone — the page's once-only fingerprint keys off it. */}}
+{{if .Err}}<span class="text-red-600 dark:text-red-400">{{.Err}}{{if .Quota}} · {{.Quota}}{{end}} — {{.At}}</span>
+{{else if .Skipped}}<span class="text-emerald-700 dark:text-emerald-400">live verified — fields unchanged</span>
+{{else if .Live}}<span class="text-emerald-700 dark:text-emerald-400" data-live="1">key live — status <span class="mono">{{.Status}}</span> at {{.At}}{{if .Quota}} · {{.Quota}}{{end}}</span>
+{{else if .QuotaRan}}<span class="text-emerald-700 dark:text-emerald-400">quota refreshed{{if .Quota}} — {{.Quota}}{{end}} — {{.At}}</span>
+{{else}}<span class="text-red-600 dark:text-red-400">key refused — {{if .Status}}status <span class="mono">{{.Status}}</span>{{else}}no answer{{end}} at {{.At}}{{if .Quota}} · {{.Quota}}{{end}}</span>
 {{end}}
 {{end}}
 

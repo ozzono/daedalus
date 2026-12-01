@@ -359,8 +359,8 @@ func TestQuotaCheckDispatch(t *testing.T) {
 	if got := reqs[2].Header.Get("X-Api-Key"); got != "sk-pool-k-claude" {
 		t.Errorf("claude credential = %q, want the wire's own slot", got)
 	}
-	if reqs[3].Path != "/chat/completions" {
-		t.Errorf("openai dialed %q, want the minimal probe", reqs[3].Path)
+	if reqs[3].Path != "/v1/chat/completions" {
+		t.Errorf("openai dialed %q, want the minimal probe on the served path", reqs[3].Path)
 	}
 	if got := reqs[3].Header.Get("Authorization"); got != "Bearer sk-pool-k-openai" {
 		t.Errorf("openai credential = %q, want the Bearer form", got)
@@ -473,8 +473,8 @@ func TestReactiveQuotaCheck(t *testing.T) {
 			t.Fatalf("QuotaCheck(openai): %v", err)
 		}
 		reqs := rec.all()
-		if len(reqs) != 1 || reqs[0].Path != "/chat/completions" {
-			t.Fatalf("the stub saw %v, want exactly one minimal probe", pathsOf(reqs))
+		if len(reqs) != 1 || reqs[0].Path != "/v1/chat/completions" {
+			t.Fatalf("the stub saw %v, want exactly one minimal probe on the served path", pathsOf(reqs))
 		}
 		if got := reqs[0].Header.Get("Authorization"); got != "Bearer sk-pool-k-openai" {
 			t.Errorf("credential = %q, want the wire's Bearer form", got)

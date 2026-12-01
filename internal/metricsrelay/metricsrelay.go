@@ -935,15 +935,44 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 		k.QuotaUsedPercentage = -1
 		return nil // no quota traffic for unchecked entries
 	}
+	stated, err := p.planQuotaRead(k)
+	if err != nil {
+		return err
+	}
+
+	// Refill scheduling (Scope 4 item 4, D2): a provider-stated reset
+	// rules — the recheck rides the stated reset when the response
+	// carried one. Without one the declared anchor's next boundary is the
+	// default; the zero value clears —
+	// setPendingRecheckLocked's zero face. Never an interval ticker.
+	p.mu.Lock()
+	p.setPendingRecheckLocked(k.Alias, recheckResetFor(k, stated, time.Now()))
+	p.mu.Unlock()
+
+	// Persist the triple through the targeted quota-state write: the
+	// check's HTTP round-trip is the longest race window of any writer,
+	// and a dry mark landing inside it must not be reverted by a whole-row
+	// write (the check learns nothing else about the row).
+	return p.store.SetKeyQuotaState(k.Alias, k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
+}
+
+// planQuotaRead is the monitor-endpoint read behind PlanQuotaCheck and the
+// dash's ad-hoc check: origin-anchored (BP-C — the endpoint rides
+// scheme://host whatever base path the entry carries), it maps the
+// response's TOKENS_LIMIT/CREDIT_LIMIT members into the triple's fields
+// and returns the response's own stated reset (zero when none stated). It
+// writes nothing — the pending recheck and the SetKeyQuotaState persist
+// stay with the callers that persist.
+func (p *Pool) planQuotaRead(k *ManagedKey) (time.Time, error) {
 	k.QuotaUsedPercentage = -1
-	// Derive base URL from the key's provider URL. Entries are bare
-	// origins the quota endpoint rides: a parse failure or a non-http(s)
+	// Derive base URL from the key's provider URL. The quota endpoint
+	// rides the entry's origin (BP-C): a parse failure or a non-http(s)
 	// scheme is a misconfigured entry, refused loud here — url.Parse alone
 	// accepts schemeless/opaque shapes the request would only trip on
 	// later, past the point the caller sees a legible error.
 	u, err := url.Parse(k.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("metricsrelay: plan-quota check: invalid key URL %q", k.URL)
+		return time.Time{}, fmt.Errorf("metricsrelay: plan-quota check: invalid key URL %q", k.URL)
 	}
 	base := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
 
@@ -973,7 +1002,7 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 	// and startTime/endTime window params.
 	req, err := http.NewRequest("GET", base+"/api/monitor/usage/quota/limit", nil)
 	if err != nil {
-		return fmt.Errorf("metricsrelay: plan-quota check: build request: %w", err)
+		return time.Time{}, fmt.Errorf("metricsrelay: plan-quota check: build request: %w", err)
 	}
 	req.Header.Set("Authorization", k.Key) // raw token, no Bearer prefix
 	q := req.URL.Query()
@@ -983,7 +1012,7 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("metricsrelay: plan-quota check: request: %w", err)
+		return time.Time{}, fmt.Errorf("metricsrelay: plan-quota check: request: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -1002,7 +1031,7 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 
 	var qr quotaResponse
 	if err := json.NewDecoder(resp.Body).Decode(&qr); err != nil {
-		return fmt.Errorf("metricsrelay: plan-quota check: decode response: %w", err)
+		return time.Time{}, fmt.Errorf("metricsrelay: plan-quota check: decode response: %w", err)
 	}
 
 	// statedReset carries this response's own stated reset — zero when the
@@ -1028,21 +1057,7 @@ func (p *Pool) PlanQuotaCheck(k *ManagedKey) error {
 			}
 		}
 	}
-
-	// Refill scheduling (Scope 4 item 4, D2): a provider-stated reset
-	// rules — the recheck rides the stated reset when the response
-	// carried one. Without one the declared anchor's next boundary is the
-	// default; the zero value clears —
-	// setPendingRecheckLocked's zero face. Never an interval ticker.
-	p.mu.Lock()
-	p.setPendingRecheckLocked(k.Alias, recheckResetFor(k, statedReset, now))
-	p.mu.Unlock()
-
-	// Persist the triple through the targeted quota-state write: the
-	// check's HTTP round-trip is the longest race window of any writer,
-	// and a dry mark landing inside it must not be reverted by a whole-row
-	// write (the check learns nothing else about the row).
-	return p.store.SetKeyQuotaState(k.Alias, k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
+	return statedReset, nil
 }
 
 // planQuotaCheck is the relay face of the pool's quota check — the
@@ -1092,26 +1107,49 @@ func (p *Pool) openRouterKeyCheck(k *ManagedKey) error {
 		k.QuotaUsedPercentage = -1
 		return nil // no quota traffic for unchecked entries
 	}
+	stated, err := p.openRouterKeyRead(k)
+	if err != nil {
+		return err
+	}
+	now := p.now()
+	// Refill scheduling, same face as plan-quota: the provider-stated
+	// reset rules (D2), else the declared anchor stamps the pending
+	// recheck.
+	p.mu.Lock()
+	p.setPendingRecheckLocked(k.Alias, recheckResetFor(k, stated, now))
+	p.mu.Unlock()
+	// Targeted quota-state write: the check's round-trip must not revert
+	// a dry mark landing inside it.
+	return p.store.SetKeyQuotaState(k.Alias, k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
+}
+
+// openRouterKeyRead is the GET /api/v1/key read behind openRouterKeyCheck
+// and the dash's ad-hoc check: origin-anchored like plan-quota's read
+// (BP-C), it maps the key face into the triple's fields and returns the
+// stated reset (the earliest future resets_at across budgets[], zero when
+// none). It writes nothing — persistence stays with the callers that
+// persist.
+func (p *Pool) openRouterKeyRead(k *ManagedKey) (time.Time, error) {
 	k.QuotaUsedPercentage = -1
-	// Same bare-origin rule as plan-quota: the check endpoint rides the
+	// Same origin rule as plan-quota: the check endpoint rides the
 	// entry's origin; a parse failure or non-http(s) scheme is a
 	// misconfigured entry, refused loud.
 	u, err := url.Parse(k.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("metricsrelay: openrouter-key check: invalid key URL %q", k.URL)
+		return time.Time{}, fmt.Errorf("metricsrelay: openrouter-key check: invalid key URL %q", k.URL)
 	}
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s://%s/api/v1/key", u.Scheme, u.Host), nil)
 	if err != nil {
-		return fmt.Errorf("metricsrelay: openrouter-key check: build request: %w", err)
+		return time.Time{}, fmt.Errorf("metricsrelay: openrouter-key check: build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+k.Key)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("metricsrelay: openrouter-key check: request: %w", err)
+		return time.Time{}, fmt.Errorf("metricsrelay: openrouter-key check: request: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("metricsrelay: openrouter-key check: status %d", resp.StatusCode)
+		return time.Time{}, fmt.Errorf("metricsrelay: openrouter-key check: status %d", resp.StatusCode)
 	}
 	var doc struct {
 		Data struct {
@@ -1125,7 +1163,7 @@ func (p *Pool) openRouterKeyCheck(k *ManagedKey) error {
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
-		return fmt.Errorf("metricsrelay: openrouter-key check: decode response: %w", err)
+		return time.Time{}, fmt.Errorf("metricsrelay: openrouter-key check: decode response: %w", err)
 	}
 	d := doc.Data
 	// window_type: the provider's own reset-shape word; when limit_reset
@@ -1157,15 +1195,7 @@ func (p *Pool) openRouterKeyCheck(k *ManagedKey) error {
 		}
 	}
 	k.QuotaResetTimestamp = stated
-	// Refill scheduling, same face as plan-quota: the provider-stated
-	// reset rules (D2), else the declared anchor stamps the pending
-	// recheck.
-	p.mu.Lock()
-	p.setPendingRecheckLocked(k.Alias, recheckResetFor(k, stated, now))
-	p.mu.Unlock()
-	// Targeted quota-state write: the check's round-trip must not revert
-	// a dry mark landing inside it.
-	return p.store.SetKeyQuotaState(k.Alias, k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp)
+	return stated, nil
 }
 
 func (r *Relay) serveLedger(w http.ResponseWriter, req *http.Request) {
@@ -1508,18 +1538,43 @@ type forwardResult struct {
 	headers    http.Header
 }
 
-// entryForward composes the upstream URL from the serving entry: the
-// entry is a bare origin by enrollment (PutKey rejects path-bearing
-// urls), so it contributes scheme and host only, and the staged path's
-// remainder — the upstream's own path prefix plus whatever the CLI
-// appended — forwards verbatim, the same composition the registered
-// upstream gets.
+// entryUpstreamPath is the base-path composition's one helper (BP-B, the
+// version-slot rule): the staged relay path's remainder — the upstream's
+// own path prefix plus whatever the CLI appended — carries the wire's
+// version slot as its leading v1 segment (v1/chat/completions on the
+// openai wire, v1/messages on the anthropic), and a path-bearing entry's
+// base path replaces that slot, so a provider prefix (…/api/coding/paas/v4,
+// …/compatibility/v1) lands the request on the provider's real endpoint.
+// A remainder that does not start with v1/ prefixes verbatim (fallback),
+// and a bare-origin entry keeps the default /v1 slot, composing exactly
+// as the pre-base-path relay did. entryForward, probeOnce, and the models
+// listing all shape their path through this one helper — a probe
+// certifies the exact path serving dials.
+func entryUpstreamPath(u *url.URL, remainder string) string {
+	if u.Path == "" || u.Path == "/" {
+		return "/" + remainder
+	}
+	base := strings.TrimSuffix(u.Path, "/")
+	if remainder == "v1" {
+		return base
+	}
+	if rest, ok := strings.CutPrefix(remainder, "v1/"); ok {
+		return base + "/" + rest
+	}
+	return base + "/" + remainder
+}
+
+// entryForward composes the upstream URL from the serving entry:
+// scheme://host plus the entry's base path composed with the staged
+// path's remainder through entryUpstreamPath's version-slot rule — the
+// upstream's own path prefix (after the slot) plus whatever the CLI
+// appended forwards, the same composition the registered upstream gets.
 func entryForward(k *ManagedKey, upstreamPath, rawQuery string) (string, bool) {
 	u, err := url.Parse(k.URL)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "", false
 	}
-	forward := u.Scheme + "://" + u.Host + "/" + upstreamPath
+	forward := u.Scheme + "://" + u.Host + entryUpstreamPath(u, upstreamPath)
 	if rawQuery != "" {
 		forward += "?" + rawQuery
 	}
@@ -1656,26 +1711,17 @@ func (r *Relay) observeManaged(wire string, k *ManagedKey, rec managedRecord, st
 	}
 }
 
-// observeQuotaHeadersFromResponse reads the quota-state header families
-// from one response — the proxy pass-through and every probe path land
-// here — refreshing the entry's quota triple: a stated reset from the
-// first reset-bearing header, and (for entries with no declared format,
-// UQ7, and the reactive-only providers claude/openai, whose headers are
-// the only quota source there is) the used percentage derived from a
-// remaining+limit pair when both ride along. Header names match case-insensitively; absent headers leave
-// the triple untouched — nulls are never written over known values. A
-// naive reset stamp (no zone) parses in the provider's UTC+8 reporting
-// zone — the quotaResetZone edge internal/provider/probe.go carries —
-// through parseQuotaReset's same normalization. When the observation
-// changed the triple it persists through the targeted column write
-// (SetKeyQuotaState), so an observation racing a dry mark never reverts
-// either side; the bool reports whether anything was observed.
-func (p *Pool) observeQuotaHeadersFromResponse(k *ManagedKey, headers http.Header) bool {
-	if headers == nil {
-		return false
-	}
+// observeQuotaHeaders is the header observation's struct-only core: it
+// refreshes k's quota triple from the reset-bearing and usage-bearing
+// header families (matched by name, case-insensitively; absent headers
+// leave the triple untouched — nulls are never written over known values;
+// a naive reset stamp parses through parseQuotaReset's UTC+8
+// normalization) and reports whether anything was observed. It writes
+// nothing anywhere — the persist (SetKeyQuotaState) is the wrapper's, so
+// the dash's ad-hoc check can observe into a caller-owned struct alone
+// (CK-D).
+func observeQuotaHeaders(k *ManagedKey, headers http.Header, now time.Time) bool {
 	beforeType, beforePct, beforeReset := k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp
-	now := p.now()
 	for _, name := range quotaResetHeaders {
 		if raw := headers.Get(name); raw != "" {
 			if t, ok := parseQuotaReset(raw); ok && t.After(now) &&
@@ -1700,15 +1746,26 @@ func (p *Pool) observeQuotaHeadersFromResponse(k *ManagedKey, headers http.Heade
 			}
 		}
 	}
-	if k.QuotaWindowType == beforeType && k.QuotaUsedPercentage == beforePct && k.QuotaResetTimestamp.Equal(beforeReset) {
+	return k.QuotaWindowType != beforeType || k.QuotaUsedPercentage != beforePct || !k.QuotaResetTimestamp.Equal(beforeReset)
+}
+
+// observeQuotaHeadersFromResponse reads the quota-state header families
+// from one response — the proxy pass-through and every probe path land
+// here — refreshing the entry's quota triple through observeQuotaHeaders'
+// struct-only face and persisting it when the observation changed it
+// (SetKeyQuotaState), so an observation racing a dry mark never reverts
+// either side. The bool reports whether anything was observed.
+func (p *Pool) observeQuotaHeadersFromResponse(k *ManagedKey, headers http.Header) bool {
+	if headers == nil {
 		return false
 	}
-	if p.store != nil {
+	changed := observeQuotaHeaders(k, headers, p.now())
+	if changed && p.store != nil {
 		if err := p.store.SetKeyQuotaState(k.Alias, k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp); err != nil {
 			log.Printf("metricsrelay: quota state %s: %v", k.Alias, err)
 		}
 	}
-	return true
+	return changed
 }
 
 // serveSeatProxy is the seat path (D20): /seat/<seat>/<wire><upstream-path>

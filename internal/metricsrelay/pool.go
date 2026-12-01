@@ -433,6 +433,92 @@ func (p *Pool) reactiveQuotaCheck(k *ManagedKey) error {
 	return nil
 }
 
+// AdHocCheck is the dash's add-form check outcome (CK-B/CK-D): the live
+// probe's verdict and the quota face observed from the responses — read
+// into the struct only, never persisted anywhere.
+type AdHocCheck struct {
+	// Status is the live leg's raw provider status (0 when the leg never
+	// ran or never reached an HTTP answer); Live its probeLive verdict.
+	Status int
+	Live   bool
+	// Err is the live leg's transport failure, QuotaErr the quota leg's.
+	Err      string
+	QuotaErr string
+	// QuotaRan reports a provider quota read (the endpoint formats
+	// plan-quota / openrouter-key) — the quota face below carries its
+	// answer.
+	QuotaRan bool
+	// The quota face, observed into k and mirrored here.
+	QuotaWindowType     string
+	QuotaUsedPercentage float64
+	QuotaResetTimestamp time.Time
+}
+
+// CheckAdHoc is the add-form Check button's engine (CK-A…CK-D): the
+// pasted field values are checked before anything is saved. The request
+// budget is the format's (CK-B): the 1-token live probe for a format-less
+// entry, the provider's quota read plus the probe for the endpoint
+// formats, and the probe alone for the reactive formats — its response
+// headers are their only quota source, so the one request is the quota
+// read too. It persists nothing (CK-D): no SetKeyQuotaState, no pending
+// recheck, no probe journal entry, no ledger row — the quota face is
+// observed into the caller's struct (observeQuotaHeaders' struct-only
+// core) and returned. skipLive is the once-only rule's server half
+// (CK-C): the client re-posts it with unchanged fields after a 2xx live
+// answer, and the server runs the quota leg only — the reactive and
+// format-less faces, whose quota rides the probe, run nothing at all.
+// The server stays stateless and trusts skipLive: a diagnostic
+// convenience, not a security boundary.
+func (p *Pool) CheckAdHoc(k *ManagedKey, skipLive bool) AdHocCheck {
+	var out AdHocCheck
+	k.Subscription = k.QuotaFormat != ""
+	// The quota leg: the endpoint formats' provider read, always —
+	// skipLive skips only the live leg. The reactive formats have no
+	// endpoint read; their quota face rides the probe's headers below.
+	switch k.QuotaFormat {
+	case QuotaFormatPlanQuota:
+		out.QuotaRan = true
+		if _, err := p.planQuotaRead(k); err != nil {
+			out.QuotaErr = err.Error()
+		}
+	case QuotaFormatOpenRouterKey:
+		out.QuotaRan = true
+		if _, err := p.openRouterKeyRead(k); err != nil {
+			out.QuotaErr = err.Error()
+		}
+	case QuotaFormatClaude, QuotaFormatOpenAI, "":
+		// The probe is this format's quota read; the unknown face until
+		// its headers state a pair — never a struct-zero 0%. The
+		// format-less entry's fresh caller struct carries 0, which would
+		// read as a real 0% beside the verdict (QuotaCheck's "" case is
+		// the standing writer of this normalization).
+		k.QuotaUsedPercentage = -1
+	}
+	if skipLive && !out.QuotaRan {
+		// The probe is the only leg these formats have; with the live leg
+		// skipped, nothing runs — the unchanged-fields face answers.
+		return out
+	}
+	if !skipLive {
+		status, _, _, headers, perr := p.probeOnce(k)
+		out.Status = status
+		if perr != nil {
+			out.Err = perr.Error()
+		} else {
+			out.Live = probeLive(status)
+			if k.QuotaFormat == "" || k.QuotaFormat == QuotaFormatClaude || k.QuotaFormat == QuotaFormatOpenAI {
+				// The reactive formats' quota face rides the probe's own
+				// response headers — never a second generation request.
+				observeQuotaHeaders(k, headers, p.now())
+			}
+		}
+	}
+	out.QuotaWindowType = k.QuotaWindowType
+	out.QuotaUsedPercentage = k.QuotaUsedPercentage
+	out.QuotaResetTimestamp = k.QuotaResetTimestamp
+	return out
+}
+
 // PoolStop is one entry of a pool's stopped FIFO (D16): a worker that hit
 // a full-pool-dry refusal at the relay, or a wedge the dash pushed through
 // the in-process surface. The orchestration loop consumes it in stop
@@ -1497,11 +1583,12 @@ func (p *Pool) ProbeKey(alias string) (ProbeReport, error) {
 	// probe that never reached an HTTP answer carries (an unreachable url
 	// is an answer about the url).
 	p.setProbe(alias, ProbeResult{At: now, Status: rep.Status, Live: rep.Live})
-	// The optional models listing: one credential GET at the provider's
-	// models endpoint — both wires serve the same shape. Failure is the
-	// listing's own face, never the verdict's.
+	// The optional models listing: one credential GET at the entry's
+	// models endpoint (the base path composes through the same
+	// version-slot helper, default /v1) — both wires serve the same
+	// shape. Failure is the listing's own face, never the verdict's.
 	if mu, merr := url.Parse(k.URL); merr == nil && mu.Scheme != "" && mu.Host != "" {
-		req, merr := http.NewRequest(http.MethodGet, mu.Scheme+"://"+mu.Host+"/v1/models", nil)
+		req, merr := http.NewRequest(http.MethodGet, mu.Scheme+"://"+mu.Host+entryUpstreamPath(mu, "v1/models"), nil)
 		if merr == nil {
 			setCredential(req.Header, k.Wire, k.Key)
 			if k.Wire == WireAnthropic {
@@ -1575,10 +1662,16 @@ func (p *Pool) probeOnce(k *ManagedKey) (status int, retryAfter string, body []b
 	if u.Scheme == "" || u.Host == "" {
 		return 0, "", nil, nil, fmt.Errorf("key %q url %q has no scheme/host", k.Alias, k.URL)
 	}
-	path := "/v1/messages"
+	// The entry's url is scheme://host plus an optional base path (PutKey
+	// stores it normalized), so the probe dials the same composition
+	// serving dials: entryUpstreamPath with the wire's version slot —
+	// v1/chat/completions on the openai wire, v1/messages on the
+	// anthropic — replaced by the entry's base path when it carries one.
+	slot := "v1/messages"
 	if k.Wire == WireOpenAI {
-		path = "/chat/completions"
+		slot = "v1/chat/completions"
 	}
+	path := entryUpstreamPath(u, slot)
 	model := "probe"
 	if len(k.Models) > 0 {
 		model = k.Models[0]
@@ -1591,9 +1684,8 @@ func (p *Pool) probeOnce(k *ManagedKey) (status int, retryAfter string, body []b
 	if err != nil { // unreachable: map of marshalable values
 		return 0, "", nil, nil, err
 	}
-	// The entry's url is a bare origin (PutKey rejects path-bearing ones),
-	// so the probe dials what entryForward composes: scheme and host plus
-	// the wire's provider path.
+	// The probe dials the composed endpoint — entryUpstreamPath keeps it
+	// on the exact path serving dials, base path included.
 	req, err := http.NewRequest(http.MethodPost, u.Scheme+"://"+u.Host+path, bytes.NewReader(payload))
 	if err != nil {
 		return 0, "", nil, nil, err
