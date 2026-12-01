@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -94,6 +95,51 @@ func ledgerMaxAge(cfg config.Config) time.Duration {
 		return *cfg.Metrics.LedgerMaxAge
 	}
 	return config.DefaultLedgerMaxAge
+}
+
+// decisionManagedOverride reads the dash-managed Decision API entry for
+// the worker boot's env assembly (D7/D8): when the shared sqlite store
+// holds the decision row — the wire decision row under the reserved
+// alias; a legacy pool entry that merely borrowed the alias is not
+// adopted — and this process can read it, the row's url/model/key return
+// as the effective verdict config — ok true — and the boot exports them
+// over the config's section. A worker holds no dash password, so the
+// read opens the store passwordless: a plaintext store reads, a sealed
+// one boots locked here and the config section stands — the same refusal
+// face the relay's key serving has on a locked boot (D9's lock semantics
+// are store-wide, not per surface). No metrics (or memory mode: no file),
+// no store file yet, or any read error keeps the config section alone;
+// the errors are boot-log quiet — the config fallback is a supported
+// posture, not a failure.
+func decisionManagedOverride(cfg config.Config) (vr config.VerdictRepairConfig, ok bool) {
+	if !cfg.MetricsEnabled() || cfg.Metrics.StorageBackend == "memory" {
+		return config.VerdictRepairConfig{}, false
+	}
+	path, err := metricsDBPath(cfg)
+	if err != nil {
+		return config.VerdictRepairConfig{}, false
+	}
+	if _, err := os.Stat(path); err != nil {
+		return config.VerdictRepairConfig{}, false // no store file yet — nothing stored, config stands
+	}
+	store, err := metricsrelay.OpenStore(path, 0)
+	if err != nil {
+		log.Printf("worker boot: read the managed decision entry: %v", err)
+		return config.VerdictRepairConfig{}, false
+	}
+	defer store.Close()
+	if store.Locked() {
+		return config.VerdictRepairConfig{}, false
+	}
+	k, found, err := store.Key(metricsrelay.DecisionAlias)
+	if err != nil || !found || k.Wire != metricsrelay.WireDecision {
+		return config.VerdictRepairConfig{}, false
+	}
+	vr = config.VerdictRepairConfig{URL: k.URL, Key: k.Key}
+	if len(k.Models) > 0 {
+		vr.Model = k.Models[0] // the decision model rides the row's one-entry model list
+	}
+	return vr, true
 }
 
 // metricsHTTP bounds every CLI-side call into the daemon — the ledger read

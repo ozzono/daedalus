@@ -903,6 +903,12 @@ const managedKeyCols = `alias, wire, url, key, models, tier, max_workers,
 // riding the entry's path alone.
 func NormalizeEntryURL(wire, raw string) string {
 	out := strings.TrimSuffix(raw, "/")
+	if wire == WireDecision {
+		// The decision entry's url is the /v1 base verbatim — no
+		// generation tail exists to trim (the repair call appends
+		// /systemone, never a chat or messages path).
+		return out
+	}
 	suffix := "/messages"
 	if wire == WireOpenAI {
 		suffix = "/chat/completions"
@@ -922,8 +928,31 @@ func (s *Store) PutKey(k ManagedKey) error {
 		return fmt.Errorf("managed key alias must be non-empty with no '/' (got %q)", k.Alias)
 	}
 	k.Subscription = k.QuotaFormat != ""
-	if k.Wire != WireAnthropic && k.Wire != WireOpenAI {
+	if k.Wire != WireAnthropic && k.Wire != WireOpenAI && k.Wire != WireDecision {
 		return fmt.Errorf("managed key %q: unknown wire %q", k.Alias, k.Wire)
+	}
+	// The decision pair is the Decision API entry's alone (D12): the
+	// decision wire stores only under the reserved alias — a wire
+	// decision row under any other alias is reachable by no surface —
+	// and the reserved alias never takes a pool wire: a fresh pool
+	// create under it refuses (no collision risk), a pool body over a
+	// stored decision row refuses (it may not clobber the decision row
+	// behind its section's back), and a legacy pool row that borrowed
+	// the alias keeps its pool edits.
+	if k.Wire == WireDecision && k.Alias != DecisionAlias {
+		return fmt.Errorf("managed key %q: the decision wire is the Decision API entry's — it stores only under the alias %q", k.Alias, DecisionAlias)
+	}
+	if k.Alias == DecisionAlias && k.Wire != WireDecision {
+		var wire string
+		err := s.db.QueryRow(`SELECT wire FROM managed_keys WHERE alias = ?`, DecisionAlias).Scan(&wire)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return fmt.Errorf("managed key %q: the alias is the Decision API entry's reserved alias — pool keys may not take it", DecisionAlias)
+		case err != nil:
+			return fmt.Errorf("metricsrelay: managed key %q: read: %w", DecisionAlias, err)
+		case wire == WireDecision:
+			return fmt.Errorf("managed key %q: the alias is the Decision API entry's (wire %q) — pool keys may not overwrite it", DecisionAlias, wire)
+		}
 	}
 	// Entries are scheme://host[/base-path] (BP-A), stored normalized: a
 	// pasted provider endpoint's tail (trailing slash, the wire's
@@ -941,7 +970,9 @@ func (s *Store) PutKey(k ManagedKey) error {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("managed key %q: url %q carries a query or fragment — entries store scheme://host plus an optional base path", k.Alias, k.URL)
 	}
-	if k.Key == "" {
+	// The decision entry's key is optional (D10 — the repair layer's own
+	// on-rule is url+model); every pool key carries material.
+	if k.Key == "" && k.Wire != WireDecision {
 		return fmt.Errorf("managed key %q: key material is required", k.Alias)
 	}
 	if k.Tier < 1 || k.Tier > 3 {
@@ -1060,9 +1091,12 @@ func (s *Store) Key(alias string) (ManagedKey, bool, error) {
 }
 
 // Keys returns every enrolled entry, alias-ascending for stable ordering
-// everywhere the pool scans.
+// everywhere the pool scans. The Decision API entry (WireDecision, D5) is
+// not a pool key — no round acquires it, no probe or quota pass scores it
+// — so the scan never sees it; the dash's Decision API section and the
+// worker boot read it through Key(DecisionAlias).
 func (s *Store) Keys() ([]ManagedKey, error) {
-	return s.queryKeys(`SELECT ` + managedKeyCols + ` FROM managed_keys ORDER BY alias ASC`)
+	return s.queryKeys(`SELECT `+managedKeyCols+` FROM managed_keys WHERE wire <> ? ORDER BY alias ASC`, WireDecision)
 }
 
 // KeysForWire returns the entries enrolled on one wire, alias-ascending.

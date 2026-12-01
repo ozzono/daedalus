@@ -146,26 +146,16 @@ func classifyReviewVerdict(ctx context.Context, review string) (verdict string, 
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < repairTimeout {
 		return "", 0, false
 	}
-	// The criteria are the marker set itself — verdictMarkers is the single
+	// The question is the marker set itself — verdictMarkers is the single
 	// source, so the choice keys cannot drift from the parser's set.
-	criteria := make(map[string]string, len(verdictMarkers))
-	for _, marker := range verdictMarkers {
-		desc, known := verdictDescriptions[marker]
-		if !known {
-			return "", 0, false
-		}
-		criteria[marker] = desc
+	question, ok := verdictQuestion()
+	if !ok {
+		return "", 0, false
 	}
 	reqBody, err := json.Marshal(systemoneRequest{
-		Model: model,
-		State: review,
-		Questions: map[string]systemoneQuestion{
-			verdictQuestionKey: {
-				Type:         "choice",
-				Instructions: "Which final review verdict does this review round support?",
-				Criteria:     criteria,
-			},
-		},
+		Model:     model,
+		State:     review,
+		Questions: map[string]systemoneQuestion{verdictQuestionKey: question},
 	})
 	if err != nil { // unreachable: struct of marshalable values
 		return "", 0, false
@@ -206,4 +196,120 @@ func classifyReviewVerdict(ctx context.Context, review string) (verdict string, 
 		return "", 0, false
 	}
 	return answer.Choice, answer.Confidence, true
+}
+
+// verdictQuestion builds the named verdict choice question from the
+// marker set — the one request the classify call and the dash's probe
+// (ProbeDecisionEndpoint) both carry, so the criteria cannot drift from
+// the parser's set. ok is false when a marker lacks its description
+// entry (the same fail-open the classify path answers).
+func verdictQuestion() (systemoneQuestion, bool) {
+	criteria := make(map[string]string, len(verdictMarkers))
+	for _, marker := range verdictMarkers {
+		desc, known := verdictDescriptions[marker]
+		if !known {
+			return systemoneQuestion{}, false
+		}
+		criteria[marker] = desc
+	}
+	return systemoneQuestion{
+		Type:         "choice",
+		Instructions: "Which final review verdict does this review round support?",
+		Criteria:     criteria,
+	}, true
+}
+
+// decisionProbeTimeout bounds the probe call — shorter than the repair
+// call's budget: the probe is an operator-waiting check, not a round
+// riding an activity deadline.
+const decisionProbeTimeout = 15 * time.Second
+
+// decisionProbeState is the probe request's state: a fixed string, never
+// review content — the probe certifies the endpoint's contract, not any
+// classification it would produce for a real review.
+const decisionProbeState = "probe — one live check of the decision endpoint"
+
+// DecisionProbe is ProbeDecisionEndpoint's answer — the dash's Decision
+// API form's probe verdict (D10). Status carries the HTTP status when a
+// response arrived; Err names any refusal, transport failure, or
+// malformed answer; Live is true exactly when a decision-capable
+// classification came back. Nothing is persisted and no environment is
+// read — the caller supplies the endpoint triple.
+type DecisionProbe struct {
+	Live   bool
+	Status int
+	Err    string
+}
+
+// ProbeDecisionEndpoint dials the decision endpoint once with the
+// smallest classify request — the same systemone contract the repair
+// call rides (POST <url>/systemone), the fixed probe state, and the
+// verdict question — and reports whether a decision-capable answer came
+// back. The dash's probe button's one call (D10), verification before
+// save: a plain typed client, no retry, nothing stored.
+func ProbeDecisionEndpoint(ctx context.Context, endpoint, model, key string) DecisionProbe {
+	out := DecisionProbe{}
+	if endpoint == "" || model == "" {
+		out.Err = "url and model are required — the repair layer's own on-rule"
+		return out
+	}
+	question, ok := verdictQuestion()
+	if !ok {
+		out.Err = "the verdict marker set has no description table entry"
+		return out
+	}
+	reqBody, err := json.Marshal(systemoneRequest{
+		Model:     model,
+		State:     decisionProbeState,
+		Questions: map[string]systemoneQuestion{verdictQuestionKey: question},
+	})
+	if err != nil { // unreachable: struct of marshalable values
+		out.Err = err.Error()
+		return out
+	}
+	callCtx, cancel := context.WithTimeout(ctx, decisionProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost,
+		strings.TrimSuffix(endpoint, "/")+"/systemone", bytes.NewReader(reqBody))
+	if err != nil {
+		out.Err = err.Error()
+		return out
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		out.Err = err.Error()
+		return out
+	}
+	defer resp.Body.Close()
+	out.Status = resp.StatusCode
+	if resp.StatusCode != http.StatusOK {
+		out.Err = "the endpoint refused the classify request"
+		return out
+	}
+	var completion struct {
+		Answers map[string]systemoneAnswer `json:"answers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&completion); err != nil {
+		out.Err = "answer unreadable: " + err.Error()
+		return out
+	}
+	answer, answered := completion.Answers[verdictQuestionKey]
+	if !answered || !slices.Contains(verdictMarkers, answer.Choice) {
+		out.Err = "the answer is not a decision-capable verdict classification"
+		return out
+	}
+	// The confidence's own gate, the classify path's: outside [0,1] — a
+	// different scale, a misread field — is garbage like any other
+	// malformed answer. The probe certifies the contract the repair call
+	// parses; an answer the repair would refuse may not pass green.
+	if answer.Confidence < 0 || answer.Confidence > 1 {
+		out.Err = "the answer's confidence is outside [0,1] — not a decision-capable verdict classification"
+		return out
+	}
+	out.Live = true
+	return out
 }

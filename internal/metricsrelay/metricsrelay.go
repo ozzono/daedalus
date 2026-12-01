@@ -71,7 +71,19 @@ import (
 const (
 	WireAnthropic = "anthropic"
 	WireOpenAI    = "openai"
+	// WireDecision is the Decision API entry's kind marker (D5/D12): the
+	// dash's verdict_repair row stores under it. It is not a staged wire —
+	// no round ever stages a decision path, so no KeysForWire call ever
+	// names it — and the pool's scan list (Keys) skips the kind outright:
+	// the row is a credential store entry, never a pool key.
+	WireDecision = "decision"
 )
+
+// DecisionAlias is the single upsertable Decision API entry's alias
+// (D5/D12): one managed_keys row, sealed like every other credential,
+// read by the dash's Decision API section and the worker boot's decision
+// override.
+const DecisionAlias = "verdict_repair"
 
 // prefix is the staged path root: /relay/<worker>/<wire>/…
 const prefix = "/relay/"
@@ -2165,6 +2177,19 @@ func (r *Relay) serveKeysCollection(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// The Decision API pair is not pool CRUD-able (D12): the decision
+		// wire is the dash's Decision API section's alone, and a pool
+		// body may not clobber the stored entry — the same refusals the
+		// dash's pool handlers answer, so every write path enforces the
+		// reservation.
+		if up.Wire == WireDecision {
+			http.Error(w, fmt.Sprintf("metricsrelay: the decision wire is the Decision API entry's (%s) — write the entry through the dash's Decision API section, not the key pool", DecisionAlias), http.StatusBadRequest)
+			return
+		}
+		if found && stored.Wire == WireDecision {
+			http.Error(w, fmt.Sprintf("metricsrelay: %s is the Decision API entry — not a pool key; the dash's Decision API section owns the row", up.Alias), http.StatusBadRequest)
+			return
+		}
 		k := ManagedKey{
 			Alias:      up.Alias,
 			Wire:       up.Wire,
@@ -2226,13 +2251,20 @@ func (r *Relay) serveKeyItem(w http.ResponseWriter, req *http.Request) {
 	alias, action, hasAction := strings.Cut(strings.TrimPrefix(req.URL.Path, "/keys/"), "/")
 	switch {
 	case req.Method == http.MethodDelete && !hasAction && alias != "":
-		_, found, err := r.pool.store.Key(alias)
+		k, found, err := r.pool.store.Key(alias)
 		if err != nil {
 			http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		if !found {
 			http.Error(w, "metricsrelay: no such key "+alias, http.StatusNotFound)
+			return
+		}
+		// The Decision API row is not pool CRUD-able (D12) — the pool's
+		// delete would take the repair layer's endpoint out behind its
+		// section's back.
+		if k.Wire == WireDecision {
+			http.Error(w, fmt.Sprintf("metricsrelay: %s is the Decision API entry — not a pool key; the dash's Decision API section owns the row", alias), http.StatusBadRequest)
 			return
 		}
 		// The confirm's reads are the guard, not display: a store error
@@ -2278,6 +2310,12 @@ func (r *Relay) serveKeyItem(w http.ResponseWriter, req *http.Request) {
 		}
 		if !found {
 			http.Error(w, "metricsrelay: no such key "+alias, http.StatusNotFound)
+			return
+		}
+		// The Decision API row never dries (D12) — the pool's re-enable
+		// has nothing to do on it; its section owns the row.
+		if k.Wire == WireDecision {
+			http.Error(w, fmt.Sprintf("metricsrelay: %s is the Decision API entry — not a pool key; the dash's Decision API section owns the row", alias), http.StatusBadRequest)
 			return
 		}
 		k.DryKind, k.DryUntil, k.DrySince = "", time.Time{}, time.Time{}

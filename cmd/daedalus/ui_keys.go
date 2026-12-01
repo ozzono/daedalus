@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ozzono/daedalus/internal/activities"
 	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/metricsrelay"
 )
@@ -549,41 +550,81 @@ type uiKeyTest struct {
 // editable inputs), the password face, and the post-save flash with its
 // collision banner.
 type keysPageData struct {
-	Chrome    uiChrome
-	View      uiKeysView
-	KeyForm   uiKeyForm
-	SeatForm  uiSeatForm
-	Decision  uiDecisionRow
-	Auth      uiKeyAuth
-	Flash     string
-	Collision []string
+	Chrome       uiChrome
+	View         uiKeysView
+	KeyForm      uiKeyForm
+	SeatForm     uiSeatForm
+	Decision     uiDecisionRow
+	DecisionForm uiDecisionForm
+	Auth         uiKeyAuth
+	Flash        string
+	Collision    []string
 }
 
-// uiDecisionRow is the Decision API row's display face: the serving
-// config's verdict_repair section — the endpoint the review activity's
-// marker-less verdict repair dials (the /v1 base, systemone decision
-// contract). These are the exact values a worker boot exports as
-// DAEDALUS_VERDICT_REPAIR_URL/MODEL/KEY (config.AgentEnv), the env
-// repairConfigured reads; an empty url/model is the not-configured face.
+// uiDecisionRow is the Decision API row's display face: the effective
+// verdict_repair config — the endpoint the review activity's marker-less
+// verdict repair dials (the /v1 base, systemone decision contract). These
+// are the exact values a worker boot exports as
+// DAEDALUS_VERDICT_REPAIR_URL/MODEL/KEY, the env repairConfigured reads;
+// an empty url/model is the not-configured face.
 type uiDecisionRow struct {
 	URL    string // the endpoint base, "—" when unset
 	Model  string // the decision model, "—" when unset
 	Key    string // masked, "—" when unset — the material is never rendered
 	Export string // the env names a worker boot exports, "—" when none
 	Set    bool   // url and model both set — the repair layer's own on-rule
+	// Managed names the row's source (D7): true — the values fold the
+	// dash-managed entry (alias verdict_repair, wire decision), which
+	// overrides the config's section at worker boot while the store is
+	// unsealed (Sealed false); false — the config's own verdict_repair
+	// section stands.
+	Managed bool
+	// Sealed is the store's at-rest face: a dash password is set, so
+	// worker boots — which hold no dash password — open the store locked
+	// and never adopt the entry; the boot-export claim above holds only
+	// from a passwordless store.
+	Sealed bool
 }
 
-// decisionRow folds the serving config's verdict_repair section into the
-// row. The export list mirrors AgentEnv's only-explicitly-set rule against
-// the same section, so the row cannot claim an export the boot skips.
+// decisionEntry reads the dash-managed Decision API entry (D5): found
+// only when the store is wired, unlocked, and holds the decision row —
+// the wire decision row under the reserved alias; a legacy pool entry
+// that merely borrowed the alias is not adopted. A locked store refuses
+// every credential read, and the section folds the config alone (D9's
+// locked face).
+func (s *uiServer) decisionEntry() (metricsrelay.ManagedKey, bool) {
+	if s.mstore == nil || s.mstore.Locked() {
+		return metricsrelay.ManagedKey{}, false
+	}
+	k, found, err := s.mstore.Key(metricsrelay.DecisionAlias)
+	if err != nil || !found || k.Wire != metricsrelay.WireDecision {
+		return metricsrelay.ManagedKey{}, false
+	}
+	return k, true
+}
+
+// decisionRow folds the effective verdict_repair config into the row
+// (D7): the managed entry when present, the serving config's section
+// otherwise. The export list mirrors the boot export's only-explicitly-
+// set rule against the same effective values, so the row cannot claim an
+// export the boot skips.
 func (s *uiServer) decisionRow() uiDecisionRow {
 	vr := s.cfg.VerdictRepair
-	row := uiDecisionRow{
-		URL:   vr.URL,
-		Model: vr.Model,
-		Key:   "—",
-		Set:   vr.URL != "" && vr.Model != "",
+	row := uiDecisionRow{}
+	if s.mstore != nil {
+		row.Sealed = s.mstore.HasPassword()
 	}
+	if k, found := s.decisionEntry(); found {
+		vr = config.VerdictRepairConfig{URL: k.URL, Key: k.Key}
+		if len(k.Models) > 0 {
+			vr.Model = k.Models[0]
+		}
+		row.Managed = true
+	}
+	row.URL = vr.URL
+	row.Model = vr.Model
+	row.Key = "—"
+	row.Set = vr.URL != "" && vr.Model != ""
 	if row.URL == "" {
 		row.URL = "—"
 	}
@@ -609,6 +650,51 @@ func (s *uiServer) decisionRow() uiDecisionRow {
 		row.Export = "—"
 	}
 	return row
+}
+
+// uiDecisionForm is the Decision API section's inline form state (D6):
+// url and model required, the key write-only optional (D10). Open is the
+// render gate — the store wired and unlocked; a locked or unwired store
+// renders the read-only row alone.
+type uiDecisionForm struct {
+	Open      bool
+	Editing   bool
+	URL       string
+	Model     string
+	HasKey    bool
+	KeyMasked string
+	Errors    map[string]string
+	Err       string
+	// Sealed is the store's at-rest face (uiDecisionRow.Sealed): it
+	// qualifies the form note's boot-export claim — a password-sealed
+	// store boots locked for workers, so the saved entry overrides the
+	// config's section at worker boot only from a passwordless store.
+	Sealed bool
+}
+
+// decisionFormFor builds the form's state from the managed entry — a
+// create when no decision row is stored (a legacy pool entry under the
+// alias is not adopted), an edit (url/model pre-filled, key masked in the
+// placeholder) when one is.
+func (s *uiServer) decisionFormFor() uiDecisionForm {
+	form := uiDecisionForm{Errors: map[string]string{}}
+	if s.mstore == nil || s.mstore.Locked() {
+		return form
+	}
+	form.Open = true
+	form.Sealed = s.mstore.HasPassword()
+	k, found, err := s.mstore.Key(metricsrelay.DecisionAlias)
+	if err != nil || !found || k.Wire != metricsrelay.WireDecision {
+		return form
+	}
+	form.Editing = true
+	form.URL = k.URL
+	if len(k.Models) > 0 {
+		form.Model = k.Models[0]
+	}
+	form.HasKey = k.Key != ""
+	form.KeyMasked = metricsrelay.MaskKey(k.Key)
+	return form
 }
 
 // keyAuthState folds the store's at-rest face into the password form's
@@ -701,12 +787,13 @@ func (s *uiServer) fragKeys(w http.ResponseWriter, req *http.Request) {
 
 func (s *uiServer) keysPageData(req *http.Request) keysPageData {
 	d := keysPageData{
-		Chrome:   uiChromeFor("keys", "daedalus — keys"),
-		View:     s.keysView(),
-		KeyForm:  s.keyFormFor(req.URL.Query().Get("edit")),
-		SeatForm: s.seatFormFor(req.URL.Query().Get("seat")),
-		Decision: s.decisionRow(),
-		Auth:     s.keyAuthState(),
+		Chrome:       uiChromeFor("keys", "daedalus — keys"),
+		View:         s.keysView(),
+		KeyForm:      s.keyFormFor(req.URL.Query().Get("edit")),
+		SeatForm:     s.seatFormFor(req.URL.Query().Get("seat")),
+		Decision:     s.decisionRow(),
+		DecisionForm: s.decisionFormFor(),
+		Auth:         s.keyAuthState(),
 	}
 	switch req.URL.Query().Get("auth") {
 	case "unlocked":
@@ -724,6 +811,16 @@ func (s *uiServer) keysPageData(req *http.Request) keysPageData {
 		}
 		if k, found, err := s.mstoreKey(saved); err == nil && found {
 			d.Collision = s.aliasCollision(saved, k.Wire)
+		}
+	}
+	if req.URL.Query().Get("decisionSaved") != "" {
+		d.Flash = "saved the Decision API entry — worker boots now export it over the config's verdict_repair section."
+		if s.mstore != nil && s.mstore.HasPassword() {
+			// The override claim holds only from a passwordless store: a
+			// sealed store boots locked for workers (they hold no dash
+			// password), so the boot export never fires and the config's
+			// section stands — say so where the claim is made.
+			d.Flash += " Sealed store: workers hold no dash password, so their boots read it locked and keep the config's verdict_repair section — the entry reaches workers only while the store is unsealed."
 		}
 	}
 	if saved := req.URL.Query().Get("seatSaved"); saved != "" {
@@ -885,6 +982,13 @@ func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
 // to the pool with no probe and no re-enable — the store write is the
 // whole mechanism, eligibility reads the row fresh.
 func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
+	// The Decision API entry rides the same route (D11): a submission
+	// whose kind field says "decision" is the decision form's, dispatched
+	// before the pool-key path reads anything.
+	if req.FormValue("kind") == "decision" {
+		s.saveDecision(w, req)
+		return
+	}
 	fail := func(form uiKeyForm) {
 		if req.Header.Get("HX-Request") != "" {
 			s.render(w, http.StatusOK, "frag_key_form", form)
@@ -974,6 +1078,129 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 	s.seeOtherKeys(w, req, loc)
 }
 
+// saveDecision upserts the Decision API entry (D6/D11): the POST /keys
+// submission whose kind field says "decision", stored as the single
+// verdict_repair row (wire decision) beside the pool keys — the same
+// store, the same seal, the same unlock gate (D5/D9). Url and model are
+// required (the repair layer's own on-rule, D10); the key is write-only
+// optional — blank on an edit keeps the stored material. A legacy pool
+// row holding the reserved alias is not adopted (the create face renders)
+// and a save over it refuses — the row leaves only through the pool's own
+// removal (D18 confirm, assignment cascade, seat notice). A save lands
+// back on /keys with the decision flash; a failure re-renders the form
+// (the fragment on an HX submit, the page otherwise).
+func (s *uiServer) saveDecision(w http.ResponseWriter, req *http.Request) {
+	sealed := s.mstore != nil && s.mstore.HasPassword()
+	fail := func(form uiDecisionForm) {
+		form.Sealed = sealed
+		if req.Header.Get("HX-Request") != "" {
+			s.render(w, http.StatusOK, "frag_decision_form", form)
+			return
+		}
+		d := s.keysPageData(req)
+		d.DecisionForm = form
+		s.render(w, http.StatusOK, "page_keys", d)
+	}
+	if s.mstore == nil {
+		fail(uiDecisionForm{Errors: map[string]string{}, Err: "the managed pool is not wired — the keys screen needs the sqlite metrics store"})
+		return
+	}
+	if s.mstore.Locked() {
+		fail(uiDecisionForm{Errors: map[string]string{}, Err: "the key store is locked — unlock it on the Keys screen to edit the Decision API entry"})
+		return
+	}
+	if err := req.ParseForm(); err != nil {
+		fail(uiDecisionForm{Errors: map[string]string{}, Err: "read form: " + err.Error()})
+		return
+	}
+	urlStr := strings.TrimSpace(req.FormValue("url"))
+	model := strings.TrimSpace(req.FormValue("model"))
+	keyMaterial := req.FormValue("key")
+	form := uiDecisionForm{Open: true, URL: urlStr, Model: model, Errors: map[string]string{}}
+	stored, found, err := s.mstore.Key(metricsrelay.DecisionAlias)
+	legacy := err == nil && found && stored.Wire != metricsrelay.WireDecision
+	if err != nil || !found || stored.Wire != metricsrelay.WireDecision {
+		stored, found = metricsrelay.ManagedKey{}, false
+	}
+	if found {
+		form.Editing = true
+		form.HasKey = stored.Key != ""
+		form.KeyMasked = metricsrelay.MaskKey(stored.Key)
+	}
+	if urlStr == "" {
+		form.Errors["url"] = "a url is required — the repair layer dials nothing without it."
+	} else if u, err := url.Parse(urlStr); err != nil || u.Scheme == "" || u.Host == "" {
+		form.Errors["url"] = "the url needs a scheme and a host."
+	}
+	if model == "" {
+		form.Errors["model"] = "a model is required — the repair layer names no decision model without it."
+	}
+	if len(form.Errors) > 0 {
+		fail(form)
+		return
+	}
+	if legacy {
+		form.Err = "the alias verdict_repair is held by a legacy pool key — remove it through the pool's own remove (its confirm included) before the Decision API entry can save"
+		fail(form)
+		return
+	}
+	k := metricsrelay.ManagedKey{
+		Alias:     metricsrelay.DecisionAlias,
+		Wire:      metricsrelay.WireDecision,
+		URL:       urlStr,
+		Models:    []string{model},
+		Tier:      1,
+		Enabled:   true,
+		UpdatedAt: time.Now(),
+	}
+	// Write-only key: re-submitted only on change — blank on an edit keeps
+	// the stored material; a create may leave it unset (the key is
+	// optional, D10).
+	if keyMaterial != "" {
+		k.Key = keyMaterial
+	} else if found {
+		k.Key = stored.Key
+	}
+	if err := s.mstore.PutKey(k); err != nil {
+		form.Err = err.Error()
+		fail(form)
+		return
+	}
+	s.seeOtherKeys(w, req, "/keys?decisionSaved=1")
+}
+
+// uiDecisionProbe is the Decision API form's Probe verdict fragment.
+type uiDecisionProbe struct {
+	Live   bool
+	Status int
+	Err    string
+	At     string
+}
+
+// decisionProbe is POST /keys/decision/probe — the form's Probe button
+// (D10): one live classify call against the entered url, model, and key,
+// verification before save. Nothing persists and nothing is read back
+// from the store — the entered values are the whole probe.
+func (s *uiServer) decisionProbe(w http.ResponseWriter, req *http.Request) {
+	fail := func(msg string) {
+		s.render(w, http.StatusOK, "frag_decision_probe", uiDecisionProbe{Err: msg, At: time.Now().Format("15:04:05")})
+	}
+	if err := req.ParseForm(); err != nil {
+		fail("read form: " + err.Error())
+		return
+	}
+	p := activities.ProbeDecisionEndpoint(req.Context(),
+		strings.TrimSpace(req.FormValue("url")),
+		strings.TrimSpace(req.FormValue("model")),
+		req.FormValue("key"))
+	s.render(w, http.StatusOK, "frag_decision_probe", uiDecisionProbe{
+		Live:   p.Live,
+		Status: p.Status,
+		Err:    p.Err,
+		At:     time.Now().Format("15:04:05"),
+	})
+}
+
 // keyFromForm validates the submitted fields — the inline-error set — and
 // builds the entry. found selects the edit semantics: a blank key keeps
 // the stored material; the enrollment age rides the store's conflict
@@ -996,6 +1223,14 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 	}
 	if k.Alias == "" {
 		errs["alias"] = "an alias is required."
+	} else if k.Alias == metricsrelay.DecisionAlias && k.Wire == metricsrelay.WireDecision {
+		// Wire-based (D12): only the decision kind is reserved — a legacy
+		// pool entry that merely borrowed the alias keeps its pool form.
+		errs["alias"] = "verdict_repair is the Decision API entry's reserved alias — edit that entry in its Decision API section."
+	} else if k.Alias == metricsrelay.DecisionAlias && !found {
+		// A fresh pool create under the reserved alias refuses too (D12):
+		// only a stored pool row that borrowed the alias keeps editing.
+		errs["alias"] = "verdict_repair is the Decision API entry's reserved alias — pool keys may not take it."
 	} else if strings.ContainsAny(k.Alias, "/\x00") {
 		errs["alias"] = "the alias may not contain '/'."
 	}
@@ -1156,13 +1391,20 @@ func (s *uiServer) deleteKey(w http.ResponseWriter, req *http.Request) {
 		flash("the managed pool is not wired")
 		return
 	}
-	_, found, err := s.mstore.Key(alias)
+	k, found, err := s.mstore.Key(alias)
 	if err != nil {
 		flash("read key: " + err.Error())
 		return
 	}
 	if !found {
 		flash("no such key " + alias)
+		return
+	}
+	// The Decision API row (wire decision) is not pool-operable (D12): its
+	// section above owns it — the pool's controls refuse. A legacy pool
+	// entry that merely borrowed the alias keeps working.
+	if found && k.Wire == metricsrelay.WireDecision {
+		flash("verdict_repair is the Decision API entry — not a pool key; its section above owns the row")
 		return
 	}
 	var workers []string
@@ -1205,6 +1447,16 @@ func (s *uiServer) deleteKey(w http.ResponseWriter, req *http.Request) {
 // only — the standing dry state is the reprobe loop's to write.
 func (s *uiServer) testKey(w http.ResponseWriter, req *http.Request) {
 	alias := req.PathValue("alias")
+	// The Decision API row (wire decision) is not pool-operable (D12) —
+	// the pool's probe dials chat/messages paths a decision endpoint
+	// never speaks; its section's Probe button is the way. A legacy pool
+	// entry that merely borrowed the alias keeps probing.
+	if s.mstore != nil {
+		if k, found, err := s.mstore.Key(alias); err == nil && found && k.Wire == metricsrelay.WireDecision {
+			s.render(w, http.StatusOK, "frag_key_test", uiKeyTest{Alias: alias, Err: "the Decision API entry is not a pool key — probe it with its section's Probe button"})
+			return
+		}
+	}
 	if s.pool == nil {
 		s.render(w, http.StatusOK, "frag_key_test", uiKeyTest{Alias: alias, Err: "the managed pool is not wired"})
 		return
@@ -1336,6 +1588,13 @@ func (s *uiServer) checkKeyRow(w http.ResponseWriter, req *http.Request) {
 		flash("no such key " + alias)
 		return
 	}
+	// The Decision API row (wire decision) is not pool-operable (D12) —
+	// its section above owns it; a legacy pool entry that merely borrowed
+	// the alias keeps its checks.
+	if k.Wire == metricsrelay.WireDecision {
+		flash("verdict_repair is the Decision API entry — not a pool key; its section above owns the row")
+		return
+	}
 	if k.Expired(time.Now()) {
 		flash("key " + alias + " is expired — revival is the expiry edit, not a check")
 		return
@@ -1406,6 +1665,13 @@ func (s *uiServer) reenableKey(w http.ResponseWriter, req *http.Request) {
 	}
 	if !found {
 		flash("no such key " + alias)
+		return
+	}
+	// The Decision API row (wire decision) is not pool-operable (D12) —
+	// it never dries, so there is nothing to re-enable; a legacy pool
+	// entry that merely borrowed the alias keeps its re-enable.
+	if k.Wire == metricsrelay.WireDecision {
+		flash("verdict_repair is the Decision API entry — not a pool key; its section above owns the row")
 		return
 	}
 	if k.Expired(time.Now()) {
