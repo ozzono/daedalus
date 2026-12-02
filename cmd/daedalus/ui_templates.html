@@ -949,6 +949,17 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <div id="key-test" class="mb-4"></div>
  <div id="key-form-slot">{{template "frag_key_form" .KeyForm}}</div>
  <div id="seat-form-slot" class="mt-4">{{template "frag_seat_form" .SeatForm}}</div>
+ {{if .SeatSnippet.Name}}
+ <div id="seat-snippet" class="card p-5 mt-4">
+  <div class="font-medium mb-2">Worker config for seat <span class="mono">{{.SeatSnippet.Name}}</span></div>
+  <pre class="mono text-xs bg-slate-100 dark:bg-slate-800/60 rounded-lg p-3 overflow-x-auto mb-2">provider:
+  type: {{.SeatSnippet.Type}}
+  url: {{.SeatSnippet.URL}}{{if .SeatSnippet.HasSecret}}
+  key: &lt;the seat's secret&gt;{{end}}</pre>
+  <p class="text-xs text-slate-500 mt-2">The seat's secret gates on <span class="mono">Authorization: Bearer</span> only — claude (the anthropic wire) sends <span class="mono">X-Api-Key</span>, so keep an anthropic-wire seat secretless.</p>
+  <p class="text-xs text-slate-500 mt-1">A seat binds exactly one key, so it serves one class at a time: point <span class="mono">provider.reviewer.url</span> (plus <span class="mono">key</span>) at a second seat bound to a reviewer-class key to route review rounds there — seat traffic carries no role signal, so one seat cannot route by class.</p>
+ </div>
+ {{end}}
  <div id="decision-api" class="mt-4">
   <div class="mb-1 font-medium">Decision API</div>
    <p class="text-xs text-slate-500 mb-2">The marker-less review verdict repair's endpoint (the <span class="mono">/v1</span> base, systemone decision contract), exported at worker boot under the env names below — the source the review activity reads. {{if .Decision.Managed}}These are the dash-managed entry's values (alias <span class="mono">verdict_repair</span>, wire <span class="mono">decision</span>) — a saved entry overrides the config's <span class="mono">verdict_repair</span> section at worker boot{{if .Decision.Sealed}} only while the store is unsealed; this store is password-sealed and workers hold no dash password, so their boots read it locked and the config's section stands{{end}}.{{else}}These are the config's <span class="mono">verdict_repair</span> section's values; a dash-managed entry, once saved{{if .DecisionForm.Open}} below{{end}}, overrides them at worker boot{{if .Decision.Sealed}} only while the store is unsealed — this store is password-sealed and workers hold no dash password, so their boots would read it locked and keep this section{{end}}.{{end}}</p>
@@ -1023,6 +1034,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="mono text-xs pt-3">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
     <td class="p-3 whitespace-nowrap">
      <a class="btn !px-2 !py-1 text-xs" href="/keys?edit={{.Alias}}">Edit</a>
+     <a class="btn !px-2 !py-1 text-xs" href="/keys?replicate={{.Alias}}">Replicate</a>
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/test" hx-target="#key-test" hx-swap="innerHTML">Test</button>
      {{if .Dryable}}<button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>{{end}}
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button>
@@ -1093,7 +1105,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div id="key-form" class="card p-5">
  <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
   <div class="font-medium">{{if .Editing}}Edit key <span class="mono">{{.Alias}}</span>{{else}}Add a pool key{{end}}</div>
-  {{if .Editing}}<a class="btn text-xs" href="/keys">New key instead</a>{{end}}
+  {{if .Editing}}<a class="btn text-xs" href="/keys">Cancel</a>{{end}}
  </div>
  {{if .Collision}}
  <div class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400 mb-3">Alias collision: worker{{if gt (len .Collision) 1}}s{{end}} {{range $i, $w := .Collision}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}} register{{if eq (len .Collision) 1}}s{{end}} this alias as {{if eq (len .Collision) 1}}its{{else}}their{{end}} key_alias — ledger rows fold onto one name until the alias is renamed or the worker re-registers without it.</div>
@@ -1310,11 +1322,11 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div id="seat-form" class="card p-5">
  <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
   <div class="font-medium">{{if .Editing}}Edit seat <span class="mono">{{.Name}}</span>{{else}}Add a seat{{end}}</div>
-  {{if .Editing}}<a class="btn text-xs" href="/keys">New seat instead</a>{{end}}
+  {{if .Editing}}<a class="btn text-xs" href="/keys">Cancel</a>{{end}}
  </div>
  {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
   <form hx-post="/seats" hx-target="#seat-form" hx-swap="outerHTML">
-   <div class="grid sm:grid-cols-2 lg:grid-cols-6 gap-4">
+   <div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-4">
     <div>
      <label class="lbl" for="sf-name">Seat name</label>
      {{if .Editing}}<input type="hidden" name="name" value="{{.Name}}"><input id="sf-name" class="inp mono" value="{{.Name}}" disabled title="the name is the seat's endpoint identity — delete and re-add to rename">{{else}}<input id="sf-name" name="name" class="inp mono" placeholder="ci-bot" value="{{.Name}}">{{end}}
@@ -1326,25 +1338,17 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
      <p class="text-xs text-slate-500 mt-1">Write-only: blank keeps the saved secret; set, the endpoint demands it.</p>
     </div>
     <div>
-     <label class="lbl" for="sf-class">Class</label>
-     <select id="sf-class" name="class" class="inp mono">
-      <option value="dev" {{if ne .Class "reviewer"}}selected{{end}}>dev</option>
-      <option value="reviewer" {{if eq .Class "reviewer"}}selected{{end}}>reviewer</option>
+     <label class="lbl" for="sf-bound">Bound key <span class="font-normal">(one)</span></label>
+     {{if .Options}}
+     <select id="sf-bound" name="bound_alias" class="inp mono">
+      {{range .Options}}<option value="{{.Alias}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
      </select>
-     <p class="text-xs text-slate-500 mt-1">The seat resolves within its class — a reviewer-class seat rides reviewer keys and binds within it.</p>
-     {{if .Errors.class}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.class}}</p>{{end}}
+     {{else}}
+     <select id="sf-bound" name="bound_alias" class="inp mono" disabled><option>no keys enrolled — add one above</option></select>
+     {{end}}
+     <p class="text-xs text-slate-500 mt-1">The seat has no class of its own — it resolves (and redirects) within its bound key's class, so a reviewer-class key turns this seat into the reviewer seat.</p>
+     {{if .Errors.bound_alias}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.bound_alias}}</p>{{end}}
     </div>
-   <div>
-    <label class="lbl" for="sf-bound">Bound key <span class="font-normal">(one)</span></label>
-    {{if .Options}}
-    <select id="sf-bound" name="bound_alias" class="inp mono">
-     {{range .Options}}<option value="{{.Alias}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
-    </select>
-    {{else}}
-    <select id="sf-bound" name="bound_alias" class="inp mono" disabled><option>no keys enrolled — add one above</option></select>
-    {{end}}
-    {{if .Errors.bound_alias}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.bound_alias}}</p>{{end}}
-   </div>
    <div>
     <label class="lbl" for="sf-priority">Priority</label>
     <select id="sf-priority" name="priority" class="inp mono">

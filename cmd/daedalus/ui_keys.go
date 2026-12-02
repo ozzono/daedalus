@@ -534,20 +534,18 @@ type uiBoundKeyOption struct {
 
 // uiSeatForm is the seat form's state (D20): name, optional write-only
 // secret, the one bound key, priority default 1 downgradeable to 2/3, and
-// the enabled toggle.
+// the enabled toggle. The seat carries no class of its own — it rides its
+// bound key's class.
 type uiSeatForm struct {
 	Editing    bool
 	Name       string
 	HasSecret  bool
 	BoundAlias string
-	// Class is the seat class select's value: "dev" or "reviewer" — the
-	// seat resolves (and binds) within its class.
-	Class    string
-	Priority int
-	Enabled  bool
-	Options  []uiBoundKeyOption
-	Errors   map[string]string
-	Err      string
+	Priority   int
+	Enabled    bool
+	Options    []uiBoundKeyOption
+	Errors     map[string]string
+	Err        string
 }
 
 // uiKeyTest is the Test button's result fragment (D18): the probe's
@@ -571,11 +569,24 @@ type keysPageData struct {
 	View         uiKeysView
 	KeyForm      uiKeyForm
 	SeatForm     uiSeatForm
+	SeatSnippet  uiSeatSnippet
 	Decision     uiDecisionRow
 	DecisionForm uiDecisionForm
 	Auth         uiKeyAuth
 	Flash        string
 	Collision    []string
+}
+
+// uiSeatSnippet is the seat's worker-config face (S4): the provider block
+// a worker config needs to ride the seat — the bound key's wire as the
+// provider type, the seat's endpoint shaped for that wire, and the key
+// line only when the seat carries a secret. Empty Name = nothing to show
+// (unknown seat, or no bound key to shape the endpoint from).
+type uiSeatSnippet struct {
+	Name      string
+	Type      string // the bound key's wire — provider.type
+	URL       string // the seat endpoint base for that wire
+	HasSecret bool   // the key: line renders only then
 }
 
 // uiDecisionRow is the Decision API row's display face: the effective
@@ -843,6 +854,21 @@ func (s *uiServer) keysPageData(req *http.Request) keysPageData {
 	if saved := req.URL.Query().Get("seatSaved"); saved != "" {
 		d.Flash = "saved seat " + saved + "."
 	}
+	// The seat's worker-config snippet rides both faces that name a seat:
+	// the just-saved flash render and the seat detail view (?seat=, the
+	// edit form's prefill param).
+	name := req.URL.Query().Get("seatSaved")
+	if name == "" {
+		name = req.URL.Query().Get("seat")
+	}
+	if name != "" {
+		d.SeatSnippet = s.seatSnippet(name)
+	}
+	// Replicate prefills the add-key form from a stored entry — the submit
+	// stays the plain create path, so this only shapes the render.
+	if rep := req.URL.Query().Get("replicate"); rep != "" {
+		d.KeyForm = s.replicateForm(rep)
+	}
 	return d
 }
 
@@ -925,15 +951,31 @@ func (s *uiServer) keyFormFor(alias string) uiKeyForm {
 	return form
 }
 
+// replicateForm prefills the add-key form from a stored entry — everything
+// except the alias and the key material (the maintainer's replicate): the
+// submit stays the plain create path, so the edit confirm, the dry state,
+// and the collision banner stay behind. An unknown alias yields the blank
+// create form.
+func (s *uiServer) replicateForm(alias string) uiKeyForm {
+	form := s.keyFormFor(alias)
+	form.Editing = false
+	form.Alias = ""
+	form.KeyMasked = ""
+	form.DryKind = ""
+	form.Expired = false
+	form.SubmitConfirm = ""
+	form.Collision = nil
+	return form
+}
+
 // seatFormFor builds the seat form's state for one name ("" = the blank
 // create form, priority 1 preselected).
 func (s *uiServer) seatFormFor(name string) uiSeatForm {
 	form := uiSeatForm{
 		Priority: 1,
 		Enabled:  true,
-		Class:    metricsrelay.ClassDev,
 		Errors:   map[string]string{},
-		Options:  s.seatOptions("", metricsrelay.ClassDev),
+		Options:  s.seatOptions(""),
 	}
 	if name == "" || s.mstore == nil {
 		return form
@@ -946,22 +988,42 @@ func (s *uiServer) seatFormFor(name string) uiSeatForm {
 	form.Name = st.Name
 	form.HasSecret = st.Secret != ""
 	form.BoundAlias = st.BoundAlias
-	form.Class = st.RoleClass
-	if form.Class != metricsrelay.ClassReviewer {
-		form.Class = metricsrelay.ClassDev
-	}
 	form.Priority = st.Priority
 	form.Enabled = st.Enabled
-	form.Options = s.seatOptions(st.BoundAlias, form.Class)
+	form.Options = s.seatOptions(st.BoundAlias)
 	return form
 }
 
+// seatSnippet builds the seat's worker-config face: the bound key's wire
+// picks the provider type and the endpoint shape — an openai-wire agent
+// appends /chat/completions, so its base ends in /v1; claude (anthropic
+// wire) appends /v1/messages, so its base ends at the wire segment. The
+// relay_port is the daemon's own listener. A seat with no bound key (or
+// naming a deleted one) has nothing to show — the endpoint cannot serve.
+func (s *uiServer) seatSnippet(name string) uiSeatSnippet {
+	if name == "" || s.mstore == nil {
+		return uiSeatSnippet{}
+	}
+	st, found, err := s.mstore.Seat(name)
+	if err != nil || !found || st.BoundAlias == "" {
+		return uiSeatSnippet{}
+	}
+	k, kfound, err := s.mstore.Key(st.BoundAlias)
+	if err != nil || !kfound {
+		return uiSeatSnippet{}
+	}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/seat/%s/%s", s.cfg.Metrics.RelayPort, st.Name, k.Wire)
+	if k.Wire == metricsrelay.WireOpenAI {
+		endpoint += "/v1"
+	}
+	return uiSeatSnippet{Name: st.Name, Type: k.Wire, URL: endpoint, HasSecret: st.Secret != ""}
+}
+
 // seatOptions lists the bound-key selector's rows: enabled, non-expired
-// entries of the seat's class (the re-bind block, D20 micro-gap ⑤, and
-// the class match — a seat binds within its own class), plus the seat's
-// current binding kept visible when it no longer qualifies — labeled
-// with why.
-func (s *uiServer) seatOptions(current, class string) []uiBoundKeyOption {
+// entries (a seat has no class of its own — its bound key's class is the
+// resolution class, so any live key binds), plus the seat's current
+// binding kept visible when it no longer qualifies — labeled with why.
+func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
 	if s.mstore == nil {
 		return nil
 	}
@@ -977,11 +1039,7 @@ func (s *uiServer) seatOptions(current, class string) []uiBoundKeyOption {
 		if k.Alias == current {
 			haveCurrent = true
 		}
-		keyClass := k.RoleClass
-		if keyClass != metricsrelay.ClassReviewer {
-			keyClass = metricsrelay.ClassDev
-		}
-		eligible := k.Enabled && !k.Expired(now) && keyClass == class
+		eligible := k.Enabled && !k.Expired(now)
 		if !eligible && k.Alias != current {
 			continue // the re-bind block: not offered for a new binding
 		}
@@ -990,8 +1048,6 @@ func (s *uiServer) seatOptions(current, class string) []uiBoundKeyOption {
 			switch {
 			case k.Expired(now):
 				label += " · expired — current binding"
-			case keyClass != class:
-				label += " · " + keyClass + " class — current binding"
 			default:
 				label += " · disabled — current binding"
 			}
@@ -1800,20 +1856,11 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 		Name:       name,
 		HasSecret:  found && stored.Secret != "",
 		BoundAlias: strings.TrimSpace(req.FormValue("bound_alias")),
-		Class:      strings.TrimSpace(req.FormValue("class")),
 		Priority:   1,
 		Enabled:    req.FormValue("enabled") != "",
 		Errors:     map[string]string{},
 	}
-	switch form.Class {
-	case "", metricsrelay.ClassDev:
-		form.Class = metricsrelay.ClassDev
-	case metricsrelay.ClassReviewer:
-	default:
-		form.Errors["class"] = "the class is dev or reviewer."
-		form.Class = metricsrelay.ClassDev
-	}
-	form.Options = s.seatOptions(strings.TrimSpace(req.FormValue("bound_alias")), form.Class)
+	form.Options = s.seatOptions(strings.TrimSpace(req.FormValue("bound_alias")))
 	if prio, err := strconv.Atoi(strings.TrimSpace(req.FormValue("priority"))); err != nil || prio < 1 || prio > 3 {
 		form.Errors["priority"] = "the priority is 1, 2, or 3 — 1 is the default."
 	} else {
@@ -1825,21 +1872,16 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 		form.Errors["name"] = "the seat name may not contain '/'."
 	}
 	if form.BoundAlias != "" {
-		// The bound-key existence/disabled/class checks run only when a
-		// binding is submitted: a seat may bind no key at all (optional
-		// binding).
+		// The bound-key existence/disabled checks run only when a binding
+		// is submitted: a seat may bind no key at all (optional binding).
+		// No class check — the seat has no class of its own; it rides its
+		// bound key's class.
 		boundKey, boundFound, err := s.mstore.Key(form.BoundAlias)
-		boundClass := boundKey.RoleClass
-		if boundClass != metricsrelay.ClassReviewer {
-			boundClass = metricsrelay.ClassDev
-		}
 		switch {
 		case err != nil:
 			form.Errors["bound_alias"] = "read key: " + err.Error()
 		case !boundFound:
 			form.Errors["bound_alias"] = "seat " + form.Name + " cannot bind unknown key " + form.BoundAlias + "."
-		case boundClass != form.Class:
-			form.Errors["bound_alias"] = "key " + form.BoundAlias + " is " + boundClass + " class — a " + form.Class + "-class seat binds within its own class."
 		case !boundKey.Enabled || boundKey.Expired(time.Now()):
 			// The re-bind block (D20 micro-gap ⑤): a new binding may not
 			// take a disabled or expired key. The seat's own standing
@@ -1857,7 +1899,6 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 		Name:       form.Name,
 		Secret:     req.FormValue("secret"),
 		BoundAlias: form.BoundAlias,
-		RoleClass:  form.Class,
 		Priority:   form.Priority,
 		Enabled:    form.Enabled,
 		UpdatedAt:  time.Now(),
