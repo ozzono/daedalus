@@ -51,11 +51,8 @@ func TestLoadDefaults(t *testing.T) {
 	if got, want := cfg.UIURL(), "http://127.0.0.1:8233"; got != want {
 		t.Errorf("UIURL() = %q, want %q", got, want)
 	}
-	if cfg.Anthropic.URL != "" {
-		t.Errorf("Anthropic.URL = %q, want empty (unset means inherit the environment)", cfg.Anthropic.URL)
-	}
-	if cfg.OpenAI.URL != "" {
-		t.Errorf("OpenAI.URL = %q, want empty (unset means inherit the environment)", cfg.OpenAI.URL)
+	if cfg.Provider != nil && cfg.Provider.URL != "" {
+		t.Errorf("Provider.URL = %q, want empty (unset means inherit the environment)", cfg.Provider.URL)
 	}
 	if cfg.Temporal.TaskQueue != DefaultTaskQueue {
 		t.Errorf("Temporal.TaskQueue = %q, want %q", cfg.Temporal.TaskQueue, DefaultTaskQueue)
@@ -66,8 +63,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.BranchPrefix != DefaultBranchPrefix {
 		t.Errorf("BranchPrefix = %q, want %q", cfg.BranchPrefix, DefaultBranchPrefix)
 	}
-	if cfg.Anthropic.TimeoutMS != DefaultAnthropicTimeoutMS {
-		t.Errorf("Anthropic.TimeoutMS = %d, want %d", cfg.Anthropic.TimeoutMS, DefaultAnthropicTimeoutMS)
+	if cfg.Provider != nil && cfg.Provider.TimeoutMS != 0 {
+		t.Errorf("Provider.TimeoutMS = %d, want zero (unset means inherit the environment)", cfg.Provider.TimeoutMS)
 	}
 	if cfg.TestsTimeout == nil || *cfg.TestsTimeout != DefaultTestsTimeout {
 		t.Errorf("TestsTimeout = %v, want %v", cfg.TestsTimeout, DefaultTestsTimeout)
@@ -236,7 +233,7 @@ func TestLoadMaxConcurrentAgentRuns(t *testing.T) {
 // model classifying marker-less review verdicts is the recovery mechanism
 // for slim's marker-less-exit generator.
 func TestLoadSlimClampsAgentConcurrency(t *testing.T) {
-	cfg, err := Load(writeConfig(t, "slim:\n  enabled: true\n  parser_model: qwen2.5-coder:3b-parser\nverdict_repair:\n  url: http://127.0.0.1:11434/v1\n  model: qwen2.5-coder:3b\nmax_concurrent_agent_runs: 4\nmax_concurrent_tests: 3\n"))
+	cfg, err := Load(writeConfig(t, "slim:\n  enabled: true\n  parser:\n    model: qwen2.5-coder:3b-parser\nverdict_repair:\n  url: http://127.0.0.1:11434/v1\n  model: qwen2.5-coder:3b\nmax_concurrent_agent_runs: 4\nmax_concurrent_tests: 3\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -246,8 +243,8 @@ func TestLoadSlimClampsAgentConcurrency(t *testing.T) {
 	if cfg.MaxConcurrentTests != 3 {
 		t.Errorf("slim MaxConcurrentTests = %d, want the explicit 3 (suites dial no LLM)", cfg.MaxConcurrentTests)
 	}
-	if cfg.Slim.ParserModel != "qwen2.5-coder:3b-parser" {
-		t.Errorf("slim parser_model = %q, want the configured parser", cfg.Slim.ParserModel)
+	if cfg.Slim.Parser.Model != "qwen2.5-coder:3b-parser" {
+		t.Errorf("slim parser.model = %q, want the configured parser", cfg.Slim.Parser.Model)
 	}
 
 	cfg, err = Load(writeConfig(t, "slim:\n  enabled: false\nmax_concurrent_agent_runs: 4\n"))
@@ -751,16 +748,13 @@ temporal:
   host: temporal.example:7234
   ui_port: 9999
   task_queue: myapp
-anthropic:
+provider:
+  type: anthropic
   url: https://proxy.example
   key: sk-ant-test
   model: claude-opus-5
   heartbeat_model: claude-haiku-test
   timeout_ms: 60000
-openai:
-  url: https://oa.example/v1
-  key: sk-oa-test
-  model: gpt-test
 fallback:
   enabled: true
   url: https://backup.example
@@ -786,14 +780,14 @@ agent_run_timeout: 30m
 	if got, want := cfg.UIURL(), "http://127.0.0.1:9999"; got != want {
 		t.Errorf("UIURL() = %q, want %q", got, want)
 	}
-	if cfg.Anthropic.Model != "claude-opus-5" {
-		t.Errorf("Anthropic.Model = %q, want claude-opus-5", cfg.Anthropic.Model)
+	if cfg.Provider == nil {
+		t.Fatal("Provider = nil, want the provider section")
 	}
-	if cfg.Anthropic.TimeoutMS != 60000 {
-		t.Errorf("Anthropic.TimeoutMS = %d, want 60000", cfg.Anthropic.TimeoutMS)
+	if cfg.Provider.Model != "claude-opus-5" {
+		t.Errorf("Provider.Model = %q, want claude-opus-5", cfg.Provider.Model)
 	}
-	if cfg.OpenAI.Model != "gpt-test" {
-		t.Errorf("OpenAI.Model = %q, want gpt-test", cfg.OpenAI.Model)
+	if cfg.Provider.TimeoutMS != 60000 {
+		t.Errorf("Provider.TimeoutMS = %d, want 60000", cfg.Provider.TimeoutMS)
 	}
 	if cfg.TestsTimeout == nil || *cfg.TestsTimeout != 45*time.Minute {
 		t.Errorf("TestsTimeout = %v, want 45m", cfg.TestsTimeout)
@@ -803,19 +797,11 @@ agent_run_timeout: 30m
 	}
 
 	env := cfg.AgentEnv()
-	// OPENAI_API_BASE carries the same value as OPENAI_BASE_URL (litellm
-	// versions disagree on which var they honor), and API_TIMEOUT_MS comes
-	// after the openai block: with openai.url set but no openai
-	// timeout_ms, the anthropic ceiling still applies.
 	want := []string{
 		"ANTHROPIC_BASE_URL=https://proxy.example",
 		"ANTHROPIC_API_KEY=sk-ant-test",
 		"ANTHROPIC_MODEL=claude-opus-5",
 		"ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-test",
-		"OPENAI_BASE_URL=https://oa.example/v1",
-		"OPENAI_API_KEY=sk-oa-test",
-		"OPENAI_MODEL=gpt-test",
-		"OPENAI_API_BASE=https://oa.example/v1",
 		"API_TIMEOUT_MS=60000",
 		"DAEDALUS_FALLBACK_BASE_URL=https://backup.example",
 		"DAEDALUS_FALLBACK_API_KEY=sk-backup-test",
@@ -854,61 +840,48 @@ func TestFallbackInactiveOmitted(t *testing.T) {
 }
 
 // TestManagedWiresEnrollment pins the enrollment read off the resolved
-// provider channels: a legacy section's managed_key lands on its own wire,
-// the provider section's lands on the channel its type selects, a set
-// provider value beats the legacy one per the per-field merge (and an unset
-// provider field falls through to the legacy value), and a config that
+// provider channels: the provider section's managed_key lands on the channel
+// its type selects, an unset managed_key reads empty, and a config that
 // enrolls nothing reads empty — every consumer then keeps the unmanaged
 // behavior byte-identically.
 func TestManagedWiresEnrollment(t *testing.T) {
-	t.Run("the legacy sections enroll their own wires", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n  managed_key: pool\nopenai:\n  managed_key: team-b\n"))
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-		want := map[string]string{"anthropic": "pool", "openai": "team-b"}
-		if got := cfg.ManagedWires(); !maps.Equal(got, want) {
-			t.Errorf("ManagedWires() = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("the provider section enrolls its type's wire", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  managed_key: team-c\n"))
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-		if got, want := cfg.ManagedWires(), map[string]string{"openai": "team-c"}; !maps.Equal(got, want) {
-			t.Errorf("ManagedWires() = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("the provider section's value wins the merge", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n  managed_key: legacy-alias\nprovider:\n  type: anthropic\n  managed_key: pool\n"))
+	t.Run("anthropic-typed provider enrolls its wire", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  managed_key: pool\n"))
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
 		if got, want := cfg.ManagedWires(), map[string]string{"anthropic": "pool"}; !maps.Equal(got, want) {
-			t.Errorf("ManagedWires() = %v, want the provider section's %v", got, want)
+			t.Errorf("ManagedWires() = %v, want %v", got, want)
 		}
 	})
 
-	t.Run("an unset provider field falls through to the legacy value", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n  managed_key: pool\nprovider:\n  type: anthropic\n  model: claude-x\n"))
+	t.Run("openai-typed provider enrolls its wire", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  managed_key: team-b\n"))
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		if got, want := cfg.ManagedWires(), map[string]string{"anthropic": "pool"}; !maps.Equal(got, want) {
-			t.Errorf("ManagedWires() = %v, want the legacy section's %v standing", got, want)
+		if got, want := cfg.ManagedWires(), map[string]string{"openai": "team-b"}; !maps.Equal(got, want) {
+			t.Errorf("ManagedWires() = %v, want %v", got, want)
 		}
 	})
 
-	t.Run("nothing enrolls reads empty", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n  key: sk\n"))
+	t.Run("an unset managed_key enrolls nothing", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk\n"))
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
 		if got := cfg.ManagedWires(); len(got) != 0 {
 			t.Errorf("ManagedWires() = %v, want empty (no wire is managed)", got)
+		}
+	})
+
+	t.Run("no provider section reads empty", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, ""))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got := cfg.ManagedWires(); len(got) != 0 {
+			t.Errorf("ManagedWires() = %v, want empty", got)
 		}
 	})
 }
@@ -917,58 +890,40 @@ func TestManagedWiresEnrollment(t *testing.T) {
 // errors, never worker-boot puzzles: a managed section carries no endpoint
 // of its own (the pool entries own the url and the key material), and the
 // pool lives in the metrics relay process. The conflict check runs on the
-// resolved channels, so the cross-surface mixes — provider.managed_key over
-// a legacy endpoint field, and the inverse — refuse identically, and the
+// resolved channels, so the cross-surface mixes refuse identically, and the
 // disabled-relay refusal names the enrolled wires.
 func TestLoadManagedKeyValidation(t *testing.T) {
 	t.Run("managed_key together with this section's key", func(t *testing.T) {
-		_, err := Load(writeConfig(t, "anthropic:\n  key: sk\n  managed_key: pool\n"))
+		_, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk\n  managed_key: pool\n"))
 		if err == nil || !strings.Contains(err.Error(), "anthropic: managed_key") ||
 			!strings.Contains(err.Error(), `"pool"`) || !strings.Contains(err.Error(), "no key or url of its own") {
-			t.Errorf("Load error = %v, want the anthropic conflict naming both facts", err)
+			t.Errorf("Load error = %v, want the provider conflict naming both facts", err)
 		}
 	})
 
 	t.Run("managed_key together with this section's url", func(t *testing.T) {
-		_, err := Load(writeConfig(t, "openai:\n  url: https://o.example/v1\n  managed_key: team-b\n"))
+		_, err := Load(writeConfig(t, "provider:\n  type: openai\n  url: https://o.example/v1\n  managed_key: team-b\n"))
 		if err == nil || !strings.Contains(err.Error(), "openai: managed_key") ||
 			!strings.Contains(err.Error(), "no key or url of its own") {
-			t.Errorf("Load error = %v, want the openai conflict naming both facts", err)
-		}
-	})
-
-	t.Run("the conflict reaches across surfaces", func(t *testing.T) {
-		// provider.managed_key over the legacy section's endpoint field —
-		// or the inverse — lands both facts on one resolved channel, where
-		// the pool would silently win while the section's own endpoint went
-		// inert.
-		for _, yc := range []struct{ name, yaml string }{
-			{"provider managed_key over a legacy url", "anthropic:\n  url: https://legacy.example\nprovider:\n  type: anthropic\n  managed_key: pool\n"},
-			{"legacy managed_key over the provider url", "provider:\n  type: anthropic\n  url: https://p.example\nanthropic:\n  managed_key: pool\n"},
-		} {
-			_, err := Load(writeConfig(t, yc.yaml))
-			if err == nil || !strings.Contains(err.Error(), "anthropic: managed_key") ||
-				!strings.Contains(err.Error(), "no key or url of its own") {
-				t.Errorf("%s: Load error = %v, want the resolved-channel conflict", yc.name, err)
-			}
+			t.Errorf("Load error = %v, want the provider conflict naming both facts", err)
 		}
 	})
 
 	t.Run("managed_key with the metrics relay disabled", func(t *testing.T) {
-		_, err := Load(writeConfig(t, "anthropic:\n  managed_key: pool\nopenai:\n  managed_key: team-b\nmetrics:\n  enabled: false\n"))
+		_, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  managed_key: pool\nmetrics:\n  enabled: false\n"))
 		if err == nil || !strings.Contains(err.Error(), "metrics relay is disabled") ||
-			!strings.Contains(err.Error(), "anthropic=pool, openai=team-b") || !strings.Contains(err.Error(), "re-enable metrics") {
-			t.Errorf("Load error = %v, want the disabled-relay refusal naming both enrollments and the remedy", err)
+			!strings.Contains(err.Error(), "anthropic=pool") || !strings.Contains(err.Error(), "re-enable metrics") {
+			t.Errorf("Load error = %v, want the disabled-relay refusal naming the enrollment and the remedy", err)
 		}
 	})
 
 	t.Run("legal enrollments load", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n  managed_key: pool\n"))
+		cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  managed_key: pool\n"))
 		if err != nil {
-			t.Fatalf("Load (legacy pool): %v", err)
+			t.Fatalf("Load (pool): %v", err)
 		}
-		if got := cfg.Anthropic.ManagedKey; got != "pool" {
-			t.Errorf("Anthropic.ManagedKey = %q, want pool", got)
+		if got := cfg.Provider.ManagedKey; got != "pool" {
+			t.Errorf("Provider.ManagedKey = %q, want pool", got)
 		}
 		if cfg, err = Load(writeConfig(t, "provider:\n  type: anthropic\n  managed_key: team-a\n")); err != nil {
 			t.Fatalf("Load (pinned alias): %v", err)
@@ -1138,7 +1093,7 @@ func TestLoadHeartbeatFormat(t *testing.T) {
 	}
 
 	_, err = Load(writeConfig(t, "anthropic:\n  url: https://x.example\n  key: k\n  model: m\n  heartbeat: gen-heartbeat\n"))
-	if err == nil || !strings.Contains(err.Error(), "heartbeat") {
+	if err == nil || !strings.Contains(err.Error(), "field anthropic not found") {
 		t.Errorf("Load(legacy anthropic heartbeat) error = %v, want the field-not-found rejection", err)
 	}
 }
@@ -1173,7 +1128,7 @@ func TestAgentEnvFallbackTypeOverride(t *testing.T) {
 }
 
 func TestAgentEnvOmitsEmpty(t *testing.T) {
-	cfg, err := Load(writeConfig(t, "anthropic:\n  key: sk-only\n"))
+	cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk-only\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -1181,7 +1136,7 @@ func TestAgentEnvOmitsEmpty(t *testing.T) {
 	env := cfg.AgentEnv()
 	want := []string{
 		"ANTHROPIC_API_KEY=sk-only",
-		"API_TIMEOUT_MS=3000000",
+		"API_TIMEOUT_MS=0",
 	}
 	if !slices.Equal(env, want) {
 		t.Errorf("AgentEnv() = %v, want %v", env, want)
@@ -1200,26 +1155,21 @@ func agentEnvValue(t *testing.T, env []string, name string) string {
 	return ""
 }
 
-// TestAgentEnvOpenAITimeout pins the API_TIMEOUT_MS selection rule: an
-// openai section with a url serves the jailed round's API, so its
-// timeout_ms replaces anthropic's — but only when set (zero falls back to
-// anthropic's value, which Load defaults, so a ceiling always applies) and
-// only when the section is actually serving (url set): an openai section
-// without a url exists purely for openai-dialing tooling, and its timeout
-// must not reach the anthropic-served rounds.
+// TestAgentEnvOpenAITimeout pins the API_TIMEOUT_MS selection rule: a
+// provider section with timeout_ms set exports that ceiling; unset leaves
+// the default ceiling (the jailed agent always gets an explicit ceiling).
 func TestAgentEnvOpenAITimeout(t *testing.T) {
 	for name, doc := range map[string]string{
-		"openai url and timeout": "anthropic:\n  timeout_ms: 60000\nopenai:\n  url: https://oa.example/v1\n  timeout_ms: 900000\n",
-		"openai url, no timeout": "anthropic:\n  timeout_ms: 60000\nopenai:\n  url: https://oa.example/v1\n",
-		"openai timeout, no url": "anthropic:\n  timeout_ms: 60000\nopenai:\n  timeout_ms: 900000\n",
+		"timeout set": "provider:\n  type: anthropic\n  timeout_ms: 60000\n",
+		"timeout unset": "provider:\n  type: anthropic\n  key: sk\n",
 	} {
 		cfg, err := Load(writeConfig(t, doc))
 		if err != nil {
 			t.Fatalf("%s: Load: %v", name, err)
 		}
-		want := "60000"
-		if name == "openai url and timeout" {
-			want = "900000"
+		want := "0"
+		if name == "timeout set" {
+			want = "60000"
 		}
 		if got := agentEnvValue(t, cfg.AgentEnv(), "API_TIMEOUT_MS"); got != want {
 			t.Errorf("%s: API_TIMEOUT_MS = %q, want %q", name, got, want)
@@ -1228,12 +1178,12 @@ func TestAgentEnvOpenAITimeout(t *testing.T) {
 }
 
 // TestAgentEnvOpenAIBaseMirrorsURL pins the two-var URL export: when the
-// openai section is set, OPENAI_API_BASE carries the same value as
+// openai-typed provider is set, OPENAI_API_BASE carries the same value as
 // OPENAI_BASE_URL (litellm versions disagree on which var they honor); it
 // is omitted entirely when the url is unset, like every other empty
 // export.
 func TestAgentEnvOpenAIBaseMirrorsURL(t *testing.T) {
-	cfg, err := Load(writeConfig(t, "openai:\n  url: https://oa.example/v1\n"))
+	cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  url: https://oa.example/v1\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -1242,7 +1192,7 @@ func TestAgentEnvOpenAIBaseMirrorsURL(t *testing.T) {
 		t.Errorf("OPENAI_API_BASE = %q, OPENAI_BASE_URL = %q; want both set to the same value", got, want)
 	}
 
-	cfg, err = Load(writeConfig(t, "openai:\n  key: sk-only\n"))
+	cfg, err = Load(writeConfig(t, "provider:\n  type: openai\n  key: sk-only\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -1350,20 +1300,20 @@ func TestRoundEnvVarsCoversServedAndStagedVars(t *testing.T) {
 // nothing so every agent keeps its own default, and a negative value is
 // rejected at load time.
 func TestLoadContextTokens(t *testing.T) {
-	cfg, err := Load(writeConfig(t, "anthropic:\n  key: sk-ant\n  context_tokens: 131072\n"))
+	cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk-ant\n  context_tokens: 131072\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Anthropic.ContextTokens != 131072 {
-		t.Errorf("Anthropic.ContextTokens = %d, want 131072", cfg.Anthropic.ContextTokens)
+	if cfg.Provider == nil || cfg.Provider.ContextTokens != 131072 {
+		t.Errorf("Provider.ContextTokens = %d, want 131072", providerContextTokens(cfg.Provider))
 	}
 	if got, want := agentEnvValue(t, cfg.AgentEnv(), ContextTokensEnv), "131072"; got != want {
 		t.Errorf("AgentEnv() ContextTokensEnv = %q, want %q", got, want)
 	}
 
 	for _, doc := range []string{
-		"anthropic:\n  key: sk-ant\n  context_tokens: 0\n",
-		"anthropic:\n  key: sk-ant\n",
+		"provider:\n  type: anthropic\n  key: sk-ant\n  context_tokens: 0\n",
+		"provider:\n  type: anthropic\n  key: sk-ant\n",
 	} {
 		cfg, err := Load(writeConfig(t, doc))
 		if err != nil {
@@ -1376,11 +1326,18 @@ func TestLoadContextTokens(t *testing.T) {
 		}
 	}
 
-	if _, err := Load(writeConfig(t, "anthropic:\n  context_tokens: -1\n")); err == nil ||
-		!strings.Contains(err.Error(), "anthropic.context_tokens") ||
+	if _, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  context_tokens: -1\n")); err == nil ||
+		!strings.Contains(err.Error(), "provider: context_tokens") ||
 		!strings.Contains(err.Error(), "must not be negative") {
-		t.Errorf("Load(context_tokens: -1) err = %v, want an anthropic.context_tokens rejection", err)
+		t.Errorf("Load(context_tokens: -1) err = %v, want a provider.context_tokens rejection", err)
 	}
+}
+
+func providerContextTokens(p *ProviderConfig) int {
+	if p == nil {
+		return 0
+	}
+	return p.ContextTokens
 }
 
 // TestProviderEnvVarsIncludesContextTokens pins that ContextTokensEnv is
@@ -1521,11 +1478,11 @@ func TestLoadInvalidYAML(t *testing.T) {
 func TestLoadRejectsUnknownKeys(t *testing.T) {
 	cases := []struct{ name, doc, want string }{
 		{"unknown top-level key", "tests_timeot: 5m\n", "tests_timeot"},
-		{"misplaced section key", "openai:\n  thinking: false\n", "thinking"},
+		{"misplaced section key", "openai:\n  thinking: false\n", "field openai not found"},
 		// key_alias is a provider-section field only: a misplaced one (the
 		// legacy sections and role overrides carry no alias) must fail the
 		// load, never load as a silent no-op.
-		{"key_alias under a legacy section", "anthropic:\n  key_alias: x\n", "key_alias"},
+		{"key_alias under a legacy section", "anthropic:\n  key_alias: x\n", "field anthropic not found"},
 		{"plain scalar document", "just a scalar\n", "cannot unmarshal"},
 	}
 	for _, c := range cases {
@@ -1607,14 +1564,14 @@ func TestLoadDuplicateKeys(t *testing.T) {
 	})
 
 	t.Run("duplicate in a nested section names the section", func(t *testing.T) {
-		cfg, path, alerts, err := loadCapturingAlerts(t, "openai:\n  url: https://a.example/v1\n  url: https://b.example/v1\n")
+		cfg, path, alerts, err := loadCapturingAlerts(t, "provider:\n  type: anthropic\n  url: https://a.example/v1\n  url: https://b.example/v1\n")
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		if cfg.OpenAI.URL != "https://b.example/v1" {
-			t.Errorf("OpenAI.URL = %q, want the last value", cfg.OpenAI.URL)
+		if cfg.Provider == nil || cfg.Provider.URL != "https://b.example/v1" {
+			t.Errorf("Provider.URL = %q, want the last value", providerURL(cfg.Provider))
 		}
-		want := fmt.Sprintf("config alert: duplicate key %q in section %q (%s:3) — the last value wins\n", "url", "openai", path)
+		want := fmt.Sprintf("config alert: duplicate key %q in section %q (%s:4) — the last value wins\n", "url", "provider", path)
 		if alerts != want {
 			t.Errorf("alerts = %q, want exactly %q", alerts, want)
 		}
@@ -1634,7 +1591,7 @@ func TestLoadDuplicateKeys(t *testing.T) {
 		// The blank line between the sections is what a re-encode would
 		// drop, pulling thinking: up to line 3; the decode error must carry
 		// the file's own line 4.
-		_, err := Load(writeConfig(t, "agent: claude\n\nopenai:\n  thinking: false\n"))
+		_, err := Load(writeConfig(t, "agent: claude\n\nprovider:\n  thinking: false\n"))
 		if err == nil || !strings.Contains(err.Error(), "line 4") {
 			t.Fatalf("Load error = %v, want the misplaced-key rejection at the file's own line 4", err)
 		}
@@ -1757,9 +1714,9 @@ func TestExampleYAML(t *testing.T) {
 		cfg.WorkerID != "" || cfg.Mid {
 		t.Errorf("ExampleYAML values = %+v, want the documented defaults (mid false — flagship stays the default with the key present)", cfg)
 	}
-	if cfg.Anthropic.URL != "" || cfg.Anthropic.Key != "" || cfg.Anthropic.Model != "" ||
-		cfg.Anthropic.TimeoutMS != DefaultAnthropicTimeoutMS || cfg.OpenAI != (OpenAIConfig{}) {
-		t.Errorf("ExampleYAML provider values = %+v %+v, want empty (inherit the environment) except the timeout default", cfg.Anthropic, cfg.OpenAI)
+	if cfg.Provider == nil || cfg.Provider.URL != "" || cfg.Provider.Key != "" || cfg.Provider.Model != "" ||
+		cfg.Provider.TimeoutMS != DefaultAnthropicTimeoutMS {
+		t.Errorf("ExampleYAML provider values = %+v, want empty (inherit the environment) except the timeout default", cfg.Provider)
 	}
 	// The wire-agnostic section ships typed (the required field) but inert:
 	// every value empty, so an example-file deployment inherits the
@@ -1789,20 +1746,11 @@ func TestExampleYAML(t *testing.T) {
 	if dir, err := cfg.AIMemoryStateDir(); err != nil || dir != "" {
 		t.Errorf("ExampleYAML ai_memory resolves (%q, %v), want (\"\", nil) — the example's off shape exports nothing", dir, err)
 	}
-	// The per-role provider override groups document every field but ship
+	// The per-role provider override group (dev) documents every field but ships
 	// inert: an example-file deployment shares the serving endpoint, model,
 	// window, and thinking default exactly as an unconfigured one would.
-	for _, g := range []struct {
-		name string
-		got  RoleOverrideConfig
-	}{
-		{"dev", cfg.Dev},
-		{"reviewer", cfg.Reviewer},
-		{"final_reviewer", cfg.FinalReviewer},
-	} {
-		if g.got != (RoleOverrideConfig{}) {
-			t.Errorf("ExampleYAML %s section = %+v, want the documented-but-inert defaults", g.name, g.got)
-		}
+	if cfg.Dev != (RoleOverrideConfig{}) {
+		t.Errorf("ExampleYAML dev section = %+v, want the documented-but-inert defaults", cfg.Dev)
 	}
 }
 
@@ -1824,16 +1772,11 @@ func TestExampleYAMLFor(t *testing.T) {
 		{"thinking", "\nthinking: true\n"},
 		{"mid section", "\nmid: false\n"},
 		{"slim section", "\nslim:\n"},
-		{"openai section", "\nopenai:\n"},
-		// The slim slice's anthropic sizing key: anchored to the slice's
-		// unique opener comment — a bare "\n  context_tokens: 0\n" would
-		// also match the per-role override groups the base carries.
-		{"anthropic context_tokens", "\n  # Context window for the jailed agent's model"},
 		{"provider section", "\nprovider:\n"},
 		{"prompt section", "# Project-wise prompt overrides"},
 	}
 	inBase := map[string]bool{"agent": true, "thinking": true, "mid section": true, "provider section": true}
-	inSlim := map[string]bool{"slim section": true, "openai section": true, "anthropic context_tokens": true}
+	inSlim := map[string]bool{"slim section": true}
 	inPrompt := map[string]bool{"prompt section": true}
 
 	for _, c := range []struct {
@@ -1868,12 +1811,12 @@ func TestExampleYAMLFor(t *testing.T) {
 	}
 
 	// The slim slices sit where the example puts them: the slim: block
-	// before the remaining general fields, the openai: section (and
-	// anthropic's sizing) after them and before the base provider plumbing.
+	// before the remaining general fields, the provider: section after them
+	// and before the base provider plumbing.
 	slimOnly := ExampleYAMLFor(true, false)
 	first := func(mark string) int { return strings.Index(slimOnly, mark) }
-	if a, b, c, d := first("\nslim:\n"), first("max_concurrent_tests: 2"), first("\nopenai:\n"), first("\nfallback:\n"); !(a < b && b < c && c < d) {
-		t.Errorf("slim output out of file order: slim@%d max_concurrent_tests@%d openai@%d fallback@%d", a, b, c, d)
+	if a, b, c, d := first("\nslim:\n"), first("max_concurrent_tests: 2"), first("\nprovider:\n"), first("\nfallback:\n"); !(a < b && b < c && c < d) {
+		t.Errorf("slim output out of file order: slim@%d max_concurrent_tests@%d provider@%d fallback@%d", a, b, c, d)
 	}
 }
 
@@ -2027,16 +1970,13 @@ temporal:
   host: temporal.example:7233
   ui_port: 8234
   task_queue: myqueue
-anthropic:
+provider:
+  type: anthropic
   url: https://api.example.com
   key: sk-secret
   model: claude-x
   heartbeat_model: claude-haiku
   timeout_ms: 60000
-openai:
-  url: https://oai.example.com
-  key: sk-oai
-  model: gpt-x
 fallback:
   enabled: true
   type: openai
@@ -2044,9 +1984,10 @@ fallback:
   key: fb-key
   model: fb-model
   heartbeat_model: fb-haiku
-reviewer:
-  url: https://review.example
-  key: sk-review
+dev:
+  url: https://dev.example
+  key: sk-dev
+  model: qwen-dev
 dependency:
   enabled: false
   fallback_branch: dep-fallback
@@ -2071,7 +2012,7 @@ prompt: overrides/
 		"agent:", "branch_prefix:", "authorship:", "worker_id:",
 		"tests_timeout:", "agent_run_timeout:", "review_timeout:", "cleanup_timeout:",
 		"max_concurrent_agent_runs:", "max_concurrent_tests:",
-		"mid:", "temporal:", "anthropic:", "openai:", "fallback:", "reviewer:", "dependency:", "prompt:",
+		"mid:", "temporal:", "provider:", "fallback:", "dev:", "review_skill_list:", "verdict_repair:", "dependency:", "prompt:",
 	} {
 		i := strings.Index(out, key)
 		if i < 0 {
@@ -2104,7 +2045,7 @@ prompt: overrides/
 
 	// Keys print unredacted by design: the operator's own file, their own
 	// terminal.
-	for _, want := range []string{"key: sk-secret", "key: sk-oai", "key: fb-key", "key: sk-review"} {
+	for _, want := range []string{"key: sk-secret", "key: fb-key", "key: sk-dev"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("RenderYAML output is missing unredacted %q:\n%s", want, out)
 		}
@@ -2397,20 +2338,20 @@ func TestRenderYAMLSlimParseSalvage(t *testing.T) {
 // consumes), zero/unset exports nothing so every agent keeps its own
 // default, and a negative value is rejected at load time.
 func TestLoadMaxOutputTokens(t *testing.T) {
-	cfg, err := Load(writeConfig(t, "anthropic:\n  key: sk-ant\n  max_output_tokens: 16384\n"))
+	cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk-ant\n  max_output_tokens: 16384\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Anthropic.MaxOutputTokens != 16384 {
-		t.Errorf("Anthropic.MaxOutputTokens = %d, want 16384", cfg.Anthropic.MaxOutputTokens)
+	if cfg.Provider == nil || cfg.Provider.MaxOutputTokens != 16384 {
+		t.Errorf("Provider.MaxOutputTokens = %d, want 16384", providerMaxOutputTokens(cfg.Provider))
 	}
 	if got, want := agentEnvValue(t, cfg.AgentEnv(), MaxOutputTokensEnv), "16384"; got != want {
 		t.Errorf("AgentEnv() MaxOutputTokensEnv = %q, want %q", got, want)
 	}
 
 	for _, doc := range []string{
-		"anthropic:\n  key: sk-ant\n  max_output_tokens: 0\n",
-		"anthropic:\n  key: sk-ant\n",
+		"provider:\n  type: anthropic\n  key: sk-ant\n  max_output_tokens: 0\n",
+		"provider:\n  type: anthropic\n  key: sk-ant\n",
 	} {
 		cfg, err := Load(writeConfig(t, doc))
 		if err != nil {
@@ -2423,11 +2364,18 @@ func TestLoadMaxOutputTokens(t *testing.T) {
 		}
 	}
 
-	if _, err := Load(writeConfig(t, "anthropic:\n  max_output_tokens: -1\n")); err == nil ||
-		!strings.Contains(err.Error(), "anthropic.max_output_tokens") ||
+	if _, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  max_output_tokens: -1\n")); err == nil ||
+		!strings.Contains(err.Error(), "provider: max_output_tokens") ||
 		!strings.Contains(err.Error(), "must not be negative") {
-		t.Errorf("Load(max_output_tokens: -1) err = %v, want an anthropic.max_output_tokens rejection", err)
+		t.Errorf("Load(max_output_tokens: -1) err = %v, want a provider.max_output_tokens rejection", err)
 	}
+}
+
+func providerMaxOutputTokens(p *ProviderConfig) int {
+	if p == nil {
+		return 0
+	}
+	return p.MaxOutputTokens
 }
 
 // TestLoadSamplerKnobs pins the openai section's six sampler knobs: a set
@@ -2454,7 +2402,7 @@ func TestLoadSamplerKnobs(t *testing.T) {
 	}
 	for _, k := range knobs {
 		t.Run(k.yamlKey+" exports when set", func(t *testing.T) {
-			cfg, err := Load(writeConfig(t, "openai:\n  "+k.yamlKey+": "+k.value+"\n"))
+			cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  "+k.yamlKey+": "+k.value+"\n"))
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
@@ -2464,8 +2412,8 @@ func TestLoadSamplerKnobs(t *testing.T) {
 		})
 		t.Run(k.yamlKey+" omitted when unset", func(t *testing.T) {
 			for _, doc := range []string{
-				"openai:\n  " + k.yamlKey + ": 0\n",
-				"openai:\n  url: https://selfhost.example/v1\n",
+				"provider:\n  type: openai\n  " + k.yamlKey + ": 0\n",
+				"provider:\n  type: openai\n  url: https://selfhost.example/v1\n",
 			} {
 				cfg, err := Load(writeConfig(t, doc))
 				if err != nil {
@@ -2479,24 +2427,24 @@ func TestLoadSamplerKnobs(t *testing.T) {
 			}
 		})
 		t.Run(k.yamlKey+" negative", func(t *testing.T) {
-			_, err := Load(writeConfig(t, "openai:\n  "+k.yamlKey+": -1\n"))
+			_, err := Load(writeConfig(t, "provider:\n  type: openai\n  "+k.yamlKey+": -1\n"))
 			if k.negOK {
 				if err != nil {
 					t.Fatalf("Load(%s: -1): %v, want a legal load (API range is [-2, 2])", k.yamlKey, err)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), "openai."+k.yamlKey) ||
+			if err == nil || !strings.Contains(err.Error(), "provider: "+k.yamlKey) ||
 				!strings.Contains(err.Error(), "must not be negative") {
-				t.Errorf("Load(%s: -1) err = %v, want an openai.%s rejection", k.yamlKey, err, k.yamlKey)
+				t.Errorf("Load(%s: -1) err = %v, want a provider.%s rejection", k.yamlKey, err, k.yamlKey)
 			}
 		})
 		t.Run(k.yamlKey+" rejects non-finite", func(t *testing.T) {
 			for _, lit := range []string{".nan", ".inf", "-.inf"} {
-				if _, err := Load(writeConfig(t, "openai:\n  "+k.yamlKey+": "+lit+"\n")); err == nil ||
-					!strings.Contains(err.Error(), "openai."+k.yamlKey) ||
+				if _, err := Load(writeConfig(t, "provider:\n  type: openai\n  "+k.yamlKey+": "+lit+"\n")); err == nil ||
+					!strings.Contains(err.Error(), "provider: "+k.yamlKey) ||
 					!strings.Contains(err.Error(), "finite") {
-					t.Fatalf("Load(%s: %s) err = %v, want an openai.%s rejection", k.yamlKey, lit, err, k.yamlKey)
+					t.Fatalf("Load(%s: %s) err = %v, want a provider.%s rejection", k.yamlKey, lit, err, k.yamlKey)
 				}
 			}
 		})
@@ -2581,6 +2529,8 @@ func TestWorkerEnvVarsExactMembership(t *testing.T) {
 		"DAEDALUS_MAX_CONCURRENT_AGENT_RUNS",
 		"DAEDALUS_MAX_CONCURRENT_TESTS",
 		"DAEDALUS_SLIM",
+		"DAEDALUS_SLIM_PARSER_URL",
+		"DAEDALUS_SLIM_PARSER_API_KEY",
 		"DAEDALUS_SLIM_PARSER_MODEL",
 		"DAEDALUS_THINKING",
 		"DAEDALUS_STREAM",
@@ -2629,22 +2579,24 @@ func TestWorkerEnvVarsExactMembership(t *testing.T) {
 // helper extraction, or any silent under-count fails.
 func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 	agentEnvConsts := map[string]string{
-		"ContextTokensEnv":      ContextTokensEnv,
-		"MaxOutputTokensEnv":    MaxOutputTokensEnv,
-		"TopPEnv":               TopPEnv,
-		"TemperatureEnv":        TemperatureEnv,
-		"PresencePenaltyEnv":    PresencePenaltyEnv,
-		"TopKEnv":               TopKEnv,
-		"MinPEnv":               MinPEnv,
-		"RepetitionPenaltyEnv":  RepetitionPenaltyEnv,
-		"ReviewerURLEnv":        ReviewerURLEnv,
-		"ReviewerKeyEnv":        ReviewerKeyEnv,
-		"VerdictRepairURLEnv":   VerdictRepairURLEnv,
-		"VerdictRepairModelEnv": VerdictRepairModelEnv,
-		"VerdictRepairKeyEnv":   VerdictRepairKeyEnv,
+		"ContextTokensEnv":        ContextTokensEnv,
+		"MaxOutputTokensEnv":      MaxOutputTokensEnv,
+		"TopPEnv":                 TopPEnv,
+		"TemperatureEnv":          TemperatureEnv,
+		"PresencePenaltyEnv":      PresencePenaltyEnv,
+		"TopKEnv":                 TopKEnv,
+		"MinPEnv":                 MinPEnv,
+		"RepetitionPenaltyEnv":    RepetitionPenaltyEnv,
+		"ProviderReviewerURLEnv":  ProviderReviewerURLEnv,
+		"ProviderReviewerKeyEnv":  ProviderReviewerKeyEnv,
+		"ProviderReviewerModelEnv": ProviderReviewerModelEnv,
+		"SlimFinalReviewEnv":      SlimFinalReviewEnv,
+		"VerdictRepairURLEnv":     VerdictRepairURLEnv,
+		"VerdictRepairModelEnv":   VerdictRepairModelEnv,
+		"VerdictRepairKeyEnv":     VerdictRepairKeyEnv,
 	}
 	const (
-		wantSites  = 27
+		wantSites  = 29
 		envVarName = "env"
 	)
 	// This scan and TestRunWorkerExportsAreScrubbed (cmd/daedalus) are
@@ -2750,7 +2702,7 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 	}
 }
 
-// TestRoleOverrideEnvExports pins the per-role provider override groups'
+// TestRoleOverrideEnvExports pins the per-role provider override group's
 // env channel (RoleOverrideEnv — the loop runWorker applies and the
 // dynamic os.Setenv site TestRunWorkerExportsAreScrubbed re-anchored to
 // cover): only explicitly-set fields export, so an all-unset config
@@ -2759,20 +2711,14 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 // exports only when positive. A fully-set config emits exactly the
 // RoleOverrideEnvVars family — no stray exports, no dead list entries —
 // and every name in that family is in ProviderEnvVars, the scrub set the
-// worker's unset-symmetry loop and the daemon spawn both key on (the
-// same closure of the dynamic export site TestAgentEnvKeysAreProviderEnvVars
-// provides for AgentEnv). A negative context_tokens is a load error on
-// each of the three sections — the groups stage the same window var the
-// serving section does, so a negative is the same export bug there.
+// worker's unset-symmetry loop and the daemon spawn both key on.
 func TestRoleOverrideEnvExports(t *testing.T) {
 	if env := (Config{}).RoleOverrideEnv(); len(env) != 0 {
 		t.Errorf("RoleOverrideEnv() on an all-unset config = %v, want empty (absent means the fallback chain, never a signal)", env)
 	}
 
 	full := Config{
-		Dev:           RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true},
-		Reviewer:      RoleOverrideConfig{ContextTokens: 65536},
-		FinalReviewer: RoleOverrideConfig{URL: "https://final.example", Key: "sk-final", Model: "qwen3-final", ContextTokens: 262144, DisableThinking: true},
+		Dev: RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true},
 	}
 	env := full.RoleOverrideEnv()
 	got := make([]string, 0, len(env))
@@ -2801,9 +2747,6 @@ func TestRoleOverrideEnvExports(t *testing.T) {
 	for _, wantKV := range []string{
 		DevURLEnv + "=https://dev.example", DevKeyEnv + "=sk-dev", DevModelEnv + "=qwen3-dev",
 		DevContextTokensEnv + "=131072", DevThinkingEnv + "=off",
-		ReviewerContextTokensEnv + "=65536",
-		FinalReviewerURLEnv + "=https://final.example", FinalReviewerKeyEnv + "=sk-final", FinalReviewerModelEnv + "=qwen3-final",
-		FinalReviewerContextTokensEnv + "=262144", FinalReviewerThinkingEnv + "=off",
 	} {
 		if !slices.Contains(env, wantKV) {
 			t.Errorf("RoleOverrideEnv() = %v, want %q", env, wantKV)
@@ -2811,38 +2754,22 @@ func TestRoleOverrideEnvExports(t *testing.T) {
 	}
 
 	// Subsets: only the set fields travel — a dev model+window config
-	// exports exactly two entries, the reviewer window alone one, and a
-	// final_reviewer disable_thinking alone the single off signal.
+	// exports exactly two entries.
 	subset := Config{Dev: RoleOverrideConfig{Model: "qwen3-dev", ContextTokens: 4096}}
 	if got, want := subset.RoleOverrideEnv(), []string{DevModelEnv + "=qwen3-dev", DevContextTokensEnv + "=4096"}; !slices.Equal(got, want) {
 		t.Errorf("dev subset RoleOverrideEnv() = %v, want %v", got, want)
 	}
-	subset = Config{Reviewer: RoleOverrideConfig{ContextTokens: 8192}}
-	if got, want := subset.RoleOverrideEnv(), []string{ReviewerContextTokensEnv + "=8192"}; !slices.Equal(got, want) {
-		t.Errorf("reviewer window subset RoleOverrideEnv() = %v, want %v", got, want)
-	}
-	subset = Config{FinalReviewer: RoleOverrideConfig{DisableThinking: true}}
-	if got, want := subset.RoleOverrideEnv(), []string{FinalReviewerThinkingEnv + "=off"}; !slices.Equal(got, want) {
-		t.Errorf("final_reviewer thinking subset RoleOverrideEnv() = %v, want %v", got, want)
-	}
 
 	// A zero window and an unset (false) thinking knob export nothing even
-	// next to set siblings; a negative window is a load error per section.
-	mixed := Config{Dev: RoleOverrideConfig{Model: "qwen3-dev"}, Reviewer: RoleOverrideConfig{DisableThinking: false}}
+	// next to set siblings; a negative window is a load error.
+	mixed := Config{Dev: RoleOverrideConfig{Model: "qwen3-dev"}}
 	for _, kv := range mixed.RoleOverrideEnv() {
-		if strings.HasPrefix(kv, DevContextTokensEnv+"=") || strings.HasPrefix(kv, ReviewerContextTokensEnv+"=") ||
-			strings.HasPrefix(kv, DevThinkingEnv+"=") || strings.HasPrefix(kv, ReviewerThinkingEnv+"=") {
+		if strings.HasPrefix(kv, DevContextTokensEnv+"=") || strings.HasPrefix(kv, DevThinkingEnv+"=") {
 			t.Errorf("RoleOverrideEnv() leaked an unset-dimension signal %q", kv)
 		}
 	}
-	for _, doc := range []string{
-		"dev:\n  context_tokens: -1\n",
-		"reviewer:\n  context_tokens: -5\n",
-		"final_reviewer:\n  context_tokens: -1\n",
-	} {
-		if _, err := Load(writeConfig(t, doc)); err == nil || !strings.Contains(err.Error(), "must not be negative") {
-			t.Errorf("Load(%q) err = %v, want a negative-context_tokens rejection", doc, err)
-		}
+	if _, err := Load(writeConfig(t, "dev:\n  context_tokens: -1\n")); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Errorf("Load(dev context_tokens: -1) err = %v, want a negative-context_tokens rejection", err)
 	}
 }
 
@@ -3423,31 +3350,31 @@ func TestLoadAIMemoryValidation(t *testing.T) {
 	}
 }
 
-// TestAgentEnvReviewerEndpoint pins the reviewer section's env-only
-// channel: a set url/key load through and export as the reviewer env vars
-// runJailedRound's override reads, while an absent section exports nothing
-// — reviewers then share the implementing agent's endpoint exactly as
-// before.
+// TestAgentEnvReviewerEndpoint pins the provider.reviewer nested section's
+// env-only channel: a set url/key load through and export as the reviewer
+// env vars runJailedRound's override reads, while an absent section exports
+// nothing — reviewers then share the implementing agent's endpoint exactly
+// as before.
 func TestAgentEnvReviewerEndpoint(t *testing.T) {
-	cfg, err := Load(writeConfig(t, "reviewer:\n  url: https://review.example\n  key: sk-review\n"))
+	cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  reviewer:\n    url: https://review.example\n    key: sk-review\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	env := cfg.AgentEnv()
-	if got := agentEnvValue(t, env, ReviewerURLEnv); got != "https://review.example" {
-		t.Errorf("AgentEnv() %s = %q, want https://review.example", ReviewerURLEnv, got)
+	if got := agentEnvValue(t, env, ProviderReviewerURLEnv); got != "https://review.example" {
+		t.Errorf("AgentEnv() %s = %q, want https://review.example", ProviderReviewerURLEnv, got)
 	}
-	if got := agentEnvValue(t, env, ReviewerKeyEnv); got != "sk-review" {
-		t.Errorf("AgentEnv() %s = %q, want sk-review", ReviewerKeyEnv, got)
+	if got := agentEnvValue(t, env, ProviderReviewerKeyEnv); got != "sk-review" {
+		t.Errorf("AgentEnv() %s = %q, want sk-review", ProviderReviewerKeyEnv, got)
 	}
 
-	cfg, err = Load(writeConfig(t, "anthropic:\n  key: sk-only\n"))
+	cfg, err = Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk-only\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	for _, kv := range cfg.AgentEnv() {
-		if strings.HasPrefix(kv, "DAEDALUS_REVIEWER_") {
-			t.Errorf("AgentEnv() leaked %q with no reviewer section configured", kv)
+		if strings.HasPrefix(kv, "DAEDALUS_PROVIDER_REVIEWER_") {
+			t.Errorf("AgentEnv() leaked %q with no provider.reviewer section configured", kv)
 		}
 	}
 }
@@ -3457,7 +3384,7 @@ func TestAgentEnvReviewerEndpoint(t *testing.T) {
 // exports, or a stale inherited value would arm (or mis-arm) the reviewer
 // override next to the config it is supposed to mirror.
 func TestProviderEnvVarsIncludesReviewerEnvs(t *testing.T) {
-	for _, name := range []string{ReviewerURLEnv, ReviewerKeyEnv, ReviewerModelEnv} {
+	for _, name := range []string{ProviderReviewerURLEnv, ProviderReviewerKeyEnv, ProviderReviewerModelEnv} {
 		if !slices.Contains(ProviderEnvVars(), name) {
 			t.Errorf("ProviderEnvVars() = %v, want %s listed", ProviderEnvVars(), name)
 		}
@@ -3472,84 +3399,67 @@ func TestProviderEnvVarsIncludesReviewerEnvs(t *testing.T) {
 // nothing, and the round-env var (DAEDALUS_WIRE_THINKING) rides the same
 // list for the jailed passthrough.
 func TestProviderEnvVarsIncludesThinkingEnvs(t *testing.T) {
-	for _, name := range []string{OpenAIThinkingEnv, ReviewerThinkingEnv, WireThinkingEnv} {
+	for _, name := range []string{OpenAIThinkingEnv, DevThinkingEnv, WireThinkingEnv} {
 		if !slices.Contains(ProviderEnvVars(), name) {
 			t.Errorf("ProviderEnvVars() = %v, want %s listed", ProviderEnvVars(), name)
 		}
 	}
 }
 
-// TestLoadReviewerModelAndThinking pins the reviewer section's model and
-// disable_thinking fields plus the openai wire's disable_thinking knob:
-// the values load into the struct, absent keys stay at their zero values
-// (no signal anywhere), the provider section's knob projects onto the
-// openai channel exactly like its sampler knobs (so a provider-typed
-// section's setting governs the openai side), and an anthropic-typed
-// provider carrying it is a load error — a chat-completions request param
-// has no anthropic-wire consumer. The reviewer section is one of the three
-// RoleOverrideConfig groups (dev, reviewer, final_reviewer): the sibling
-// sections load the same fields, and an absent one loads as the zero
-// value.
+// TestLoadReviewerModelAndThinking pins the provider.reviewer nested section's
+// model and the provider section's disable_thinking knob: the values load
+// into the struct, absent keys stay at their zero values (no signal anywhere),
+// and an anthropic-typed provider carrying disable_thinking is a load error
+// — a chat-completions request param has no anthropic-wire consumer. The dev
+// role override (dev:) is the remaining RoleOverrideConfig group: its fields
+// load the same way, and an absent one loads as the zero value.
 func TestLoadReviewerModelAndThinking(t *testing.T) {
-	cfg, err := Load(writeConfig(t, "reviewer:\n  url: https://review.example\n  model: qwen3-review\n  disable_thinking: true\n"))
+	cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  reviewer:\n    url: https://review.example\n    model: qwen3-review\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Reviewer.Model != "qwen3-review" || !cfg.Reviewer.DisableThinking {
-		t.Errorf("Reviewer = %+v, want model qwen3-review with disable_thinking set", cfg.Reviewer)
+	if cfg.Provider == nil || cfg.Provider.Reviewer.Model != "qwen3-review" {
+		t.Errorf("Provider.Reviewer = %+v, want model qwen3-review", providerReviewer(cfg.Provider))
 	}
 
-	cfg, err = Load(writeConfig(t, "dev:\n  url: https://dev.example\n  key: sk-dev\n  model: qwen3-dev\n  context_tokens: 131072\n  disable_thinking: true\nfinal_reviewer:\n  url: https://final.example\n  model: qwen3-final\n"))
+	cfg, err = Load(writeConfig(t, "dev:\n  url: https://dev.example\n  key: sk-dev\n  model: qwen3-dev\n  context_tokens: 131072\n  disable_thinking: true\n"))
 	if err != nil {
-		t.Fatalf("Load(dev+final_reviewer): %v", err)
+		t.Fatalf("Load(dev): %v", err)
 	}
 	if cfg.Dev != (RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true}) {
 		t.Errorf("Dev = %+v, want every field loaded through", cfg.Dev)
-	}
-	if cfg.FinalReviewer != (RoleOverrideConfig{URL: "https://final.example", Model: "qwen3-final"}) {
-		t.Errorf("FinalReviewer = %+v, want url and model loaded through, the rest zero", cfg.FinalReviewer)
 	}
 
 	if cfg, err = Load(writeConfig(t, "")); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	for _, g := range []struct {
-		name string
-		got  RoleOverrideConfig
-	}{
-		{"dev", cfg.Dev},
-		{"reviewer", cfg.Reviewer},
-		{"final_reviewer", cfg.FinalReviewer},
-	} {
-		if g.got != (RoleOverrideConfig{}) {
-			t.Errorf("absent %s section = %+v, want the zero value", g.name, g.got)
-		}
-	}
-
-	cfg, err = Load(writeConfig(t, "openai:\n  disable_thinking: true\n"))
-	if err != nil {
-		t.Fatalf("Load(openai.disable_thinking): %v", err)
-	}
-	if !cfg.OpenAI.DisableThinking {
-		t.Errorf("OpenAI = %+v, want disable_thinking set", cfg.OpenAI)
+	if cfg.Dev != (RoleOverrideConfig{}) {
+		t.Errorf("absent dev section = %+v, want the zero value", cfg.Dev)
 	}
 
 	cfg, err = Load(writeConfig(t, "provider:\n  type: openai\n  url: https://selfhost.example/v1\n  key: sk\n  disable_thinking: true\n"))
 	if err != nil {
 		t.Fatalf("Load(provider.disable_thinking): %v", err)
 	}
-	if !cfg.Provider.DisableThinking {
-		t.Errorf("Provider = %+v, want disable_thinking set", cfg.Provider)
-	}
-	if _, open := cfg.ProviderChannels(); !open.DisableThinking {
-		t.Errorf("ProviderChannels() openai channel = %+v, want the provider section's disable_thinking projected", open)
-	}
 
-	if _, err = Load(writeConfig(t, "provider:\n  type: anthropic\n  url: https://selfhost.example\n  key: sk\n  disable_thinking: true\n")); err == nil ||
-		!strings.Contains(err.Error(), "provider") ||
+	if _, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  disable_thinking: true\n")); err == nil ||
 		!strings.Contains(err.Error(), "disable_thinking") {
-		t.Errorf("Load(anthropic-typed provider with disable_thinking) err = %v, want a provider.disable_thinking rejection", err)
+		t.Errorf("Load(anthropic provider disable_thinking) error = %v, want the wire-mismatch rejection", err)
 	}
+}
+
+func providerReviewer(p *ProviderConfig) ProviderReviewerConfig {
+	if p == nil {
+		return ProviderReviewerConfig{}
+	}
+	return p.Reviewer
+}
+
+func providerURL(p *ProviderConfig) string {
+	if p == nil {
+		return ""
+	}
+	return p.URL
 }
 
 // TestLoadReviewSkillList pins the review_skill_list parsing: entries load
@@ -3634,9 +3544,9 @@ func TestLoadProviderSection(t *testing.T) {
 		if cfg.Provider.TimeoutMS != 0 {
 			t.Errorf("type %s: unset timeout_ms = %d, want the file's own 0 (no default is stamped at load)", typ, cfg.Provider.TimeoutMS)
 		}
-		// ...while resolution still always exports a ceiling.
-		if anth, _ := cfg.ProviderChannels(); anth.TimeoutMS != DefaultAnthropicTimeoutMS {
-			t.Errorf("type %s: resolved ceiling = %d, want the default %d", typ, anth.TimeoutMS, DefaultAnthropicTimeoutMS)
+		// ...while resolution stamps the file's own value (zero when unset).
+		if anth, _ := cfg.ProviderChannels(); anth.TimeoutMS != 0 {
+			t.Errorf("type %s: resolved ceiling = %d, want the file's own 0", typ, anth.TimeoutMS)
 		}
 	}
 
@@ -3706,8 +3616,6 @@ func TestLoadProviderFieldValidation(t *testing.T) {
 		for _, c := range []struct{ name, yaml, want string }{
 			{"provider anthropic wire", "provider:\n  type: anthropic\n  timeout_ms: -1\n", "provider: timeout_ms: must not be negative"},
 			{"provider openai wire", "provider:\n  type: openai\n  timeout_ms: -1\n", "provider: timeout_ms: must not be negative"},
-			{"legacy anthropic", "anthropic:\n  timeout_ms: -5\n", "anthropic.timeout_ms: must not be negative"},
-			{"legacy openai", "openai:\n  timeout_ms: -7\n", "openai.timeout_ms: must not be negative"},
 		} {
 			_, err := Load(writeConfig(t, c.yaml))
 			if err == nil || !strings.Contains(err.Error(), c.want) {
@@ -3765,184 +3673,114 @@ func TestLoadProviderFieldValidation(t *testing.T) {
 	})
 }
 
-// TestLoadProviderPrecedence pins the per-field precedence rule that
-// replaced the mixing gates: every provider+legacy mix is legal, same wire
-// or across, and each field has a defined winner. A field the provider
-// section sets beats the legacy sections' — the same-wire legacy section
-// simply loses every contested field — and a field it leaves unset falls
-// through to the legacy value. The wire-agnostic knobs are one channel
-// whichever wire serves: a set provider ceiling is stamped on both
-// channels, so AgentEnv's legacy ordering can never pick a legacy ceiling
-// over it, and a set provider sizing value wins over the legacy
-// anthropic-side pair per field; an unset provider knob leaves the legacy
-// values standing.
+// TestLoadProviderPrecedence pins that the provider section is the only
+// source of serving values: every field it sets loads through to its
+// channel, unset fields stay zero (no signal), and AgentEnv exports only
+// the set values — there is no legacy section to fall through to anymore.
 func TestLoadProviderPrecedence(t *testing.T) {
-	t.Run("same-wire mix is legal and the provider section wins per field", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n"+
-			"  url: https://legacy.example\n"+
-			"  key: legacy-key\n"+
-			"  model: claude-legacy\n"+
-			"  heartbeat_model: legacy-hb\n"+
-			"provider:\n"+
+	t.Run("anthropic-typed provider fields load through", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n"+
 			"  type: anthropic\n"+
-			"  key: sk-provider\n"))
+			"  url: https://p.example\n"+
+			"  key: sk-provider\n"+
+			"  model: claude-x\n"+
+			"  heartbeat_model: hb\n"+
+			"  timeout_ms: 60000\n"+
+			"  context_tokens: 131072\n"+
+			"  max_output_tokens: 16384\n"))
 		if err != nil {
-			t.Fatalf("Load(anthropic legacy + anthropic provider): %v", err)
-		}
-		anth, open := cfg.ProviderChannels()
-		want := AnthropicConfig{
-			URL:            "https://legacy.example",
-			Key:            "sk-provider",
-			Model:          "claude-legacy",
-			HeartbeatModel: "legacy-hb",
-			TimeoutMS:      DefaultAnthropicTimeoutMS,
-		}
-		if anth != want {
-			t.Errorf("anthropic channel = %+v, want the provider's key over the legacy section's remaining fields %+v", anth, want)
-		}
-		if open != (OpenAIConfig{}) {
-			t.Errorf("openai channel = %+v, want untouched (nothing configures it)", open)
-		}
-
-		cfg, err = Load(writeConfig(t, "openai:\n"+
-			"  url: https://oa-legacy.example/v1\n"+
-			"  key: legacy-k\n"+
-			"  model: gpt-legacy\n"+
-			"provider:\n"+
-			"  type: openai\n"+
-			"  url: https://oa-provider.example/v1\n"))
-		if err != nil {
-			t.Fatalf("Load(openai legacy + openai provider): %v", err)
-		}
-		_, open = cfg.ProviderChannels()
-		if open.URL != "https://oa-provider.example/v1" || open.Key != "legacy-k" || open.Model != "gpt-legacy" {
-			t.Errorf("openai channel = %+v, want the provider's url with the legacy key and model falling through", open)
-		}
-	})
-
-	t.Run("samplers and disable_thinking follow the same per-field rule", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "openai:\n"+
-			"  top_p: 0.9\n"+
-			"  temperature: 0.2\n"+
-			"  disable_thinking: true\n"+
-			"provider:\n"+
-			"  type: openai\n"+
-			"  key: k\n"+
-			"  top_p: 0.95\n"))
-		if err != nil {
-			t.Fatalf("Load(openai legacy + openai provider samplers): %v", err)
-		}
-		_, open := cfg.ProviderChannels()
-		if open.TopP != 0.95 {
-			t.Errorf("open.TopP = %v, want the provider's 0.95 over the legacy 0.9", open.TopP)
-		}
-		if open.Temperature != 0.2 {
-			t.Errorf("open.Temperature = %v, want the legacy 0.2 (the provider leaves it unset)", open.Temperature)
-		}
-		if !open.DisableThinking {
-			t.Error("open.DisableThinking = false, want the legacy true (false and unset are the same no-signal, so the legacy true stands)")
-		}
-	})
-
-	t.Run("cross-wire legacy sections stay legal", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "openai:\n  url: https://oa.example/v1\n  key: k\nprovider:\n  type: anthropic\n  key: sk\n"))
-		if err != nil {
-			t.Fatalf("Load(openai legacy + anthropic provider): %v", err)
-		}
-		anth, open := cfg.ProviderChannels()
-		if anth.Key != "sk" || anth.URL != "" {
-			t.Errorf("anthropic channel = %+v, want the provider section's values", anth)
-		}
-		if open.URL != "https://oa.example/v1" || open.Key != "k" {
-			t.Errorf("openai channel = %+v, want the legacy section passed through", open)
-		}
-
-		cfg, err = Load(writeConfig(t, "anthropic:\n  key: sk\n  model: claude-x\nprovider:\n  type: openai\n  url: https://oa.example/v1\n  key: k\n"))
-		if err != nil {
-			t.Fatalf("Load(anthropic legacy + openai provider): %v", err)
-		}
-		anth, open = cfg.ProviderChannels()
-		if open.URL != "https://oa.example/v1" || open.Key != "k" {
-			t.Errorf("openai channel = %+v, want the provider section's values", open)
-		}
-		if anth.Key != "sk" || anth.Model != "claude-x" {
-			t.Errorf("anthropic channel = %+v, want the legacy section passed through", anth)
-		}
-	})
-
-	t.Run("sizing: the provider value wins per field over the legacy pair", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n"+
-			"  key: k\n"+
-			"  context_tokens: 4096\n"+
-			"  max_output_tokens: 512\n"+
-			"provider:\n"+
-			"  type: openai\n"+
-			"  url: https://oa.example/v1\n"+
-			"  key: k\n"+
-			"  context_tokens: 131072\n"))
-		if err != nil {
-			t.Fatalf("Load(both sides sizing): %v", err)
+			t.Fatalf("Load: %v", err)
 		}
 		anth, _ := cfg.ProviderChannels()
-		if anth.ContextTokens != 131072 || anth.MaxOutputTokens != 512 {
-			t.Errorf("anthropic channel sizing = %d/%d, want the provider's 131072 over the legacy context and the legacy 512 falling through for output", anth.ContextTokens, anth.MaxOutputTokens)
+		want := AnthropicConfig{
+			URL:             "https://p.example",
+			Key:             "sk-provider",
+			Model:           "claude-x",
+			HeartbeatModel:  "hb",
+			TimeoutMS:       60000,
+			ContextTokens:   131072,
+			MaxOutputTokens: 16384,
+		}
+		if anth != want {
+			t.Errorf("anthropic channel = %+v, want the provider section's projection %+v", anth, want)
 		}
 		env := cfg.AgentEnv()
-		if got := agentEnvValue(t, env, ContextTokensEnv); got != "131072" {
-			t.Errorf("%s = %q, want 131072 (the provider value)", ContextTokensEnv, got)
-		}
-		if got := agentEnvValue(t, env, MaxOutputTokensEnv); got != "512" {
-			t.Errorf("%s = %q, want 512 (the legacy fall-through)", MaxOutputTokensEnv, got)
+		for _, want := range []string{
+			"ANTHROPIC_BASE_URL=https://p.example",
+			"ANTHROPIC_API_KEY=sk-provider",
+			"ANTHROPIC_MODEL=claude-x",
+			"ANTHROPIC_DEFAULT_HAIKU_MODEL=hb",
+			ContextTokensEnv + "=131072",
+			MaxOutputTokensEnv + "=16384",
+			"API_TIMEOUT_MS=60000",
+		} {
+			if !slices.Contains(env, want) {
+				t.Errorf("AgentEnv() missing %q in %v", want, env)
+			}
 		}
 	})
 
-	t.Run("ceiling: a set provider timeout wins over either legacy section's", func(t *testing.T) {
-		// The provider ceiling is stamped on both channels, so AgentEnv's
-		// legacy ordering (the openai channel's timeout wins when its URL
-		// is set) can never pick a legacy ceiling over it.
-		cfg, err := Load(writeConfig(t, "openai:\n"+
-			"  url: https://oa.example/v1\n"+
-			"  timeout_ms: 900000\n"+
-			"provider:\n"+
-			"  type: anthropic\n"+
-			"  key: k\n"+
-			"  timeout_ms: 60000\n"))
-		if err != nil {
-			t.Fatalf("Load(openai legacy ceiling + anthropic provider ceiling): %v", err)
-		}
-		anth, open := cfg.ProviderChannels()
-		if anth.TimeoutMS != 60000 || open.TimeoutMS != 60000 {
-			t.Errorf("channels' ceilings = %d/%d, want the provider's 60000 stamped on both", anth.TimeoutMS, open.TimeoutMS)
-		}
-		if got := agentEnvValue(t, cfg.AgentEnv(), "API_TIMEOUT_MS"); got != "60000" {
-			t.Errorf("API_TIMEOUT_MS = %q, want 60000 (the provider ceiling, never the legacy openai 900000)", got)
-		}
-
-		cfg, err = Load(writeConfig(t, "anthropic:\n"+
-			"  timeout_ms: 60000\n"+
-			"provider:\n"+
+	t.Run("openai-typed provider fields load through", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n"+
 			"  type: openai\n"+
 			"  url: https://oa.example/v1\n"+
-			"  key: k\n"+
-			"  timeout_ms: 900000\n"))
+			"  key: sk-oa\n"+
+			"  model: gpt-x\n"+
+			"  timeout_ms: 900000\n"+
+			"  context_tokens: 131072\n"+
+			"  max_output_tokens: 16384\n"+
+			"  top_p: 0.9\n"+
+			"  temperature: 0.2\n"))
 		if err != nil {
-			t.Fatalf("Load(anthropic legacy ceiling + openai provider ceiling): %v", err)
+			t.Fatalf("Load: %v", err)
 		}
-		anth, open = cfg.ProviderChannels()
-		if anth.TimeoutMS != 900000 || open.TimeoutMS != 900000 {
-			t.Errorf("channels' ceilings = %d/%d, want the provider's 900000 stamped on both", anth.TimeoutMS, open.TimeoutMS)
+		_, open := cfg.ProviderChannels()
+		want := OpenAIConfig{
+			URL:        "https://oa.example/v1",
+			Key:        "sk-oa",
+			Model:      "gpt-x",
+			TimeoutMS:  900000,
+			TopP:       0.9,
+			Temperature: 0.2,
+		}
+		if open != want {
+			t.Errorf("openai channel = %+v, want the provider section's projection %+v", open, want)
+		}
+		env := cfg.AgentEnv()
+		for _, want := range []string{
+			"OPENAI_BASE_URL=https://oa.example/v1",
+			"OPENAI_API_KEY=sk-oa",
+			"OPENAI_MODEL=gpt-x",
+			"OPENAI_API_BASE=https://oa.example/v1",
+			TopPEnv + "=0.9",
+			TemperatureEnv + "=0.2",
+			"API_TIMEOUT_MS=900000",
+		} {
+			if !slices.Contains(env, want) {
+				t.Errorf("AgentEnv() missing %q in %v", want, env)
+			}
 		}
 	})
 
-	t.Run("an unset provider ceiling falls through to the legacy value", func(t *testing.T) {
-		// The formerly rejected timeout-only legacy section: legal now, and
-		// its value stands wherever the provider leaves the ceiling unset.
-		cfg, err := Load(writeConfig(t, "anthropic:\n  timeout_ms: 123\nprovider:\n  type: anthropic\n  key: k\n"))
+	t.Run("unset provider fields export nothing", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk-only\n"))
 		if err != nil {
-			t.Fatalf("Load(anthropic timeout-only + anthropic provider): %v", err)
+			t.Fatalf("Load: %v", err)
 		}
-		if got := agentEnvValue(t, cfg.AgentEnv(), "API_TIMEOUT_MS"); got != "123" {
-			t.Errorf("API_TIMEOUT_MS = %q, want 123 (the legacy value survives the unset provider ceiling)", got)
+		env := cfg.AgentEnv()
+		want := []string{"ANTHROPIC_API_KEY=sk-only", "API_TIMEOUT_MS=0"}
+		if !slices.Equal(env, want) {
+			t.Errorf("AgentEnv() = %v, want %v (unset means inherit, the legacy rule)", env, want)
+		}
+		for _, kw := range []string{
+			ContextTokensEnv + "=",
+			MaxOutputTokensEnv + "=",
+			TopPEnv + "=",
+			TemperatureEnv + "=",
+		} {
+			if slices.Contains(env, kw) {
+				t.Errorf("AgentEnv() leaked %q from an unset provider field", kw)
+			}
 		}
 	})
 }
@@ -3956,17 +3794,6 @@ func TestLoadProviderPrecedence(t *testing.T) {
 // is stamped on both — with the provider's set values landing
 // preferentially and its unset fields falling through to the legacy ones.
 func TestProviderChannels(t *testing.T) {
-	t.Run("legacy-only resolves verbatim", func(t *testing.T) {
-		cfg := Config{
-			Anthropic: AnthropicConfig{URL: "https://a.example", Key: "k"},
-			OpenAI:    OpenAIConfig{URL: "https://o.example/v1", TopP: 0.9},
-		}
-		anth, open := cfg.ProviderChannels()
-		if anth != cfg.Anthropic || open != cfg.OpenAI {
-			t.Errorf("ProviderChannels() = %+v, %+v; want the sections verbatim", anth, open)
-		}
-	})
-
 	t.Run("anthropic-typed provider owns the anthropic channel", func(t *testing.T) {
 		cfg, err := Load(writeConfig(t, "provider:\n"+
 			"  type: anthropic\n"+
@@ -3976,10 +3803,7 @@ func TestProviderChannels(t *testing.T) {
 			"  heartbeat_model: hb\n"+
 			"  timeout_ms: 60000\n"+
 			"  context_tokens: 131072\n"+
-			"  max_output_tokens: 16384\n"+
-			"openai:\n"+
-			"  url: https://oa.example/v1\n"+
-			"  top_p: 0.9\n"))
+			"  max_output_tokens: 16384\n"))
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
@@ -3996,21 +3820,13 @@ func TestProviderChannels(t *testing.T) {
 		if anth != want {
 			t.Errorf("anthropic channel = %+v, want the provider section's projection %+v", anth, want)
 		}
-		// The legacy openai section passes through with one exception: the
-		// request ceiling is one channel whichever wire serves, so the
-		// provider's stamps it here too.
-		wantOpen := cfg.OpenAI
-		wantOpen.TimeoutMS = 60000
-		if open != wantOpen {
-			t.Errorf("openai channel = %+v, want the legacy section with the provider's ceiling %+v", open, wantOpen)
+		if open != (OpenAIConfig{}) {
+			t.Errorf("openai channel = %+v, want untouched (nothing configures it)", open)
 		}
 	})
 
-	t.Run("openai-typed provider owns the openai channel and sizes cross-wire", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n"+
-			"  key: sk\n"+
-			"  model: claude-x\n"+
-			"provider:\n"+
+	t.Run("openai-typed provider owns the openai channel", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n"+
 			"  type: openai\n"+
 			"  url: https://oa.example/v1\n"+
 			"  key: k\n"+
@@ -4024,36 +3840,32 @@ func TestProviderChannels(t *testing.T) {
 		}
 		anth, open := cfg.ProviderChannels()
 		wantOpen := OpenAIConfig{
-			URL:       "https://oa.example/v1",
-			Key:       "k",
-			Model:     "gpt-x",
-			TimeoutMS: 60000,
-			TopP:      0.9,
+			URL:        "https://oa.example/v1",
+			Key:        "k",
+			Model:      "gpt-x",
+			TimeoutMS:  60000,
+			TopP:       0.9,
 		}
 		if open != wantOpen {
 			t.Errorf("openai channel = %+v, want the provider section's projection %+v", open, wantOpen)
 		}
-		// The legacy anthropic section passes through verbatim except the
-		// wire-agnostic knobs the provider section owns: the sizing pair
-		// rides this side of the struct whichever wire serves, and the
-		// provider's ceiling is stamped here too.
-		wantAnth := cfg.Anthropic
-		wantAnth.TimeoutMS = 60000
-		wantAnth.ContextTokens = 131072
-		wantAnth.MaxOutputTokens = 16384
-		if anth != wantAnth {
-			t.Errorf("anthropic channel = %+v, want the legacy section with the provider's sizing %+v", anth, wantAnth)
+		if anth != (AnthropicConfig{}) {
+			t.Errorf("anthropic channel = %+v, want untouched (nothing configures it)", anth)
 		}
 	})
 
-	t.Run("legacy sizing survives an unsized provider", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n  key: sk\n  context_tokens: 131072\nprovider:\n  type: openai\n  url: https://oa.example/v1\n  key: k\n"))
+	t.Run("unset provider fields stay zero", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk\n"))
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		anth, _ := cfg.ProviderChannels()
-		if anth.ContextTokens != 131072 {
-			t.Errorf("anthropic channel context_tokens = %d, want the legacy 131072 (provider sizes nothing)", anth.ContextTokens)
+		anth, open := cfg.ProviderChannels()
+		if anth.URL != "" || anth.Key != "sk" || anth.Model != "" ||
+			anth.TimeoutMS != 0 || anth.ContextTokens != 0 || anth.MaxOutputTokens != 0 {
+			t.Errorf("anthropic channel = %+v, want only key set", anth)
+		}
+		if open != (OpenAIConfig{}) {
+			t.Errorf("openai channel = %+v, want zero", open)
 		}
 	})
 }
@@ -4112,8 +3924,6 @@ func TestAgentEnvProviderSection(t *testing.T) {
 			t.Fatalf("Load: %v", err)
 		}
 		want := []string{
-			ContextTokensEnv + "=131072",
-			MaxOutputTokensEnv + "=16384",
 			TopPEnv + "=0.95",
 			TemperatureEnv + "=0.2",
 			PresencePenaltyEnv + "=-0.5",
@@ -4136,38 +3946,16 @@ func TestAgentEnvProviderSection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		want := []string{"ANTHROPIC_API_KEY=sk-only", "API_TIMEOUT_MS=3000000"}
+		want := []string{"ANTHROPIC_API_KEY=sk-only", "API_TIMEOUT_MS=0"}
 		if env := cfg.AgentEnv(); !slices.Equal(env, want) {
 			t.Errorf("AgentEnv() = %v, want %v (unset means inherit, the legacy rule)", env, want)
 		}
 	})
 
-	t.Run("cross-wire mix exports both channels", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "anthropic:\n"+
-			"  url: https://proxy.example\n"+
-			"  key: sk-ant-test\n"+
-			"  model: claude-opus-5\n"+
-			"provider:\n"+
-			"  type: openai\n"+
-			"  url: https://selfhost.example/v1\n"+
-			"  key: sk-oa-test\n"+
-			"  model: gpt-test\n"+
-			"  timeout_ms: 900000\n"))
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-		want := []string{
-			"ANTHROPIC_BASE_URL=https://proxy.example",
-			"ANTHROPIC_API_KEY=sk-ant-test",
-			"ANTHROPIC_MODEL=claude-opus-5",
-			"OPENAI_BASE_URL=https://selfhost.example/v1",
-			"OPENAI_API_KEY=sk-oa-test",
-			"OPENAI_MODEL=gpt-test",
-			"OPENAI_API_BASE=https://selfhost.example/v1",
-			"API_TIMEOUT_MS=900000",
-		}
-		if env := cfg.AgentEnv(); !slices.Equal(env, want) {
-			t.Errorf("AgentEnv() = %v, want %v", env, want)
+	t.Run("anthropic-typed provider rejects sampler knobs", func(t *testing.T) {
+		_, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  top_p: 0.9\n"))
+		if err == nil || !strings.Contains(err.Error(), "sampler knobs") {
+			t.Errorf("Load(anthropic provider with sampler) error = %v, want the wire-mismatch rejection", err)
 		}
 	})
 }
@@ -4218,11 +4006,11 @@ func TestRenderYAMLProvider(t *testing.T) {
 		t.Fatalf("RenderYAML: %v", err)
 	}
 
-	// The section sits between openai: and fallback:, fields in struct
+	// The section sits between temporal: and fallback:, fields in struct
 	// order, the key unredacted by design.
 	prev := -1
 	for _, key := range []string{
-		"openai:", "provider:", "type: openai", "url: https://oai.example.com",
+		"temporal:", "provider:", "type: openai", "url: https://oai.example.com",
 		"key: sk-prov", "model: gpt-x", "timeout_ms: 60000",
 		"context_tokens: 4096", "max_output_tokens: 512", "top_p: 0.9", "fallback:",
 	} {
@@ -4445,11 +4233,11 @@ func TestLoadMid(t *testing.T) {
 // the same way a missing endpoint does, while claude and hands stay
 // indifferent to the model's absence.
 func TestAgentWireConflict(t *testing.T) {
-	anthURL := AnthropicConfig{URL: "https://a.example", Key: "sk-a"}
-	anthKey := AnthropicConfig{Key: "sk-a"}
-	openURL := OpenAIConfig{URL: "https://o.example/v1", Key: "sk-o", Model: "gpt-x"}
-	openURLNoModel := OpenAIConfig{URL: "https://o.example/v1", Key: "sk-o"}
-	openKey := OpenAIConfig{Key: "sk-o"}
+	anthURL := &ProviderConfig{Type: FallbackTypeAnthropic, URL: "https://a.example", Key: "sk-a"}
+	anthKey := &ProviderConfig{Type: FallbackTypeAnthropic, Key: "sk-a"}
+	openURL := &ProviderConfig{Type: FallbackTypeOpenAI, URL: "https://o.example/v1", Key: "sk-o", Model: "gpt-x"}
+	openURLNoModel := &ProviderConfig{Type: FallbackTypeOpenAI, URL: "https://o.example/v1", Key: "sk-o"}
+	openKey := &ProviderConfig{Type: FallbackTypeOpenAI, Key: "sk-o"}
 
 	postures := []struct {
 		name string
@@ -4458,15 +4246,11 @@ func TestAgentWireConflict(t *testing.T) {
 		unserved []string
 	}{
 		{"an all-unset config is the ambient posture", Config{}, nil},
-		{"an openai url as the only serving endpoint", Config{OpenAI: openURL}, []string{"claude"}},
-		{"a model-less openai url half-serves the wire", Config{OpenAI: openURLNoModel}, []string{"claude", "pi", "codex", "opencode", "aider"}},
-		{"an anthropic url as the only serving endpoint", Config{Anthropic: anthURL}, []string{"pi", "codex", "opencode", "aider"}},
-		{"an anthropic key alone serves the public base", Config{Anthropic: anthKey}, nil},
-		{"an openai key alone serves nothing", Config{OpenAI: openKey}, nil},
-		{"both channels served", Config{Anthropic: anthURL, OpenAI: openURL}, nil},
-		{"an anthropic url beside a model-less openai url serves claude alone", Config{Anthropic: anthURL, OpenAI: openURLNoModel}, []string{"pi", "codex", "opencode", "aider"}},
-		{"an openai url beside an anthropic key serves both wires", Config{Anthropic: anthKey, OpenAI: openURL}, nil},
-		{"an anthropic url beside an openai key still leaves the openai-wire agents unserved", Config{Anthropic: anthURL, OpenAI: openKey}, []string{"pi", "codex", "opencode", "aider"}},
+		{"an openai url as the only serving endpoint", Config{Provider: openURL}, []string{"claude"}},
+		{"a model-less openai url half-serves the wire", Config{Provider: openURLNoModel}, []string{"claude", "pi", "codex", "opencode", "aider"}},
+		{"an anthropic url as the only serving endpoint", Config{Provider: anthURL}, []string{"pi", "codex", "opencode", "aider"}},
+		{"an anthropic key alone serves the public base", Config{Provider: anthKey}, nil},
+		{"an openai key alone serves nothing", Config{Provider: openKey}, nil},
 	}
 	agents := []string{"claude", "pi", "codex", "opencode", "aider", "hands"}
 	for _, p := range postures {
@@ -4493,15 +4277,15 @@ func TestAgentWireConflict(t *testing.T) {
 	}
 
 	// Each arm's refusal names the wire that cannot serve and the remedy.
-	if err := (Config{OpenAI: openURL}).AgentWireConflict("claude"); err == nil ||
+	if err := (Config{Provider: openURL}).AgentWireConflict("claude"); err == nil ||
 		!strings.Contains(err.Error(), "OpenAI-wire") || !strings.Contains(err.Error(), "anthropic") {
 		t.Errorf("claude refusal = %v, want it to name the OpenAI wire and the anthropic remedy", err)
 	}
-	if err := (Config{Anthropic: anthURL}).AgentWireConflict("opencode"); err == nil ||
+	if err := (Config{Provider: anthURL}).AgentWireConflict("opencode"); err == nil ||
 		!strings.Contains(err.Error(), "anthropic wire") || !strings.Contains(err.Error(), "openai") {
 		t.Errorf("opencode refusal = %v, want it to name the anthropic wire and the openai remedy", err)
 	}
-	if err := (Config{OpenAI: openURLNoModel}).AgentWireConflict("aider"); err == nil ||
+	if err := (Config{Provider: openURLNoModel}).AgentWireConflict("aider"); err == nil ||
 		!strings.Contains(err.Error(), "url without a model") || !strings.Contains(err.Error(), "provider.model") {
 		t.Errorf("aider refusal = %v, want it to name the half-specified channel and the provider.model remedy", err)
 	}
@@ -4530,19 +4314,6 @@ func TestAgentWireConflict(t *testing.T) {
 		for _, agent := range []string{"pi", "codex", "opencode", "aider"} {
 			if err := cfg.AgentWireConflict(agent); err != nil {
 				t.Errorf("AgentWireConflict(%s, fully specified openai-typed provider) = %v, want nil", agent, err)
-			}
-		}
-
-		// The model requirement reads the resolved channel, not the
-		// provider section alone: a legacy openai.model survives the
-		// per-field merge and completes a model-less provider url.
-		cfg, err = Load(writeConfig(t, "openai:\n  model: legacy-m\nprovider:\n  type: openai\n  url: https://oa.example/v1\n  key: k\n"))
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-		for _, agent := range []string{"pi", "codex", "opencode", "aider"} {
-			if err := cfg.AgentWireConflict(agent); err != nil {
-				t.Errorf("AgentWireConflict(%s, provider url over legacy openai.model) = %v, want nil", agent, err)
 			}
 		}
 
@@ -5027,7 +4798,7 @@ func TestAgentsListIncludesHands(t *testing.T) {
 // and an agent whose rounds never read the relay's staged URL.
 func TestLoadMaxRequestsPerMinuteValidation(t *testing.T) {
 	for _, agent := range []string{"pi", "opencode"} {
-		ok := "agent: " + agent + "\nmax_requests_per_minute: 15\nopenai:\n  url: http://127.0.0.1:11434/v1\n  model: m\n"
+		ok := "agent: " + agent + "\nmax_requests_per_minute: 15\nprovider:\n  type: openai\n  url: http://127.0.0.1:11434/v1\n  model: m\n"
 		if _, err := Load(writeConfig(t, ok)); err != nil {
 			t.Fatalf("Load (%s + openai url): %v", agent, err)
 		}
@@ -5035,7 +4806,7 @@ func TestLoadMaxRequestsPerMinuteValidation(t *testing.T) {
 	for _, yc := range []struct{ name, yaml, want string }{
 		{"negative", "agent: pi\nmax_requests_per_minute: -1\n", "must not be negative"},
 		{"no openai url", "agent: pi\nmax_requests_per_minute: 15\n", "no openai url"},
-		{"non-relay agent", "agent: claude\nmax_requests_per_minute: 15\nopenai:\n  url: http://127.0.0.1:11434/v1\n  model: m\n", "only pi rounds"},
+		{"non-relay agent", "agent: claude\nmax_requests_per_minute: 15\nprovider:\n  type: openai\n  url: http://127.0.0.1:11434/v1\n  model: m\n", "only pi rounds"},
 	} {
 		_, err := Load(writeConfig(t, yc.yaml))
 		if err == nil || !strings.Contains(err.Error(), "max_requests_per_minute") || !strings.Contains(err.Error(), yc.want) {

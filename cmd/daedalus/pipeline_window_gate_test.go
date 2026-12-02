@@ -36,7 +36,7 @@ func TestContinuePipelineWindowGate(t *testing.T) {
 		cfg := serveContinueFake(t, fake)
 		// The staged window exactly backs the reserve alone: any prompt
 		// leaves the output budget at or below the floor the gate refuses.
-		cfg.Anthropic = config.AnthropicConfig{ContextTokens: 4096}
+		cfg.Provider = &config.ProviderConfig{Type: config.FallbackTypeAnthropic, ContextTokens: 4096}
 
 		err := continuePipeline(cfg, "wf", prompt, true)
 		if err == nil {
@@ -73,7 +73,7 @@ func TestContinuePipelineWindowGate(t *testing.T) {
 			"wf": {startedInputEvent(t, prior(repo))},
 		}}
 		cfg := serveContinueFake(t, fake)
-		cfg.Anthropic = config.AnthropicConfig{ContextTokens: 200000}
+		cfg.Provider = &config.ProviderConfig{Type: config.FallbackTypeAnthropic, ContextTokens: 200000}
 
 		captureStdout(t, func() {
 			if err := continuePipeline(cfg, "wf", prompt, true); err != nil {

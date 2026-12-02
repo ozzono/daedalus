@@ -665,10 +665,10 @@ earlier init wrote, so to hold two slices pass both profiles in one call
 
   prompt   The prompt: block — project-wise prompt overrides, a directory
            of replacement prompts resolved and validated at worker startup.
-  slim     The self-hosted-LLM slice for the aider/pi agents: the slim:
-           block, the openai: block, and anthropic's context_tokens and
-           max_output_tokens. The base always keeps agent, thinking, and
-           max_concurrent_agent_runs, so the file stands alone.
+   slim     The self-hosted-LLM slice for the aider/pi agents: the slim:
+            block with slim.planner, slim.parser, and slim.final_review.
+            The base always keeps agent, thinking, and
+            max_concurrent_agent_runs, so the file stands alone.
 
 "daedalus init prompt <dir>" — a second word naming no profile — scaffolds
 the prompt-override directory <dir> instead: every prompt's current
@@ -716,18 +716,17 @@ CONFIGURATION REFERENCE
                         Jailed-agent rounds this worker runs at once; further
                         rounds queue (default 2; slim.enabled: true forces 1)
   slim                  Slim mode section for small self-hosted models
-                        (aider/pi): enabled: true gives one jailed-agent
-                        round at a time (no two provider requests in
-                        flight) and aider's weak/editor models pinned to
-                        AIDER_MODEL under DAEDALUS_SLIM; parser_model, when
-                        set, starts the worker's loopback tool-call relay,
-                        which lifts text-encoded tool calls into the native
-                        wire pi executes (the parser model is resolved
-                        against the openai-channel upstream — the provider
-                        section's url when its type is openai, else
-                        openai.url); the per-model
-                        limits stay operator-side — see config-example.yaml
-                        for the per-agent prerequisites
+                         (aider/pi): enabled: true gives one jailed-agent
+                         round at a time (no two provider requests in
+                         flight) and aider's weak/editor models pinned to
+                         AIDER_MODEL under DAEDALUS_SLIM; slim.parser, when
+                         set, starts the worker's loopback tool-call relay,
+                         which lifts text-encoded tool calls into the native
+                         wire pi executes (the parser model is resolved
+                         against slim.parser.url falling back to the
+                         provider's serving url); the per-model
+                         limits stay operator-side — see config-example.yaml
+                         for the per-agent prerequisites
   mid                   Mid-tier mode for capable remote models on the
                         deployment's own provider channel (either wire):
                         requires verdict_repair (marker-less review
@@ -825,36 +824,6 @@ CONFIGURATION REFERENCE
                         "test" or carries the "-test" suffix — suite
                         queues derive from it (shared_test_queue) and must
                         never collide with a main queue.
-  anthropic.url         Anthropic API base URL (default https://api.anthropic.com)
-  anthropic.key         Anthropic API key (optional — skipped if unset)
-  anthropic.model       Model for the jailed agent (agent default if unset)
-  anthropic.heartbeat_model
-                        Small/fast model for tiny prompts, exported as
-                        ANTHROPIC_DEFAULT_HAIKU_MODEL and used by the
-                        "worker status" probe (agent default if unset)
-  anthropic.timeout_ms  Agent API timeout in ms, exported as API_TIMEOUT_MS
-                        (default 3000000 = 50 minutes)
-  anthropic.context_tokens
-                        Jailed agent context window in tokens: exported as
-                        CLAUDE_CODE_MAX_CONTEXT_TOKENS for claude, and the
-                        input side of aider's staged model metadata;
-                        ignored by opencode/pi/codex (0 = agent default)
-  anthropic.max_output_tokens
-                        Jailed agent completion cap in tokens: re-exported
-                        as CLAUDE_CODE_MAX_OUTPUT_TOKENS for claude, and
-                        both sides of the 8192 constant in aider's staged
-                        model metadata; ignored by opencode/pi/codex (0 =
-                        aider constant / agent API default)
-  openai.top_p/presence_penalty/top_k/min_p/repetition_penalty
-                        Sampler knobs for rounds served by the openai
-                        section, consumed by aider's staged model settings
-                        (top_k/min_p ride extra_body); pi ignores them
-                        until its passthrough is probed (0 = omitted from
-                        the request entirely)
-  openai.url/key/model  Optional OpenAI settings injected into the agent
-                        environment; aider and codex rounds consume the
-                        section directly (aider via --model openai/<model>,
-                        codex via per-invocation -c overrides)
   provider              Wire-agnostic primary provider (the preferred
                         section): type (required — anthropic or openai;
                         missing or unknown is a load error) selects the wire
@@ -868,21 +837,19 @@ CONFIGURATION REFERENCE
                         names the "worker status" probe's wire shape.
                         Per-field precedence (role
                         overrides > provider > legacy): a field the provider
-                        section sets wins over the legacy sections', an
-                        unset one falls through to the legacy value; the
-                        legacy anthropic:/openai: sections are compatibility
-                        and keep working unchanged
+                         section sets wins; an unset one leaves the legacy
+                         value; provider: is the only source — there are no
+                         legacy anthropic:/openai: sections.
   provider.managed_key  Enroll this wire in the host's managed key pool
-                        (the metrics daemon juggles a set of enrolled keys
-                        instead of this section's own; the same field
-                        exists on the legacy anthropic:/openai: sections):
-                        "" off (default), "pool" rides the pool's
-                        assignments, any other value pins the wire to the
-                        pool entry of that alias — that entry always, never
-                        rerouted. A managed section carries no key or url
-                        of its own (the pool entries own both — setting
-                        them together is a load error), and the pool needs
-                        the metrics relay enabled (also a load error).
+                         (the metrics daemon juggles a set of enrolled keys
+                         instead of this section's own): "" off (default),
+                         "pool" rides the pool's assignments, any other value
+                         pins the wire to the pool entry of that alias — that
+                         entry always, never rerouted. A managed section
+                         carries no key or url of its own (the pool entries
+                         own both — setting them together is a load error),
+                         and the pool needs the metrics relay enabled (also a
+                         load error).
                         top-level priority orders this deployment's waits;
                         per-entry quota fields (provider, refresh window
                         and time) are set per entry on the dash's keys

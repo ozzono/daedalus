@@ -1028,7 +1028,6 @@ func TestRunJailedAiderWireThinking(t *testing.T) {
 		envVal  string
 	}{
 		{"garbage value stages nothing", config.OpenAIThinkingEnv, "nope"},
-		{"the reviewer knob never arms a dev round", config.ReviewerThinkingEnv, "off"},
 		{"unset stages nothing", "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {

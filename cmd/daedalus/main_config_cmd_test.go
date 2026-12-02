@@ -13,7 +13,7 @@ import (
 // unredacted), absent fields empty rather than filled with defaults.
 func TestConfigCommand(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	doc := "agent: pi\ntests_timeout: 45m\nanthropic:\n  key: sk-secret\n"
+	doc := "agent: pi\ntests_timeout: 45m\nprovider:\n  type: anthropic\n  key: sk-secret\n"
 	if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
 		t.Fatal(err)
 	}

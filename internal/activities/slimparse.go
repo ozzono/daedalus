@@ -48,9 +48,11 @@ func salvageBudget(timeout time.Duration) time.Duration {
 }
 
 // SlimParseSalvageActivity dials the slim parse seat — the parser model
-// (slim.parser_model, exported as DAEDALUS_SLIM_PARSER_MODEL) at the
-// openai channel's upstream (OPENAI_API_BASE / OPENAI_BASE_URL, the same
-// endpoint the jailed rounds' staged base URLs name) — with one
+// (slim.parser.model, exported as DAEDALUS_SLIM_PARSER_MODEL) at the
+// parser endpoint (slim.parser.url, exported as DAEDALUS_SLIM_PARSER_URL,
+// falling back to the provider's serving url OPENAI_API_BASE /
+// OPENAI_BASE_URL) with the parser key (slim.parser.key, exported as
+// DAEDALUS_SLIM_PARSER_KEY, falling back to OPENAI_API_KEY) — with one
 // non-streaming chat completion and returns its reply. The layer is
 // fail-open by contract: an unconfigured seat, an unreachable endpoint, a
 // non-200, a decode failure, or an empty answer all return OK=false with a
@@ -60,9 +62,16 @@ func salvageBudget(timeout time.Duration) time.Duration {
 // at exactly one per run (the verdict-repair layer's posture).
 func SlimParseSalvageActivity(ctx context.Context, in SlimParseSalvageInput) (SlimParseSalvageOutput, error) {
 	model := os.Getenv(config.SlimParserModelEnv)
-	base := os.Getenv("OPENAI_API_BASE")
+	base := os.Getenv(config.SlimParserURLEnv)
 	if base == "" {
-		base = os.Getenv("OPENAI_BASE_URL")
+		base = os.Getenv("OPENAI_API_BASE")
+		if base == "" {
+			base = os.Getenv("OPENAI_BASE_URL")
+		}
+	}
+	key := os.Getenv(config.SlimParserKeyEnv)
+	if key == "" {
+		key = os.Getenv("OPENAI_API_KEY")
 	}
 	if in.Prompt == "" || model == "" || base == "" {
 		return SlimParseSalvageOutput{}, nil
@@ -96,7 +105,7 @@ func SlimParseSalvageActivity(ctx context.Context, in SlimParseSalvageInput) (Sl
 		return SlimParseSalvageOutput{}, nil
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key := os.Getenv("OPENAI_API_KEY"); key != "" {
+	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := http.DefaultClient.Do(req)

@@ -4,12 +4,12 @@
 // text fallback), while qwen2.5-coder-class models emit them as fenced
 // JSON in the message content with tool_calls null — so served rounds
 // complete with zero file changes. The relay sits between the jailed pi
-// round and the openai section's upstream: a tool-bearing
+	// round and the provider's upstream: a tool-bearing
 // POST .../chat/completions is buffered and inspected; every other
 // request is streamed through verbatim. When the upstream's answer is a
-// single fenced-or-bare JSON object naming one of the request's own tools
-// with an object arguments value, the parser model (slim.parser_model,
-// ollama structured output, 60s bound) normalizes the arguments against
+	// single fenced-or-bare JSON object naming one of the request's own tools
+	// with an object arguments value, the parser model (slim.parser,
+	// ollama structured output, 60s bound) normalizes the arguments against
 // the tool's schema and pi receives a synthetic single-delta tool_calls
 // stream. Everything else replays the upstream bytes untouched, and every
 // lift failure degrades to that passthrough — fail-open, no new workflow
@@ -109,7 +109,13 @@ func (l *rateLimiter) wait(ctx context.Context) error {
 // serves until Close or process exit.
 type Relay struct {
 	upstream *url.URL
-	// parserModel is slim.parser_model — the model asked to normalize
+	// parserURL is slim.parser.url — the endpoint the parser call dials.
+	// Empty falls back to the upstream (the openai channel's url).
+	parserURL string
+	// parserKey is slim.parser.key — the bearer key the parser call sends.
+	// Empty means the forwarded request's own key is cloned.
+	parserKey string
+	// parserModel is slim.parser.model — the model asked to normalize
 	// lifted arguments, resolved against the same upstream pi dials. Empty
 	// disables the lift entirely: the relay is then a pure forwarder (the
 	// rate-cap and request-hygiene case) and a text-encoded tool call
@@ -126,12 +132,16 @@ type Relay struct {
 	listener  net.Listener
 }
 
-// Start parses the upstream URL (the openai section's url — scheme and
+// Start parses the upstream URL (the openai channel's upstream — scheme and
 // host are what the relay forwards to; the path prefix is preserved
 // end-to-end, see URL) and serves the relay on a fresh 127.0.0.1 port.
-// maxPerMinute, when positive, paces upstream-bound completions requests
-// through a sliding one-minute window; zero means unthrottled.
-func Start(upstreamURL, parserModel string, maxPerMinute int) (*Relay, error) {
+// parserURL and parserKey are slim.parser's url/key: parserURL empty falls
+// back to the upstream; parserKey empty means the parser call clones the
+// forwarded request's key. parserModel is slim.parser.model — empty
+// disables the lift entirely. maxPerMinute, when positive, paces
+// upstream-bound completions requests through a sliding one-minute window;
+// zero means unthrottled.
+func Start(upstreamURL, parserURL, parserKey, parserModel string, maxPerMinute int) (*Relay, error) {
 	u, err := url.Parse(upstreamURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse upstream url: %w", err)
@@ -145,6 +155,8 @@ func Start(upstreamURL, parserModel string, maxPerMinute int) (*Relay, error) {
 	}
 	r := &Relay{
 		upstream:    u,
+		parserURL:   parserURL,
+		parserKey:   parserKey,
 		parserModel: parserModel,
 		transport:   http.DefaultTransport,
 		listener:    ln,
@@ -673,17 +685,28 @@ func (r *Relay) parserCall(req *http.Request, completionsPath string, tool toolS
 			return nil, err
 		}
 	}
+	// The parser dials the resolved parser endpoint: slim.parser.url when
+	// set, else the upstream (the openai channel's url).
+	parserHost := r.upstream
+	if r.parserURL != "" {
+		if pu, err := url.Parse(r.parserURL); err == nil && pu.Scheme != "" && pu.Host != "" {
+			parserHost = pu
+		}
+	}
 	up, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		r.upstream.Scheme+"://"+r.upstream.Host+completionsPath, bytes.NewReader(reqBody))
+		parserHost.Scheme+"://"+parserHost.Host+completionsPath, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
-	// The parser dial is authenticated exactly like the forwarded leg:
-	// the request's own headers carry the key pi sent (a keyed upstream
-	// would 401 the parser call and silently disable every lift), and
-	// Accept-Encoding is pinned to identity for the same
-	// any-transport-invariant reason as roundTrip.
+	// The parser dial is authenticated with slim.parser.key when set — it
+	// overrides the cloned forwarded request's key — else the forwarded
+	// request's own key is cloned (a keyed upstream would 401 the parser
+	// call and silently disable every lift). Accept-Encoding is pinned to
+	// identity for the same any-transport-invariant reason as roundTrip.
 	up.Header = req.Header.Clone()
+	if r.parserKey != "" {
+		up.Header.Set("Authorization", "Bearer "+r.parserKey)
+	}
 	up.Header.Set("Content-Type", "application/json")
 	up.Header.Set("Accept-Encoding", "identity")
 	resp, err := r.transport.RoundTrip(up)

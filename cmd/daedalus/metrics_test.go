@@ -1228,8 +1228,8 @@ func TestRunWorkerMetricsEnvExports(t *testing.T) {
 	if err := runWorker(config.Config{
 		WorkerID: "w-metrics",
 		Metrics:  config.MetricsConfig{Enabled: boolPtr(true), RelayPort: port},
-		Slim:     config.SlimConfig{Enabled: true, ParserModel: "qwen2.5-coder:3b-parser"},
-		OpenAI:   config.OpenAIConfig{URL: "https://o.example/v1"},
+		Slim:     config.SlimConfig{Enabled: true, Parser: config.SlimParserConfig{Model: "qwen2.5-coder:3b-parser"}},
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "https://o.example/v1"},
 	}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 	}
@@ -1368,7 +1368,7 @@ func TestMetricsRegisterManagedEnrollment(t *testing.T) {
 		cfg := config.Config{
 			WorkerID: "w-pool",
 			Temporal: config.TemporalConfig{TaskQueue: "q7"},
-			OpenAI:   config.OpenAIConfig{ManagedKey: "team-b"},
+			Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, ManagedKey: "team-b"},
 			Priority: 1,
 		}
 		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
@@ -1474,17 +1474,16 @@ func TestRunWorkerManagedWiresEnv(t *testing.T) {
 	defer srv.Close()
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
 
-	// The enrolled wires export in the fixed wire order.
+	// The enrolled wire exports in the fixed wire order.
 	if err := runWorker(config.Config{
 		WorkerID: "w-managed",
-		Provider: &config.ProviderConfig{Type: "anthropic", ManagedKey: "pool"},
-		OpenAI:   config.OpenAIConfig{ManagedKey: "team-b"},
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeAnthropic, ManagedKey: "pool"},
 		Metrics:  config.MetricsConfig{Enabled: boolPtr(true), RelayPort: port},
 	}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 	}
-	if got, want := os.Getenv(config.ManagedWiresEnv), "anthropic,openai"; got != want {
-		t.Errorf("%s = %q, want %q (both wires, fixed order)", config.ManagedWiresEnv, got, want)
+	if got, want := os.Getenv(config.ManagedWiresEnv), "anthropic"; got != want {
+		t.Errorf("%s = %q, want %q (the enrolled wire)", config.ManagedWiresEnv, got, want)
 	}
 
 	// A config that enrolls nothing unsets it over a stale export.

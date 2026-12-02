@@ -18,7 +18,7 @@ func TestWireGateRunWiring(t *testing.T) {
 
 	t.Run("an openai-only config refuses the default agent", func(t *testing.T) {
 		cfg := filepath.Join(t.TempDir(), "config.yaml")
-		if err := os.WriteFile(cfg, []byte("agent: claude\nopenai:\n  url: https://o.example/v1\n"), 0o644); err != nil {
+		if err := os.WriteFile(cfg, []byte("agent: claude\nprovider:\n  type: openai\n  url: https://o.example/v1\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		stdout, stderr, code := runMainIn(t, "", "-c", cfg, "run", missingRepo, "42", "fix the parser")
@@ -41,7 +41,7 @@ func TestWireGateRunWiring(t *testing.T) {
 		// -cli opencode override cannot take that wire, and the gate answers
 		// to the override.
 		cfg := filepath.Join(t.TempDir(), "config.yaml")
-		if err := os.WriteFile(cfg, []byte("agent: claude\nanthropic:\n  url: https://a.example\n"), 0o644); err != nil {
+		if err := os.WriteFile(cfg, []byte("agent: claude\nprovider:\n  type: anthropic\n  url: https://a.example\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		_, stderr, code := runMainIn(t, "", "-c", cfg, "-cli", "opencode", "run", missingRepo, "42", "fix the parser")
@@ -55,7 +55,7 @@ func TestWireGateRunWiring(t *testing.T) {
 
 	t.Run("an agent the served wire takes is never refused", func(t *testing.T) {
 		cfg := filepath.Join(t.TempDir(), "config.yaml")
-		if err := os.WriteFile(cfg, []byte("agent: opencode\nopenai:\n  url: https://o.example/v1\n  model: m\n"), 0o644); err != nil {
+		if err := os.WriteFile(cfg, []byte("agent: opencode\nprovider:\n  type: openai\n  url: https://o.example/v1\n  model: m\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		_, stderr, code := runMainIn(t, "", "-c", cfg, "run", missingRepo, "42", "fix the parser")

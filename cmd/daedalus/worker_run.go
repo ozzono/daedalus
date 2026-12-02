@@ -150,22 +150,6 @@ func runWorker(cfg config.Config, workerType string) error {
 			return fmt.Errorf("unset %s: %w", config.VerdictRepairKeyEnv, err)
 		}
 	}
-	// The reviewer section's model override rides the same channel as the
-	// endpoint override above, but as literal Setenv sites here rather
-	// than an AgentEnv key family: AgentEnv's key-site scan is a pinned
-	// exact count, so a new family would fail it. Set only when configured
-	// — absent means reviewers request the serving section's model — and
-	// unset symmetrically (the thinking toggles' shape below), so a stale
-	// shell export cannot retarget a config that says nothing even on the
-	// foreground path, where no daemon spawn scrub
-	// (config.ProviderEnvVars) runs.
-	if m := cfg.Reviewer.Model; m != "" {
-		if err := os.Setenv("DAEDALUS_REVIEWER_MODEL", m); err != nil {
-			return fmt.Errorf("set DAEDALUS_REVIEWER_MODEL: %w", err)
-		}
-	} else if err := os.Unsetenv("DAEDALUS_REVIEWER_MODEL"); err != nil {
-		return fmt.Errorf("unset DAEDALUS_REVIEWER_MODEL: %w", err)
-	}
 	// The jailed agent selection travels the same channel: activities read
 	// DAEDALUS_AGENT when building the ai-jail command line.
 	if err := os.Setenv("DAEDALUS_AGENT", cfg.Agent); err != nil {
@@ -198,16 +182,31 @@ func runWorker(cfg config.Config, workerType string) error {
 		return fmt.Errorf("unset DAEDALUS_SLIM: %w", err)
 	}
 	// The slim parser seat rides the same channel: the parse-salvage
-	// activity reads DAEDALUS_SLIM_PARSER_MODEL when it transcribes a
-	// no-delivery parse round's captured prose (slim.parser_model; the dial
-	// goes to the openai channel's upstream, already exported by AgentEnv
-	// above). Set only when configured — absent means the salvage layer
-	// never fires and a no-delivery parse kill parks as before — and unset
-	// symmetrically (both in the daemon spawn scrub,
-	// config.WorkerEnvVars), so a stale shell export cannot arm a config
-	// that says nothing, on the foreground path too.
-	if cfg.Slim.ParserModel != "" {
-		if err := os.Setenv(config.SlimParserModelEnv, cfg.Slim.ParserModel); err != nil {
+	// activity reads DAEDALUS_SLIM_PARSER_URL/KEY/MODEL when it
+	// transcribes a no-delivery parse round's captured prose (slim.parser;
+	// url/key fall back to provider's serving url/key, the model falls
+	// back to DAEDALUS_SLIM_PARSER_MODEL as today). Set only when
+	// configured — absent means the salvage layer never fires and a
+	// no-delivery parse kill parks as before — and unset symmetrically
+	// (both in the daemon spawn scrub, config.WorkerEnvVars), so a stale
+	// shell export cannot arm a config that says nothing, on the foreground
+	// path too.
+	if cfg.Slim.Parser.URL != "" {
+		if err := os.Setenv(config.SlimParserURLEnv, cfg.Slim.Parser.URL); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimParserURLEnv, err)
+		}
+	} else if err := os.Unsetenv(config.SlimParserURLEnv); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimParserURLEnv, err)
+	}
+	if cfg.Slim.Parser.Key != "" {
+		if err := os.Setenv(config.SlimParserKeyEnv, cfg.Slim.Parser.Key); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimParserKeyEnv, err)
+		}
+	} else if err := os.Unsetenv(config.SlimParserKeyEnv); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimParserKeyEnv, err)
+	}
+	if cfg.Slim.Parser.Model != "" {
+		if err := os.Setenv(config.SlimParserModelEnv, cfg.Slim.Parser.Model); err != nil {
 			return fmt.Errorf("set %s: %w", config.SlimParserModelEnv, err)
 		}
 	} else if err := os.Unsetenv(config.SlimParserModelEnv); err != nil {
@@ -400,7 +399,7 @@ func runWorker(cfg config.Config, workerType string) error {
 				upstream = staged
 			}
 		}
-		r, err := toolrelay.Start(upstream, cfg.Slim.ParserModel, cfg.MaxRequestsPerMinute)
+		r, err := toolrelay.Start(upstream, cfg.Slim.Parser.URL, cfg.Slim.Parser.Key, cfg.Slim.Parser.Model, cfg.MaxRequestsPerMinute)
 		if err != nil {
 			return fmt.Errorf("start tool relay: %w", err)
 		}
@@ -419,8 +418,8 @@ func runWorker(cfg config.Config, workerType string) error {
 	// translated per agent to pi/aider/claude's own off lever); unset or
 	// true means no agent gets any thinking signal and each follows its
 	// own default. The wire-level per-role signals below
-	// (DAEDALUS_OPENAI_THINKING / DAEDALUS_REVIEWER_THINKING, from the
-	// openai and reviewer sections' disable_thinking) are the staged-onto-
+	// (DAEDALUS_OPENAI_THINKING, from the provider section's
+	// disable_thinking) are the staged-onto-
 	// the-request counterpart. Unset symmetrically, for the same
 	// stale-export reason as DAEDALUS_SLIM above.
 	if cfg.ThinkingDisabled() {
@@ -447,21 +446,14 @@ func runWorker(cfg config.Config, workerType string) error {
 	} else if err := os.Unsetenv("DAEDALUS_OPENAI_THINKING"); err != nil {
 		return fmt.Errorf("unset DAEDALUS_OPENAI_THINKING: %w", err)
 	}
-	if cfg.Reviewer.DisableThinking {
-		if err := os.Setenv("DAEDALUS_REVIEWER_THINKING", "off"); err != nil {
-			return fmt.Errorf("set DAEDALUS_REVIEWER_THINKING: %w", err)
-		}
-	} else if err := os.Unsetenv("DAEDALUS_REVIEWER_THINKING"); err != nil {
-		return fmt.Errorf("unset DAEDALUS_REVIEWER_THINKING: %w", err)
-	}
-	// The per-role provider overrides (the dev and final_reviewer sections,
-	// plus the reviewer section's context window) ride the same env-only
+	// The per-role provider overrides (the dev section, plus the
+	// reviewer endpoint chain resolved per round) ride the same env-only
 	// channel, one loop for the whole family — a literal site per var would
 	// only restate config.RoleOverrideEnvVars. Every var is exported only
 	// when its field is set (the unset case is as load-bearing as the set
 	// one: absent means that role's rounds resolve down the fallback chain
-	// — final reviewer → reviewer → serving — exactly as before), and unset
-	// symmetrically with the rest of the scrub set, so a stale shell export
+	// — reviewer → serving — exactly as before), and unset symmetrically
+	// with the rest of the scrub set, so a stale shell export
 	// can never retarget a config that says nothing. The jailed-round
 	// builder resolves per round (activities.reviewerEnv / devEnv /
 	// wireThinkingEnv).

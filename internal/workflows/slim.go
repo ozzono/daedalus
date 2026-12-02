@@ -48,7 +48,7 @@ const maxSlimStepRounds = 8
 //     conversation, so the model sees and corrects its previous reply);
 //     an unparseable second reply parks the run. A parse round killed on
 //     the deliver contract gets one automatic transcription pass by the
-//     parsing AI (slim.parser_model — the tool-parse salvage) before that
+//     parsing AI (slim.parser — the tool-parse salvage) before that
 //     park: a recovered queue continues the pipeline, stamped
 //     ParseSalvaged in the run memo; a not-recovered kill parks exactly
 //     as the unarmed path would have.
@@ -391,9 +391,9 @@ func (r *pipelineRun) salvageSlimParse(captured string, repair, targets bool) ([
 // sub-task's reviews are the run's terminal review — its worktree diff
 // carries every earlier sub-task's accepted work, so it alone sees the
 // cumulative diff of the whole plan — and they resolve as RoleFinalReview:
-// the final_reviewer provider group when configured, falling back to the
-// reviewer chain (see activities.reviewerEnv). Every earlier sub-task's
-// reviews resolve as the plain reviewer.
+// the provider.reviewer chain when slim.final_review is on (see
+// activities.reviewerEnv), else the serving provider directly. Every
+// earlier sub-task's reviews resolve as the plain reviewer.
 func (r *pipelineRun) slimStep(st template.SlimSubtask, index, total int, command string) error {
 	r.logger.Info("Slim subtask starting", "ID", st.ID, "Index", index, "Of", total, "Description", st.Description)
 	prompt, err := template.SlimStep(index, total, st)
