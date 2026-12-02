@@ -1488,7 +1488,7 @@ type Seat struct {
 	Name       string
 	Secret     string
 	BoundAlias string
-	RoleClass  string // "" (dev) or "reviewer"; the seat resolves within its class
+	RoleClass  string // legacy column: a seat's class is its bound key's, derived at request time — this value never shapes serving
 	Priority   int    // 1-3, the hold-queue order (default 1)
 	Enabled    bool
 	CreatedAt  time.Time
@@ -1512,24 +1512,9 @@ func (s *Store) PutSeat(st Seat) error {
 	default:
 		return fmt.Errorf("seat %q: role_class %q is dev or reviewer — any other value is refused", st.Name, st.RoleClass)
 	}
-	// The binding rides the seat's class: a reviewer-class seat binds
-	// reviewer entries, a dev-class seat dev ones (Q7=A). The one guard
-	// every write path routes through — the dash and the REST upsert both
-	// land here. A binding to an unknown alias stays the callers'
-	// existence check (PutSeat never owned it); the class read skips it.
-	if st.BoundAlias != "" {
-		var keyClass string
-		err := s.db.QueryRow(`SELECT role_class FROM managed_keys WHERE alias = ?`, st.BoundAlias).Scan(&keyClass)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			// existence is the callers' guard
-		case err != nil:
-			return fmt.Errorf("metricsrelay: seat %q: bound key read: %w", st.Name, err)
-		case !classMatches(&ManagedKey{RoleClass: keyClass}, st.RoleClass):
-			return fmt.Errorf("seat %q: a %s-class seat cannot bind %s-class key %q — bind within the seat's class",
-				st.Name, classWord(st.RoleClass), classWord(keyClass), st.BoundAlias)
-		}
-	}
+	// No binding class check: a seat has no class of its own — its bound
+	// key's class is the resolution class, derived at request time. The
+	// binding to an unknown alias stays the callers' existence check.
 	now := time.Now()
 	if st.UpdatedAt.IsZero() {
 		st.UpdatedAt = now
