@@ -70,6 +70,7 @@ type uiKeyAuth struct {
 type uiKeyRow struct {
 	Alias            string
 	Wire             string
+	Class            string // "dev" or "reviewer" — "" reads as dev
 	Host             string
 	KeyMasked        string
 	Tier             int
@@ -165,7 +166,12 @@ func (s *uiServer) keysView() uiKeysView {
 	if asg, err := s.mstore.Assignments(); err != nil {
 		log.Printf("dash: read assignments for the keys view: %v", err)
 	} else {
+		seen := map[string]bool{} // a worker holds one row per class — listed once
 		for _, a := range asg {
+			if seen[a.Alias+"\x00"+a.Worker] {
+				continue
+			}
+			seen[a.Alias+"\x00"+a.Worker] = true
 			workersByAlias[a.Alias] = append(workersByAlias[a.Alias], a.Worker)
 		}
 	}
@@ -209,9 +215,14 @@ func (s *uiServer) keysView() uiKeysView {
 		workers := workersByAlias[k.Alias]
 		bound := seatsByAlias[k.Alias]
 		status, badge := keyStatusOf(k, now)
+		class := k.RoleClass
+		if class != metricsrelay.ClassReviewer {
+			class = metricsrelay.ClassDev
+		}
 		row := uiKeyRow{
 			Alias:      k.Alias,
 			Wire:       k.Wire,
+			Class:      class,
 			Host:       urlHost(k.URL),
 			KeyMasked:  metricsrelay.MaskKey(k.Key),
 			Tier:       k.Tier,
@@ -471,9 +482,12 @@ func foldSeatUsage(entries []metricsrelay.Entry, prices map[string]modelPrice) m
 // The key material itself is never carried back out — only its mask, as
 // the password input's placeholder.
 type uiKeyForm struct {
-	Editing    bool
-	Alias      string
-	Wire       string
+	Editing bool
+	Alias   string
+	Wire    string
+	// Class is the key class select's value: "dev" (the default class)
+	// or "reviewer". Stored normalized — "" reads as dev everywhere.
+	Class      string
 	URL        string
 	KeyMasked  string
 	Models     string
@@ -526,11 +540,14 @@ type uiSeatForm struct {
 	Name       string
 	HasSecret  bool
 	BoundAlias string
-	Priority   int
-	Enabled    bool
-	Options    []uiBoundKeyOption
-	Errors     map[string]string
-	Err        string
+	// Class is the seat class select's value: "dev" or "reviewer" — the
+	// seat resolves (and binds) within its class.
+	Class    string
+	Priority int
+	Enabled  bool
+	Options  []uiBoundKeyOption
+	Errors   map[string]string
+	Err      string
 }
 
 // uiKeyTest is the Test button's result fragment (D18): the probe's
@@ -873,6 +890,10 @@ func (s *uiServer) keyFormFor(alias string) uiKeyForm {
 	form.Editing = true
 	form.Alias = k.Alias
 	form.Wire = k.Wire
+	form.Class = k.RoleClass
+	if form.Class != metricsrelay.ClassReviewer {
+		form.Class = metricsrelay.ClassDev
+	}
 	form.URL = k.URL
 	form.KeyMasked = metricsrelay.MaskKey(k.Key)
 	form.Models = strings.Join(k.Models, ", ")
@@ -910,8 +931,9 @@ func (s *uiServer) seatFormFor(name string) uiSeatForm {
 	form := uiSeatForm{
 		Priority: 1,
 		Enabled:  true,
+		Class:    metricsrelay.ClassDev,
 		Errors:   map[string]string{},
-		Options:  s.seatOptions(""),
+		Options:  s.seatOptions("", metricsrelay.ClassDev),
 	}
 	if name == "" || s.mstore == nil {
 		return form
@@ -924,16 +946,22 @@ func (s *uiServer) seatFormFor(name string) uiSeatForm {
 	form.Name = st.Name
 	form.HasSecret = st.Secret != ""
 	form.BoundAlias = st.BoundAlias
+	form.Class = st.RoleClass
+	if form.Class != metricsrelay.ClassReviewer {
+		form.Class = metricsrelay.ClassDev
+	}
 	form.Priority = st.Priority
 	form.Enabled = st.Enabled
-	form.Options = s.seatOptions(st.BoundAlias)
+	form.Options = s.seatOptions(st.BoundAlias, form.Class)
 	return form
 }
 
 // seatOptions lists the bound-key selector's rows: enabled, non-expired
-// entries (the re-bind block, D20 micro-gap ⑤), plus the seat's current
-// binding kept visible when it no longer qualifies — labeled with why.
-func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
+// entries of the seat's class (the re-bind block, D20 micro-gap ⑤, and
+// the class match — a seat binds within its own class), plus the seat's
+// current binding kept visible when it no longer qualifies — labeled
+// with why.
+func (s *uiServer) seatOptions(current, class string) []uiBoundKeyOption {
 	if s.mstore == nil {
 		return nil
 	}
@@ -949,7 +977,11 @@ func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
 		if k.Alias == current {
 			haveCurrent = true
 		}
-		eligible := k.Enabled && !k.Expired(now)
+		keyClass := k.RoleClass
+		if keyClass != metricsrelay.ClassReviewer {
+			keyClass = metricsrelay.ClassDev
+		}
+		eligible := k.Enabled && !k.Expired(now) && keyClass == class
 		if !eligible && k.Alias != current {
 			continue // the re-bind block: not offered for a new binding
 		}
@@ -958,6 +990,8 @@ func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
 			switch {
 			case k.Expired(now):
 				label += " · expired — current binding"
+			case keyClass != class:
+				label += " · " + keyClass + " class — current binding"
 			default:
 				label += " · disabled — current binding"
 			}
@@ -1022,6 +1056,7 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		Editing:            found,
 		Alias:              alias,
 		Wire:               req.FormValue("wire"),
+		Class:              strings.TrimSpace(req.FormValue("class")),
 		URL:                strings.TrimSpace(req.FormValue("url")),
 		Models:             req.FormValue("models"),
 		MaxWorkers:         strings.TrimSpace(req.FormValue("max_workers")),
@@ -1239,6 +1274,20 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 	default:
 		errs["wire"] = "pick a wire."
 	}
+	// The class select: dev (the default class) or reviewer. The decision
+	// wire is the Decision API entry's alone and cannot take the reviewer
+	// class — the store refuses it, and the form names it here.
+	switch form.Class {
+	case "", metricsrelay.ClassDev:
+		k.RoleClass = metricsrelay.ClassDev
+	case metricsrelay.ClassReviewer:
+		k.RoleClass = metricsrelay.ClassReviewer
+		if k.Wire == metricsrelay.WireDecision {
+			errs["class"] = "the Decision API entry (wire decision) cannot take the reviewer class."
+		}
+	default:
+		errs["class"] = "the class is dev or reviewer."
+	}
 	// The url's loud gate is the store's: a base path composes (BP-A), a
 	// query/fragment rides nowhere — PutKey refuses those, and the save
 	// renders its refusal as the form error.
@@ -1412,8 +1461,10 @@ func (s *uiServer) deleteKey(w http.ResponseWriter, req *http.Request) {
 		flash("read assignments: " + err.Error())
 		return
 	} else {
+		seen := map[string]bool{} // a worker holds one row per class — listed once
 		for _, a := range asg {
-			if a.Alias == alias {
+			if a.Alias == alias && !seen[a.Worker] {
+				seen[a.Worker] = true
 				workers = append(workers, a.Worker)
 			}
 		}
@@ -1749,11 +1800,20 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 		Name:       name,
 		HasSecret:  found && stored.Secret != "",
 		BoundAlias: strings.TrimSpace(req.FormValue("bound_alias")),
+		Class:      strings.TrimSpace(req.FormValue("class")),
 		Priority:   1,
 		Enabled:    req.FormValue("enabled") != "",
 		Errors:     map[string]string{},
-		Options:    s.seatOptions(strings.TrimSpace(req.FormValue("bound_alias"))),
 	}
+	switch form.Class {
+	case "", metricsrelay.ClassDev:
+		form.Class = metricsrelay.ClassDev
+	case metricsrelay.ClassReviewer:
+	default:
+		form.Errors["class"] = "the class is dev or reviewer."
+		form.Class = metricsrelay.ClassDev
+	}
+	form.Options = s.seatOptions(strings.TrimSpace(req.FormValue("bound_alias")), form.Class)
 	if prio, err := strconv.Atoi(strings.TrimSpace(req.FormValue("priority"))); err != nil || prio < 1 || prio > 3 {
 		form.Errors["priority"] = "the priority is 1, 2, or 3 — 1 is the default."
 	} else {
@@ -1765,14 +1825,21 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 		form.Errors["name"] = "the seat name may not contain '/'."
 	}
 	if form.BoundAlias != "" {
-		// The bound-key existence/disabled checks run only when a binding
-		// is submitted: a seat may bind no key at all (optional binding).
+		// The bound-key existence/disabled/class checks run only when a
+		// binding is submitted: a seat may bind no key at all (optional
+		// binding).
 		boundKey, boundFound, err := s.mstore.Key(form.BoundAlias)
+		boundClass := boundKey.RoleClass
+		if boundClass != metricsrelay.ClassReviewer {
+			boundClass = metricsrelay.ClassDev
+		}
 		switch {
 		case err != nil:
 			form.Errors["bound_alias"] = "read key: " + err.Error()
 		case !boundFound:
 			form.Errors["bound_alias"] = "seat " + form.Name + " cannot bind unknown key " + form.BoundAlias + "."
+		case boundClass != form.Class:
+			form.Errors["bound_alias"] = "key " + form.BoundAlias + " is " + boundClass + " class — a " + form.Class + "-class seat binds within its own class."
 		case !boundKey.Enabled || boundKey.Expired(time.Now()):
 			// The re-bind block (D20 micro-gap ⑤): a new binding may not
 			// take a disabled or expired key. The seat's own standing
@@ -1790,6 +1857,7 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 		Name:       form.Name,
 		Secret:     req.FormValue("secret"),
 		BoundAlias: form.BoundAlias,
+		RoleClass:  form.Class,
 		Priority:   form.Priority,
 		Enabled:    form.Enabled,
 		UpdatedAt:  time.Now(),
@@ -1926,7 +1994,12 @@ func (s *uiServer) managedFold() *uiManagedFold {
 	}
 	if asg, err := s.mstore.Assignments(); err == nil {
 		byAlias := map[string][]string{}
+		seen := map[string]bool{} // a worker holds one row per class — listed once
 		for _, a := range asg {
+			if seen[a.Alias+"\x00"+a.Worker] {
+				continue
+			}
+			seen[a.Alias+"\x00"+a.Worker] = true
 			byAlias[a.Alias] = append(byAlias[a.Alias], a.Worker)
 		}
 		for i := range f.Keys {

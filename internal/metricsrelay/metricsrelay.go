@@ -35,16 +35,17 @@
 // The managed key pool (pool.go, store.go) rides beside all of that, off
 // by default: a worker whose registration carries no managed marker
 // resolves and is served exactly as above — no managed machinery engages.
-// A marker (pool mode, or a pinned alias) moves that worker's wire onto
-// the pool: the relay resolves the serving key from the managed entries
-// (enabled, not dry, not expired, serving the request's model — tier
+// A marker (pool mode) moves that worker's wire onto the pool: the relay
+// resolves the serving key from the managed entries (enabled, not dry, not
+// expired, serving the request's model, of the round's key class — dev
+// work rides dev-class entries, review rounds reviewer-class ones — tier
 // ascending then last-used ascending when the assignment misses), holds
 // it at the per-key concurrency gate, substitutes the entry's key and
 // url upstream, and observes the tee — 429-class responses stand the
 // entry down per the D19 taxonomy, successes stamp the ledger row with
 // the serving alias. Seats (D20) are static consumers beside the worker
-// paths: one bound key each through the identical selection pipeline,
-// attributed seat:<name>.
+// paths: one bound key each through the identical selection pipeline
+// (within the seat's class), attributed seat:<name>.
 package metricsrelay
 
 import (
@@ -91,11 +92,11 @@ const prefix = "/relay/"
 // seatPrefix is the seats' staged path root: /seat/<seat>/<wire>/… (D20).
 const seatPrefix = "/seat/"
 
-// ModePool is the managed marker's pool value: a worker registered
+// ModePool is the managed marker's only value: a worker registered
 // "pool" on a wire rides key_assignments (the placement hint the
 // orchestration loop keeps), with the ephemeral tier-then-LRU redirect
-// when the hint misses. Any other non-empty marker value names a pinned
-// alias — that entry always, no reroute (D8).
+// when the hint misses. Every binding is a preference with redirect —
+// the pinned-alias marker form is retired.
 const ModePool = "pool"
 
 // ConsumerType values stamped on ledger rows: which kind of consumer the
@@ -318,19 +319,22 @@ func (l *Ledger) Query(worker string, page, pageSize int) (entries []Entry, tota
 // metadata about the credential, not a credential. Token is the worker's
 // credential-restoration secret, minted worker-side (NewToken) and
 // presented at every registration and by every keyed round. Managed is
-// the optional per-wire pool marker (ModePool, or a pinned alias) that
-// moves the wire's resolution onto the managed key pool; Priority is the
-// worker's D22 consumer priority (1-3) for the throttle-gate hold
-// queues. Both zero on a legacy registration — the pre-pool shape.
+// the per-wire pool marker (ModePool) that moves the wire's resolution
+// onto the managed key pool; Priority is the worker's D22 consumer
+// priority (1-3) for the throttle-gate hold queues; FinalReview is the
+// worker's resolved slim.final_review gate (default true) — a closed gate
+// sends final-review rounds to the dev class. All zero/false on a legacy
+// registration — the pre-pool shape.
 type registration struct {
-	Queue     string
-	Upstreams map[string]*url.URL
-	Keys      map[string]string
-	Aliases   map[string]string
-	Token     string
-	Expires   time.Time
-	Managed   map[string]string
-	Priority  int
+	Queue       string
+	Upstreams   map[string]*url.URL
+	Keys        map[string]string
+	Aliases     map[string]string
+	Token       string
+	Expires     time.Time
+	Managed     map[string]string
+	Priority    int
+	FinalReview bool
 }
 
 // RegisterOption carries a registration extension the legacy callers
@@ -338,12 +342,14 @@ type registration struct {
 type RegisterOption func(*registration)
 
 // WithManaged arms a registration's pool marker: wire → ModePool (ride
-// the assignments) or a pinned alias (that entry always, D8), plus the
-// worker's D22 consumer priority for the hold queues.
-func WithManaged(managed map[string]string, priority int) RegisterOption {
+// the assignments), plus the worker's D22 consumer priority for the hold
+// queues and the resolved slim.final_review gate for the relay's
+// final-review class routing.
+func WithManaged(managed map[string]string, priority int, finalReview bool) RegisterOption {
 	return func(reg *registration) {
 		reg.Managed = managed
 		reg.Priority = priority
+		reg.FinalReview = finalReview
 	}
 }
 
@@ -460,20 +466,21 @@ func (r *Registry) Resolve(worker, wire string) (upstream *url.URL, queue, alias
 	return u, reg.Queue, reg.Aliases[wire], reg.Keys[wire], reg.Token, known
 }
 
-// ManagedMode reads one worker's pool marker and consumer priority off
-// its live registration — the resolve step's gate. "" means the worker
-// rides the legacy path untouched (D2: the pool is off by default, and a
-// worker with its own key/url or a worker-registered key_alias never
-// engages the managed machinery). A second read beside Resolve rather
-// than a wider signature: the legacy resolve shape is frozen.
-func (r *Registry) ManagedMode(worker, wire string) (mode string, priority int) {
+// ManagedMode reads one worker's pool marker, consumer priority, and
+// final-review gate off its live registration — the resolve step's gate.
+// mode "" means the worker rides the legacy path untouched (D2: the pool
+// is off by default, and a worker with its own key/url or a
+// worker-registered key_alias never engages the managed machinery). A
+// second read beside Resolve rather than a wider signature: the legacy
+// resolve shape is frozen.
+func (r *Registry) ManagedMode(worker, wire string) (mode string, priority int, finalReview bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	reg, known := r.m[worker]
 	if !known || r.now().After(reg.Expires) {
-		return "", 0
+		return "", 0, false
 	}
-	return reg.Managed[wire], reg.Priority
+	return reg.Managed[wire], reg.Priority, reg.FinalReview
 }
 
 // Live reports how many workers currently hold an unexpired registration.
@@ -697,14 +704,17 @@ type registerRequest struct {
 	// credential, not a credential, carried here because the registration
 	// is the one worker→relay channel.
 	Aliases map[string]string `json:"aliases,omitempty"`
-	// Managed is the optional per-wire pool marker: "pool" rides the
-	// assignments, a pinned alias name rides that entry always (D8).
-	// Absent on a legacy registration — the pre-pool shape, byte for
-	// byte.
+	// Managed is the per-wire pool marker: ModePool rides the
+	// assignments. Absent on a legacy registration — the pre-pool shape,
+	// byte for byte.
 	Managed map[string]string `json:"managed,omitempty"`
 	// Priority is the worker's D22 consumer priority (1 highest, 3 the
 	// default) for the throttle-gate hold queues.
 	Priority int `json:"priority,omitempty"`
+	// FinalReview is the worker's resolved slim.final_review gate
+	// (default true): a closed gate sends final-review rounds to the dev
+	// class at the relay.
+	FinalReview bool `json:"final_review,omitempty"`
 	// Token is the worker's own restoration secret (worker-minted — see
 	// Register). Stored, compared, never returned: the response carries no
 	// body.
@@ -754,9 +764,10 @@ func (r *Relay) serveRegister(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	// The managed marker (opted-in workers): per staged wire, the pool
-	// mode or a pinned alias, plus the worker's D22 consumer priority for
-	// the hold queues. A registration without the marker is exactly the
-	// legacy shape — the option is not applied and nothing else differs.
+	// mode, plus the worker's D22 consumer priority for the hold queues
+	// and the resolved slim.final_review gate. A registration without the
+	// marker is exactly the legacy shape — the option is not applied and
+	// nothing else differs.
 	var opts []RegisterOption
 	if len(rr.Managed) > 0 {
 		for wire, marker := range rr.Managed {
@@ -764,8 +775,8 @@ func (r *Relay) serveRegister(w http.ResponseWriter, req *http.Request) {
 				http.Error(w, "metricsrelay: managed marker on unstaged wire "+wire, http.StatusBadRequest)
 				return
 			}
-			if marker == "" {
-				http.Error(w, fmt.Sprintf("metricsrelay: managed marker on wire %s needs %q or a pinned alias", wire, ModePool), http.StatusBadRequest)
+			if marker != ModePool {
+				http.Error(w, fmt.Sprintf("metricsrelay: managed marker on wire %s must be %q — the pinned-alias form is retired; a single-key deployment puts its url/key in the provider section (the unmanaged path)", wire, ModePool), http.StatusBadRequest)
 				return
 			}
 		}
@@ -777,7 +788,7 @@ func (r *Relay) serveRegister(w http.ResponseWriter, req *http.Request) {
 		if priority == 0 {
 			priority = 3
 		}
-		opts = append(opts, WithManaged(rr.Managed, priority))
+		opts = append(opts, WithManaged(rr.Managed, priority, rr.FinalReview))
 	}
 	if err := r.registry.Register(rr.Worker, rr.Queue, upstreams, keys, aliases, rr.Token, opts...); err != nil {
 		http.Error(w, "metricsrelay: "+err.Error(), http.StatusConflict)
@@ -1269,8 +1280,8 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	// registration, continues below through the unchanged legacy
 	// restoration path, its provider rate-limit behavior exactly as
 	// before the pool existed (D2 default off).
-	if mode, priority := r.registry.ManagedMode(worker, wire); mode != "" {
-		r.serveManagedProxy(w, req, worker, wire, upstreamPath, queue, regToken, mode, priority)
+	if mode, priority, finalReview := r.registry.ManagedMode(worker, wire); mode != "" {
+		r.serveManagedProxy(w, req, worker, wire, upstreamPath, queue, regToken, finalReview, priority)
 		return
 	}
 	// The remainder — the upstream's own path prefix plus whatever the CLI
@@ -1405,15 +1416,16 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 
 // serveManagedProxy is the D13 five-step path for a pooled worker's wire:
 // resolve (the marker and its assignment, token check unchanged),
-// pre-flight (enabled, dry, expired, serving the request's model — each
-// failure redirecting tier-then-LRU among the eligible), the throttle
-// gate (per-entry in-flight bounded by max runs, priority hold queue,
-// bounded hold then redirect), substitute + forward (the serving entry's
-// key and url), and the tee's observation (429-class stands the entry
-// down per the D19 taxonomy; the ledger row stamps the serving alias).
-// mode is the registration's marker: ModePool (assignment-driven, redirect
-// allowed) or a pinned alias (that entry always, no reroute — D8).
-func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, worker, wire, upstreamPath, queue, regToken, mode string, priority int) {
+// pre-flight (enabled, dry, expired, serving the request's model, of the
+// round's class — each failure redirecting tier-then-LRU among the
+// eligible), the throttle gate (per-entry in-flight bounded by max runs,
+// priority hold queue, bounded hold then redirect), substitute + forward
+// (the serving entry's key and url), and the tee's observation (429-class
+// stands the entry down per the D19 taxonomy; the ledger row stamps the
+// serving alias). The round's attribution role maps
+// onto the key class (review roles → reviewer; everything else, and a
+// final-review round under a closed slim.final_review gate, → dev).
+func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, worker, wire, upstreamPath, queue, regToken string, finalReview bool, priority int) {
 	if r.pool == nil {
 		// Memory mode wires no pool: answer the same shaped pool_error a
 		// store-less pool's acquire refuses with, so a managed worker's
@@ -1461,40 +1473,40 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 		}
 	}
 	model := requestModel(head)
-	// Resolve: pinned rides its alias always; pool mode rides the
-	// worker's assignment hint (the relay never rewrites it — the
-	// ephemeral scan below is what serves when the hint misses, D13).
-	preferred := mode
-	pinned := mode != ModePool
+	// Resolve: pool mode rides the worker's assignment hint (the relay
+	// never rewrites it — the ephemeral scan below is what serves when
+	// the hint misses, D13). The hint is per class: the round's role maps
+	// onto the key class and the read targets that class's row, so review
+	// rounds carry their own locality hint. The final-review gate rides
+	// the registration (default true).
+	class := classForRole(role, finalReview)
+	preferred := ""
 	// A store-less pool (NewPool(nil)) has nothing to read the hint from:
 	// skip the read rather than dereference the nil store — acquire below
-	// refuses it with the same loud pool_error a pinned worker on this
-	// pool already gets, so both registration modes fail identically.
-	if !pinned && r.pool.store != nil {
-		if alias, found, err := r.pool.store.Assignment(worker, wire); err != nil {
-			log.Printf("metricsrelay: assignment read worker=%s wire=%s: %v", worker, wire, err)
+	// refuses it with the same loud pool_error.
+	if r.pool.store != nil {
+		if alias, found, err := r.pool.store.Assignment(worker, wire, class); err != nil {
+			log.Printf("metricsrelay: assignment read worker=%s wire=%s class=%s: %v", worker, wire, class, err)
 		} else if found {
 			preferred = alias
-		} else {
-			preferred = ""
 		}
 	}
-	k, release, ref := r.pool.acquire(worker, wire, model, preferred, pinned, priority)
+	k, release, ref := r.pool.acquire(worker, wire, model, preferred, class, priority)
 	if ref != nil {
-		if ref.code == poolCodeDry && !pinned {
+		if ref.code == poolCodeDry {
 			// A full-pool-dry refusal feeds the pool's stopped FIFO (D16).
-			// Pinned workers and seats never enter it (D8/D20). Both dry
-			// flavors ride the one pool_dry wire face; the saturated
-			// marker (every key at cap, none dry) labels its stop
-			// pool-saturated (D18 audit pin A3), the rest all-dry.
+			// Seats never enter it (D20). Both dry flavors ride the one
+			// pool_dry wire face; the saturated marker (every key at cap,
+			// none dry) labels its stop pool-saturated (D18 audit pin A3),
+			// the rest all-dry.
 			reason := StopReasonAllDry
 			if ref.saturated {
 				reason = StopReasonPoolSaturation
 			}
 			r.pool.PushStop(PoolStop{Wire: wire, Worker: worker, Priority: priority, Reason: reason, At: time.Now()})
 		}
-		log.Printf("metricsrelay: pool refusal worker=%s wire=%s model=%q pinned=%v: %s",
-			worker, wire, model, pinned, ref.message)
+		log.Printf("metricsrelay: pool refusal worker=%s wire=%s model=%q class=%s: %s",
+			worker, wire, model, class, ref.message)
 		writePoolRefusal(w, ref)
 		return
 	}
@@ -1848,7 +1860,11 @@ func (r *Relay) serveSeatProxy(w http.ResponseWriter, req *http.Request) {
 	}
 	model := requestModel(head)
 	pseudo := "seat:" + st.Name
-	k, release, ref := r.pool.acquire(pseudo, wire, model, st.BoundAlias, false, st.Priority)
+	// The seat's class is the role signal its traffic does not carry: it
+	// resolves (and redirects) within its own class only — a
+	// reviewer-class seat rides reviewer entries, a dev-class seat dev
+	// ones ("" reads as dev).
+	k, release, ref := r.pool.acquire(pseudo, wire, model, st.BoundAlias, st.RoleClass, st.Priority)
 	if ref != nil {
 		log.Printf("metricsrelay: pool refusal seat=%s wire=%s model=%q: %s", st.Name, wire, model, ref.message)
 		writePoolRefusal(w, ref)
@@ -2141,6 +2157,7 @@ func setTokens(e *Entry, u *wireUsage) {
 type keyUpsert struct {
 	Alias      string     `json:"alias"`
 	Wire       string     `json:"wire"`
+	RoleClass  string     `json:"role_class,omitempty"`
 	URL        string     `json:"url"`
 	Key        string     `json:"key"`
 	Models     []string   `json:"models"`
@@ -2193,6 +2210,7 @@ func (r *Relay) serveKeysCollection(w http.ResponseWriter, req *http.Request) {
 		k := ManagedKey{
 			Alias:      up.Alias,
 			Wire:       up.Wire,
+			RoleClass:  up.RoleClass,
 			URL:        up.URL,
 			Key:        up.Key,
 			Models:     cleanModels(up.Models),
@@ -2276,8 +2294,10 @@ func (r *Relay) serveKeyItem(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		var workers []string
+		seen := map[string]bool{} // a worker holds one row per class — listed once
 		for _, a := range as {
-			if a.Alias == alias {
+			if a.Alias == alias && !seen[a.Worker] {
+				seen[a.Worker] = true
 				workers = append(workers, a.Worker)
 			}
 		}
@@ -2338,6 +2358,7 @@ type seatUpsert struct {
 	Name       string `json:"name"`
 	Secret     string `json:"secret"`
 	BoundAlias string `json:"bound_alias"`
+	RoleClass  string `json:"role_class,omitempty"`
 	Priority   int    `json:"priority"`
 	Enabled    *bool  `json:"enabled"`
 }
@@ -2411,6 +2432,7 @@ func (r *Relay) serveSeatsCollection(w http.ResponseWriter, req *http.Request) {
 			Name:       up.Name,
 			Secret:     up.Secret,
 			BoundAlias: up.BoundAlias,
+			RoleClass:  up.RoleClass,
 			Priority:   up.Priority,
 			Enabled:    true,
 			UpdatedAt:  time.Now(),

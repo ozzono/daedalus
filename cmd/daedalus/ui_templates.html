@@ -998,7 +998,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   {{range .Rows}}
    <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
     <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
-    <td class="mono text-xs pt-3">{{.Wire}}</td>
+    <td class="mono text-xs pt-3">{{.Wire}} {{if eq .Class "reviewer"}}<span class="badge b-wait" title="reviewer class — rides review rounds only">reviewer</span>{{end}}</td>
     <td class="mono text-xs pt-3">{{.Host}}</td>
     <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.KeyMasked}}</td>
     <td class="pt-3">{{.Tier}}</td>
@@ -1022,6 +1022,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     </td>
     <td class="mono text-xs pt-3">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
     <td class="p-3 whitespace-nowrap">
+     <a class="btn !px-2 !py-1 text-xs" href="/keys?edit={{.Alias}}">Edit</a>
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/test" hx-target="#key-test" hx-swap="innerHTML">Test</button>
      {{if .Dryable}}<button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>{{end}}
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button>
@@ -1112,6 +1113,15 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
      <option value="openai" {{if eq .Wire "openai"}}selected{{end}}>openai</option>
     </select>
     {{if .Errors.wire}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.wire}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-class">Class</label>
+    <select id="kf-class" name="class" class="inp mono">
+     <option value="dev" {{if ne .Class "reviewer"}}selected{{end}}>dev</option>
+     <option value="reviewer" {{if eq .Class "reviewer"}}selected{{end}}>reviewer</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Review rounds ride reviewer keys (dev work never touches them); with none enrolled, dev keys serve review rounds.</p>
+    {{if .Errors.class}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.class}}</p>{{end}}
    </div>
    <div>
     <label class="lbl" for="kf-url">Upstream url</label>
@@ -1303,18 +1313,27 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   {{if .Editing}}<a class="btn text-xs" href="/keys">New seat instead</a>{{end}}
  </div>
  {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
- <form hx-post="/seats" hx-target="#seat-form" hx-swap="outerHTML">
-  <div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-4">
-   <div>
-    <label class="lbl" for="sf-name">Seat name</label>
-    {{if .Editing}}<input type="hidden" name="name" value="{{.Name}}"><input id="sf-name" class="inp mono" value="{{.Name}}" disabled title="the name is the seat's endpoint identity — delete and re-add to rename">{{else}}<input id="sf-name" name="name" class="inp mono" placeholder="ci-bot" value="{{.Name}}">{{end}}
-    {{if .Errors.name}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.name}}</p>{{end}}
-   </div>
-   <div>
-    <label class="lbl" for="sf-secret">Secret <span class="font-normal">(optional Bearer)</span></label>
-    <input id="sf-secret" name="secret" type="password" class="inp mono" placeholder="{{if .HasSecret}}saved — retype to change{{else}}unset: open on loopback{{end}}" autocomplete="new-password">
-    <p class="text-xs text-slate-500 mt-1">Write-only: blank keeps the saved secret; set, the endpoint demands it.</p>
-   </div>
+  <form hx-post="/seats" hx-target="#seat-form" hx-swap="outerHTML">
+   <div class="grid sm:grid-cols-2 lg:grid-cols-6 gap-4">
+    <div>
+     <label class="lbl" for="sf-name">Seat name</label>
+     {{if .Editing}}<input type="hidden" name="name" value="{{.Name}}"><input id="sf-name" class="inp mono" value="{{.Name}}" disabled title="the name is the seat's endpoint identity — delete and re-add to rename">{{else}}<input id="sf-name" name="name" class="inp mono" placeholder="ci-bot" value="{{.Name}}">{{end}}
+     {{if .Errors.name}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.name}}</p>{{end}}
+    </div>
+    <div>
+     <label class="lbl" for="sf-secret">Secret <span class="font-normal">(optional Bearer)</span></label>
+     <input id="sf-secret" name="secret" type="password" class="inp mono" placeholder="{{if .HasSecret}}saved — retype to change{{else}}unset: open on loopback{{end}}" autocomplete="new-password">
+     <p class="text-xs text-slate-500 mt-1">Write-only: blank keeps the saved secret; set, the endpoint demands it.</p>
+    </div>
+    <div>
+     <label class="lbl" for="sf-class">Class</label>
+     <select id="sf-class" name="class" class="inp mono">
+      <option value="dev" {{if ne .Class "reviewer"}}selected{{end}}>dev</option>
+      <option value="reviewer" {{if eq .Class "reviewer"}}selected{{end}}>reviewer</option>
+     </select>
+     <p class="text-xs text-slate-500 mt-1">The seat resolves within its class — a reviewer-class seat rides reviewer keys and binds within it.</p>
+     {{if .Errors.class}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.class}}</p>{{end}}
+    </div>
    <div>
     <label class="lbl" for="sf-bound">Bound key <span class="font-normal">(one)</span></label>
     {{if .Options}}

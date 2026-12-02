@@ -871,11 +871,11 @@ func workerFilterNote(worker string) string {
 // refreshed on the heartbeat ticker.
 //
 // The pool extension (config managed_key): a worker whose config enrolls a
-// wire in the managed key pool adds that wire's marker — "pool" or a
-// pinned alias — and its consumer priority to the same registration, and
-// registers no real key for the wire (the pool owns the credential; an
-// ambient key never leaks past the enrollment). A config that enrolls
-// nothing marshals the exact pre-pool body, byte for byte.
+// wire in the managed key pool adds that wire's pool marker and its
+// consumer priority to the same registration, and registers no real key
+// for the wire (the pool owns the credential; an ambient key never leaks
+// past the enrollment). A config that enrolls nothing marshals the exact
+// pre-pool body, byte for byte.
 func metricsRegister(cfg config.Config, root, token string) error {
 	upstreams := map[string]string{}
 	keys := map[string]string{}
@@ -943,6 +943,15 @@ func metricsRegister(cfg config.Config, root, token string) error {
 		// registration's body stays byte-identical to the pre-pool shape.
 		body["managed"] = managed
 		body["priority"] = cfg.ConsumerPriority()
+		// The resolved slim.final_review gate rides beside them (nil →
+		// true): the relay sends final-review rounds to the dev key class
+		// when the gate is closed — the worker-side gate semantics,
+		// mirrored relay-side for pool wires.
+		finalReview := true
+		if cfg.Slim.FinalReview != nil {
+			finalReview = *cfg.Slim.FinalReview
+		}
+		body["final_review"] = finalReview
 	}
 	data, err := json.Marshal(body)
 	if err != nil { // unreachable: map of marshalable values

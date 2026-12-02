@@ -291,6 +291,27 @@ func runWorker(cfg config.Config, workerType string) error {
 		} else if err := os.Unsetenv(config.ManagedWiresEnv); err != nil {
 			return fmt.Errorf("unset %s: %w", config.ManagedWiresEnv, err)
 		}
+		// Q6: on a managed deployment the dash pool owns reviewer routing
+		// — config.yaml's provider.reviewer url/key loads fine but never
+		// takes effect on the managed wire. The boot omits the url/key
+		// exports (AgentEnv set them above; the _MODEL export rides — a
+		// model-only override keeps the relay path, and the round-staged
+		// model matches reviewer entries' models) and alerts loudly,
+		// naming the shadowed config and the reviewer-pool state.
+		// ponytail: the enrolled-reviewer count needs a store read only
+		// the daemon holds; the alert names the fallback rule conditionally
+		// instead of querying /keys, which could stall the boot on a down
+		// relay.
+		if len(wires) > 0 && cfg.Provider != nil &&
+			(cfg.Provider.Reviewer.URL != "" || cfg.Provider.Reviewer.Key != "") {
+			fmt.Printf("worker boot: ALERT — config sets provider.reviewer.url/key but the managed key pool owns reviewer routing on wires %s: DAEDALUS_PROVIDER_REVIEWER_BASE_URL/_API_KEY are omitted from this worker's env and the config values are shadowed (reviewer rounds ride reviewer keys enrolled in the dash pool; with none enrolled, dev-class keys serve review rounds)\n",
+				strings.Join(wires, ","))
+			for _, name := range []string{config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv} {
+				if err := os.Unsetenv(name); err != nil {
+					return fmt.Errorf("unset %s: %w", name, err)
+				}
+			}
+		}
 		// Boot retries a name conflict instead of exiting: a restart inside
 		// the registration TTL hits the relay's refusal while the dead
 		// process's entry lingers, and the retry budget outlives that window

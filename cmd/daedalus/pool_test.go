@@ -280,7 +280,7 @@ func TestManagedWireList(t *testing.T) {
 		t.Errorf("managedWireList(anthropic) = %v, want the fixed wire order %v", got, want)
 	}
 	open := config.Config{
-		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, ManagedKey: "team-b"},
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, ManagedKey: "pool"},
 	}
 	if got, want := managedWireList(open), []string{"openai"}; !slices.Equal(got, want) {
 		t.Errorf("managedWireList(openai) = %v, want %v", got, want)
@@ -394,14 +394,14 @@ func TestMaintainAssignments(t *testing.T) {
 	// A member with work and no row places on the strict-tier fill.
 	writePoolStatus(t, "w-a", os.Getpid(), 1, time.Now())
 	o.maintainAssignments(views, poolKeys(t, s), poolAssignments(t, s))
-	if alias, found, err := s.Assignment("w-a", "anthropic"); err != nil || !found || alias != "k2" {
+	if alias, found, err := s.Assignment("w-a", "anthropic", metricsrelay.ClassDev); err != nil || !found || alias != "k2" {
 		t.Fatalf("w-a placement = (%q, %v, %v), want the tier-1 key k2", alias, found, err)
 	}
 
 	// Sticky: another tick over the same work rewrites nothing — the
 	// placement is the cache-warmth hint, releases are the only removal.
 	o.maintainAssignments(views, poolKeys(t, s), poolAssignments(t, s))
-	if alias, found, _ := s.Assignment("w-a", "anthropic"); !found || alias != "k2" {
+	if alias, found, _ := s.Assignment("w-a", "anthropic", metricsrelay.ClassDev); !found || alias != "k2" {
 		t.Fatalf("w-a row after a second work tick = (%q, %v), want it sticky on k2", alias, found)
 	}
 	if o.noWork["w-a"] != 0 {
@@ -412,16 +412,16 @@ func TestMaintainAssignments(t *testing.T) {
 	// whose worker holds no live registration goes, and a pinned
 	// registration leaves the assignment pool as much as a deregistered
 	// one.
-	if err := s.SetAssignment("w-gone", "anthropic", "k1"); err != nil {
+	if err := s.SetAssignment("w-gone", "anthropic", metricsrelay.ClassDev, "k1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetAssignment("w-pin", "anthropic", "k1"); err != nil {
+	if err := s.SetAssignment("w-pin", "anthropic", metricsrelay.ClassDev, "k1"); err != nil {
 		t.Fatal(err)
 	}
 	views = append(views, poolView("w-pin", map[string]string{"anthropic": "team-b"}, 1))
 	o.maintainAssignments(views, poolKeys(t, s), poolAssignments(t, s))
 	for _, worker := range []string{"w-gone", "w-pin"} {
-		if _, found, _ := s.Assignment(worker, "anthropic"); found {
+		if _, found, _ := s.Assignment(worker, "anthropic", metricsrelay.ClassDev); found {
 			t.Errorf("%s's row survived its membership change, want it released at once", worker)
 		}
 		if _, counted := o.noWork[worker]; counted {
@@ -438,14 +438,14 @@ func TestMaintainAssignments(t *testing.T) {
 	if o.noWork["w-a"] != 1 {
 		t.Fatalf("noWork after the first idle tick = %d, want 1", o.noWork["w-a"])
 	}
-	if _, found, _ := s.Assignment("w-a", "anthropic"); !found {
+	if _, found, _ := s.Assignment("w-a", "anthropic", metricsrelay.ClassDev); !found {
 		t.Fatal("the row was released one tick into the debounce, want it standing")
 	}
 	o.maintainAssignments(views, poolKeys(t, s), poolAssignments(t, s))
 	if o.noWork["w-a"] != 2 {
 		t.Fatalf("noWork after the second idle tick = %d, want 2", o.noWork["w-a"])
 	}
-	if _, found, _ := s.Assignment("w-a", "anthropic"); found {
+	if _, found, _ := s.Assignment("w-a", "anthropic", metricsrelay.ClassDev); found {
 		t.Fatal("the idle member's row survived the debounce, want it released")
 	}
 
@@ -460,7 +460,7 @@ func TestMaintainAssignments(t *testing.T) {
 	// Re-entry: new work places again, by the same rules.
 	writePoolStatus(t, "w-a", os.Getpid(), 1, time.Now())
 	o.maintainAssignments(views, poolKeys(t, s), poolAssignments(t, s))
-	if alias, found, _ := s.Assignment("w-a", "anthropic"); !found || alias != "k2" {
+	if alias, found, _ := s.Assignment("w-a", "anthropic", metricsrelay.ClassDev); !found || alias != "k2" {
 		t.Fatalf("re-entry placement = (%q, %v), want the same strict-tier fill", alias, found)
 	}
 	if o.noWork["w-a"] != 0 {
@@ -481,7 +481,7 @@ func TestMaintainAssignments(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		o.maintainAssignments(views, poolKeys(t, s), poolAssignments(t, s))
 	}
-	if _, found, _ := s.Assignment("w-a", "anthropic"); !found {
+	if _, found, _ := s.Assignment("w-a", "anthropic", metricsrelay.ClassDev); !found {
 		t.Fatal("the dry spell released the paused member's row, want it standing")
 	}
 	if o.noWork["w-a"] != 0 {
@@ -506,11 +506,31 @@ func TestMaintainAssignments(t *testing.T) {
 	}
 }
 
+// TestMaintainAssignmentsSkipsReviewerKeys pins the placement filter: the
+// loop has no role signal, so every placement is a dev-work hint — a
+// reviewer-class entry hosts no row even when the strict-tier fill would
+// pick it first, and the dev entries place exactly as before.
+func TestMaintainAssignmentsSkipsReviewerKeys(t *testing.T) {
+	useDaemonDir(t)
+	s := openPoolStore(t)
+	rev := poolTestKey("k-rev", 1, 4, 4) // tier 1: the seat the ladder would pick
+	rev.RoleClass = metricsrelay.ClassReviewer
+	mustPutPoolKey(t, s, rev)
+	mustPutPoolKey(t, s, poolTestKey("k-dev", 2, 2, 4))
+	o := freshPoolOrchestrator(metricsrelay.NewPool(s), config.Config{})
+	views := []metricsrelay.RegistrationView{poolView("w-a", map[string]string{"anthropic": metricsrelay.ModePool}, 2)}
+
+	writePoolStatus(t, "w-a", os.Getpid(), 1, time.Now())
+	o.maintainAssignments(views, poolKeys(t, s), poolAssignments(t, s))
+	if alias, found, err := s.Assignment("w-a", "anthropic", metricsrelay.ClassDev); err != nil || !found || alias != "k-dev" {
+		t.Fatalf("w-a placement = (%q, %v, %v), want the dev entry (a reviewer-class entry takes no dev placement)", alias, found, err)
+	}
+}
+
 // TestAdmitAndWake pins the revival side: admissions order by consumer
 // priority first and stop order within a level, the wire's live headroom
 // budgets the dispatch (a sleeper beyond capacity stays asleep and wakes as
-// slots free), a dry-permanent pool admits nothing, a pinned member is
-// served by its pinned entry alone and wakes by its turn, and the revival
+// slots free), a dry-permanent pool admits nothing, and the revival
 // triggers — operator re-enable, expiry edit — run the same gated pass.
 // A discovery failure keeps a FIFO member's stop queued: runs unknown are
 // not runs absent.
@@ -558,7 +578,7 @@ func TestAdmitAndWake(t *testing.T) {
 		}
 		// A full wake flows the worker back: the placement lands before the
 		// woken rounds arrive.
-		if alias, found, err := s.Assignment("w1", "anthropic"); err != nil || !found || alias != "k-live" {
+		if alias, found, err := s.Assignment("w1", "anthropic", metricsrelay.ClassDev); err != nil || !found || alias != "k-live" {
 			t.Errorf("w1 placement = (%q, %v, %v), want it landed with the revival", alias, found, err)
 		}
 	})
@@ -676,7 +696,7 @@ func TestAdmitAndWake(t *testing.T) {
 		if stops := p.Stops(); len(stops) != 0 {
 			t.Fatalf("FIFO after the full wake = %d stops, want it spent", len(stops))
 		}
-		if alias, found, _ := s.Assignment("w1", "anthropic"); !found || alias != "k-live" {
+		if alias, found, _ := s.Assignment("w1", "anthropic", metricsrelay.ClassDev); !found || alias != "k-live" {
 			t.Errorf("w1 placement = (%q, %v), want it landed with the full wake", alias, found)
 		}
 	})
@@ -700,54 +720,6 @@ func TestAdmitAndWake(t *testing.T) {
 		}
 		if o.lastLiveEntry["k-perm"] {
 			t.Error("a dry-permanent entry was remembered live — it would never revive")
-		}
-	})
-
-	t.Run("a pinned member wakes by its turn into its entry's own free runs", func(t *testing.T) {
-		s, p, o, tp := newCase(t, poolTestKey("k-live", 2, 1, 1)) // the pinned entry, one run seat
-		mustPutPoolKey(t, s, poolTestKey("k-wide", 2, 1, 5))      // the wire's pool capacity elsewhere
-		now := time.Now()
-		tp.runs = []*workflowpb.WorkflowExecutionInfo{
-			starvedRun(t, o.dc, "task-w-pool", now),
-			starvedRun(t, o.dc, "task-w-pin", now),
-		}
-		seedLedgerTask(t, s, "w-pool", "task-w-pool")
-		seedLedgerTask(t, s, "w-pin", "task-w-pin")
-		p.PushStop(metricsrelay.PoolStop{Wire: "anthropic", Worker: "w-pool", Priority: 1, At: now})
-		views := []metricsrelay.RegistrationView{
-			poolView("w-pool", map[string]string{"anthropic": "pool"}, 1),
-			poolView("w-pin", map[string]string{"anthropic": "k-live"}, 2),
-		}
-
-		o.admitAndWake(views, poolKeys(t, s))
-
-		if !slices.Equal(tp.signals, []string{"task-w-pool|wakeup", "task-w-pin|wakeup"}) {
-			t.Fatalf("wakeups = %v, want the pool member first, then the pinned member's turn", tp.signals)
-		}
-	})
-
-	t.Run("a pinned member stays asleep while its entry is not live", func(t *testing.T) {
-		k := poolTestKey("k-live", 2, 1, 1)
-		k.Enabled = false
-		s, p, o, tp := newCase(t, k)
-		mustPutPoolKey(t, s, poolTestKey("k-wide", 2, 1, 5))
-		now := time.Now()
-		tp.runs = []*workflowpb.WorkflowExecutionInfo{
-			starvedRun(t, o.dc, "task-w-pin", now),
-			starvedRun(t, o.dc, "task-w-pool", now),
-		}
-		seedLedgerTask(t, s, "w-pin", "task-w-pin")
-		seedLedgerTask(t, s, "w-pool", "task-w-pool")
-		p.PushStop(metricsrelay.PoolStop{Wire: "anthropic", Worker: "w-pool", Priority: 3, At: now})
-		views := []metricsrelay.RegistrationView{
-			poolView("w-pin", map[string]string{"anthropic": "k-live"}, 1),
-			poolView("w-pool", map[string]string{"anthropic": "pool"}, 3),
-		}
-
-		o.admitAndWake(views, poolKeys(t, s))
-
-		if !slices.Equal(tp.signals, []string{"task-w-pool|wakeup"}) {
-			t.Fatalf("wakeups = %v, want only the pool member (the pinned entry is disabled)", tp.signals)
 		}
 	})
 
@@ -776,7 +748,7 @@ func TestAdmitAndWake(t *testing.T) {
 		if stops := p.Stops(); len(stops) != 0 {
 			t.Errorf("FIFO after the revival = %d stops, want it spent", len(stops))
 		}
-		if alias, found, _ := s.Assignment("w1", "anthropic"); !found || alias != "k-live" {
+		if alias, found, _ := s.Assignment("w1", "anthropic", metricsrelay.ClassDev); !found || alias != "k-live" {
 			t.Errorf("w1 placement = (%q, %v), want it landed with the revival", alias, found)
 		}
 	})
@@ -834,8 +806,7 @@ func TestAdmitAndWake(t *testing.T) {
 // check or now, showing no live round, is the pool-caused wedge — its stop
 // enters the FIFO and one SIGHUP schedules its drain restart. A booting
 // worker and a live round are not wedges; a dead worker queues the stop and
-// skips the signal; a pinned worker restarts but never queues; the
-// registration's return re-arms the restart.
+// skips the signal; the registration's return re-arms the restart.
 func TestDetectWedges(t *testing.T) {
 	useDaemonDir(t)
 	s := openPoolStore(t)
@@ -949,21 +920,6 @@ func TestDetectWedges(t *testing.T) {
 		}
 	})
 
-	t.Run("a pinned worker restarts but never queues", func(t *testing.T) {
-		writePoolPidFile(t, "w-pin", trap)
-		writePoolStatus(t, "w-pin", os.Getpid(), 0, time.Now())
-		o := freshPoolOrchestrator(p, config.Config{})
-		o.lastReg["w-pin"] = poolView("w-pin", map[string]string{"anthropic": "team-b"}, 1)
-
-		o.detectWedges(nil, poolKeys(t, s))
-
-		if poolStopsContain(p.Stops(), "w-pin") {
-			t.Error("a pinned worker's wedge entered the FIFO (D8)")
-		}
-		if !o.wedgeDone["w-pin"] {
-			t.Error("the pinned worker's wedge restart was not signaled")
-		}
-	})
 }
 
 // TestRunPoolOrchestratorStops pins the loop's lifecycle: the stop channel

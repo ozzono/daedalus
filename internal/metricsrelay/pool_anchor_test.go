@@ -325,12 +325,13 @@ func TestManagedKeyAnchorValidation(t *testing.T) {
 // TestOpenStoreMigratesLegacyManagedKeys pins the standing-file migration:
 // a managed_keys table written before the quota declarations existed opens
 // clean, the guarded ALTERs add every postdating column (the quota entry
-// surface and the p6 window anchor beside them), the legacy row reads back
-// with the default faces, and a freshly written entry with the full quota
-// declaration round-trips. The seed itself is pinned to the reported
-// failure first: the read path's full column list against the un-migrated
-// table errors naming quota_format — what every open of this file
-// produced before the migrate ALTERs covered the four late columns.
+// surface, the p6 window anchor, and the role_class class column beside
+// them), the legacy row reads back with the default faces, and a freshly
+// written entry with the full quota declaration round-trips. The seed
+// itself is pinned to the reported failure first: the read path's full
+// column list against the un-migrated table errors naming role_class —
+// what every open of this file produced before the migrate ALTERs covered
+// the late columns.
 func TestOpenStoreMigratesLegacyManagedKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "metrics.db")
 	db, err := sql.Open("sqlite", path)
@@ -356,13 +357,13 @@ func TestOpenStoreMigratesLegacyManagedKeys(t *testing.T) {
 		t.Fatalf("legacy row: %v", err)
 	}
 	// The reported failure, pinned against the seed: the read path's
-	// SELECT on the un-migrated table fails naming quota_format (the
-	// first unresolved column positionally) — exactly the live daemon's
+	// SELECT on the un-migrated table fails naming role_class (the first
+	// unresolved column positionally) — exactly the live daemon's
 	// error for a db migrate did not cover.
 	if _, err := db.Query(`SELECT ` + managedKeyCols + ` FROM managed_keys`); err == nil {
 		t.Fatal("full-column SELECT on the legacy table = nil, want the reported no-such-column failure")
-	} else if !strings.Contains(err.Error(), "no such column: quota_format") {
-		t.Errorf("full-column SELECT on the legacy table = %v, want it naming quota_format like the live report", err)
+	} else if !strings.Contains(err.Error(), "no such column: role_class") {
+		t.Errorf("full-column SELECT on the legacy table = %v, want it naming role_class like the live report", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close legacy db: %v", err)
@@ -375,10 +376,10 @@ func TestOpenStoreMigratesLegacyManagedKeys(t *testing.T) {
 	}
 	if got.QuotaWindowAnchor != "" || got.QuotaWindow != "" || got.QuotaFormat != "" ||
 		got.QuotaWindowType != "" || got.QuotaUsedPercentage != -1 || !got.QuotaResetTimestamp.IsZero() ||
-		got.QuotaWindow2 != "" || got.QuotaWindowAnchor2 != "" {
-		t.Errorf("legacy row = (anchor %q, window %q, format %q, type %q, pct %g, reset %v, window2 %q, anchor2 %q), want every quota face at its default",
+		got.QuotaWindow2 != "" || got.QuotaWindowAnchor2 != "" || got.RoleClass != "" {
+		t.Errorf("legacy row = (anchor %q, window %q, format %q, type %q, pct %g, reset %v, window2 %q, anchor2 %q, class %q), want every quota face and the class at their defaults",
 			got.QuotaWindowAnchor, got.QuotaWindow, got.QuotaFormat, got.QuotaWindowType, got.QuotaUsedPercentage, got.QuotaResetTimestamp,
-			got.QuotaWindow2, got.QuotaWindowAnchor2)
+			got.QuotaWindow2, got.QuotaWindowAnchor2, got.RoleClass)
 	}
 
 	// The migrated table takes the full p6 declaration and reads it back —

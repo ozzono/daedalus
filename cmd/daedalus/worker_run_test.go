@@ -316,6 +316,108 @@ func TestRunWorkerReviewerSplitEnvExports(t *testing.T) {
 	}
 }
 
+// TestRunWorkerManagedBootShadowsReviewerEndpoint pins the Q6 boot face:
+// on a managed deployment the dash pool owns reviewer routing, so a config
+// that also sets provider.reviewer.url/key boots with those exports
+// omitted — the alert names the shadowed config and the fallback rule, and
+// the stale shell exports of the two vars are cleared over. A model-only
+// reviewer override keeps its export and stays silent (a model-only
+// override keeps the relay path), and an unmanaged boot keeps every
+// reviewer export exactly as AgentEnv staged it. runWorker is driven to
+// its first failure (an empty task queue fails worktree preflight) purely
+// to observe the exports.
+func TestRunWorkerManagedBootShadowsReviewerEndpoint(t *testing.T) {
+	restoreProcessEnv(t, config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv,
+		config.ProviderReviewerModelEnv, config.ManagedWiresEnv,
+		config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv,
+		config.MetricsOtelEndpointEnv, "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY",
+		"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://a.example")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-a")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent) // the registration is accepted; nothing is read back
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	managed := config.Config{
+		WorkerID: "w-managed",
+		Provider: &config.ProviderConfig{
+			Type:       config.FallbackTypeAnthropic,
+			ManagedKey: "pool",
+			Reviewer: config.ProviderReviewerConfig{
+				URL:   "https://reviewer.example",
+				Key:   "sk-reviewer",
+				Model: "qwen3-review",
+			},
+		},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(true), RelayPort: port},
+	}
+
+	// The shadowed boot: the alert prints and both endpoint exports are
+	// gone — the model export rides (it keeps the relay path usable).
+	out := captureStdout(t, func() {
+		if err := runWorker(managed, ""); err == nil {
+			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+		}
+	})
+	if !strings.Contains(out, "ALERT") || !strings.Contains(out, "provider.reviewer.url/key") ||
+		!strings.Contains(out, "dev-class keys serve review rounds") {
+		t.Errorf("boot output %q, want the alert naming the shadowed config and the fallback rule", out)
+	}
+	for _, name := range []string{config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv} {
+		if got := os.Getenv(name); got != "" {
+			t.Errorf("%s = %q after a managed boot, want the shadowed export omitted", name, got)
+		}
+	}
+	if got := os.Getenv(config.ProviderReviewerModelEnv); got != "qwen3-review" {
+		t.Errorf("%s = %q after a managed boot, want the model export riding", config.ProviderReviewerModelEnv, got)
+	}
+
+	// A model-only reviewer override is no shadow: silent, and the export
+	// stands.
+	os.Unsetenv(config.ProviderReviewerModelEnv)
+	modelOnly := managed
+	modelOnly.Provider = &config.ProviderConfig{
+		Type:       config.FallbackTypeAnthropic,
+		ManagedKey: "pool",
+		Reviewer:   config.ProviderReviewerConfig{Model: "qwen3-review"},
+	}
+	out = captureStdout(t, func() {
+		if err := runWorker(modelOnly, ""); err == nil {
+			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+		}
+	})
+	if strings.Contains(out, "ALERT") {
+		t.Errorf("model-only boot output %q, want no alert", out)
+	}
+	if got := os.Getenv(config.ProviderReviewerModelEnv); got != "qwen3-review" {
+		t.Errorf("%s = %q, want the model-only override exported", config.ProviderReviewerModelEnv, got)
+	}
+
+	// An unmanaged config owns its reviewer endpoint: no alert, and the
+	// url/key exports stand as AgentEnv staged them.
+	os.Unsetenv(config.ProviderReviewerModelEnv)
+	unmanaged := managed
+	unmanaged.Provider = &config.ProviderConfig{
+		Type:     config.FallbackTypeAnthropic,
+		Reviewer: config.ProviderReviewerConfig{URL: "https://reviewer.example", Key: "sk-reviewer"},
+	}
+	out = captureStdout(t, func() {
+		if err := runWorker(unmanaged, ""); err == nil {
+			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+		}
+	})
+	if strings.Contains(out, "ALERT") {
+		t.Errorf("unmanaged boot output %q, want no alert", out)
+	}
+	for _, name := range []string{config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv} {
+		if got := os.Getenv(name); got == "" {
+			t.Errorf("%s unset after an unmanaged boot, want AgentEnv's export standing", name)
+		}
+	}
+}
+
 // TestRunWorkerRoleOverrideEnvExports pins the per-role provider override
 // TestRunWorkerRoleOverrideEnvExports pins the Dev role-override env channel
 // at worker startup (runWorker's dynamic os.Setenv loop over

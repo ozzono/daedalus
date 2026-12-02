@@ -856,11 +856,11 @@ func TestManagedWiresEnrollment(t *testing.T) {
 	})
 
 	t.Run("openai-typed provider enrolls its wire", func(t *testing.T) {
-		cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  managed_key: team-b\n"))
+		cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  managed_key: pool\n"))
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		if got, want := cfg.ManagedWires(), map[string]string{"openai": "team-b"}; !maps.Equal(got, want) {
+		if got, want := cfg.ManagedWires(), map[string]string{"openai": "pool"}; !maps.Equal(got, want) {
 			t.Errorf("ManagedWires() = %v, want %v", got, want)
 		}
 	})
@@ -886,12 +886,13 @@ func TestManagedWiresEnrollment(t *testing.T) {
 	})
 }
 
-// TestLoadManagedKeyValidation pins the two enrollment refusals as load
+// TestLoadManagedKeyValidation pins the enrollment refusals as load
 // errors, never worker-boot puzzles: a managed section carries no endpoint
-// of its own (the pool entries own the url and the key material), and the
-// pool lives in the metrics relay process. The conflict check runs on the
-// resolved channels, so the cross-surface mixes refuse identically, and the
-// disabled-relay refusal names the enrolled wires.
+// of its own (the pool entries own the url and the key material), the pool
+// lives in the metrics relay process, and managed_key takes unset or
+// "pool" only — the pinned-alias mode is retired. The conflict check runs
+// on the resolved channels, so a cross-surface mix refuses identically, and
+// the disabled-relay refusal names the enrolled wires.
 func TestLoadManagedKeyValidation(t *testing.T) {
 	t.Run("managed_key together with this section's key", func(t *testing.T) {
 		_, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk\n  managed_key: pool\n"))
@@ -902,7 +903,7 @@ func TestLoadManagedKeyValidation(t *testing.T) {
 	})
 
 	t.Run("managed_key together with this section's url", func(t *testing.T) {
-		_, err := Load(writeConfig(t, "provider:\n  type: openai\n  url: https://o.example/v1\n  managed_key: team-b\n"))
+		_, err := Load(writeConfig(t, "provider:\n  type: openai\n  url: https://o.example/v1\n  managed_key: pool\n"))
 		if err == nil || !strings.Contains(err.Error(), "openai: managed_key") ||
 			!strings.Contains(err.Error(), "no key or url of its own") {
 			t.Errorf("Load error = %v, want the provider conflict naming both facts", err)
@@ -925,11 +926,13 @@ func TestLoadManagedKeyValidation(t *testing.T) {
 		if got := cfg.Provider.ManagedKey; got != "pool" {
 			t.Errorf("Provider.ManagedKey = %q, want pool", got)
 		}
-		if cfg, err = Load(writeConfig(t, "provider:\n  type: anthropic\n  managed_key: team-a\n")); err != nil {
-			t.Fatalf("Load (pinned alias): %v", err)
-		}
-		if got, want := cfg.ManagedWires(), map[string]string{"anthropic": "team-a"}; !maps.Equal(got, want) {
-			t.Errorf("ManagedWires() = %v, want the pinned alias %v", got, want)
+	})
+
+	t.Run("a pinned alias is retired", func(t *testing.T) {
+		_, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  managed_key: team-a\n"))
+		if err == nil || !strings.Contains(err.Error(), "the pinned-alias mode is retired") ||
+			!strings.Contains(err.Error(), `managed_key accepts unset (off) or "pool" only`) {
+			t.Errorf("Load error = %v, want the pinned alias refused naming the remedy", err)
 		}
 	})
 }

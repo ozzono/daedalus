@@ -111,9 +111,12 @@ CREATE INDEX IF NOT EXISTS idx_managed_keys_wire ON managed_keys(wire);
 CREATE TABLE IF NOT EXISTS key_assignments (
     worker TEXT NOT NULL,
     wire TEXT NOT NULL,
+    -- The class dimension: 'dev' or 'reviewer' — the relay reads the
+    -- hint under the round's mapped class, so hints exist per class.
+    class TEXT NOT NULL,
     alias TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
-    PRIMARY KEY (worker, wire)
+    PRIMARY KEY (worker, wire, class)
 );
 CREATE INDEX IF NOT EXISTS idx_key_assignments_alias ON key_assignments(alias);
 CREATE TABLE IF NOT EXISTS seats (
@@ -568,6 +571,132 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	rows, err = s.db.Query(`PRAGMA table_info(managed_keys)`)
+	if err != nil {
+		return err
+	}
+	var hasRoleClass bool
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull, pk int
+			dflt        any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "role_class" {
+			hasRoleClass = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasRoleClass {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN role_class TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	rows, err = s.db.Query(`PRAGMA table_info(seats)`)
+	if err != nil {
+		return err
+	}
+	hasRoleClass = false
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull, pk int
+			dflt        any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "role_class" {
+			hasRoleClass = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasRoleClass {
+		if _, err := s.db.Exec(`ALTER TABLE seats ADD COLUMN role_class TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	rows, err = s.db.Query(`PRAGMA table_info(key_assignments)`)
+	if err != nil {
+		return err
+	}
+	hasClass := false
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull, pk int
+			dflt        any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "class" {
+			hasClass = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	// The class dimension postdates the table: the hint key gained the
+	// class so dev and reviewer rounds each read their own locality hint
+	// (the assignment store key on (worker, wire, class)). A bare ADD
+	// COLUMN cannot serve here — the primary key itself changed, and
+	// sqlite has no ALTER for a key — so the standing table rebuilds, the
+	// relay_captures run migration's shape: rows copied across under the
+	// dev class they were (the legacy loop placed dev-work hints only),
+	// old table dropped. The alias index dies with the dropped table and
+	// is remade.
+	if !hasClass {
+		// One transaction: a crash mid-rebuild must roll back to the
+		// intact legacy table so the next open re-runs the migration.
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`
+			DROP TABLE IF EXISTS key_assignments_class;
+			CREATE TABLE key_assignments_class (
+				worker TEXT NOT NULL,
+				wire TEXT NOT NULL,
+				class TEXT NOT NULL,
+				alias TEXT NOT NULL,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (worker, wire, class)
+			);
+			INSERT INTO key_assignments_class (worker, wire, class, alias, updated_at)
+				SELECT worker, wire, 'dev', alias, updated_at FROM key_assignments;
+			DROP TABLE key_assignments;
+			ALTER TABLE key_assignments_class RENAME TO key_assignments;
+		`); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_key_assignments_alias ON key_assignments(alias)`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -821,6 +950,7 @@ func tierConcurrencyDefault(tier int) int {
 type ManagedKey struct {
 	Alias        string
 	Wire         string
+	RoleClass    string // "" (dev) or "reviewer"; the decision wire refuses "reviewer"
 	URL          string
 	Key          string
 	Models       []string
@@ -885,7 +1015,7 @@ func (k ManagedKey) ServesModel(model string) bool {
 	return false
 }
 
-const managedKeyCols = `alias, wire, url, key, models, tier, max_workers,
+const managedKeyCols = `alias, wire, role_class, url, key, models, tier, max_workers,
 	max_runs, enabled, dry_until, dry_kind, dry_since, last_used, expires_at,
 	created_at, updated_at, quota_format, subscription, quota_window,
 	quota_window_anchor, quota_window_type, quota_used_percentage, quota_reset_timestamp,
@@ -953,6 +1083,14 @@ func (s *Store) PutKey(k ManagedKey) error {
 		case wire == WireDecision:
 			return fmt.Errorf("managed key %q: the alias is the Decision API entry's (wire %q) — pool keys may not overwrite it", DecisionAlias, wire)
 		}
+	}
+	switch k.RoleClass {
+	case "", "dev", "reviewer":
+	default:
+		return fmt.Errorf("managed key %q: role_class %q is dev or reviewer — any other value is refused", k.Alias, k.RoleClass)
+	}
+	if k.Wire == WireDecision && k.RoleClass == "reviewer" {
+		return fmt.Errorf("managed key %q: the decision wire is the Decision API entry's — it may not take the reviewer class", k.Alias)
 	}
 	// Entries are scheme://host[/base-path] (BP-A), stored normalized: a
 	// pasted provider endpoint's tail (trailing slash, the wire's
@@ -1038,9 +1176,9 @@ func (s *Store) PutKey(k ManagedKey) error {
 		return fmt.Errorf("metricsrelay: managed key %q: %w", k.Alias, err)
 	}
 	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
-		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(alias) DO UPDATE SET
-			wire = excluded.wire, url = excluded.url, key = excluded.key,
+			wire = excluded.wire, role_class = excluded.role_class, url = excluded.url, key = excluded.key,
 			models = excluded.models, tier = excluded.tier,
 			max_workers = excluded.max_workers, max_runs = excluded.max_runs,
 			enabled = excluded.enabled, dry_until = excluded.dry_until,
@@ -1056,7 +1194,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 			quota_reset_timestamp = excluded.quota_reset_timestamp,
 			quota_window_2 = excluded.quota_window_2,
 			quota_window_anchor_2 = excluded.quota_window_anchor_2`,
-		k.Alias, k.Wire, k.URL, key, string(models), k.Tier,
+		k.Alias, k.Wire, k.RoleClass, k.URL, key, string(models), k.Tier,
 		k.MaxWorkers, k.MaxRuns, boolInt(k.Enabled), unixNano(k.DryUntil),
 		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
 		k.CreatedAt.UnixNano(), k.UpdatedAt.UnixNano(),
@@ -1139,12 +1277,14 @@ func (s *Store) scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	var qrt sql.NullInt64
 	var qw2 sql.NullString
 	var qwa2 sql.NullString
-	if err := rows.Scan(&k.Alias, &k.Wire, &k.URL, &k.Key, &models, &k.Tier,
+	var roleClass string
+	if err := rows.Scan(&k.Alias, &k.Wire, &roleClass, &k.URL, &k.Key, &models, &k.Tier,
 		&k.MaxWorkers, &k.MaxRuns, &enabled, &dryUntil, &k.DryKind,
 		&drySince, &lastUsed, &exp, &created, &updated, &qf, &sub, &qw,
 		&qwa, &qwt, &qup, &qrt, &qw2, &qwa2); err != nil {
 		return ManagedKey{}, fmt.Errorf("metricsrelay: managed key scan: %w", err)
 	}
+	k.RoleClass = roleClass
 	_ = json.Unmarshal([]byte(models), &k.Models)
 	k.Enabled = enabled != 0
 	k.DryUntil = unixTime(dryUntil)
@@ -1251,51 +1391,57 @@ func (s *Store) SetKeyQuotaState(alias, windowType string, usedPct float64, rese
 	return nil
 }
 
-// KeyAssignment is one pool worker's locality hint: the alias the
-// orchestration loop last placed it on for a wire. Never a reservation —
-// the relay's per-request selection treats it as preference only and never
-// rewrites it (D13).
+// KeyAssignment is one pool worker's locality hint for a wire and key
+// class: the alias the orchestration loop last placed it on. Never a
+// reservation — the relay's per-request selection treats it as preference
+// only and never rewrites it (D13).
 type KeyAssignment struct {
 	Worker    string
 	Wire      string
+	Class     string
 	Alias     string
 	UpdatedAt time.Time
 }
 
-// SetAssignment upserts one worker's placement hint.
-func (s *Store) SetAssignment(worker, wire, alias string) error {
+// SetAssignment upserts one worker's placement hint for a wire and class.
+func (s *Store) SetAssignment(worker, wire, class, alias string) error {
 	if worker == "" || alias == "" {
 		return fmt.Errorf("assignment needs worker and alias (got %q, %q)", worker, alias)
 	}
-	_, err := s.db.Exec(`INSERT INTO key_assignments (worker, wire, alias, updated_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT(worker, wire) DO UPDATE SET alias = excluded.alias, updated_at = excluded.updated_at`,
-		worker, wire, alias, time.Now().UnixNano())
+	switch class {
+	case ClassDev, ClassReviewer:
+	default:
+		return fmt.Errorf("assignment %s: role_class %q is dev or reviewer — any other value is refused", worker, class)
+	}
+	_, err := s.db.Exec(`INSERT INTO key_assignments (worker, wire, class, alias, updated_at) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(worker, wire, class) DO UPDATE SET alias = excluded.alias, updated_at = excluded.updated_at`,
+		worker, wire, class, alias, time.Now().UnixNano())
 	if err != nil {
-		return fmt.Errorf("metricsrelay: assignment upsert %s/%s: %w", worker, wire, err)
+		return fmt.Errorf("metricsrelay: assignment upsert %s/%s/%s: %w", worker, wire, class, err)
 	}
 	return nil
 }
 
-// Assignment reads one worker's placement hint for a wire; found is false
-// when the worker has none.
-func (s *Store) Assignment(worker, wire string) (string, bool, error) {
+// Assignment reads one worker's placement hint for a wire and class;
+// found is false when the worker has none.
+func (s *Store) Assignment(worker, wire, class string) (string, bool, error) {
 	var alias string
 	var updated int64
-	err := s.db.QueryRow(`SELECT alias, updated_at FROM key_assignments WHERE worker = ? AND wire = ?`,
-		worker, wire).Scan(&alias, &updated)
+	err := s.db.QueryRow(`SELECT alias, updated_at FROM key_assignments WHERE worker = ? AND wire = ? AND class = ?`,
+		worker, wire, class).Scan(&alias, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("metricsrelay: assignment read %s/%s: %w", worker, wire, err)
+		return "", false, fmt.Errorf("metricsrelay: assignment read %s/%s/%s: %w", worker, wire, class, err)
 	}
 	return alias, true, nil
 }
 
 // DeleteAssignment clears one hint (membership change).
-func (s *Store) DeleteAssignment(worker, wire string) error {
-	if _, err := s.db.Exec(`DELETE FROM key_assignments WHERE worker = ? AND wire = ?`, worker, wire); err != nil {
-		return fmt.Errorf("metricsrelay: assignment delete %s/%s: %w", worker, wire, err)
+func (s *Store) DeleteAssignment(worker, wire, class string) error {
+	if _, err := s.db.Exec(`DELETE FROM key_assignments WHERE worker = ? AND wire = ? AND class = ?`, worker, wire, class); err != nil {
+		return fmt.Errorf("metricsrelay: assignment delete %s/%s/%s: %w", worker, wire, class, err)
 	}
 	return nil
 }
@@ -1309,9 +1455,9 @@ func (s *Store) DeleteAliasAssignments(alias string) error {
 	return nil
 }
 
-// Assignments returns every hint, worker-then-wire ascending.
+// Assignments returns every hint, worker-then-wire-then-class ascending.
 func (s *Store) Assignments() ([]KeyAssignment, error) {
-	rows, err := s.db.Query(`SELECT worker, wire, alias, updated_at FROM key_assignments ORDER BY worker ASC, wire ASC`)
+	rows, err := s.db.Query(`SELECT worker, wire, class, alias, updated_at FROM key_assignments ORDER BY worker ASC, wire ASC, class ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("metricsrelay: assignments read: %w", err)
 	}
@@ -1320,7 +1466,7 @@ func (s *Store) Assignments() ([]KeyAssignment, error) {
 	for rows.Next() {
 		var a KeyAssignment
 		var updated int64
-		if err := rows.Scan(&a.Worker, &a.Wire, &a.Alias, &updated); err != nil {
+		if err := rows.Scan(&a.Worker, &a.Wire, &a.Class, &a.Alias, &updated); err != nil {
 			return nil, fmt.Errorf("metricsrelay: assignment scan: %w", err)
 		}
 		a.UpdatedAt = time.Unix(0, updated)
@@ -1342,13 +1488,14 @@ type Seat struct {
 	Name       string
 	Secret     string
 	BoundAlias string
-	Priority   int // 1-3, the hold-queue order (default 1)
+	RoleClass  string // "" (dev) or "reviewer"; the seat resolves within its class
+	Priority   int    // 1-3, the hold-queue order (default 1)
 	Enabled    bool
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
 }
 
-const seatCols = `name, secret, bound_alias, priority, enabled, created_at, updated_at`
+const seatCols = `name, secret, bound_alias, role_class, priority, enabled, created_at, updated_at`
 
 // PutSeat upserts one seat by name; CreatedAt survives an update. The seat
 // secret is stored plaintext — seats are not encrypted in the at-rest
@@ -1360,6 +1507,29 @@ func (s *Store) PutSeat(st Seat) error {
 	if st.Priority < 1 || st.Priority > 3 {
 		return fmt.Errorf("seat %q: priority %d out of range 1-3", st.Name, st.Priority)
 	}
+	switch st.RoleClass {
+	case "", "dev", "reviewer":
+	default:
+		return fmt.Errorf("seat %q: role_class %q is dev or reviewer — any other value is refused", st.Name, st.RoleClass)
+	}
+	// The binding rides the seat's class: a reviewer-class seat binds
+	// reviewer entries, a dev-class seat dev ones (Q7=A). The one guard
+	// every write path routes through — the dash and the REST upsert both
+	// land here. A binding to an unknown alias stays the callers'
+	// existence check (PutSeat never owned it); the class read skips it.
+	if st.BoundAlias != "" {
+		var keyClass string
+		err := s.db.QueryRow(`SELECT role_class FROM managed_keys WHERE alias = ?`, st.BoundAlias).Scan(&keyClass)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// existence is the callers' guard
+		case err != nil:
+			return fmt.Errorf("metricsrelay: seat %q: bound key read: %w", st.Name, err)
+		case !classMatches(&ManagedKey{RoleClass: keyClass}, st.RoleClass):
+			return fmt.Errorf("seat %q: a %s-class seat cannot bind %s-class key %q — bind within the seat's class",
+				st.Name, classWord(st.RoleClass), classWord(keyClass), st.BoundAlias)
+		}
+	}
 	now := time.Now()
 	if st.UpdatedAt.IsZero() {
 		st.UpdatedAt = now
@@ -1367,12 +1537,12 @@ func (s *Store) PutSeat(st Seat) error {
 	if st.CreatedAt.IsZero() {
 		st.CreatedAt = now
 	}
-	_, err := s.db.Exec(`INSERT INTO seats (`+seatCols+`) VALUES (?, ?, ?, ?, ?, ?, ?)
+	_, err := s.db.Exec(`INSERT INTO seats (`+seatCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			secret = excluded.secret, bound_alias = excluded.bound_alias,
-			priority = excluded.priority, enabled = excluded.enabled,
-			updated_at = excluded.updated_at`,
-		st.Name, st.Secret, st.BoundAlias, st.Priority, boolInt(st.Enabled),
+			role_class = excluded.role_class, priority = excluded.priority,
+			enabled = excluded.enabled, updated_at = excluded.updated_at`,
+		st.Name, st.Secret, st.BoundAlias, st.RoleClass, st.Priority, boolInt(st.Enabled),
 		st.CreatedAt.UnixNano(), st.UpdatedAt.UnixNano())
 	if err != nil {
 		return fmt.Errorf("metricsrelay: seat upsert %q: %w", st.Name, err)
@@ -1425,10 +1595,12 @@ func (s *Store) scanSeat(rows *sql.Rows) (Seat, error) {
 	var st Seat
 	var enabled int
 	var created, updated int64
-	if err := rows.Scan(&st.Name, &st.Secret, &st.BoundAlias, &st.Priority,
-		&enabled, &created, &updated); err != nil {
+	var roleClass string
+	if err := rows.Scan(&st.Name, &st.Secret, &st.BoundAlias, &roleClass,
+		&st.Priority, &enabled, &created, &updated); err != nil {
 		return Seat{}, fmt.Errorf("metricsrelay: seat scan: %w", err)
 	}
+	st.RoleClass = roleClass
 	// seats.secret is plaintext in the at-rest model — served back raw.
 	st.Enabled = enabled != 0
 	st.CreatedAt = time.Unix(0, created)

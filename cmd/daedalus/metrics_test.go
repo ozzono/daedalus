@@ -1359,7 +1359,7 @@ func TestMetricsRegisterManagedEnrollment(t *testing.T) {
 		}
 	})
 
-	t.Run("a pinned alias and an explicit priority ride the body", func(t *testing.T) {
+	t.Run("an explicit priority and the final-review gate ride the body", func(t *testing.T) {
 		t.Setenv("OPENAI_BASE_URL", "https://o.example/v1")
 		t.Setenv("OPENAI_API_KEY", "sk-o")
 		t.Setenv(config.MetricsRelayTokenEnv, "sentinel")
@@ -1368,8 +1368,9 @@ func TestMetricsRegisterManagedEnrollment(t *testing.T) {
 		cfg := config.Config{
 			WorkerID: "w-pool",
 			Temporal: config.TemporalConfig{TaskQueue: "q7"},
-			Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, ManagedKey: "team-b"},
+			Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, ManagedKey: "pool"},
 			Priority: 1,
+			Slim:     config.SlimConfig{FinalReview: boolPtr(false)},
 		}
 		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
 			t.Fatalf("metricsRegister: %v", err)
@@ -1384,11 +1385,24 @@ func TestMetricsRegisterManagedEnrollment(t *testing.T) {
 			t.Errorf("registration keys carry openai %v — the ambient key leaked past the enrollment", keys)
 		}
 		managed, ok := got["managed"].(map[string]any)
-		if !ok || managed["openai"] != "team-b" {
-			t.Errorf("registration managed = %v, want the pinned alias", got["managed"])
+		if !ok || managed["openai"] != "pool" {
+			t.Errorf("registration managed = %v, want the wire's pool marker", got["managed"])
 		}
 		if got := got["priority"]; got != float64(1) {
 			t.Errorf("registration priority = %v, want the config's 1", got)
+		}
+		if got := got["final_review"]; got != false {
+			t.Errorf("registration final_review = %v, want the config's closed gate", got)
+		}
+
+		// The unset gate resolves open: nil rides true (the worker-side
+		// default the relay's final-review routing reads).
+		cfg.Slim.FinalReview = nil
+		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
+			t.Fatalf("metricsRegister (nil gate): %v", err)
+		}
+		if got := body()["final_review"]; got != true {
+			t.Errorf("registration final_review = %v, want the unset gate resolved open", got)
 		}
 	})
 
@@ -1431,6 +1445,9 @@ func TestMetricsRegisterManagedEnrollment(t *testing.T) {
 		}
 		if _, ok := got["priority"]; ok {
 			t.Errorf("an unmanaged registration carries a priority key: %v", got)
+		}
+		if _, ok := got["final_review"]; ok {
+			t.Errorf("an unmanaged registration carries a final_review key: %v", got)
 		}
 		upstreams, _ := got["upstreams"].(map[string]any)
 		if len(upstreams) != 2 || upstreams["anthropic"] != "https://a.example" || upstreams["openai"] != "https://o.example/v1" {

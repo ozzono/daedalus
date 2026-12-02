@@ -130,7 +130,7 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 	ladderWant := func(t *testing.T, enroll func(*Store), want string) {
 		t.Helper()
 		off := startRotateRelay(t, false, enroll)
-		got, release, ref := off.acquire("c", WireOpenAI, "", "", false, 2)
+		got, release, ref := off.acquire("c", WireOpenAI, "", "", "", 2)
 		if ref != nil || got.Alias != want {
 			t.Fatalf("ladder acquire = (%v, %v), want %q (the tier/LRU pick the rotation must displace)", got, ref, want)
 		}
@@ -148,7 +148,7 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 		}
 		ladderWant(t, enroll, "far")
 		p := startRotateRelay(t, true, enroll)
-		got, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
 		if ref != nil || got.Alias != "near" {
 			t.Fatalf("rotating acquire = (%v, %v), want the key nearest its refill boundary", got, ref)
 		}
@@ -164,7 +164,7 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 		}
 		ladderWant(t, enroll, "t1-far")
 		p := startRotateRelay(t, true, enroll)
-		got, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
 		if ref != nil || got.Alias != "t2-near" {
 			t.Fatalf("rotating acquire = (%v, %v), want the nearer boundary ahead of the lower tier", got, ref)
 		}
@@ -181,7 +181,7 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 		}
 		ladderWant(t, enroll, "undecided")
 		p := startRotateRelay(t, true, enroll)
-		got, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
 		if ref != nil || got.Alias != "decided" {
 			t.Fatalf("rotating acquire = (%v, %v), want the decided boundary ahead of the +∞ tail", got, ref)
 		}
@@ -200,7 +200,7 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 			mustPutKey(t, s, t2)
 		}
 		p := startRotateRelay(t, true, tierTie)
-		if got, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2); ref != nil || got.Alias != "t1-tie" {
+		if got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2); ref != nil || got.Alias != "t1-tie" {
 			t.Fatalf("tier-tie acquire = (%v, %v), want the lower tier first", got, ref)
 		} else {
 			release()
@@ -216,7 +216,7 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 			mustPutKey(t, s, fresh)
 		}
 		p = startRotateRelay(t, true, lruTie)
-		if got, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2); ref != nil || got.Alias != "stale" {
+		if got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2); ref != nil || got.Alias != "stale" {
 			t.Fatalf("lru-tie acquire = (%v, %v), want the stalest last-used first", got, ref)
 		} else {
 			release()
@@ -230,7 +230,7 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 			}
 		}
 		p = startRotateRelay(t, true, aliasTie)
-		if got, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2); ref != nil || got.Alias != "tie-a" {
+		if got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2); ref != nil || got.Alias != "tie-a" {
 			t.Fatalf("alias-tie acquire = (%v, %v), want the lexicographic first alias", got, ref)
 		} else {
 			release()
@@ -245,19 +245,19 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 			mustPutKey(t, s, rotatingKey("other", time.Hour))
 		}
 		hintAt := func(p *Pool) *Pool {
-			if err := p.Store().SetAssignment("w", WireOpenAI, "hint"); err != nil {
+			if err := p.Store().SetAssignment("w", WireOpenAI, ClassDev, "hint"); err != nil {
 				t.Fatal(err)
 			}
 			return p
 		}
 		off := hintAt(startRotateRelay(t, false, enroll))
-		got, release, ref := off.acquire("w", WireOpenAI, "", "hint", false, 2)
+		got, release, ref := off.acquire("w", WireOpenAI, "", "hint", "", 2)
 		if ref != nil || got.Alias != "hint" {
 			t.Fatalf("ladder acquire = (%v, %v), want the hinted head", got, ref)
 		}
 		release()
 		p := hintAt(startRotateRelay(t, true, enroll))
-		got, release, ref = p.acquire("w", WireOpenAI, "", "hint", false, 2)
+		got, release, ref = p.acquire("w", WireOpenAI, "", "hint", "", 2)
 		if ref != nil || got.Alias != "other" {
 			t.Fatalf("rotating acquire = (%v, %v), want the nearer boundary over the hint", got, ref)
 		}
@@ -283,7 +283,7 @@ func TestRelayRotateKeysOrdering(t *testing.T) {
 			t.Fatalf("Start: %v", err)
 		}
 		t.Cleanup(func() { r.Close() })
-		got, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
 		if ref != nil || got.Alias != "near" {
 			t.Fatalf("rotating acquire = (%v, %v), want the rotation live on the swapped option order", got, ref)
 		}
