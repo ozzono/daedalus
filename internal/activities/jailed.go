@@ -1519,6 +1519,14 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// provider staging included.
 	env = reviewerEnv(env, role)
 	env = devEnv(env, role)
+	// The slim-plan round (RoleDev, pinned --skip-tool-check) consults
+	// slim.planner on the chain slim.planner → provider (serving).
+	for _, a := range extraArgs {
+		if a == "--skip-tool-check" {
+			env = plannerEnv(env, role)
+			break
+		}
+	}
 	// The wire-level thinking knob resolves per role into the round env
 	// (see wireThinkingEnv), before any staging reads it.
 	env = wireThinkingEnv(env, role)

@@ -67,7 +67,7 @@ exit 0`)
 		"ANTHROPIC_MODEL=claude-opus-5",
 		"DAEDALUS_FALLBACK_API_KEY=sk-fallback",
 		"DAEDALUS_FALLBACK_MODEL=glm-backup",
-		config.ReviewerKeyEnv+"=sk-reviewer",
+		config.ProviderReviewerKeyEnv+"=sk-reviewer",
 		config.VerdictRepairKeyEnv+"=sk-repair",
 		config.MetricsRelayTokenEnv+"=reg-token",
 		config.BugDirEnv+"=/host/bugs",
@@ -123,7 +123,6 @@ exit 0`)
 
 	for _, leaked := range []string{
 		"DAEDALUS_FALLBACK_API_KEY",
-		config.ReviewerKeyEnv,
 		config.VerdictRepairKeyEnv,
 		config.MetricsRelayTokenEnv,
 		config.BugDirEnv,

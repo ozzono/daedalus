@@ -762,8 +762,8 @@ func countEnv(env []string, name string) int {
 // RoleTriage (the entry classification) stages from the same reviewer
 // chain — the same per-role wiring a reviewer round dials.
 func TestReviewerEnvOverridesReviewerRoundsOnly(t *testing.T) {
-	t.Setenv(config.ReviewerURLEnv, "https://review.example")
-	t.Setenv(config.ReviewerKeyEnv, "sk-review")
+	t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
+	t.Setenv(		config.ProviderReviewerKeyEnv, "sk-review")
 
 	untouched := reviewerRoundBaseEnv()
 	for _, role := range []SessionRole{RoleDev, RoleTest, ""} {
@@ -812,8 +812,8 @@ func TestReviewerEnvPartialOverride(t *testing.T) {
 		{"key only", "", "sk-review", "https://primary.example", "sk-review", "https://oai.example", "sk-review"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(config.ReviewerURLEnv, c.url)
-			t.Setenv(config.ReviewerKeyEnv, c.key)
+			t.Setenv(		config.ProviderReviewerURLEnv, c.url)
+			t.Setenv(		config.ProviderReviewerKeyEnv, c.key)
 			got := reviewerEnv(reviewerRoundBaseEnv(), RoleDevReview)
 			for name, want := range map[string]string{
 				"ANTHROPIC_BASE_URL": c.wantURL,
@@ -842,7 +842,7 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 	const model = "qwen3-review"
 
 	t.Run("model-only keeps endpoint, key, and relays", func(t *testing.T) {
-		t.Setenv(config.ReviewerModelEnv, model)
+		t.Setenv(	config.ProviderReviewerModelEnv, model)
 		base := append(reviewerRoundBaseEnv(),
 			config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1",
 			config.MetricsRelayAnthropicEnv+"=http://127.0.0.1:7778",
@@ -874,8 +874,8 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 	})
 
 	t.Run("url and model compose, relays drop", func(t *testing.T) {
-		t.Setenv(config.ReviewerURLEnv, "https://review.example")
-		t.Setenv(config.ReviewerModelEnv, model)
+		t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(	config.ProviderReviewerModelEnv, model)
 		base := append(reviewerRoundBaseEnv(),
 			config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1",
 			config.MetricsRelayAnthropicEnv+"=http://127.0.0.1:7778",
@@ -902,7 +902,7 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 	})
 
 	t.Run("non-reviewer roles untouched with the model set", func(t *testing.T) {
-		t.Setenv(config.ReviewerModelEnv, model)
+		t.Setenv(	config.ProviderReviewerModelEnv, model)
 		untouched := reviewerRoundBaseEnv()
 		for _, role := range []SessionRole{RoleDev, RoleTest, ""} {
 			if got := reviewerEnv(slices.Clone(untouched), role); !slices.Equal(got, untouched) {
@@ -917,49 +917,101 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 // section's for that field alone, an unset field falls back to the
 // reviewer section's, and an unset reviewer field leaves the serving
 // value — so a final url composes with a reviewer key, the window
-// dimension resolves along the same chain onto ContextTokensEnv, and an
-// all-unset chain passes a final-review round through byte-identical.
-func TestReviewerEnvFinalReviewFallbackChain(t *testing.T) {
-	t.Run("final fields win per field, unset ones fall back to the reviewer's", func(t *testing.T) {
-		t.Setenv(config.ReviewerURLEnv, "https://review.example")
-		t.Setenv(config.ReviewerKeyEnv, "sk-review")
-		t.Setenv(config.ReviewerModelEnv, "qwen3-review")
-		t.Setenv(config.FinalReviewerURLEnv, "https://final.example")
-		t.Setenv(config.FinalReviewerModelEnv, "qwen3-final")
-		got := reviewerEnv(reviewerRoundBaseEnv(), RoleFinalReview)
-		for name, want := range map[string]string{
-			"ANTHROPIC_BASE_URL": "https://final.example", // final wins
-			"OPENAI_BASE_URL":    "https://final.example",
-			"ANTHROPIC_API_KEY":  "sk-review", // final unset → the reviewer's
-			"OPENAI_API_KEY":     "sk-review",
-			"ANTHROPIC_MODEL":    "qwen3-final", // final wins
-			"OPENAI_MODEL":       "qwen3-final",
-		} {
-			if v := envValue(got, name); v != want {
-				t.Errorf("final review %s = %q, want %q", name, v, want)
+// TestReviewerEnvProviderReviewerChain pins the provider.reviewer override:
+// reviewer.url/key/model (ProviderReviewerURLEnv / KeyEnv / ModelEnv) rewire
+// both wire families for every review role (dev-review, test-review,
+// final-review, triage) alike — one level, no per-final-reviewer override —
+// while dev/test/role-less rounds pass through untouched. An unset reviewer
+// field falls back to the serving provider's value already on the round env,
+// so an all-unset group is byte-identical to serving-only behavior. The
+// terminal review (RoleFinalReview) is gated by slim.final_review:
+// DAEDALUS_SLIM_FINAL_REVIEW=false routes it at the serving provider values
+// directly with no reviewer override; unset or true applies the override.
+func TestReviewerEnvProviderReviewerChain(t *testing.T) {
+	reviewerRoles := []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage}
+	plainRoles := []SessionRole{RoleDev, RoleTest, ""}
+
+	t.Run("reviewer vars rewire every review role on both wire families", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
+		t.Setenv(config.ProviderReviewerModelEnv, "qwen3-review")
+		base := reviewerRoundBaseEnv()
+		for _, role := range reviewerRoles {
+			got := reviewerEnv(slices.Clone(base), role)
+			for name, want := range map[string]string{
+				"ANTHROPIC_BASE_URL": "https://review.example",
+				"OPENAI_BASE_URL":    "https://review.example",
+				"OPENAI_API_BASE":    "https://review.example",
+				"ANTHROPIC_API_KEY":  "sk-review",
+				"OPENAI_API_KEY":     "sk-review",
+				"ANTHROPIC_MODEL":    "qwen3-review",
+				"OPENAI_MODEL":       "qwen3-review",
+			} {
+				if v := envValue(got, name); v != want {
+					t.Errorf("reviewerEnv(%q) %s = %q, want %q", role, name, v, want)
+				}
+				if n := countEnv(got, name); n != 1 {
+					t.Errorf("reviewerEnv(%q) left %d entries for %s, want exactly one", role, n, name)
+				}
+			}
+		}
+		for _, role := range plainRoles {
+			if got := reviewerEnv(slices.Clone(base), role); !slices.Equal(got, base) {
+				t.Errorf("reviewerEnv(%q) rewired a non-reviewer round: %v", role, got)
 			}
 		}
 	})
 
-	t.Run("window resolves along the chain", func(t *testing.T) {
-		t.Setenv(config.FinalReviewerContextTokensEnv, "262144")
-		got := reviewerEnv(reviewerRoundBaseEnv(), RoleFinalReview)
-		if v := envValue(got, config.ContextTokensEnv); v != "262144" {
-			t.Errorf("final review %s = %q, want 262144 (the final_reviewer window)", config.ContextTokensEnv, v)
+	t.Run("unset fields fall through to the serving provider", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		// key and model unset: serving key/model stand.
+		base := reviewerRoundBaseEnv()
+		got := reviewerEnv(base, RoleDevReview)
+		if v := envValue(got, "ANTHROPIC_BASE_URL"); v != "https://review.example" {
+			t.Errorf("reviewer url = %q, want the override", v)
 		}
-
-		t.Setenv(config.FinalReviewerContextTokensEnv, "")
-		t.Setenv(config.ReviewerContextTokensEnv, "65536")
-		got = reviewerEnv(reviewerRoundBaseEnv(), RoleFinalReview)
-		if v := envValue(got, config.ContextTokensEnv); v != "65536" {
-			t.Errorf("final review %s = %q, want 65536 (final unset → the reviewer window)", config.ContextTokensEnv, v)
+		if v := envValue(got, "ANTHROPIC_API_KEY"); v != "sk-primary" {
+			t.Errorf("reviewer key = %q, want the serving key", v)
+		}
+		if v := envValue(got, "ANTHROPIC_MODEL"); v != "claude-opus-5" {
+			t.Errorf("reviewer model = %q, want the serving model", v)
 		}
 	})
 
-	t.Run("all-unset chain passes through untouched", func(t *testing.T) {
+	t.Run("final review gated by slim.final_review", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
 		base := reviewerRoundBaseEnv()
-		if got := reviewerEnv(slices.Clone(base), RoleFinalReview); !slices.Equal(got, base) {
-			t.Errorf("reviewerEnv(RoleFinalReview) rewired an all-unset chain: %v", got)
+
+		// unset or true: the override applies.
+		got := reviewerEnv(slices.Clone(base), RoleFinalReview)
+		if v := envValue(got, "ANTHROPIC_BASE_URL"); v != "https://review.example" {
+			t.Errorf("final review (unset gate) url = %q, want the reviewer override", v)
+		}
+		t.Setenv(config.SlimFinalReviewEnv, "true")
+		got = reviewerEnv(slices.Clone(base), RoleFinalReview)
+		if v := envValue(got, "ANTHROPIC_BASE_URL"); v != "https://review.example" {
+			t.Errorf("final review (true gate) url = %q, want the reviewer override", v)
+		}
+
+		// false: the terminal review serves straight, no reviewer override.
+		t.Setenv(config.SlimFinalReviewEnv, "false")
+		got = reviewerEnv(slices.Clone(base), RoleFinalReview)
+		if v := envValue(got, "ANTHROPIC_BASE_URL"); v != "https://primary.example" {
+			t.Errorf("final review (false gate) url = %q, want the serving value untouched", v)
+		}
+		// plain roles are unaffected by the gate either way.
+		if got := reviewerEnv(slices.Clone(base), RoleDev); !slices.Equal(got, base) {
+			t.Errorf("reviewerEnv(RoleDev) rewired under the final_review gate: %v", got)
+		}
+	})
+
+	t.Run("all-unset passes through untouched", func(t *testing.T) {
+		base := reviewerRoundBaseEnv()
+		for _, role := range reviewerRoles {
+			if got := reviewerEnv(slices.Clone(base), role); !slices.Equal(got, base) {
+				t.Errorf("reviewerEnv(%q) rewired an all-unset chain: %v", role, got)
+			}
 		}
 	})
 }
@@ -1052,54 +1104,43 @@ func TestDevEnvOverridesDevRoundsOnly(t *testing.T) {
 }
 
 // TestWireThinkingEnv pins the wire-level thinking knob's role resolution:
-// reviewer rounds key on the reviewer section's export alone and every
-// other role (dev, test, role-less one-shots) on the openai section's —
-// each role controls its own brain, so neither section's knob ever crosses
-// to the other. Only the strict "off" value (what runWorker exports for an
-// explicit disable_thinking: true) resolves to a signal; an ambient garbage
-// value is never read as an off. The resolution is set-or-removed every
-// round, so a stale round-env value cannot outlive a knob that says
-// nothing. The two newer roles carry one fallback hop each along their
-// provider chain: the final review falls from its own knob to the
-// reviewer's, and the dev role falls from its own knob to the openai
-// section's (its pre-role behavior).
+// the dev role keys on its own knob, falling back to the provider's
+// (OpenAIThinkingEnv) when its knob is unset — exactly dev rounds' pre-role
+// behavior — and every other role (reviewer, test, final-review,
+// role-less one-shots) keys on the provider's knob alone. Review roles no
+// longer carry a per-role thinking override. Only the strict "off" value
+// (what runWorker exports for an explicit disable_thinking: true) resolves
+// to a signal; an ambient garbage value is never read as an off. The
+// resolution is set-or-removed every round, so a stale round-env value
+// cannot outlive a knob that says nothing.
 func TestWireThinkingEnv(t *testing.T) {
 	for _, c := range []struct {
-		name                         string
-		role                         SessionRole
-		openai, reviewer, dev, final string // worker-export values; "" leaves the var unset
-		wantSet                      bool
+		name  string
+		role  SessionRole
+		openai, dev string // worker-export values; "" leaves the var unset
+		wantSet bool
 	}{
-		{"dev round reads the openai knob", RoleDev, "off", "", "", "", true},
-		{"test round reads the openai knob", RoleTest, "off", "", "", "", true},
-		{"role-less round reads the openai knob", "", "off", "", "", "", true},
-		{"dev-review round reads the reviewer knob", RoleDevReview, "", "off", "", "", true},
-		{"test-review round reads the reviewer knob", RoleTestReview, "", "off", "", "", true},
-		{"reviewer round ignores the openai knob", RoleDevReview, "off", "", "", "", false},
-		{"dev round ignores the reviewer knob", RoleDev, "", "off", "", "", false},
-		{"garbage is never an off", RoleDev, "maybe", "", "", "", false},
-		{"unset on both sides sends nothing", RoleTestReview, "", "", "", "", false},
-		{"dev round reads the dev knob", RoleDev, "", "", "off", "", true},
-		{"dev garbage knob falls back to the openai knob", RoleDev, "off", "", "maybe", "", true},
-		{"dev round ignores the final knob", RoleDev, "", "", "", "off", false},
-		{"dev-review round ignores the dev knob", RoleDevReview, "", "", "off", "", false},
-		{"final-review round reads the final knob", RoleFinalReview, "", "", "", "off", true},
-		{"final-review round falls back to the reviewer knob", RoleFinalReview, "", "off", "", "", true},
-		{"final-review garbage knob falls back to the reviewer knob", RoleFinalReview, "", "off", "", "maybe", true},
-		{"final-review round ignores the openai knob", RoleFinalReview, "off", "", "", "", false},
+		{"dev round reads the dev knob", RoleDev, "", "off", true},
+		{"dev round falls back to the openai knob", RoleDev, "off", "", true},
+		{"dev garbage knob falls back to the openai knob", RoleDev, "off", "maybe", true},
+		{"dev round dev knob garbage with openai unset sends nothing", RoleDev, "", "maybe", false},
+		{"dev round both unset sends nothing", RoleDev, "", "", false},
+		{"dev round openai garbage sends nothing", RoleDev, "maybe", "", false},
+		{"test round reads the openai knob", RoleTest, "off", "", true},
+		{"test round openai unset sends nothing", RoleTest, "", "", false},
+		{"reviewer round reads the openai knob", RoleDevReview, "off", "", true},
+		{"reviewer round ignores the dev knob", RoleDevReview, "", "off", false},
+		{"final-review round reads the openai knob", RoleFinalReview, "off", "", true},
+		{"final-review round ignores the dev knob", RoleFinalReview, "", "off", false},
+		{"role-less round reads the openai knob", "", "off", "", true},
+		{"role-less round openai unset sends nothing", "", "", "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.openai != "" {
 				t.Setenv(config.OpenAIThinkingEnv, c.openai)
 			}
-			if c.reviewer != "" {
-				t.Setenv(config.ReviewerThinkingEnv, c.reviewer)
-			}
 			if c.dev != "" {
 				t.Setenv(config.DevThinkingEnv, c.dev)
-			}
-			if c.final != "" {
-				t.Setenv(config.FinalReviewerThinkingEnv, c.final)
 			}
 			// A stale round-env value seeds the removal branch; the set
 			// branch must replace it in place, not append a second entry.
@@ -1132,36 +1173,37 @@ func lookupTestEnv(env []string, name string) (string, bool) {
 }
 
 // TestRoundResolvesWireThinking pins the knob's resolution at the round
-// boundary: runJailedRoundFolders resolves the per-role worker export into
-// the round env the jailed CLI actually sees — a reviewer round keys on the
-// reviewer section's export, a dev round on the openai section's, and
-// neither crosses — the same one-invoker composition reviewerEnv's
-// round-level pin covers for the endpoint override.
+// boundary: wireThinkingEnv resolves the per-role worker export into the
+// round env's DAEDALUS_WIRE_THINKING — reviewer rounds key on the provider's
+// knob, the dev role keys on its own knob falling back to the provider's,
+// and neither leaks across roles.
 func TestRoundResolvesWireThinking(t *testing.T) {
-	t.Setenv(config.ReviewerThinkingEnv, "off")
-	log := newStubLog(t)
-	stubBin(t, "ai-jail", `echo "ENV:DAEDALUS_WIRE_THINKING=$DAEDALUS_WIRE_THINKING" >> "$STUB_LOG"
-exit 0`)
-	// A fixed env, not os.Environ()+overrides: production round envs never
-	// carry a name twice (see TestReviewerRoundDialsReviewerEndpoint).
-	base := append(reviewerRoundBaseEnv(),
-		"PATH="+os.Getenv("PATH"),
-		"STUB_LOG="+log,
-	)
-	for _, role := range []SessionRole{RoleDevReview, RoleDev} {
-		if _, err := runJailedRound(context.Background(), slices.Clone(base), role, "claude", t.TempDir(), "round prompt"); err != nil {
-			t.Fatalf("%s: runJailedRound: %v", role, err)
-		}
-	}
-	calls := readCalls(t, log)
-	if len(calls) != 2 {
-		t.Fatalf("got %d jailed calls, want 2 (reviewer then dev)", len(calls))
-	}
-	if got := calls[0].Env[config.WireThinkingEnv]; got != "off" {
-		t.Errorf("reviewer round %s = %q, want off (the reviewer section's knob)", config.WireThinkingEnv, got)
-	}
-	if got := calls[1].Env[config.WireThinkingEnv]; got != "" {
-		t.Errorf("dev round %s = %q, want absent (the openai knob was never set)", config.WireThinkingEnv, got)
+	for _, c := range []struct {
+		name  string
+		role  SessionRole
+		openai, dev string
+		want  string
+	}{
+		{"reviewer round reads the provider knob", RoleDevReview, "off", "", "off"},
+		{"dev round falls back to the provider knob", RoleDev, "off", "", "off"},
+		{"dev round its own knob wins", RoleDev, "maybe", "off", "off"},
+		{"dev round neither set sends nothing", RoleDev, "", "", ""},
+		{"reviewer round provider garbage sends nothing", RoleDevReview, "maybe", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(config.OpenAIThinkingEnv, c.openai)
+			t.Setenv(config.DevThinkingEnv, c.dev)
+			env := []string{"PATH=" + os.Getenv("PATH")}
+			got := wireThinkingEnv(env, c.role)
+			v := lookupEnv(got, config.WireThinkingEnv)
+			if c.want == "" {
+				if v != "" {
+					t.Errorf("%s: %s = %q, want absent", c.name, config.WireThinkingEnv, v)
+				}
+			} else if v != c.want {
+				t.Errorf("%s: %s = %q, want %q", c.name, config.WireThinkingEnv, v, c.want)
+			}
+		})
 	}
 }
 
@@ -1171,8 +1213,8 @@ exit 0`)
 // reviewer endpoint's on both wire families, with the model untouched —
 // while a dev round spawned through the same invoker keeps the primary's.
 func TestReviewerRoundDialsReviewerEndpoint(t *testing.T) {
-	t.Setenv(config.ReviewerURLEnv, "https://review.example")
-	t.Setenv(config.ReviewerKeyEnv, "sk-review")
+	t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
+	t.Setenv(		config.ProviderReviewerKeyEnv, "sk-review")
 	log := newStubLog(t)
 	stubBin(t, "ai-jail", "exit 0\n")
 
@@ -1257,8 +1299,8 @@ func TestRoundRoleStagingDevAndFinalReview(t *testing.T) {
 	t.Run("final-review round dials the reviewer chain and skips the pi edit guardrail", func(t *testing.T) {
 		piTestHome(t)
 		stubPiNode(t)
-		t.Setenv(config.ReviewerURLEnv, "https://review.example")
-		t.Setenv(config.ReviewerKeyEnv, "sk-review")
+		t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(		config.ProviderReviewerKeyEnv, "sk-review")
 		log := newStubLog(t)
 		stubBin(t, "ai-jail", "exit 0\n")
 		// The round env carries the serving model (pi cannot bridge an
@@ -1311,7 +1353,7 @@ func TestEndpointOverridesDropToolRelayURL(t *testing.T) {
 	})
 
 	t.Run("reviewer round with url override", func(t *testing.T) {
-		t.Setenv(config.ReviewerURLEnv, "https://review.example")
+		t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
 		base := reviewerRoundBaseEnv()
 		base = append(base, config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1")
 		for _, role := range []SessionRole{RoleDevReview, RoleTestReview} {
@@ -1377,7 +1419,7 @@ func TestEndpointOverridesDropMetricsRelayURL(t *testing.T) {
 	})
 
 	t.Run("reviewer round with url override", func(t *testing.T) {
-		t.Setenv(config.ReviewerURLEnv, "https://review.example")
+		t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
 		base := reviewerRoundBaseEnv()
 		base = append(base, anthropic+"=http://127.0.0.1:7778", openai+"=http://127.0.0.1:7778")
 		for _, role := range []SessionRole{RoleDevReview, RoleTestReview} {
@@ -1386,7 +1428,7 @@ func TestEndpointOverridesDropMetricsRelayURL(t *testing.T) {
 	})
 
 	t.Run("reviewer round with the key-only override", func(t *testing.T) {
-		t.Setenv(config.ReviewerKeyEnv, "sk-review")
+		t.Setenv(		config.ProviderReviewerKeyEnv, "sk-review")
 		base := reviewerRoundBaseEnv()
 		base = append(base, anthropic+"=http://127.0.0.1:7778", openai+"=http://127.0.0.1:7778")
 		for _, role := range []SessionRole{RoleDevReview, RoleTestReview} {

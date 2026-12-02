@@ -53,9 +53,9 @@ func (rec *recorder) all() []recordedRequest {
 
 // startStubRelay starts a relay whose upstream is srv plus the /v1 path
 // prefix the openai section carries, closed at test cleanup.
-func startStubRelay(t *testing.T, srv *httptest.Server, parserModel string) *Relay {
+func startStubRelay(t *testing.T, srv *httptest.Server, parserURL, parserKey, parserModel string) *Relay {
 	t.Helper()
-	r, err := Start(srv.URL+"/v1", parserModel, 0)
+	r, err := Start(srv.URL+"/v1", parserURL, parserKey, parserModel, 0)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -236,7 +236,7 @@ type decodedSynthetic struct {
 func TestCloseIsQuiet(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer up.Close()
-	r, err := Start(up.URL+"/v1", "parser", 0)
+	r, err := Start(up.URL+"/v1", "", "", "parser", 0)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -318,7 +318,7 @@ func TestPinsAcceptEncodingIdentity(t *testing.T) {
 		negotiate(w, r, forward)
 	}))
 	defer up.Close()
-	relay := startStubRelay(t, up, "parser-model")
+	relay := startStubRelay(t, up, "", "", "parser-model")
 
 	// pi's dial negotiates gzip — the header the relay must overwrite, not
 	// merely drop, on both of its own dials.
@@ -368,7 +368,7 @@ func TestPinsAcceptEncodingIdentity(t *testing.T) {
 // instead of serving a relay that 502s every request.
 func TestStartRejectsUnusableUpstream(t *testing.T) {
 	for _, upstream := range []string{"127.0.0.1:11434", "http:///v1", "://bad"} {
-		r, err := Start(upstream, "parser", 0)
+		r, err := Start(upstream, "", "", "parser", 0)
 		if err == nil {
 			r.Close()
 			t.Errorf("Start(%q) = nil error, want rejection", upstream)
@@ -380,7 +380,7 @@ func TestStartRejectsUnusableUpstream(t *testing.T) {
 // own loopback address plus the upstream's path prefix, so pi's request
 // paths land on the relay exactly as they would land on the upstream.
 func TestRelayURLCarriesUpstreamPath(t *testing.T) {
-	r, err := Start("http://upstream.example:11434/v1", "parser", 0)
+	r, err := Start("http://upstream.example:11434/v1", "", "", "parser", 0)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -409,7 +409,7 @@ func TestNonCompletionsPassThroughVerbatim(t *testing.T) {
 		w.Write([]byte("upstream-reply"))
 	}))
 	defer up.Close()
-	relay := startStubRelay(t, up, "parser")
+	relay := startStubRelay(t, up, "", "", "parser")
 
 	for _, c := range []struct {
 		name string
@@ -471,7 +471,7 @@ func TestLiftsTextEncodedToolCall(t *testing.T) {
 			rec := &recorder{}
 			up := stubUpstream(rec, c.forward, http.StatusOK, c.parserOut)
 			defer up.Close()
-			relay := startStubRelay(t, up, "parser-model")
+			relay := startStubRelay(t, up, "", "", "parser-model")
 
 			status, body := postCompletions(t, relay.URL(), toolsRequestBody(t, c.stream))
 			if status != http.StatusOK {
@@ -671,7 +671,7 @@ func TestLiftFailurePassesThrough(t *testing.T) {
 				}))
 			}
 			defer up.Close()
-			relay := startStubRelay(t, up, "parser-model")
+			relay := startStubRelay(t, up, "", "", "parser-model")
 
 			status, body := postCompletions(t, relay.URL(), c.req(t))
 			if status != c.wantStatus {
@@ -697,7 +697,7 @@ func TestUpstreamUnreachableServes502(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	up.Close() // take the port away: the relay's upstream is dead
 
-	relay, err := Start(up.URL+"/v1", "parser", 0)
+	relay, err := Start(up.URL+"/v1", "", "", "parser", 0)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -1255,7 +1255,7 @@ func TestRelayElidesOversizedToolResultOnForward(t *testing.T) {
 		w.Write([]byte(`{"upstream":"reply"}`))
 	}))
 	defer up.Close()
-	relay := startStubRelay(t, up, "")
+	relay := startStubRelay(t, up, "", "", "")
 
 	toolResult := strings.Repeat("a", 8000) + strings.Repeat("x", 4000) + strings.Repeat("b", 8000)
 	status, body := postCompletions(t, relay.URL(), completionsWithMessages(t,
@@ -1351,7 +1351,7 @@ func TestRelayRepairsEmptyAssistantOnForward(t *testing.T) {
 	t.Run("empty assistant turn is marker-filled", func(t *testing.T) {
 		rec, up := newUpstream()
 		defer up.Close()
-		relay := startStubRelay(t, up, "")
+		relay := startStubRelay(t, up, "", "", "")
 
 		status, body := postCompletions(t, relay.URL(), completionsWithMessages(t,
 			map[string]any{"role": "user", "content": "list the repo"},
@@ -1397,7 +1397,7 @@ func TestRelayRepairsEmptyAssistantOnForward(t *testing.T) {
 	t.Run("a clean body is forwarded byte-identically", func(t *testing.T) {
 		rec, up := newUpstream()
 		defer up.Close()
-		relay := startStubRelay(t, up, "")
+		relay := startStubRelay(t, up, "", "", "")
 
 		requestBody := completionsWithMessages(t,
 			map[string]any{"role": "user", "content": "list the repo"},
@@ -1419,7 +1419,7 @@ func TestRelayRepairsEmptyAssistantOnForward(t *testing.T) {
 	t.Run("one request carrying both hazards is rewritten once", func(t *testing.T) {
 		rec, up := newUpstream()
 		defer up.Close()
-		relay := startStubRelay(t, up, "")
+		relay := startStubRelay(t, up, "", "", "")
 
 		toolResult := strings.Repeat("a", 8000) + strings.Repeat("x", 4000) + strings.Repeat("b", 8000)
 		if status, body := postCompletions(t, relay.URL(), completionsWithMessages(t,
@@ -1491,7 +1491,7 @@ func TestStartRateLimitedPacesCompletions(t *testing.T) {
 		mu.Unlock()
 		w.Write([]byte(`{}`))
 	}))
-	r, err := Start(up.URL+"/v1", "", 2)
+	r, err := Start(up.URL+"/v1", "", "", "", 2)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}

@@ -206,7 +206,7 @@ func TestRepoStatus(t *testing.T) {
 // available-flows diagnostic.
 func TestValidate(t *testing.T) {
 	base := config.Config{Agent: "claude"}
-	openaiOnly := config.Config{Agent: "claude", OpenAI: config.OpenAIConfig{URL: "http://o", Model: "m"}}
+	openaiOnly := config.Config{Agent: "claude", Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "http://o", Model: "m"}}
 
 	cases := []struct {
 		name    string

@@ -273,16 +273,17 @@ func poolStopsContain(stops []metricsrelay.PoolStop, worker string) bool {
 // managed wires in the fixed wire order the registration and staging
 // vocabulary uses, only the enrolled wires, empty when nothing enrolls.
 func TestManagedWireList(t *testing.T) {
-	both := config.Config{
-		Provider: &config.ProviderConfig{Type: "anthropic", ManagedKey: "pool"},
-		OpenAI:   config.OpenAIConfig{ManagedKey: "team-b"},
+	anth := config.Config{
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeAnthropic, ManagedKey: "pool"},
 	}
-	if got, want := managedWireList(both), []string{"anthropic", "openai"}; !slices.Equal(got, want) {
-		t.Errorf("managedWireList = %v, want the fixed wire order %v", got, want)
+	if got, want := managedWireList(anth), []string{"anthropic"}; !slices.Equal(got, want) {
+		t.Errorf("managedWireList(anthropic) = %v, want the fixed wire order %v", got, want)
 	}
-	one := config.Config{Anthropic: config.AnthropicConfig{ManagedKey: "pool"}}
-	if got, want := managedWireList(one), []string{"anthropic"}; !slices.Equal(got, want) {
-		t.Errorf("managedWireList = %v, want only the enrolled wire %v", got, want)
+	open := config.Config{
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, ManagedKey: "team-b"},
+	}
+	if got, want := managedWireList(open), []string{"openai"}; !slices.Equal(got, want) {
+		t.Errorf("managedWireList(openai) = %v, want %v", got, want)
 	}
 	if got := managedWireList(config.Config{}); len(got) != 0 {
 		t.Errorf("managedWireList(unmanaged config) = %v, want empty", got)
