@@ -190,16 +190,21 @@ func managedWireList(cfg config.Config) []string {
 // back onto their hints at revival. Releases ride membership only: a
 // deregistered worker's rows go at once, a member gone idle goes after
 // the debounce (and never while its wire is dry — work paused by a dry
-// pool is not finished work). Seats appear nowhere: they hold no
+// pool is not finished work). Every rule runs per class on the same
+// machinery: dev and reviewer classes balance separately, each row a
+// hint its own class's rounds read. Seats appear nowhere: they hold no
 // registration and no assignment row.
 func (o *poolOrchestrator) maintainAssignments(views []metricsrelay.RegistrationView, keys []metricsrelay.ManagedKey, asg []metricsrelay.KeyAssignment) {
 	store := o.pool.Store()
-	rows := map[string]map[string]string{} // worker → wire → current alias
+	rows := map[string]map[string]map[string]string{} // worker → wire → class → current alias
 	for _, a := range asg {
 		if rows[a.Worker] == nil {
-			rows[a.Worker] = map[string]string{}
+			rows[a.Worker] = map[string]map[string]string{}
 		}
-		rows[a.Worker][a.Wire] = a.Alias
+		if rows[a.Worker][a.Wire] == nil {
+			rows[a.Worker][a.Wire] = map[string]string{}
+		}
+		rows[a.Worker][a.Wire][a.Class] = a.Alias
 	}
 	byWire := keysByWire(keys)
 	dry := map[string]bool{}
@@ -236,60 +241,69 @@ func (o *poolOrchestrator) maintainAssignments(views []metricsrelay.Registration
 		}
 	}
 	for wire, entries := range byWire {
-		var placing []string
-		for _, v := range views {
-			if v.Managed[wire] != metricsrelay.ModePool {
-				continue // pinned workers never enter assignments (D8)
-			}
-			if hasWork[v.Worker] {
-				// Sticky: only a member without a row places — an idle one
-				// would place, debounce out, and place again forever.
-				if rows[v.Worker][wire] == "" {
-					placing = append(placing, v.Worker)
+		for _, class := range []string{metricsrelay.ClassDev, metricsrelay.ClassReviewer} {
+			// A placement is a hint for its class only — the relay reads
+			// it under the round's mapped class and acquire's filter
+			// ignores any cross-class alias.
+			classed := classedEntries(entries, class)
+			var placing []string
+			for _, v := range views {
+				if v.Managed[wire] != metricsrelay.ModePool {
+					continue // pinned workers never enter assignments (D8)
 				}
-				continue
-			}
-		}
-		sort.Strings(placing)
-		// The placement budget counts every row: a stopped worker's hint
-		// holds its slot — its revival admission lands exactly there.
-		assigned := map[string]int{}
-		for _, a := range asg {
-			if a.Wire == wire {
-				assigned[a.Alias]++
-			}
-		}
-		// Releases first, so a placement never lands on the stale budget
-		// of rows this same pass is about to free: a member idle past the
-		// debounce, and any row whose worker no longer holds a live
-		// pool-mode registration on this wire (deregistered, or
-		// re-registered pinned/unmanaged — leaving the assignment pool is
-		// a membership change).
-		for _, a := range asg {
-			if a.Wire != wire {
-				continue
-			}
-			idle := o.noWork[a.Worker] >= poolReleaseDebounce
-			gone := registrationMarker(a.Worker, wire, views) != metricsrelay.ModePool
-			// The dry gate is the row's own, not the counter's: a member
-			// idle while a live wire offers work counts toward the debounce,
-			// and that count must never spend a dry wire's row.
-			if gone || (idle && !dry[wire]) {
-				if err := store.DeleteAssignment(a.Worker, wire); err != nil {
-					log.Printf("pool orchestration: release %s from %s: %v", a.Worker, wire, err)
+				if hasWork[v.Worker] {
+					// Sticky: only a member without a row places — an
+					// idle one would place, debounce out, and place
+					// again forever.
+					if rows[v.Worker][wire][class] == "" {
+						placing = append(placing, v.Worker)
+					}
 					continue
 				}
-				assigned[a.Alias]--
-				if gone {
-					delete(o.noWork, a.Worker)
+			}
+			sort.Strings(placing)
+			// The placement budget counts every row of the class: a
+			// stopped worker's hint holds its slot — its revival
+			// admission lands exactly there.
+			assigned := map[string]int{}
+			for _, a := range asg {
+				if a.Wire == wire && a.Class == class {
+					assigned[a.Alias]++
 				}
 			}
-		}
-		desired := poolPlacements(placing, entries, assigned)
-		for _, m := range placing {
-			if alias, ok := desired[m]; ok {
-				if err := store.SetAssignment(m, wire, alias); err != nil {
-					log.Printf("pool orchestration: place %s on %s/%s: %v", m, wire, alias, err)
+			// Releases first, so a placement never lands on the stale
+			// budget of rows this same pass is about to free: a member
+			// idle past the debounce, and any row whose worker no longer
+			// holds a live pool-mode registration on this wire
+			// (deregistered, or re-registered pinned/unmanaged — leaving
+			// the assignment pool is a membership change).
+			for _, a := range asg {
+				if a.Wire != wire || a.Class != class {
+					continue
+				}
+				idle := o.noWork[a.Worker] >= poolReleaseDebounce
+				gone := registrationMarker(a.Worker, wire, views) != metricsrelay.ModePool
+				// The dry gate is the row's own, not the counter's: a
+				// member idle while a live wire offers work counts toward
+				// the debounce, and that count must never spend a dry
+				// wire's row.
+				if gone || (idle && !dry[wire]) {
+					if err := store.DeleteAssignment(a.Worker, wire, class); err != nil {
+						log.Printf("pool orchestration: release %s from %s/%s: %v", a.Worker, wire, class, err)
+						continue
+					}
+					assigned[a.Alias]--
+					if gone {
+						delete(o.noWork, a.Worker)
+					}
+				}
+			}
+			desired := poolPlacements(placing, classed, assigned)
+			for _, m := range placing {
+				if alias, ok := desired[m]; ok {
+					if err := store.SetAssignment(m, wire, class, alias); err != nil {
+						log.Printf("pool orchestration: place %s on %s/%s/%s: %v", m, wire, class, alias, err)
+					}
 				}
 			}
 		}
@@ -418,11 +432,10 @@ func poolPlacements(members []string, entries []metricsrelay.ManagedKey, assigne
 // re-enable, expiry edit), or headroom that just grew gets an admission
 // pass. The pass is admission-shaped, never a broadcast: the relay-held
 // FIFO is consumed in D22 priority-then-stop order, merged with the
-// wire's registered sleepers (heartbeat-starved runs, pinned workers
-// included), each dispatch gated on live (probe-passed) keys and free
-// serving headroom — dry-permanent and expired entries never dispatch,
-// and a sleeper beyond current capacity stays asleep, waking as slots
-// free on a later tick.
+// wire's registered sleepers (heartbeat-starved runs), each dispatch
+// gated on live (probe-passed) keys and free serving headroom —
+// dry-permanent and expired entries never dispatch, and a sleeper beyond
+// current capacity stays asleep, waking as slots free on a later tick.
 func (o *poolOrchestrator) admitAndWake(views []metricsrelay.RegistrationView, keys []metricsrelay.ManagedKey) {
 	now := time.Now()
 	byWire := keysByWire(keys)
@@ -474,7 +487,7 @@ func (o *poolOrchestrator) admitAndWake(views []metricsrelay.RegistrationView, k
 	o.lastHeadroom = headroom
 
 	for wire := range passWires {
-		o.admitWire(wire, byStopWire[wire], views, byWire[wire], headroom[wire], inflight)
+		o.admitWire(wire, byStopWire[wire], views, byWire[wire], headroom[wire])
 	}
 }
 
@@ -483,13 +496,9 @@ func (o *poolOrchestrator) admitAndWake(views []metricsrelay.RegistrationView, k
 // consumer priority — FIFO members ahead of plain sleepers within a
 // level, stop order then oldest starvation breaking ties — and each
 // candidate wakes only while the wire's live headroom lasts, one unit per
-// woken run. A pinned candidate is served by its pinned entry alone
-// (D8): not live, it waits; live, it wakes only into that entry's own
-// free runs — headroom supplied by the wire's other keys would land the
-// run in the hold queue the wake was meant to spare.
-func (o *poolOrchestrator) admitWire(wire string, stops []metricsrelay.PoolStop, views []metricsrelay.RegistrationView, entries []metricsrelay.ManagedKey, headroom int, inflight map[string]int) {
+// woken run.
+func (o *poolOrchestrator) admitWire(wire string, stops []metricsrelay.PoolStop, views []metricsrelay.RegistrationView, entries []metricsrelay.ManagedKey, headroom int) {
 	store := o.pool.Store()
-	now := time.Now()
 	// Nothing live (or nothing free): everything stays queued or asleep —
 	// a dispatch here would burn a heartbeat strike on a still-dry retry.
 	if wireDry(entries) || headroom <= 0 {
@@ -500,7 +509,7 @@ func (o *poolOrchestrator) admitWire(wire string, stops []metricsrelay.PoolStop,
 		worker   string
 		priority int
 		queue    string
-		marker   string // "pool" or the pinned alias
+		marker   string
 		stop     *metricsrelay.PoolStop
 		lastAct  time.Time
 		runs     []string
@@ -568,7 +577,6 @@ func (o *poolOrchestrator) admitWire(wire string, stops []metricsrelay.PoolStop,
 	})
 
 	used := 0
-	pinnedUsed := map[string]int{} // pinned alias → units this pass already spent
 	var requeue []metricsrelay.PoolStop
 	for _, c := range cands {
 		budget := headroom - used
@@ -577,33 +585,6 @@ func (o *poolOrchestrator) admitWire(wire string, stops []metricsrelay.PoolStop,
 				requeue = append(requeue, *c.stop)
 			}
 			continue
-		}
-		// A pinned worker is served by its pinned entry alone (D8): not
-		// live, it stays asleep — the operator's binding, never rerouted.
-		// Live, the wake draws on that entry's own free runs: the wire's
-		// headroom may sit on other keys, and a run woken past its entry's
-		// capacity only trades the quota heartbeat for the hold queue.
-		if c.marker != metricsrelay.ModePool {
-			var pinned *metricsrelay.ManagedKey
-			for i := range entries {
-				if entries[i].Alias == c.marker {
-					pinned = &entries[i]
-					break
-				}
-			}
-			free := 0
-			if pinned != nil && entryPlacementEligible(pinned, now) {
-				free = metricsrelay.EffectiveMaxRuns(*pinned) - inflight[pinned.Alias] - pinnedUsed[pinned.Alias]
-			}
-			if free <= 0 {
-				if c.stop != nil {
-					requeue = append(requeue, *c.stop)
-				}
-				continue
-			}
-			if free < budget {
-				budget = free
-			}
 		}
 		if len(c.runs) == 0 {
 			if c.discErr != nil {
@@ -636,28 +617,31 @@ func (o *poolOrchestrator) admitWire(wire string, stops []metricsrelay.PoolStop,
 		log.Printf("pool orchestration: wire %s revival — woke %d/%d sleeping run(s) on worker %s (priority %d)",
 			wire, len(wake), len(c.runs), c.worker, c.priority)
 		used += len(wake)
-		if c.marker != metricsrelay.ModePool {
-			// The pinned entry's own ledger: a second worker pinned to the
-			// same alias sees this pass's spend.
-			pinnedUsed[c.marker] += len(wake)
-		}
 		// Flow the worker back on a full wake: pool-mode admissions place
 		// immediately (most free slots, stable tie-break), so the woken
 		// rounds arrive to a landed assignment instead of riding
 		// redirects. A partial wake leaves the stop queued; the next
 		// pass finishes the wake and lands the placement with it.
-		if c.marker == metricsrelay.ModePool && len(wake) == len(c.runs) && rowsMissing(c.worker, wire, store) {
-			assigned := map[string]int{}
-			if asg, err := store.Assignments(); err == nil {
-				for _, a := range asg {
-					if a.Wire == wire {
-						assigned[a.Alias]++
+		if c.marker == metricsrelay.ModePool && len(wake) == len(c.runs) {
+			// Per class, the tick's rules: each class without a row
+			// places on its own entries and budget, so the woken rounds
+			// arrive to a landed hint of their own class.
+			for _, class := range []string{metricsrelay.ClassDev, metricsrelay.ClassReviewer} {
+				if !rowsMissing(c.worker, wire, class, store) {
+					continue
+				}
+				assigned := map[string]int{}
+				if asg, err := store.Assignments(); err == nil {
+					for _, a := range asg {
+						if a.Wire == wire && a.Class == class {
+							assigned[a.Alias]++
+						}
 					}
 				}
-			}
-			if alias, ok := poolPlacements([]string{c.worker}, entries, assigned)[c.worker]; ok {
-				if err := store.SetAssignment(c.worker, wire, alias); err != nil {
-					log.Printf("pool orchestration: place %s on %s/%s: %v", c.worker, wire, alias, err)
+				if alias, ok := poolPlacements([]string{c.worker}, classedEntries(entries, class), assigned)[c.worker]; ok {
+					if err := store.SetAssignment(c.worker, wire, class, alias); err != nil {
+						log.Printf("pool orchestration: place %s on %s/%s/%s: %v", c.worker, wire, class, alias, err)
+					}
 				}
 			}
 		}
@@ -668,11 +652,25 @@ func (o *poolOrchestrator) admitWire(wire string, stops []metricsrelay.PoolStop,
 	o.requeueStops(requeue)
 }
 
-// rowsMissing reports whether the worker holds no assignment row on the
-// wire — the placement-on-revival condition.
-func rowsMissing(worker, wire string, store *metricsrelay.Store) bool {
-	_, found, err := store.Assignment(worker, wire)
+// rowsMissing reports whether the worker holds no assignment row for the
+// class on the wire — the placement-on-revival condition.
+func rowsMissing(worker, wire, class string, store *metricsrelay.Store) bool {
+	_, found, err := store.Assignment(worker, wire, class)
 	return err == nil && !found
+}
+
+// classedEntries filters one wire's entries to the hint class: reviewer
+// rows for the reviewer class, everything else for dev — the placement
+// face of the relay's own class scope (a placement is a hint for its
+// class only).
+func classedEntries(entries []metricsrelay.ManagedKey, class string) []metricsrelay.ManagedKey {
+	out := make([]metricsrelay.ManagedKey, 0, len(entries))
+	for _, k := range entries {
+		if (k.RoleClass == metricsrelay.ClassReviewer) == (class == metricsrelay.ClassReviewer) {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // requeueStops pushes stops back into the relay-held FIFO (the pass
@@ -699,7 +697,7 @@ func clampPoolPriority(p int) int {
 // drain semantics: a worker whose registration stood last tick and is
 // stale now, on a wire dry at last check (or dry now), showing no live
 // round, is a pool-caused wedge — its stop enters the FIFO (pool-mode
-// wires; a pinned worker's wedge restarts but never queues) and a SIGHUP
+// wires) and a SIGHUP
 // schedules the worker's own drain restart (idle workers re-exec on the
 // spot; busy ones drain first — their own armed handler decides). A dead
 // pid queues the stop and skips the signal: nothing to drain. Runs are
@@ -753,10 +751,7 @@ func (o *poolOrchestrator) detectWedges(views []metricsrelay.RegistrationView, k
 		if st, trusted := poolWorkerStatus(worker); trusted && st.SlotsBusy > 0 {
 			continue // a live round in flight — not this predicate's wedge
 		}
-		for wire, marker := range prev.Managed {
-			if marker != metricsrelay.ModePool {
-				continue // pinned workers never enter the FIFO (D8)
-			}
+		for wire := range prev.Managed {
 			o.pool.PushStop(metricsrelay.PoolStop{
 				Wire: wire, Worker: worker, Priority: clampPoolPriority(prev.Priority),
 				Reason: metricsrelay.StopReasonWedge, At: time.Now(),

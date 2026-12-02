@@ -348,38 +348,39 @@ func TestManagedKeyMarks(t *testing.T) {
 	}
 }
 
-// TestAssignmentStore pins the placement hints: upsert by (worker, wire),
-// read found/not-found, delete one hint, cascade every hint off a deleted
-// alias, list worker-then-wire ascending.
+// TestAssignmentStore pins the placement hints: upsert by (worker, wire,
+// class), read found/not-found, delete one hint, cascade every hint off a
+// deleted alias, list worker-then-wire-then-class ascending.
 func TestAssignmentStore(t *testing.T) {
 	s := openTempStore(t, 0)
 
-	if err := s.SetAssignment("w1", WireOpenAI, "k-a"); err != nil {
+	if err := s.SetAssignment("w1", WireOpenAI, ClassDev, "k-a"); err != nil {
 		t.Fatalf("SetAssignment: %v", err)
 	}
-	alias, found, err := s.Assignment("w1", WireOpenAI)
+	alias, found, err := s.Assignment("w1", WireOpenAI, ClassDev)
 	if err != nil || !found || alias != "k-a" {
 		t.Fatalf("Assignment(w1, openai) = (%q, %v, %v), want k-a found", alias, found, err)
 	}
-	if _, found, _ := s.Assignment("w1", WireAnthropic); found {
+	if _, found, _ := s.Assignment("w1", WireAnthropic, ClassDev); found {
 		t.Error("an unassigned wire read back found")
 	}
-	if _, found, _ := s.Assignment("ghost", WireOpenAI); found {
+	if _, found, _ := s.Assignment("ghost", WireOpenAI, ClassDev); found {
 		t.Error("an unassigned worker read back found")
 	}
 
-	// The upsert moves the hint; the (worker, wire) key never duplicates.
-	if err := s.SetAssignment("w1", WireOpenAI, "k-b"); err != nil {
+	// The upsert moves the hint; the (worker, wire, class) key never
+	// duplicates.
+	if err := s.SetAssignment("w1", WireOpenAI, ClassDev, "k-b"); err != nil {
 		t.Fatalf("SetAssignment (move): %v", err)
 	}
 	assignments, err := s.Assignments()
 	if err != nil || len(assignments) != 1 || assignments[0].Alias != "k-b" {
 		t.Fatalf("Assignments = %v (%v), want the one moved hint", assignments, err)
 	}
-	if err := s.SetAssignment("w1", WireAnthropic, "k-c"); err != nil {
+	if err := s.SetAssignment("w1", WireAnthropic, ClassDev, "k-c"); err != nil {
 		t.Fatalf("SetAssignment (second wire): %v", err)
 	}
-	if err := s.SetAssignment("w0", WireOpenAI, "k-a"); err != nil {
+	if err := s.SetAssignment("w0", WireOpenAI, ClassDev, "k-a"); err != nil {
 		t.Fatalf("SetAssignment (second worker): %v", err)
 	}
 	assignments, err = s.Assignments()
@@ -390,10 +391,10 @@ func TestAssignmentStore(t *testing.T) {
 		t.Errorf("Assignments order = %+v, want worker-then-wire ascending", assignments)
 	}
 
-	if err := s.DeleteAssignment("w1", WireAnthropic); err != nil {
+	if err := s.DeleteAssignment("w1", WireAnthropic, ClassDev); err != nil {
 		t.Fatalf("DeleteAssignment: %v", err)
 	}
-	if _, found, _ := s.Assignment("w1", WireAnthropic); found {
+	if _, found, _ := s.Assignment("w1", WireAnthropic, ClassDev); found {
 		t.Error("the deleted hint still reads back")
 	}
 
@@ -401,17 +402,17 @@ func TestAssignmentStore(t *testing.T) {
 	if err := s.DeleteAliasAssignments("k-a"); err != nil {
 		t.Fatalf("DeleteAliasAssignments: %v", err)
 	}
-	if _, found, _ := s.Assignment("w0", WireOpenAI); found {
+	if _, found, _ := s.Assignment("w0", WireOpenAI, ClassDev); found {
 		t.Error("the cascaded hint survived the alias deletion")
 	}
-	if _, found, _ := s.Assignment("w1", WireOpenAI); !found {
+	if _, found, _ := s.Assignment("w1", WireOpenAI, ClassDev); !found {
 		t.Error("the other alias's hint was swept by the cascade")
 	}
 
-	if err := s.SetAssignment("", "openai", "k"); err == nil {
+	if err := s.SetAssignment("", "openai", ClassDev, "k"); err == nil {
 		t.Error("an anonymous assignment accepted")
 	}
-	if err := s.SetAssignment("w", "openai", ""); err == nil {
+	if err := s.SetAssignment("w", "openai", ClassDev, ""); err == nil {
 		t.Error("an alias-less assignment accepted")
 	}
 }
@@ -505,7 +506,7 @@ func TestPrunerSparesPoolTables(t *testing.T) {
 	s := openTempStore(t, time.Hour) // the boot prune stores this hour's bucket
 	k := poolKey("k", WireOpenAI, "http://127.0.0.1:9001")
 	mustPutKey(t, s, k)
-	if err := s.SetAssignment("w9", WireOpenAI, "k"); err != nil {
+	if err := s.SetAssignment("w9", WireOpenAI, ClassDev, "k"); err != nil {
 		t.Fatalf("SetAssignment: %v", err)
 	}
 	if err := s.PutSeat(Seat{Name: "s1", BoundAlias: "k", Priority: 1, Enabled: true}); err != nil {
@@ -524,7 +525,7 @@ func TestPrunerSparesPoolTables(t *testing.T) {
 	if err != nil || !found || stored.Alias != "k" {
 		t.Errorf("managed key after the prune = (%+v, %v, %v), want it spared", stored, found, err)
 	}
-	if _, found, _ := s.Assignment("w9", WireOpenAI); !found {
+	if _, found, _ := s.Assignment("w9", WireOpenAI, ClassDev); !found {
 		t.Error("the assignment was swept by the age prune")
 	}
 	if _, found, _ := s.Seat("s1"); !found {
@@ -887,113 +888,157 @@ func TestHoldQueueOrder(t *testing.T) {
 	}
 }
 
-// TestPoolAcquirePinned pins the D8 face: a pinned worker rides its alias
-// entry always — no scan, no redirect — and every way the pinned entry
-// cannot serve is the refusal shape that names which: an unenrolled alias
-// is a config 4xx, a disabled, dry, expired, or capped entry the waiting
-// face, a model mismatch a config 4xx. The admitted request holds the
-// entry's one in-flight slot until released.
-func TestPoolAcquirePinned(t *testing.T) {
+// TestPoolAcquireClass pins the class scope (Q4): the candidates are the
+// wire's entries of the requested class only — a dev round never acquires
+// a reviewer entry and a reviewer round never a dev one; an empty reviewer
+// class falls back to the dev entries; a preferred hint from the other
+// class never leads; and every nothing-eligible refusal names the class it
+// waited on. "" and "dev" name the same default class.
+func TestPoolAcquireClass(t *testing.T) {
+	// The base enrollment: a dev entry and a reviewer entry, both healthy
+	// tier-2 with no model constraint — the only variable is the class.
 	newScenario := func(t *testing.T) (*Store, *Pool) {
 		t.Helper()
 		s := openTempStore(t, 0)
+		mustPutKey(t, s, poolKey("k-dev", WireOpenAI, "http://127.0.0.1:9001"))
+		rev := poolKey("k-rev", WireOpenAI, "http://127.0.0.1:9002")
+		rev.RoleClass = ClassReviewer
+		mustPutKey(t, s, rev)
 		p := NewPool(s)
 		p.now = func() time.Time { return testBase }
 		return s, p
 	}
-	k := poolKey("k-pin", WireOpenAI, "http://127.0.0.1:9001")
-	k.MaxRuns = 1
 
-	t.Run("rides its alias always", func(t *testing.T) {
+	t.Run("a dev round never takes a reviewer entry", func(t *testing.T) {
 		s, p := newScenario(t)
-		mustPutKey(t, s, k)
-		mustPutKey(t, s, poolKey("k-fast", WireOpenAI, "http://127.0.0.1:9002")) // a tier-2 sibling, never picked
-		got, release, ref := p.acquire("c", WireOpenAI, "", "k-pin", true, 2)
-		if ref != nil || got == nil || got.Alias != "k-pin" || release == nil {
-			t.Fatalf("acquire = (%v, %v, release nil: %v), want the pinned entry admitted", got, ref, release == nil)
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", ClassDev, 2)
+		if ref != nil || got.Alias != "k-dev" {
+			t.Fatalf("acquire(dev) = (%v, %v), want the dev entry", got, ref)
 		}
 		release()
-		// The slot went back: a second pinned request admits again, and the
-		// entry's last-used stamp moved to the pool's clock.
-		if got2, release2, ref2 := p.acquire("c", WireOpenAI, "", "k-pin", true, 2); ref2 != nil || got2.Alias != "k-pin" {
-			t.Fatalf("second acquire = (%v, %v), want the freed slot reused", got2, ref2)
-		} else {
-			release2()
-		}
-		stored, found, _ := s.Key("k-pin")
-		if !found || !stored.LastUsed.Equal(testBase) {
-			t.Errorf("last_used = %v, want the serving stamp", stored.LastUsed)
+		if stored, _, _ := s.Key("k-rev"); !stored.LastUsed.IsZero() {
+			t.Errorf("reviewer entry last_used = %v, want it untouched by the dev round", stored.LastUsed)
 		}
 	})
 
-	t.Run("unenrolled alias is a config refusal", func(t *testing.T) {
+	t.Run("a reviewer round never takes a dev entry", func(t *testing.T) {
 		s, p := newScenario(t)
-		mustPutKey(t, s, k)
-		_, _, ref := p.acquire("c", WireOpenAI, "", "ghost", true, 2)
-		if ref == nil || ref.status != http.StatusBadRequest || ref.code != poolCodeConfig || !strings.Contains(ref.message, "not enrolled") {
-			t.Errorf("refusal = %+v, want the 400 config face naming the alias", ref)
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", ClassReviewer, 2)
+		if ref != nil || got.Alias != "k-rev" {
+			t.Fatalf("acquire(reviewer) = (%v, %v), want the reviewer entry", got, ref)
+		}
+		release()
+		if stored, _, _ := s.Key("k-dev"); !stored.LastUsed.IsZero() {
+			t.Errorf("dev entry last_used = %v, want it untouched by the review round", stored.LastUsed)
 		}
 	})
 
-	t.Run("disabled pinned entry waits", func(t *testing.T) {
+	t.Run("the empty class string is the dev class", func(t *testing.T) {
+		_, p := newScenario(t)
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
+		if ref != nil || got.Alias != "k-dev" {
+			t.Fatalf("acquire(class \"\") = (%v, %v), want the dev entry (\"\" reads as dev)", got, ref)
+		}
+		release()
+	})
+
+	t.Run("an empty reviewer class falls back to the dev entries", func(t *testing.T) {
 		s, p := newScenario(t)
-		off := k
-		off.Enabled = false
-		mustPutKey(t, s, off)
-		_, _, ref := p.acquire("c", WireOpenAI, "", "k-pin", true, 2)
-		if ref == nil || ref.status != http.StatusTooManyRequests || ref.code != poolCodeDry || !strings.Contains(ref.message, "disabled") {
-			t.Errorf("refusal = %+v, want the 429 dry face (disable is waiting, never pool-config)", ref)
+		if err := s.DeleteKey("k-rev"); err != nil {
+			t.Fatal(err)
+		}
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", ClassReviewer, 2)
+		if ref != nil || got.Alias != "k-dev" {
+			t.Fatalf("acquire(reviewer, none enrolled) = (%v, %v), want the dev fallback", got, ref)
+		}
+		release()
+	})
+
+	t.Run("a hint from the other class never leads", func(t *testing.T) {
+		_, p := newScenario(t)
+		// The assignment points at the reviewer entry; a dev round
+		// redirects within its own class instead.
+		got, release, ref := p.acquire("w", WireOpenAI, "", "k-rev", ClassDev, 2)
+		if ref != nil || got.Alias != "k-dev" {
+			t.Fatalf("acquire(dev, reviewer hint) = (%v, %v), want the dev entry serving", got, ref)
+		}
+		release()
+	})
+
+	t.Run("a dev-class refusal names the dev class", func(t *testing.T) {
+		s, p := newScenario(t)
+		if err := s.DeleteKey("k-dev"); err != nil {
+			t.Fatal(err)
+		}
+		// The wire's only standing entry is reviewer-class: the dev class
+		// has nothing ready, and the waiting face names the class that
+		// waits (never a reviewer entry drafted in).
+		_, _, ref := p.acquire("c", WireOpenAI, "", "", ClassDev, 2)
+		if ref == nil || ref.code != poolCodeDry || !strings.Contains(ref.message, "every dev-class managed key on wire openai is disabled, dry, or expired") {
+			t.Errorf("refusal = %+v, want the waiting face naming the empty dev class", ref)
 		}
 	})
 
-	t.Run("expired pinned entry waits", func(t *testing.T) {
+	t.Run("a reviewer-class refusal names the reviewer class", func(t *testing.T) {
 		s, p := newScenario(t)
-		exp := k
-		past := testBase.Add(-time.Hour)
-		exp.ExpiresAt = &past
-		mustPutKey(t, s, exp)
-		_, _, ref := p.acquire("c", WireOpenAI, "", "k-pin", true, 2)
-		if ref == nil || ref.code != poolCodeDry || !strings.Contains(ref.message, "expired") {
-			t.Errorf("refusal = %+v, want the 429 dry face (revival is edit-only)", ref)
+		if err := s.DeleteKey("k-rev"); err != nil {
+			t.Fatal(err)
+		}
+		// Only the dev entry stands, and it is disabled: the reviewer
+		// class fell back to it and found it unready — the waiting face
+		// names the class it waited on.
+		stored, found, err := s.Key("k-dev")
+		if err != nil || !found {
+			t.Fatalf("Key(k-dev): (%v, %v)", found, err)
+		}
+		stored.Enabled = false
+		mustPutKey(t, s, stored)
+		_, _, ref := p.acquire("c", WireOpenAI, "", "", ClassReviewer, 2)
+		if ref == nil || ref.code != poolCodeDry || !strings.Contains(ref.message, "every reviewer-class managed key") {
+			t.Errorf("refusal = %+v, want the waiting face naming the reviewer class", ref)
 		}
 	})
 
-	t.Run("dry pinned entry waits on revival", func(t *testing.T) {
+	t.Run("a reviewer class that cannot serve the model is a config refusal", func(t *testing.T) {
 		s, p := newScenario(t)
-		dry := k
-		dry.DryKind = DryWindow
-		dry.DryUntil = testBase.Add(time.Hour)
-		mustPutKey(t, s, dry)
-		_, _, ref := p.acquire("c", WireOpenAI, "", "k-pin", true, 2)
-		if ref == nil || ref.code != poolCodeDry || !strings.Contains(ref.message, "is dry") {
-			t.Errorf("refusal = %+v, want the 429 dry face naming the kind", ref)
+		rev, found, err := s.Key("k-rev")
+		if err != nil || !found {
+			t.Fatalf("Key(k-rev): (%v, %v)", found, err)
+		}
+		rev.Models = []string{"m-a"}
+		mustPutKey(t, s, rev)
+		_, _, ref := p.acquire("c", WireOpenAI, "m-b", "", ClassReviewer, 2)
+		if ref == nil || ref.status != http.StatusBadRequest || ref.code != poolCodeConfig ||
+			!strings.Contains(ref.message, `no reviewer-class managed key on wire openai serves model "m-b"`) {
+			t.Errorf("refusal = %+v, want the config face naming the class and the model", ref)
 		}
 	})
+}
 
-	t.Run("model mismatch is a config refusal", func(t *testing.T) {
-		s, p := newScenario(t)
-		m := k
-		m.Models = []string{"m-a"}
-		mustPutKey(t, s, m)
-		_, _, ref := p.acquire("c", WireOpenAI, "m-b", "k-pin", true, 2)
-		if ref == nil || ref.status != http.StatusBadRequest || ref.code != poolCodeConfig || !strings.Contains(ref.message, "does not serve model") {
-			t.Errorf("refusal = %+v, want the 400 config face naming the model", ref)
+// TestClassForRole pins the role → class mapping the managed proxy routes
+// by: the review roles ride the reviewer class, everything else the dev
+// class, and a final-review round under a closed slim.final_review gate
+// rides dev too — the worker-side gate semantics mirrored relay-side.
+func TestClassForRole(t *testing.T) {
+	for _, c := range []struct {
+		role        string
+		finalReview bool
+		want        string
+	}{
+		{"dev-review", true, ClassReviewer},
+		{"test-review", true, ClassReviewer},
+		{"triage", true, ClassReviewer},
+		{"final-review", true, ClassReviewer},
+		{"final-review", false, ClassDev},
+		{"dev", true, ClassDev},
+		{"none", true, ClassDev},
+		{"", true, ClassDev},
+		{"some-future-role", true, ClassDev},
+	} {
+		if got := classForRole(c.role, c.finalReview); got != c.want {
+			t.Errorf("classForRole(%q, %v) = %q, want %q", c.role, c.finalReview, got, c.want)
 		}
-	})
-
-	t.Run("capped pinned entry waits out its hold", func(t *testing.T) {
-		s, p := newScenario(t)
-		mustPutKey(t, s, k)
-		if !p.admit("occupant", "k-pin", 2, 1, testBase.Add(time.Hour)) {
-			t.Fatal("the occupant failed to admit on a free gate")
-		}
-		spendHoldBudget(p) // the hold budget spends instantly; no 10s waits
-		_, _, ref := p.acquire("c", WireOpenAI, "", "k-pin", true, 2)
-		if ref == nil || ref.code != poolCodeDry || !strings.Contains(ref.message, "concurrency cap") {
-			t.Errorf("refusal = %+v, want the 429 dry face naming the cap", ref)
-		}
-		p.releaseEntry("k-pin")
-	})
+	}
 }
 
 // TestPoolAcquireSelection pins the D13 scan: the preferred entry (the
@@ -1035,7 +1080,7 @@ func TestPoolAcquireSelection(t *testing.T) {
 
 	t.Run("tier then LRU picks the serving entry", func(t *testing.T) {
 		s, p := newScenario(t)
-		got, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
+		got, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
 		if ref != nil || got.Alias != "a" {
 			t.Fatalf("acquire = (%v, %v), want the stalest tier-2 entry", got, ref)
 		}
@@ -1046,7 +1091,7 @@ func TestPoolAcquireSelection(t *testing.T) {
 		if !stored.LastUsed.Equal(testBase) {
 			t.Fatalf("last_used = %v, want the serving stamp", stored.LastUsed)
 		}
-		got, release, _ = p.acquire("c", WireOpenAI, "", "", false, 2)
+		got, release, _ = p.acquire("c", WireOpenAI, "", "", "", 2)
 		if got.Alias != "b" {
 			t.Fatalf("second acquire = %v, want the LRU rotation to the next-stalest", got.Alias)
 		}
@@ -1055,10 +1100,10 @@ func TestPoolAcquireSelection(t *testing.T) {
 
 	t.Run("assignment hint leads the scan", func(t *testing.T) {
 		s, p := newScenario(t)
-		if err := s.SetAssignment("w", WireOpenAI, "c"); err != nil {
+		if err := s.SetAssignment("w", WireOpenAI, ClassDev, "c"); err != nil {
 			t.Fatal(err)
 		}
-		got, release, ref := p.acquire("w", WireOpenAI, "", "c", false, 2)
+		got, release, ref := p.acquire("w", WireOpenAI, "", "c", "", 2)
 		if ref != nil || got.Alias != "c" {
 			t.Fatalf("acquire = (%v, %v), want the hinted entry despite the scan order", got, ref)
 		}
@@ -1067,18 +1112,18 @@ func TestPoolAcquireSelection(t *testing.T) {
 
 	t.Run("a dry hint redirects without being rewritten", func(t *testing.T) {
 		s, p := newScenario(t)
-		if err := s.SetAssignment("w", WireOpenAI, "c"); err != nil {
+		if err := s.SetAssignment("w", WireOpenAI, ClassDev, "c"); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.SetKeyDry("c", DryTransient, testBase.Add(time.Hour), testBase); err != nil {
 			t.Fatal(err)
 		}
-		got, release, _ := p.acquire("w", WireOpenAI, "", "c", false, 2)
+		got, release, _ := p.acquire("w", WireOpenAI, "", "c", "", 2)
 		if got.Alias != "a" {
 			t.Fatalf("acquire = %v, want the redirect to the stalest eligible entry", got.Alias)
 		}
 		release()
-		alias, found, _ := s.Assignment("w", WireOpenAI)
+		alias, found, _ := s.Assignment("w", WireOpenAI, ClassDev)
 		if !found || alias != "c" {
 			t.Errorf("assignment = (%q, %v), want the hint untouched by the redirect", alias, found)
 		}
@@ -1087,7 +1132,7 @@ func TestPoolAcquireSelection(t *testing.T) {
 	t.Run("priority never changes the target", func(t *testing.T) {
 		for _, priority := range []int{1, 2, 3} {
 			_, p := newScenario(t)
-			got, release, ref := p.acquire("c", WireOpenAI, "", "", false, priority)
+			got, release, ref := p.acquire("c", WireOpenAI, "", "", "", priority)
 			if ref != nil || got.Alias != "a" {
 				t.Errorf("priority %d: acquire = (%v, %v), want the same serving entry", priority, got, ref)
 			}
@@ -1108,12 +1153,12 @@ func TestPoolAcquireSelection(t *testing.T) {
 		mb.Models = []string{"m-b"}
 		mustPutKey(t, s, mb)
 
-		_, _, ref := p.acquire("c", WireOpenAI, "m-z", "", false, 2)
+		_, _, ref := p.acquire("c", WireOpenAI, "m-z", "", "", 2)
 		if ref == nil || ref.status != http.StatusBadRequest || ref.code != poolCodeConfig || !strings.Contains(ref.message, "serves model") {
 			t.Fatalf("refusal = %+v, want the 400 config face naming the model", ref)
 		}
 		// A model the pool serves prunes to the entry that serves it.
-		got, release, _ := p.acquire("c", WireOpenAI, "m-a", "", false, 2)
+		got, release, _ := p.acquire("c", WireOpenAI, "m-a", "", "", 2)
 		if got.Alias != "m-a" {
 			t.Fatalf("acquire(m-a) = %v, want the serving entry", got.Alias)
 		}
@@ -1121,7 +1166,7 @@ func TestPoolAcquireSelection(t *testing.T) {
 		// An unparsed body carries no model constraint: any eligible entry
 		// — and the scan is LRU-stalest first, where the stamped m-a is
 		// now the freshest and the never-used m-b leads.
-		got, release, _ = p.acquire("c", WireOpenAI, "", "", false, 2)
+		got, release, _ = p.acquire("c", WireOpenAI, "", "", "", 2)
 		if got.Alias != "m-b" {
 			t.Fatalf("acquire(unparsed model) = %v, want the unconstrained scan's stalest entry", got.Alias)
 		}
@@ -1135,8 +1180,8 @@ func TestPoolAcquireSelection(t *testing.T) {
 		p := NewPool(s)
 		p.now = func() time.Time { return testBase }
 		mustPutKey(t, s, poolKey("a-k", WireAnthropic, "http://127.0.0.1:9007"))
-		_, _, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
-		if ref == nil || ref.status != http.StatusBadRequest || ref.code != poolCodeConfig || !strings.Contains(ref.message, "no managed keys are enrolled for wire openai") {
+		_, _, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
+		if ref == nil || ref.status != http.StatusBadRequest || ref.code != poolCodeConfig || !strings.Contains(ref.message, "no dev-class managed keys are enrolled for wire openai") {
 			t.Errorf("refusal = %+v, want the 400 config face naming the wire", ref)
 		}
 	})
@@ -1151,7 +1196,7 @@ func TestPoolAcquireSelection(t *testing.T) {
 			stored.Enabled = false
 			mustPutKey(t, s, stored)
 		}
-		_, _, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
+		_, _, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
 		if ref == nil || ref.status != http.StatusTooManyRequests || ref.code != poolCodeDry || !strings.Contains(ref.message, "disabled, dry, or expired") {
 			t.Errorf("refusal = %+v, want the 429 dry face (disable is waiting, never pool-config)", ref)
 		}
@@ -1176,7 +1221,7 @@ func TestPoolAcquireSelection(t *testing.T) {
 			}
 		}
 		spendHoldBudget(p)
-		_, _, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
+		_, _, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
 		if ref == nil || ref.status != http.StatusTooManyRequests || ref.code != poolCodeDry || !strings.Contains(ref.message, "concurrency cap") {
 			t.Errorf("refusal = %+v, want the 429 dry face naming the cap", ref)
 		}
@@ -1342,7 +1387,7 @@ func TestPoolSnapshotAndWireStates(t *testing.T) {
 	exp.ExpiresAt = &past
 	mustPutKey(t, s, exp)
 
-	if err := s.SetAssignment("w9", WireOpenAI, "k-live"); err != nil {
+	if err := s.SetAssignment("w9", WireOpenAI, ClassDev, "k-live"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PutSeat(Seat{Name: "s1", BoundAlias: "k-live", Priority: 1, Enabled: true}); err != nil {
@@ -1351,9 +1396,9 @@ func TestPoolSnapshotAndWireStates(t *testing.T) {
 	p.setProbe("k-live", ProbeResult{At: testBase, Status: 200, Live: true})
 	p.PushStop(PoolStop{Wire: WireOpenAI, Worker: "w1", At: time.Now()})
 
-	got, release, ref := p.acquire("c", WireOpenAI, "", "k-live", true, 2)
+	got, release, ref := p.acquire("c", WireOpenAI, "", "k-live", "", 2)
 	if ref != nil || got == nil {
-		t.Fatalf("acquire(k-live pinned) = (%v, %v), want admitted", got, ref)
+		t.Fatalf("acquire(k-live preferred) = (%v, %v), want admitted", got, ref)
 	}
 
 	snap := p.Snapshot()
@@ -1579,7 +1624,7 @@ func TestPoolProbePass(t *testing.T) {
 // fold), the probe pass no-ops, and the in-memory FIFO still works.
 func TestPoolWithoutStore(t *testing.T) {
 	p := NewPool(nil)
-	_, release, ref := p.acquire("c", WireOpenAI, "", "", false, 2)
+	_, release, ref := p.acquire("c", WireOpenAI, "", "", "", 2)
 	if ref == nil || ref.status != http.StatusInternalServerError || ref.code != poolCodeError || !strings.Contains(ref.message, "no store wired") {
 		t.Errorf("refusal = %+v, want the 500 error face", ref)
 	}
@@ -1662,7 +1707,7 @@ func TestManagedProxyEndToEnd(t *testing.T) {
 	mustPutKey(t, s, poolKey("k-a", WireOpenAI, up.URL))
 	r, p, registry, ledger, root := startPooledRelay(t, s)
 	registerManagedWorker(t, root, "w-pool", WireOpenAI, up.URL+"/v1", ModePool, 0)
-	if _, priority := registry.ManagedMode("w-pool", WireOpenAI); priority != 3 {
+	if _, priority, _ := registry.ManagedMode("w-pool", WireOpenAI); priority != 3 {
 		t.Fatalf("ManagedMode priority = %d, want the endpoint's default 3", priority)
 	}
 
@@ -1825,40 +1870,6 @@ func TestManagedProxyDriesAndRefuses(t *testing.T) {
 	}
 }
 
-// TestManagedPinnedNeverRedirects pins the D8 face through the relay: a
-// pinned worker whose entry cannot serve gets the refusal naming the entry
-// — never a redirect to a healthy sibling, and never a FIFO entry (the
-// pinned worker's failures are the request's failures, not the pool's).
-func TestManagedPinnedNeverRedirects(t *testing.T) {
-	rec := &recorder{}
-	up := scriptedUpstream(rec, http.StatusOK, "", managedReply())
-	defer up.Close()
-
-	s := openTempStore(t, 0)
-	pin := poolKey("k-pin", WireOpenAI, up.URL)
-	pin.Enabled = false
-	mustPutKey(t, s, pin)
-	mustPutKey(t, s, poolKey("k-healthy", WireOpenAI, up.URL))
-	_, p, _, ledger, root := startPooledRelay(t, s)
-	registerManagedWorker(t, root, "w-pin", WireOpenAI, up.URL+"/v1", "k-pin", 0)
-
-	stagedURL := staged(root, "w-pin", WireOpenAI, up.URL+"/v1")
-	status, body := postRelay(t, stagedURL+"/chat/completions", keyedHeader(WireOpenAI), []byte(`{"model":"m"}`))
-	doc := decodePoolError(t, status, body)
-	if doc.Error.Type != poolCodeDry || !strings.Contains(doc.Error.Message, "k-pin") {
-		t.Errorf("refusal = %+v, want the waiting face naming the pinned entry", doc)
-	}
-	if got := len(rec.all()); got != 0 {
-		t.Errorf("upstream saw %d requests, want the pinned refusal served before any dial", got)
-	}
-	if stops := p.Stops(); len(stops) != 0 {
-		t.Errorf("stops = %v, want the pinned worker outside the FIFO", stops)
-	}
-	if _, total, _ := ledger.Query("", 1, 10); total != 0 {
-		t.Errorf("ledger = %d entries, want nothing recorded for a refused round", total)
-	}
-}
-
 // TestManagedRedirectTierThenLRU pins the redirect through the relay: the
 // assignment hint leads only while its entry can serve; otherwise the
 // request redirects — tier ascending then last-used ascending — the hint
@@ -1882,7 +1893,7 @@ func TestManagedRedirectTierThenLRU(t *testing.T) {
 	if err := s.SetKeyDry("c", DryTransient, time.Now().Add(time.Hour), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetAssignment("w-pool", WireOpenAI, "c"); err != nil {
+	if err := s.SetAssignment("w-pool", WireOpenAI, ClassDev, "c"); err != nil {
 		t.Fatal(err)
 	}
 	_, _, _, ledger, root := startPooledRelay(t, s)
@@ -1899,7 +1910,7 @@ func TestManagedRedirectTierThenLRU(t *testing.T) {
 			t.Fatalf("round %d ledger = (%d total, newest alias %s), want the serving entry %s stamped", i, total, entries[0].Alias, want)
 		}
 	}
-	alias, found, _ := s.Assignment("w-pool", WireOpenAI)
+	alias, found, _ := s.Assignment("w-pool", WireOpenAI, ClassDev)
 	if !found || alias != "c" {
 		t.Errorf("assignment = (%q, %v), want the hint never rewritten by the redirects", alias, found)
 	}
@@ -1920,7 +1931,7 @@ func TestLegacyWorkerUnmanagedParity(t *testing.T) {
 	_, p, registry, ledger, root := startPooledRelay(t, s)
 	registerRelay(t, root, "w-leg", map[string]string{"openai": up.URL + "/v1"},
 		map[string]string{"openai": "sk-real-own"}, map[string]string{"openai": "quota-own"})
-	if mode, priority := registry.ManagedMode("w-leg", WireOpenAI); mode != "" || priority != 0 {
+	if mode, priority, _ := registry.ManagedMode("w-leg", WireOpenAI); mode != "" || priority != 0 {
 		t.Fatalf("ManagedMode = (%q, %d), want the legacy zero face", mode, priority)
 	}
 
@@ -2071,6 +2082,41 @@ func TestSeatProxyEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("a reviewer-class seat rides reviewer entries", func(t *testing.T) {
+		up, s, _, ledger, root := newFixture(t)
+		mustPutKey(t, s, poolKey("k-dev", WireOpenAI, up.URL))
+		rev := poolKey("k-rev", WireOpenAI, up.URL)
+		rev.RoleClass = ClassReviewer
+		mustPutKey(t, s, rev)
+
+		// The REST upsert carries the seat's class; a cross-class binding
+		// is refused naming both classes.
+		if status, b := doReq(t, http.MethodPost, root+"/seats", http.Header{},
+			[]byte(`{"name":"s-mix","bound_alias":"k-dev","role_class":"reviewer"}`)); status != http.StatusBadRequest || !strings.Contains(b, "reviewer-class seat cannot bind dev-class key") {
+			t.Errorf("cross-class binding = (%d) %s, want 400 naming the mismatch", status, b)
+		}
+		putSeat(t, root, `{"name":"s-rev","bound_alias":"k-rev","role_class":"reviewer"}`)
+		if stored, found, _ := s.Seat("s-rev"); !found || stored.RoleClass != ClassReviewer {
+			t.Fatalf("stored seat = (%+v, found %v), want the reviewer class carried", stored, found)
+		}
+
+		seatURL := root + "/seat/s-rev/openai/v1/chat/completions"
+		if status, _ := postRelay(t, seatURL, http.Header{}, []byte(`{"model":"m"}`)); status != http.StatusOK {
+			t.Fatalf("reviewer seat round = %d, want the forward through", status)
+		}
+		entries, total, _ := ledger.Query("", 1, 10)
+		if total != 1 || entries[0].Alias != "k-rev" {
+			t.Fatalf("seat ledger = %+v, want the reviewer entry serving the reviewer-class seat", entries)
+		}
+
+		// The classless REST body reads as dev: a seat upserted without a
+		// role_class binds within the default class like a dev seat.
+		putSeat(t, root, `{"name":"s-plain","bound_alias":"k-dev"}`)
+		if stored, _, _ := s.Seat("s-plain"); stored.RoleClass != "" {
+			t.Errorf("classless upsert stored class %q, want the empty dev default carried verbatim", stored.RoleClass)
+		}
+	})
+
 	t.Run("unknown or disabled seat is a 404", func(t *testing.T) {
 		up, s, _, _, root := newFixture(t)
 		mustPutKey(t, s, poolKey("k-a", WireOpenAI, up.URL))
@@ -2109,9 +2155,10 @@ func TestSeatProxyEndToEnd(t *testing.T) {
 }
 
 // TestServeRegisterManagedMarker pins the registration extension: the
-// marker must ride a staged wire and name the pool mode or a pinned alias,
-// the priority must be in range (0 the default), and a stored marker reads
-// back through ManagedMode with its priority — while a registration
+// marker must ride a staged wire and name the pool mode (the pinned-alias
+// form is retired at the door), the priority must be in range (0 the
+// default), the resolved final-review gate rides beside them, and a stored
+// marker reads back through ManagedMode with both — while a registration
 // without one is exactly the legacy shape.
 func TestServeRegisterManagedMarker(t *testing.T) {
 	registry := NewRegistry(time.Minute)
@@ -2124,7 +2171,8 @@ func TestServeRegisterManagedMarker(t *testing.T) {
 		name, body, want string
 	}{
 		{"marker on unstaged wire", `{"worker":"w","upstreams":{"openai":"https://u.example/v1"},"managed":{"anthropic":"pool"},"token":"t"}`, "managed marker on unstaged wire"},
-		{"empty marker", `{"worker":"w","upstreams":{"openai":"https://u.example/v1"},"managed":{"openai":""},"token":"t"}`, `needs "pool" or a pinned alias`},
+		{"empty marker", `{"worker":"w","upstreams":{"openai":"https://u.example/v1"},"managed":{"openai":""},"token":"t"}`, `must be "pool"`},
+		{"pinned-alias marker retired", `{"worker":"w","upstreams":{"openai":"https://u.example/v1"},"managed":{"openai":"k-pin"},"token":"t"}`, `must be "pool"`},
 		{"priority too high", `{"worker":"w","upstreams":{"openai":"https://u.example/v1"},"managed":{"openai":"pool"},"priority":4,"token":"t"}`, "out of range"},
 		{"priority negative", `{"worker":"w","upstreams":{"openai":"https://u.example/v1"},"managed":{"openai":"pool"},"priority":-1,"token":"t"}`, "out of range"},
 	} {
@@ -2136,20 +2184,20 @@ func TestServeRegisterManagedMarker(t *testing.T) {
 	if status, _ := post(`{"worker":"w-pool","upstreams":{"openai":"https://u.example/v1"},"managed":{"openai":"pool"},"token":"t"}`); status != http.StatusNoContent {
 		t.Fatalf("pooled registration = %d, want 204", status)
 	}
-	if mode, priority := registry.ManagedMode("w-pool", WireOpenAI); mode != ModePool || priority != 3 {
-		t.Errorf("ManagedMode = (%q, %d), want the pool mode at the default priority", mode, priority)
+	if mode, priority, finalReview := registry.ManagedMode("w-pool", WireOpenAI); mode != ModePool || priority != 3 || finalReview {
+		t.Errorf("ManagedMode = (%q, %d, %v), want the pool mode at the default priority with the gate down (the field omits false)", mode, priority, finalReview)
 	}
-	if status, _ := post(`{"worker":"w-pin","upstreams":{"openai":"https://u.example/v1"},"managed":{"openai":"k-pin"},"priority":2,"token":"t"}`); status != http.StatusNoContent {
-		t.Fatalf("pinned registration = %d, want 204", status)
+	if status, _ := post(`{"worker":"w-gate","upstreams":{"openai":"https://u.example/v1"},"managed":{"openai":"pool"},"priority":2,"final_review":true,"token":"t"}`); status != http.StatusNoContent {
+		t.Fatalf("gated registration = %d, want 204", status)
 	}
-	if mode, priority := registry.ManagedMode("w-pin", WireOpenAI); mode != "k-pin" || priority != 2 {
-		t.Errorf("ManagedMode = (%q, %d), want the pinned alias at priority 2", mode, priority)
+	if mode, priority, finalReview := registry.ManagedMode("w-gate", WireOpenAI); mode != ModePool || priority != 2 || !finalReview {
+		t.Errorf("ManagedMode = (%q, %d, %v), want the open final-review gate carried beside the marker", mode, priority, finalReview)
 	}
 	if status, _ := post(`{"worker":"w-leg","upstreams":{"openai":"https://u.example/v1"},"token":"t"}`); status != http.StatusNoContent {
 		t.Fatalf("legacy registration = %d, want 204", status)
 	}
-	if mode, priority := registry.ManagedMode("w-leg", WireOpenAI); mode != "" || priority != 0 {
-		t.Errorf("ManagedMode(legacy) = (%q, %d), want both zero", mode, priority)
+	if mode, priority, finalReview := registry.ManagedMode("w-leg", WireOpenAI); mode != "" || priority != 0 || finalReview {
+		t.Errorf("ManagedMode(legacy) = (%q, %d, %v), want all zero", mode, priority, finalReview)
 	}
 }
 
@@ -2342,7 +2390,7 @@ func TestKeysEndpoints(t *testing.T) {
 			[]byte(`{"alias":"k-del","wire":"openai","url":"http://127.0.0.1:9104","key":"sk-pool-k-del","tier":1}`)); status != http.StatusNoContent {
 			t.Fatalf("create = (%d) %s, want 204", status, b)
 		}
-		if err := s.SetAssignment("w1", WireOpenAI, "k-del"); err != nil {
+		if err := s.SetAssignment("w1", WireOpenAI, ClassDev, "k-del"); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.PutSeat(Seat{Name: "s-guard", BoundAlias: "k-del", Priority: 1, Enabled: true}); err != nil {
@@ -2393,6 +2441,21 @@ func TestKeysEndpoints(t *testing.T) {
 		}
 		if status, _ := doReq(t, http.MethodGet, root+"/keys/k3", http.Header{}, nil); status != http.StatusMethodNotAllowed {
 			t.Errorf("item GET = %d, want 405", status)
+		}
+	})
+
+	t.Run("the class rides the upsert", func(t *testing.T) {
+		s, root := keysFixture(t)
+		if status, b := doReq(t, http.MethodPost, root+"/keys", http.Header{},
+			[]byte(`{"alias":"k-rev","wire":"openai","url":"http://127.0.0.1:9110","key":"sk-rev","tier":2,"role_class":"reviewer"}`)); status != http.StatusNoContent {
+			t.Fatalf("reviewer create = (%d) %s, want 204", status, b)
+		}
+		if status, b := doReq(t, http.MethodPost, root+"/keys", http.Header{},
+			[]byte(`{"alias":"k-bad","wire":"openai","url":"http://127.0.0.1:9111","key":"sk","tier":2,"role_class":"sandbox"}`)); status != http.StatusBadRequest || !strings.Contains(b, "dev or reviewer") {
+			t.Errorf("bad class = (%d) %s, want 400 naming the class enum", status, b)
+		}
+		if stored, found, _ := s.Key("k-rev"); !found || stored.RoleClass != ClassReviewer {
+			t.Errorf("stored key = (found %v, class %q), want the reviewer class carried through the upsert", found, stored.RoleClass)
 		}
 	})
 }
@@ -2695,4 +2758,88 @@ func TestPoolRecheck(t *testing.T) {
 			t.Logf("DryKind after recheck = %q (was DryWindow)", kResult.DryKind)
 		}
 	})
+}
+
+// TestManagedClassRouting pins the round → class routing through the real
+// relay: a dev round acquires a dev-class entry and a review round a
+// reviewer-class one (the round's attribution role is the signal), a
+// final-review round rides the reviewer class only under the registration's
+// open slim.final_review gate (closed, it rides dev like any other round),
+// and an empty reviewer class falls back to the dev entries — the ledger
+// row stamping whichever class's entry actually served.
+func TestManagedClassRouting(t *testing.T) {
+	rec := &recorder{}
+	up := scriptedUpstream(rec, http.StatusOK, "", managedReply())
+	defer up.Close()
+
+	s := openTempStore(t, 0)
+	dev := poolKey("k-dev", WireOpenAI, up.URL)
+	mustPutKey(t, s, dev)
+	rev := poolKey("k-rev", WireOpenAI, up.URL)
+	rev.RoleClass = ClassReviewer
+	mustPutKey(t, s, rev)
+
+	_, _, _, ledger, root := startPooledRelay(t, s)
+	register := func(t *testing.T, worker string, finalReview bool) {
+		t.Helper()
+		body, err := json.Marshal(registerRequest{
+			Worker:      worker,
+			Queue:       "q7",
+			Upstreams:   map[string]string{WireOpenAI: up.URL + "/v1"},
+			Managed:     map[string]string{WireOpenAI: ModePool},
+			FinalReview: finalReview,
+			Token:       testToken,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, b := doReq(t, http.MethodPost, root+"/register", http.Header{}, []byte(body)); status != http.StatusNoContent {
+			t.Fatalf("register %s = (%d) %s, want 204", worker, status, b)
+		}
+	}
+	round := func(t *testing.T, worker, role string) string {
+		t.Helper()
+		h := http.Header{}
+		h.Set("Authorization", "Bearer task-w1-role-"+role+"-round-1-rk-"+testToken)
+		stagedURL := staged(root, worker, WireOpenAI, up.URL+"/v1")
+		if status, b := postRelay(t, stagedURL+"/chat/completions", h, []byte(`{"model":"m"}`)); status != http.StatusOK {
+			t.Fatalf("%s round (role %s) = (%d) %s, want the forward through", worker, role, status, b)
+		}
+		entries, total, _ := ledger.Query("", 1, 10)
+		if total < 1 {
+			t.Fatalf("%s round (role %s) recorded no ledger row", worker, role)
+		}
+		return entries[0].Alias
+	}
+
+	register(t, "w-open", true) // the gate default a nil config resolves to
+	for _, c := range []struct{ role, want string }{
+		{"dev", "k-dev"},
+		{"none", "k-dev"},
+		{"dev-review", "k-rev"},
+		{"test-review", "k-rev"},
+		{"triage", "k-rev"},
+		{"final-review", "k-rev"},
+	} {
+		if got := round(t, "w-open", c.role); got != c.want {
+			t.Errorf("role %s served by %s, want %s", c.role, got, c.want)
+		}
+	}
+
+	register(t, "w-closed", false)
+	if got := round(t, "w-closed", "final-review"); got != "k-dev" {
+		t.Errorf("closed-gate final-review served by %s, want the dev entry (the gate sends final-review rounds to dev)", got)
+	}
+	if got := round(t, "w-closed", "dev-review"); got != "k-rev" {
+		t.Errorf("closed-gate dev-review served by %s, want the reviewer entry (the gate narrows final-review only)", got)
+	}
+
+	// The empty-reviewer fallback through the relay: with the reviewer
+	// entry gone, a review round still serves — on the dev class.
+	if err := s.DeleteKey("k-rev"); err != nil {
+		t.Fatal(err)
+	}
+	if got := round(t, "w-open", "dev-review"); got != "k-dev" {
+		t.Errorf("review round with no reviewer keys served by %s, want the dev fallback", got)
+	}
 }

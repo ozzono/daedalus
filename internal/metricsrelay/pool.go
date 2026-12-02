@@ -795,15 +795,70 @@ func entryEligible(k *ManagedKey, model string, now time.Time) bool {
 	return k.Enabled && k.DryKind == "" && !k.Expired(now) && k.ServesModel(model)
 }
 
+// RoleClass values on a pool entry or seat: "" (and the literal "dev")
+// is the default class — dev work's keys; "reviewer" is the reviewer
+// class — review rounds' keys. The classes share every other field and
+// rule; they compete only within themselves.
+const (
+	ClassDev      = "dev"
+	ClassReviewer = "reviewer"
+)
+
+// classMatches reports whether the entry serves the requested class:
+// the empty class value and "dev" both name the default class.
+func classMatches(k *ManagedKey, class string) bool {
+	if class == ClassReviewer {
+		return k.RoleClass == ClassReviewer
+	}
+	return k.RoleClass == "" || k.RoleClass == ClassDev
+}
+
+// classWord renders the class for a refusal message: "reviewer", or
+// "dev" for the default class's two spellings.
+func classWord(class string) string {
+	if class == ClassReviewer {
+		return ClassReviewer
+	}
+	return ClassDev
+}
+
+// reviewRoles are the attribution roles a reviewer round rides — the
+// worker-side reviewRole set, mirrored here by string because importing
+// activities from the relay would cycle. These rounds acquire
+// reviewer-class entries; everything else acquires dev.
+var reviewRoles = map[string]bool{
+	"dev-review":   true,
+	"test-review":  true,
+	"final-review": true,
+	"triage":       true,
+}
+
+// classForRole maps a round's attribution role onto the key class it
+// acquires: review roles → the reviewer class, everything else → dev.
+// The slim.final_review gate (registration-carried, default true) closed
+// sends final-review rounds to the dev class too — the worker-side gate
+// semantics, preserved relay-side.
+func classForRole(role string, finalReview bool) string {
+	if !reviewRoles[role] {
+		return ClassDev
+	}
+	if role == "final-review" && !finalReview {
+		return ClassDev
+	}
+	return ClassReviewer
+}
+
 // acquire selects and admits the serving entry for one request — steps
 // 2 and 3 of the D13 path (pre-flight, throttle gate) in one pass.
 // preferred is the assignment or seat binding's alias ("" for an
-// unassigned worker); pinned selects the preferred entry always and never
-// redirects (D8); priority orders the hold queues. release is non-nil
-// exactly when the entry was admitted and must be called once the
-// response is done. ref is non-nil exactly when nothing was admitted —
-// its shape is the loud 4xx the relay answers with.
-func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, priority int) (k *ManagedKey, release func(), ref *poolRefusal) {
+// unassigned worker) — a preference with redirect, never a reservation;
+// class scopes the candidates to one key class ("" / ClassDev = the
+// default class, ClassReviewer = the reviewer class) and priority orders
+// the hold queues. release is non-nil exactly when the entry was
+// admitted and must be called once the response is done. ref is non-nil
+// exactly when nothing was admitted — its shape is the loud 4xx the
+// relay answers with, naming the class.
+func (p *Pool) acquire(consumer, wire, model, preferred, class string, priority int) (k *ManagedKey, release func(), ref *poolRefusal) {
 	if p.store == nil {
 		return nil, nil, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error(), false}
 	}
@@ -814,67 +869,47 @@ func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, pri
 	now := p.now()
 	deadline := now.Add(throttleHoldWait)
 
-	// A pinned worker rides its alias entry always (D8): no redirect, no
-	// scan — the entry's failures are the request's failures, each failure
-	// shape carrying which.
-	if pinned {
-		var pinnedKey *ManagedKey
+	// Class scope: the candidates are the wire's entries of the requested
+	// class only — dev rounds never acquire a reviewer entry, and a
+	// reviewer round never a dev one. An empty reviewer class falls back
+	// to the dev class with one log line per fallback round (Q4=A),
+	// mirroring config.yaml's unset-group→serving semantics.
+	classed := make([]*ManagedKey, 0, len(keys))
+	for i := range keys {
+		if classMatches(&keys[i], class) {
+			classed = append(classed, &keys[i])
+		}
+	}
+	if class == ClassReviewer && len(classed) == 0 {
+		log.Printf("metricsrelay: pool: reviewer class empty on wire %s — dev-class keys serve review rounds", wire)
 		for i := range keys {
-			if keys[i].Alias == preferred {
-				pinnedKey = &keys[i]
-				break
+			if classMatches(&keys[i], ClassDev) {
+				classed = append(classed, &keys[i])
 			}
 		}
-		if pinnedKey == nil {
-			return nil, nil, &poolRefusal{http.StatusBadRequest, poolCodeConfig,
-				fmt.Sprintf("pinned key %q is not enrolled on wire %s", preferred, wire), false}
-		}
-		switch {
-		case !pinnedKey.Enabled:
-			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-				fmt.Sprintf("pinned key %q is disabled — the run waits for the operator's re-enable", pinnedKey.Alias), false}
-		case pinnedKey.Expired(now):
-			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-				fmt.Sprintf("pinned key %q expired %s — set the expiry to the future or clear it to revive",
-					pinnedKey.Alias, pinnedKey.ExpiresAt.Format(time.RFC3339)), false}
-		case pinnedKey.DryKind != "":
-			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-				fmt.Sprintf("pinned key %q is dry (%s) — the run waits on revival", pinnedKey.Alias, dryState(pinnedKey, now)), false}
-		case !pinnedKey.ServesModel(model):
-			return nil, nil, &poolRefusal{http.StatusBadRequest, poolCodeConfig,
-				fmt.Sprintf("pinned key %q does not serve model %q", pinnedKey.Alias, model), false}
-		}
-		if !p.admit(consumer, pinnedKey.Alias, priority, EffectiveMaxRuns(*pinnedKey), deadline) {
-			return nil, nil, &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-				fmt.Sprintf("pinned key %q is at its concurrency cap (%d runs)", pinnedKey.Alias, EffectiveMaxRuns(*pinnedKey)), false}
-		}
-		p.markUsed(pinnedKey.Alias, now)
-		alias := pinnedKey.Alias
-		return pinnedKey, func() { p.releaseEntry(alias) }, nil
 	}
 
 	// Pool worker or seat: the binding is a preference, not a reservation.
 	// The preferred entry goes first when it is eligible right now (cache
-	// warmth); the rest of the wire's eligible entries follow in the
+	// warmth); the rest of the class's eligible entries follow in the
 	// redirect order — tier ascending, then last-used ascending, then
 	// alias for a stable tie-break.
 	var pref *ManagedKey
 	if preferred != "" {
-		for i := range keys {
-			if keys[i].Alias == preferred {
-				if entryEligible(&keys[i], model, now) {
-					pref = &keys[i]
+		for _, k := range classed {
+			if k.Alias == preferred {
+				if entryEligible(k, model, now) {
+					pref = k
 				}
 				break
 			}
 		}
 	}
-	cands := make([]*ManagedKey, 0, len(keys)+1)
+	cands := make([]*ManagedKey, 0, len(classed)+1)
 	if pref != nil {
 		cands = append(cands, pref)
 	}
-	for i := range keys {
-		k := &keys[i]
+	for _, k := range classed {
 		if k.Alias == preferred || !entryEligible(k, model, now) {
 			continue
 		}
@@ -925,7 +960,7 @@ func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, pri
 		})
 	}
 	if len(cands) == 0 {
-		return nil, nil, p.classifyRefusal(keys, wire, model, now)
+		return nil, nil, p.classifyRefusal(keys, classed, wire, model, class, now)
 	}
 	for _, c := range cands {
 		// The hold budget is the request's, not the candidate's: the
@@ -941,26 +976,29 @@ func (p *Pool) acquire(consumer, wire, model, preferred string, pinned bool, pri
 			return c, func() { p.releaseEntry(alias) }, nil
 		}
 	}
-	return nil, nil, p.classifyRefusal(keys, wire, model, now)
+	return nil, nil, p.classifyRefusal(keys, classed, wire, model, class, now)
 }
 
-// classifyRefusal builds the loud nothing-eligible answer from the wire's
-// pool state. The split is deliberate: a pool that cannot serve the model
-// at all — no entries, or none serving the model — is a config error the
-// workflow parks fast; a pool whose entries are all disabled, dry,
-// expired, or saturated is a waiting state (D18 — disable is waiting,
-// never pool-config), and rides the exhausted face. The saturation case
-// keeps the pool_dry code (the waiting face's one wire code) and stamps
-// the saturated marker for the FIFO feed's pool-saturated label.
-func (p *Pool) classifyRefusal(keys []ManagedKey, wire, model string, now time.Time) *poolRefusal {
+// classifyRefusal builds the loud nothing-eligible answer from the
+// requested class's pool state. The split is deliberate: a class that
+// cannot serve the model at all — no entries, or none serving the model —
+// is a config error the workflow parks fast; a class whose entries are
+// all disabled, dry, expired, or saturated is a waiting state (D18 —
+// disable is waiting, never pool-config), and rides the exhausted face.
+// The saturation case keeps the pool_dry code (the waiting face's one
+// wire code) and stamps the saturated marker for the FIFO feed's
+// pool-saturated label. Every message names the class, and the
+// parenthetical counts ride the classed slice — the requested class's
+// entries, never the whole wire.
+func (p *Pool) classifyRefusal(keys []ManagedKey, classed []*ManagedKey, wire, model, class string, now time.Time) *poolRefusal {
 	if len(keys) == 0 {
 		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
-			fmt.Sprintf("no managed keys are enrolled for wire %s", wire), false}
+			fmt.Sprintf("no %s-class managed keys are enrolled for wire %s", classWord(class), wire), false}
 	}
 	ready, serving := 0, 0
 	for i := range keys {
 		k := &keys[i]
-		if !k.Enabled || k.DryKind != "" || k.Expired(now) {
+		if !classMatches(k, class) || !k.Enabled || k.DryKind != "" || k.Expired(now) {
 			continue
 		}
 		ready++
@@ -970,23 +1008,23 @@ func (p *Pool) classifyRefusal(keys []ManagedKey, wire, model string, now time.T
 	}
 	if ready == 0 {
 		return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-			fmt.Sprintf("every managed key on wire %s is disabled, dry, or expired (%s) — the pool is waiting, not misconfigured",
-				wire, poolState(keys, now)), false}
+			fmt.Sprintf("every %s-class managed key on wire %s is disabled, dry, or expired (%s) — the pool is waiting, not misconfigured",
+				classWord(class), wire, poolState(wire, classed, now)), false}
 	}
 	if model != "" && serving == 0 {
 		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
-			fmt.Sprintf("no managed key on wire %s serves model %q (%s)", wire, model, poolState(keys, now)), false}
+			fmt.Sprintf("no %s-class managed key on wire %s serves model %q (%s)", classWord(class), wire, model, poolState(wire, classed, now)), false}
 	}
 	return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
-		fmt.Sprintf("every eligible managed key on wire %s is at its concurrency cap (%s)", wire, poolState(keys, now)), true}
+		fmt.Sprintf("every eligible %s-class managed key on wire %s is at its concurrency cap (%s)", classWord(class), wire, poolState(wire, classed, now)), true}
 }
 
-// poolState renders the wire's entry counts for a refusal message — the
-// model and pool state the loud 4xx names (D17-4).
-func poolState(keys []ManagedKey, now time.Time) string {
+// poolState renders the requested class's entry counts for a refusal
+// message — the pool state the loud 4xx names (D17-4).
+func poolState(wire string, keys []*ManagedKey, now time.Time) string {
 	enabled, dry, expired := 0, 0, 0
 	for i := range keys {
-		k := &keys[i]
+		k := keys[i]
 		switch {
 		case k.Expired(now):
 			expired++
@@ -995,10 +1033,6 @@ func poolState(keys []ManagedKey, now time.Time) string {
 		case k.Enabled:
 			enabled++
 		}
-	}
-	wire := ""
-	if len(keys) > 0 {
-		wire = keys[0].Wire
 	}
 	return fmt.Sprintf("wire %s: %d entries, %d enabled, %d dry, %d expired",
 		wire, len(keys), enabled, dry, expired)
@@ -1206,7 +1240,12 @@ func (p *Pool) Snapshot() []KeyStatus {
 	if as, err := p.store.Assignments(); err != nil {
 		log.Printf("metricsrelay: %v", err)
 	} else {
+		seen := map[string]bool{} // a worker holds one row per class — listed once
 		for _, a := range as {
+			if seen[a.Alias+"\x00"+a.Worker] {
+				continue
+			}
+			seen[a.Alias+"\x00"+a.Worker] = true
 			assigned[a.Alias] = append(assigned[a.Alias], a.Worker)
 		}
 	}

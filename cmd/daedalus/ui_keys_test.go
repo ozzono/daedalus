@@ -218,6 +218,40 @@ func TestKeysViewFaces(t *testing.T) {
 		}
 	})
 
+	t.Run("the class reads dev unless it is reviewer", func(t *testing.T) {
+		dir := useDaemonDir(t)
+		store, err := metricsrelay.OpenStore(filepath.Join(dir, "metrics.db"), 0)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		t.Cleanup(func() { store.Close() })
+		rev := metricsrelay.ManagedKey{Alias: "k-rev", Wire: metricsrelay.WireAnthropic,
+			URL: "http://u.example", Key: "sk-rev-material", Tier: 2, Enabled: true,
+			RoleClass: metricsrelay.ClassReviewer}
+		if err := store.PutKey(rev); err != nil {
+			t.Fatalf("PutKey(k-rev): %v", err)
+		}
+		if err := store.PutKey(metricsrelay.ManagedKey{Alias: "k-dev", Wire: metricsrelay.WireAnthropic,
+			URL: "http://u.example", Key: "sk-dev-material", Tier: 2, Enabled: true}); err != nil {
+			t.Fatalf("PutKey(k-dev): %v", err)
+		}
+		s := newUIServer(config.Config{}, nil, nil, nil)
+		s.mstore = store
+		v := s.keysView()
+		if len(v.Rows) != 2 {
+			t.Fatalf("keysView rows = %d, want the two enrolled", len(v.Rows))
+		}
+		for _, row := range v.Rows {
+			want := metricsrelay.ClassDev
+			if row.Alias == "k-rev" {
+				want = metricsrelay.ClassReviewer
+			}
+			if row.Class != want {
+				t.Errorf("row %s class = %q, want %q (the empty class reads dev everywhere)", row.Alias, row.Class, want)
+			}
+		}
+	})
+
 	t.Run("the status taxonomy reads expired first", func(t *testing.T) {
 		now := time.Now()
 		past := now.Add(-time.Hour)
@@ -391,6 +425,27 @@ func TestKeyFromForm(t *testing.T) {
 		t.Errorf("keyFromForm(base-path url) errors = %v, want none", errs)
 	}
 
+	// The class select: blank rides dev (stored normalized, never ""),
+	// reviewer rides reviewer, anything else is a loud field error, and
+	// the reviewer class never lands on the decision wire.
+	blank := valid
+	blank.Errors = map[string]string{}
+	if k, errs := keyFromForm(blank, "sk-material", "2", metricsrelay.ManagedKey{}, false); len(errs) != 0 || k.RoleClass != metricsrelay.ClassDev {
+		t.Errorf("keyFromForm(blank class) = (%+v, %v), want the dev default stored", k.RoleClass, errs)
+	}
+	reviewer := valid
+	reviewer.Class = metricsrelay.ClassReviewer
+	reviewer.Errors = map[string]string{}
+	if k, errs := keyFromForm(reviewer, "sk-material", "2", metricsrelay.ManagedKey{}, false); len(errs) != 0 || k.RoleClass != metricsrelay.ClassReviewer {
+		t.Errorf("keyFromForm(class reviewer) = (%+v, %v), want the reviewer class stored", k.RoleClass, errs)
+	}
+	decision := reviewer
+	decision.Wire = metricsrelay.WireDecision
+	decision.Errors = map[string]string{}
+	if _, errs := keyFromForm(decision, "", "2", metricsrelay.ManagedKey{}, false); !strings.Contains(errs["class"], "cannot take the reviewer class") {
+		t.Errorf("keyFromForm(decision reviewer) errors = %v, want the decision wire refusing the class", errs)
+	}
+
 	t.Run("the inline error set", func(t *testing.T) {
 		for _, c := range []struct {
 			name        string
@@ -408,6 +463,7 @@ func TestKeyFromForm(t *testing.T) {
 			{"tier is a number", "", "abc", func(f *uiKeyForm) {}, "tier"},
 			{"negative cap", "", "2", func(f *uiKeyForm) { f.MaxWorkers = "-2" }, "max_workers"},
 			{"garbage expiry", "", "2", func(f *uiKeyForm) { f.Expires = "soon" }, "expires"},
+			{"class enum", "", "2", func(f *uiKeyForm) { f.Class = "sandbox" }, "class"},
 		} {
 			f := valid
 			f.Errors = map[string]string{}
@@ -514,7 +570,7 @@ func TestKeysTabRenders(t *testing.T) {
 			k.MaxWorkers = 3
 			k.Models = []string{"m-a", "m-b"}
 		})
-		if err := h.store.SetAssignment("w-9", metricsrelay.WireAnthropic, "k1"); err != nil {
+		if err := h.store.SetAssignment("w-9", metricsrelay.WireAnthropic, metricsrelay.ClassDev, "k1"); err != nil {
 			t.Fatalf("SetAssignment: %v", err)
 		}
 		if err := h.store.PutSeat(metricsrelay.Seat{Name: "ci", Secret: "s3cret", BoundAlias: "k1", Priority: 2, Enabled: true}); err != nil {
@@ -780,7 +836,7 @@ func TestKeysDeleteReenableAndTest(t *testing.T) {
 	t.Run("a delete cascades the assignments and names its consumers", func(t *testing.T) {
 		h := newKeysHarness(t)
 		enrollKey(t, h, "k1", nil)
-		if err := h.store.SetAssignment("w-9", metricsrelay.WireAnthropic, "k1"); err != nil {
+		if err := h.store.SetAssignment("w-9", metricsrelay.WireAnthropic, metricsrelay.ClassDev, "k1"); err != nil {
 			t.Fatalf("SetAssignment: %v", err)
 		}
 		if err := h.store.PutSeat(metricsrelay.Seat{Name: "ci", BoundAlias: "k1", Priority: 1, Enabled: true}); err != nil {
@@ -967,6 +1023,7 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 		enrollKey(t, h, "k-dis", func(k *metricsrelay.ManagedKey) { k.Enabled = false })
 		past := time.Now().Add(-time.Hour)
 		enrollKey(t, h, "k-exp", func(k *metricsrelay.ManagedKey) { k.ExpiresAt = &past })
+		enrollKey(t, h, "k-rev", func(k *metricsrelay.ManagedKey) { k.RoleClass = metricsrelay.ClassReviewer })
 
 		for _, c := range []struct {
 			name string
@@ -979,6 +1036,9 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 			{"unknown key", url.Values{"name": {"ci"}, "bound_alias": {"ghost"}, "priority": {"1"}}, "seat ci cannot bind unknown key ghost."},
 			{"disabled key blocked", url.Values{"name": {"ci"}, "bound_alias": {"k-dis"}, "priority": {"1"}}, "key k-dis is disabled — seats bind live keys only."},
 			{"expired key blocked", url.Values{"name": {"ci"}, "bound_alias": {"k-exp"}, "priority": {"1"}}, "key k-exp is expired — seats bind live keys only."},
+			{"class enum", url.Values{"name": {"ci"}, "class": {"sandbox"}, "priority": {"1"}}, "the class is dev or reviewer."},
+			{"reviewer seat on a dev key", url.Values{"name": {"ci"}, "class": {"reviewer"}, "bound_alias": {"k1"}, "priority": {"1"}}, "key k1 is dev class — a reviewer-class seat binds within its own class."},
+			{"dev seat on a reviewer key", url.Values{"name": {"ci"}, "bound_alias": {"k-rev"}, "priority": {"1"}}, "key k-rev is reviewer class — a dev-class seat binds within its own class."},
 		} {
 			_, _, body := h.postForm(t, "/seats", c.form)
 			if !strings.Contains(body, c.want) {
@@ -987,6 +1047,34 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 			if _, found, _ := h.store.Seat(c.form.Get("name")); found {
 				t.Errorf("%s: the refused seat was stored", c.name)
 			}
+		}
+	})
+
+	t.Run("the class select rides the save", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k1", nil)
+		enrollKey(t, h, "k-rev", func(k *metricsrelay.ManagedKey) { k.RoleClass = metricsrelay.ClassReviewer })
+
+		// A reviewer seat on a reviewer key stores the class.
+		code, hdr, _ := h.postForm(t, "/seats", url.Values{"name": {"ci-rev"}, "class": {"reviewer"}, "bound_alias": {"k-rev"}, "priority": {"1"}, "enabled": {"on"}})
+		if code != http.StatusSeeOther || hdr.Get("Location") != "/keys?seatSaved=ci-rev" {
+			t.Fatalf("reviewer seat create = (%d, %q), want the seat-saved redirect", code, hdr.Get("Location"))
+		}
+		if st, found, _ := h.store.Seat("ci-rev"); !found || st.RoleClass != metricsrelay.ClassReviewer || st.BoundAlias != "k-rev" {
+			t.Errorf("stored seat = (%+v, found %v), want the reviewer class and binding stored", st, found)
+		}
+
+		// A classless submit reads dev: the seat binds within the default
+		// class and stores it normalized.
+		h.postForm(t, "/seats", url.Values{"name": {"ci-dev"}, "bound_alias": {"k1"}, "priority": {"1"}, "enabled": {"on"}})
+		if st, found, _ := h.store.Seat("ci-dev"); !found || st.RoleClass != metricsrelay.ClassDev {
+			t.Errorf("classless seat = (%+v, found %v), want the dev default stored", st, found)
+		}
+
+		// The edit form re-renders the stored class selected.
+		page := h.get(t, "/keys?seat=ci-rev")
+		if !strings.Contains(page, `<option value="reviewer" selected>reviewer</option>`) {
+			t.Errorf("the edit form lost the stored class selection:\n%s", page)
 		}
 	})
 
@@ -1036,6 +1124,25 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 		}
 		if !strings.Contains(page, `<option value="1" selected>1 (default)</option>`) {
 			t.Errorf("the priority field lost its selection:\n%s", page)
+		}
+
+		// A key whose class changed after the binding: the seat keeps the
+		// binding visible labeled with the mismatch — the operator sees
+		// the seat riding across classes and picks within its own. The
+		// binding is taken while both sides are dev; the key's class moves
+		// after (the store refuses the cross-class write, the move does not).
+		enrollKey(t, h, "k-rev", nil)
+		if err := h.store.PutSeat(metricsrelay.Seat{Name: "ci2", BoundAlias: "k-rev", Priority: 1, Enabled: true}); err != nil {
+			t.Fatalf("bind ci2: %v", err)
+		}
+		stored, _, _ := h.store.Key("k-rev")
+		stored.RoleClass = metricsrelay.ClassReviewer
+		if err := h.store.PutKey(stored); err != nil {
+			t.Fatalf("move k-rev's class: %v", err)
+		}
+		page = h.get(t, "/keys?seat=ci2")
+		if !strings.Contains(page, `<option value="k-rev" selected>k-rev · anthropic · reviewer class — current binding</option>`) {
+			t.Errorf("the selector lost the class-mismatch binding's why:\n%s", page)
 		}
 
 		// A binding naming a deleted key reads as a ghost to move off.
@@ -1152,7 +1259,7 @@ func TestManagedFold(t *testing.T) {
 	t.Run("the folds read the ledger and the store together", func(t *testing.T) {
 		h := newKeysHarness(t)
 		enrollKey(t, h, "k-a", nil)
-		if err := h.store.SetAssignment("w-9", metricsrelay.WireAnthropic, "k-a"); err != nil {
+		if err := h.store.SetAssignment("w-9", metricsrelay.WireAnthropic, metricsrelay.ClassDev, "k-a"); err != nil {
 			t.Fatalf("SetAssignment: %v", err)
 		}
 		if err := h.store.PutSeat(metricsrelay.Seat{Name: "ci", BoundAlias: "k-a", Priority: 1, Enabled: true}); err != nil {

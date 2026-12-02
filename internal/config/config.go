@@ -429,11 +429,14 @@ type AnthropicConfig struct {
 	MaxOutputTokens int `yaml:"max_output_tokens"`
 	// ManagedKey is ProviderConfig.ManagedKey's legacy-section spelling:
 	// the same enrollment of the anthropic wire in the managed key pool,
-	// with the same rules — "" off, "pool" or a pinned alias on; a load
-	// error together with this section's key or url, and one while the
-	// metrics relay is disabled. A provider section's set value wins per
-	// the per-field merge; unset here falls through nowhere — the field
-	// exists only where a serving section carries an endpoint.
+	// with the same rules — "" off, "pool" on. Any other value is a load
+	// error: the pinned-alias mode is retired — single-key deployments put
+	// their url/key straight in the provider section (the unmanaged path)
+	// or set managed_key: pool. A load error together with this section's
+	// key or url, and one while the metrics relay is disabled. A provider
+	// section's set value wins per the per-field merge; unset here falls
+	// through nowhere — the field exists only where a serving section
+	// carries an endpoint.
 	ManagedKey string `yaml:"managed_key"`
 }
 
@@ -623,10 +626,12 @@ type OpenAIConfig struct {
 	DisableThinking bool `yaml:"disable_thinking"`
 	// ManagedKey is ProviderConfig.ManagedKey's legacy-section spelling:
 	// the same enrollment of the openai wire in the managed key pool,
-	// with the same rules — "" off, "pool" or a pinned alias on; a load
-	// error together with this section's key or url, and one while the
-	// metrics relay is disabled. A provider section's set value wins per
-	// the per-field merge.
+	// with the same rules — "" off, "pool" on. Any other value is a load
+	// error: the pinned-alias mode is retired — single-key deployments put
+	// their url/key straight in the provider section (the unmanaged path)
+	// or set managed_key: pool. A load error together with this section's
+	// key or url, and one while the metrics relay is disabled. A provider
+	// section's set value wins per the per-field merge.
 	ManagedKey string `yaml:"managed_key"`
 }
 
@@ -725,9 +730,11 @@ type ProviderConfig struct {
 	// pool (the metrics daemon's key juggling): "" (unset) stays off —
 	// the section's own url/key serve every round exactly as before;
 	// "pool" rides the pool's key assignments, the relay picking the
-	// serving key per request (redirecting around dry entries); any
-	// other non-empty value pins the wire to that one pool entry (the
-	// named alias always, never rerouted). A managed section carries no
+	// serving key per request (redirecting around dry entries). Any
+	// other value is a load error: the pinned-alias mode is retired —
+	// single-key deployments put their url/key straight in the provider
+	// section (the unmanaged path, where provider.reviewer's env override
+	// still works) or set managed_key: pool. A managed section carries no
 	// endpoint of its own: the pool entries own the url and the key
 	// material, so setting managed_key together with key or url here is
 	// a load error — as is setting it while the metrics relay is
@@ -867,6 +874,12 @@ func (p ProviderConfig) validate() error {
 	}
 	if p.Type == FallbackTypeAnthropic && p.DisableThinking {
 		return fmt.Errorf("disable_thinking applies only to the openai wire (a chat-completions request param; no anthropic-wire staging consumes it) — remove it from an anthropic-typed provider")
+	}
+	// managed_key is pool-only: unset (off) or "pool". A pinned alias is
+	// retired — single-key deployments put their url/key straight in the
+	// provider section (the unmanaged path) or set managed_key: pool.
+	if p.ManagedKey != "" && p.ManagedKey != "pool" {
+		return fmt.Errorf("managed_key %q: the pinned-alias mode is retired — managed_key accepts unset (off) or %q only; put the wire's url/key straight in the provider section (the unmanaged path, where provider.reviewer's env override still works) or set managed_key: pool", p.ManagedKey, "pool")
 	}
 	return nil
 }
@@ -2161,7 +2174,7 @@ func (c Config) ProviderChannels() (AnthropicConfig, OpenAIConfig) {
 
 // ManagedWires reads the config's managed-key-pool enrollment off the
 // resolved provider channels: wire → the registration marker the worker
-// sends ("pool" rides the assignments, an alias name pins that entry).
+// sends ("pool" rides the assignments; the pinned-alias mode is retired).
 // Empty when nothing enrolls — every consumer (the worker's registration,
 // the round staging) then keeps the unmanaged behavior byte-identically.
 func (c Config) ManagedWires() map[string]string {
@@ -2854,7 +2867,7 @@ func (c Config) validate(path string) error {
 		{"anthropic", anth.ManagedKey, anth.Key, anth.URL},
 		{"openai", open.ManagedKey, open.Key, open.URL},
 	} {
-		if s.managed != "" && (s.key != "" || s.ur != "") {
+		if s.managed == "pool" && (s.key != "" || s.ur != "") {
 			return fmt.Errorf("config %s: %s: managed_key (%q) is set together with this wire's own endpoint (key %q, url %q) — a managed section carries no key or url of its own: the pool entries own both, so delete them (provider section or legacy %s section) or remove managed_key", path, s.section, s.managed, s.key, s.ur, s.section)
 		}
 	}

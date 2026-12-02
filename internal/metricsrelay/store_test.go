@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -493,5 +494,76 @@ func TestOpenStoreMigratesLegacyCaptures(t *testing.T) {
 	}
 	if rows != 2 {
 		t.Errorf("relay_captures holds %d rows for the shared task/role/round, want the legacy row plus the run row", rows)
+	}
+}
+
+// TestRoleClassStoreContract pins the class column's store faces: PutKey
+// and PutSeat accept the three spellings ("" the dev default, "dev",
+// "reviewer") and round-trip them, any other value is refused loud (keys,
+// seats, and placement hints alike), the decision wire's entry never takes
+// the reviewer class, and a seat binding rides its own class — a reviewer
+// seat cannot bind a dev key nor a dev seat a reviewer one, while an
+// unknown alias stays the callers' existence check.
+func TestRoleClassStoreContract(t *testing.T) {
+	s := openTempStore(t, 0)
+
+	for _, class := range []string{"", ClassDev, ClassReviewer} {
+		k := poolKey("k-class", WireOpenAI, "http://127.0.0.1:9001")
+		k.RoleClass = class
+		if err := s.PutKey(k); err != nil {
+			t.Fatalf("PutKey(class %q): %v", class, err)
+		}
+		if got, found, _ := s.Key("k-class"); !found || got.RoleClass != class {
+			t.Errorf("PutKey(class %q) round-tripped %q, want the class carried", class, got.RoleClass)
+		}
+	}
+
+	if err := s.PutKey(ManagedKey{Alias: "k-bad", Wire: WireOpenAI, URL: "http://127.0.0.1:9001",
+		Key: "sk", Tier: 2, RoleClass: " Reviewer"}); err == nil || !strings.Contains(err.Error(), `role_class " Reviewer" is dev or reviewer`) {
+		t.Errorf("PutKey(class %q) = %v, want the class refused naming the value", " Reviewer", err)
+	}
+
+	dec := ManagedKey{Alias: DecisionAlias, Wire: WireDecision, URL: "http://127.0.0.1:9002",
+		Tier: 2, RoleClass: ClassReviewer}
+	if err := s.PutKey(dec); err == nil || !strings.Contains(err.Error(), "may not take the reviewer class") {
+		t.Errorf("PutKey(decision reviewer) = %v, want the decision wire refusing the class", err)
+	}
+	dec.RoleClass = ""
+	if err := s.PutKey(dec); err != nil {
+		t.Fatalf("PutKey(decision, dev class): %v", err)
+	}
+
+	if err := s.PutSeat(Seat{Name: "s-bad", RoleClass: "sandbox", Priority: 1, Enabled: true}); err == nil ||
+		!strings.Contains(err.Error(), `role_class "sandbox" is dev or reviewer`) {
+		t.Errorf("PutSeat(class sandbox) = %v, want the class refused naming the value", err)
+	}
+	if err := s.SetAssignment("w-bad", WireOpenAI, "sandbox", "k-dev"); err == nil ||
+		!strings.Contains(err.Error(), `role_class "sandbox" is dev or reviewer`) {
+		t.Errorf("SetAssignment(class sandbox) = %v, want the class refused naming the value", err)
+	}
+
+	mustPutKey(t, s, poolKey("k-dev", WireOpenAI, "http://127.0.0.1:9003"))
+	rev := poolKey("k-rev", WireOpenAI, "http://127.0.0.1:9004")
+	rev.RoleClass = ClassReviewer
+	mustPutKey(t, s, rev)
+
+	if err := s.PutSeat(Seat{Name: "s-rev", BoundAlias: "k-dev", RoleClass: ClassReviewer, Priority: 1, Enabled: true}); err == nil ||
+		!strings.Contains(err.Error(), `a reviewer-class seat cannot bind dev-class key "k-dev"`) {
+		t.Errorf("PutSeat(reviewer seat, dev binding) = %v, want the cross-class binding refused", err)
+	}
+	if err := s.PutSeat(Seat{Name: "s-dev", BoundAlias: "k-rev", RoleClass: ClassDev, Priority: 1, Enabled: true}); err == nil ||
+		!strings.Contains(err.Error(), `a dev-class seat cannot bind reviewer-class key "k-rev"`) {
+		t.Errorf("PutSeat(dev seat, reviewer binding) = %v, want the cross-class binding refused", err)
+	}
+	if err := s.PutSeat(Seat{Name: "s-rev", BoundAlias: "k-rev", RoleClass: ClassReviewer, Priority: 1, Enabled: true}); err != nil {
+		t.Errorf("PutSeat(reviewer seat, reviewer binding) = %v, want the within-class binding taken", err)
+	}
+	if got, found, _ := s.Seat("s-rev"); !found || got.RoleClass != ClassReviewer || got.BoundAlias != "k-rev" {
+		t.Errorf("stored seat = (%+v, found %v), want the class and binding round-tripped", got, found)
+	}
+	// An unknown alias stays the callers' guard: the class read skips it
+	// and the write lands.
+	if err := s.PutSeat(Seat{Name: "s-open", BoundAlias: "ghost", Priority: 1, Enabled: true}); err != nil {
+		t.Errorf("PutSeat(unknown binding) = %v, want it stored (existence is the callers' check)", err)
 	}
 }

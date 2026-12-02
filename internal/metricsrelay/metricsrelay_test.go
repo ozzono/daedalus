@@ -1433,7 +1433,7 @@ func TestRegistryViews(t *testing.T) {
 	reg.Register("w3", "q7", up, nil, nil, testToken)
 	base = base.Add(30 * time.Second)
 	reg.Register("w2", "q-nine", up, nil, nil, testToken,
-		WithManaged(map[string]string{"anthropic": ModePool, "openai": "team-b"}, 1))
+		WithManaged(map[string]string{"anthropic": ModePool, "openai": ModePool}, 1, true))
 	reg.Register("w1", "q7", up, map[string]string{"anthropic": "sk-real"},
 		map[string]string{"openai": "quota-o"}, testToken)
 	base = base.Add(45 * time.Second) // 75s after w3's registration, 45 after the rest
@@ -1455,7 +1455,7 @@ func TestRegistryViews(t *testing.T) {
 	}
 	w2 := views[1]
 	if !slices.Equal(w2.Wires, []string{"anthropic", "openai"}) || w2.Queue != "q-nine" || w2.Priority != 1 ||
-		w2.Managed["anthropic"] != ModePool || w2.Managed["openai"] != "team-b" || len(w2.Managed) != 2 {
+		w2.Managed["anthropic"] != ModePool || w2.Managed["openai"] != ModePool || len(w2.Managed) != 2 {
 		t.Errorf("w2 view = %+v, want both markers and the priority carried", w2)
 	}
 	if len(w2.Aliases) != 0 {

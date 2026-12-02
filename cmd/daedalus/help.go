@@ -841,15 +841,16 @@ CONFIGURATION REFERENCE
                          value; provider: is the only source — there are no
                          legacy anthropic:/openai: sections.
   provider.managed_key  Enroll this wire in the host's managed key pool
-                         (the metrics daemon juggles a set of enrolled keys
-                         instead of this section's own): "" off (default),
-                         "pool" rides the pool's assignments, any other value
-                         pins the wire to the pool entry of that alias — that
-                         entry always, never rerouted. A managed section
-                         carries no key or url of its own (the pool entries
-                         own both — setting them together is a load error),
-                         and the pool needs the metrics relay enabled (also a
-                         load error).
+                          (the metrics daemon juggles a set of enrolled keys
+                          instead of this section's own): "" off (default),
+                          "pool" rides the pool's assignments — any other
+                          value is a load error (the pinned-alias mode is
+                          retired; a single-key deployment puts its url/key
+                          straight in the provider section). A managed section
+                          carries no key or url of its own (the pool entries
+                          own both — setting them together is a load error),
+                          and the pool needs the metrics relay enabled (also a
+                          load error).
                         top-level priority orders this deployment's waits;
                         per-entry quota fields (provider, refresh window
                         and time) are set per entry on the dash's keys
