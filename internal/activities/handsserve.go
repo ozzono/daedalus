@@ -39,7 +39,11 @@ import (
 // record: caller frames {"v":1,"op":...,"request"?,"round_id"?,"after_seq"?},
 // daemon frames {"op":"event","event":{...}}, rejects as connection-local
 // failed events with seq -1 and class "terminal", and no ack frames — the
-// round's terminal event (delivered/partial/failed) is its ack.
+// round's terminal event (delivered/partial/failed) is its ack. A
+// successful start attaches the starting connection itself (hands serve
+// §5.1), so on a fresh round the attach sent beside the start always draws
+// the "already attached" refusal — the ride lives past it; the attach op
+// is the adoption path's cursor subscribe (existing round).
 //
 // ponytail: the live probe — a long-lived jailed daemon (spawn, socket
 // reachability through the --rw-map, child-round confinement inheritance)
@@ -145,10 +149,15 @@ func handsServeRejectClass(ev handsEvent) (string, bool) {
 	}
 	reason := ev.Payload.Reason
 	switch {
-	case strings.Contains(reason, "duplicate"):
+	case strings.Contains(reason, "duplicate") || strings.Contains(reason, "already used"):
+		// "already used" is hands's real duplicate face: start on an
+		// existing round id ("serve: round_id already used: <id>").
 		return "duplicate", true
-	case strings.Contains(reason, "no such round"):
-		for _, frag := range []string{"evict", "recover", "store"} {
+	case strings.Contains(reason, "no such round") || strings.Contains(reason, "no longer kept"):
+		// "no longer kept" is hands's evicted-buffer face: a late attach
+		// to an evicted round ("... buffer is no longer kept — re-drive
+		// through its session UUID (§5.3)").
+		for _, frag := range []string{"evict", "recover", "store", "re-drive"} {
 			if strings.Contains(reason, frag) {
 				return "evicted", true
 			}
@@ -252,6 +261,14 @@ func rideHandsServeRound(ctx context.Context, c *handsServeClient, role SessionR
 						// The start met an existing round: the attach sent
 						// beside it replays and rides it — adoption, not an
 						// error (a retried activity's round id is stable).
+						continue
+					case "attached":
+						// A successful start attaches the starting
+						// connection itself (hands serve auto-attach), so
+						// on a fresh round the attach sent beside the start
+						// always draws "serve: already attached to round
+						// <id>" — the connection is already riding, exactly
+						// the state the attach wanted. Live past it.
 						continue
 					case "evicted":
 						return handsServeRideResult{outcome: handsRideEvicted, reason: ev.Payload.Reason}
