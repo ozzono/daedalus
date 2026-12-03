@@ -509,12 +509,14 @@ func startDummyProcess(t *testing.T, args ...string) *dummyProc {
 
 // TestHandsServeRejectClass pins the reject classification: the shape gate
 // (seq -1, kind failed, class terminal) decides reject-hood, and the
-// reason fragments decide the class — "duplicate" is the adoption
-// primitive, "no such round" with an evict/recover/store fragment names
-// the store recovery path, a bare "no such round" stays the unknown
-// bucket, "shut" is the shutdown retry, "attached" the second-attach
-// refusal — and an unrecognized reason stays a reject that fails the round
-// loudly with the reason carried, never a silent anything.
+// reason fragments decide the class — "duplicate" (and hands's real
+// duplicate face "already used") is the adoption primitive, "no such
+// round"/"no longer kept" with an evict/recover/store/re-drive fragment
+// names the store recovery path, a bare "no such round" or "no longer
+// kept" stays the unknown bucket, "shut" is the shutdown retry,
+// "attached" the second-attach refusal — and an unrecognized reason stays
+// a reject that fails the round loudly with the reason carried, never a
+// silent anything.
 func TestHandsServeRejectClass(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -523,10 +525,13 @@ func TestHandsServeRejectClass(t *testing.T) {
 		ok    bool
 	}{
 		{"duplicate adopt", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"duplicate round id: already running"}}`, "duplicate", true},
+		{"duplicate via already used", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"serve: round_id already used: hands-42"}}`, "duplicate", true},
 		{"evicted via evict", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"no such round: evicted from the replay buffer"}}`, "evicted", true},
 		{"evicted via recover", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"no such round to recover"}}`, "evicted", true},
 		{"evicted via store", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"no such round in store"}}`, "evicted", true},
+		{"evicted via re-drive", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"serve: buffer is no longer kept — re-drive through its session UUID"}}`, "evicted", true},
 		{"bare no-such-round stays unknown", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"no such round"}}`, "unknown", true},
+		{"bare no-longer-kept stays unknown", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"round buffer no longer kept"}}`, "unknown", true},
 		{"shutdown", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"shutting down"}}`, "shutdown", true},
 		{"second attach refused", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"round already attached"}}`, "attached", true},
 		{"unrecognized reason still a reject", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"something entirely unexpected"}}`, "reject", true},
@@ -1042,9 +1047,14 @@ func TestRideHandsServeRoundLost(t *testing.T) {
 // TestRideHandsServeRoundRejects pins the reject routing: evicted names
 // the store recovery path (its frames never fold — the abandoned round is
 // not this ride's outcome), shutting-down is the caller-level retry, an
-// unrecognized reject fails loudly with its reason, and a seq -1 frame
-// that is not a reject shape at all is ignored outright (the ride lives
-// on to the real frames).
+// unrecognized reject fails loudly with its reason, a seq -1 frame that is
+// not a reject shape at all is ignored outright (the ride lives on to the
+// real frames), the duplicate round id is adoption (the attach's replay
+// rides the existing round to its terminal), and the "already attached"
+// refusal is the fresh round's auto-attach face — a successful start
+// attaches the starting connection itself, so the attach sent beside the
+// start is always refused with exactly the state it wanted, and the ride
+// lives past it.
 func TestRideHandsServeRoundRejects(t *testing.T) {
 	t.Run("evicted keeps the abandon out of the fold", func(t *testing.T) {
 		ride, events, _, _, _, _ := rideScript(t, "r-evict", []handsServeStep{
@@ -1108,6 +1118,28 @@ func TestRideHandsServeRoundRejects(t *testing.T) {
 		}
 		if session != "sess-adopted" {
 			t.Errorf("session = %q, want the replayed started frame recorded", session)
+		}
+	})
+
+	t.Run("already attached refusal is the fresh round's auto-attach face", func(t *testing.T) {
+		// A fresh round's start attaches the starting connection itself
+		// (hands serve §5.1), so the attach sent beside the start always
+		// draws the refusal — the connection is already riding, exactly
+		// the state the attach wanted. The ride must live past it and
+		// reach the round's own terminal.
+		ride, events, _, session, _, _ := rideScript(t, "r-auto", []handsServeStep{
+			serveReject("serve: already attached to round r-auto").step(),
+			serveStarted(0, "sess-auto").step(),
+			serveDelivered(1, "rode past the refusal").step(),
+		})
+		if ride.outcome != handsRideTerminal {
+			t.Fatalf("ride outcome = %v, want the ride to live past the auto-attach refusal", ride.outcome)
+		}
+		if len(events) != 2 || events[0].Payload.Session != "sess-auto" {
+			t.Errorf("folded events = %+v, want the two real frames alone (the refusal never folds)", events)
+		}
+		if session != "sess-auto" {
+			t.Errorf("session = %q, want the started frame recorded after the refusal", session)
 		}
 	})
 }
