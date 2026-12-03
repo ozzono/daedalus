@@ -192,29 +192,27 @@ const alwaysExhaustedStubBody = `echo '{"type":"result","is_error":true,"result"
 exit 1
 `
 
-// generationArtifactEventLines is the terminal failed event of a hands
+// generationArtifactEvents is the ride script's terminal face of a hands
 // round declaring class "retriable" with an incomplete_tool_call reason —
 // the report agentAPIError classifies as the generation-artifact kind, the
 // face the dry-hold exemption spares.
-const generationArtifactEventLines = `  printf '%s\n' \
-  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-artifact"}}' \
-  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool_call: the tool call arrived truncated"}}'`
+var generationArtifactEvents = []handsServeStep{
+	serveStarted(0, "conv-artifact").step(),
+	serveFailed(1, "retriable", "incomplete_tool_call: the tool call arrived truncated").step(),
+}
 
-// artifactPrimaryStubBody fails the primary round with the hands
-// generation-artifact stream and succeeds on any other key — the fallback
-// side of the branch is what makes the primary's exemption observable.
-const artifactPrimaryStubBody = `if [ "$ANTHROPIC_API_KEY" = "sk-primary" ]; then
-` + generationArtifactEventLines + `
-  exit 1
-fi
-exit 0
-`
+// deliveredEvents is the ride script of a successful hands round — the
+// fallback side of the branch, what makes the primary's exemption
+// observable.
+var deliveredEvents = []handsServeStep{
+	serveStarted(0, "conv-fallback").step(),
+	serveUsage(1).step(),
+	serveDelivered(2, "fallback delivered").step(),
+}
 
-// alwaysArtifactStubBody fails every round with the hands generation-
+// alwaysArtifactEvents fails every ride with the hands generation-
 // artifact stream — both sides of the failover artifact.
-const alwaysArtifactStubBody = generationArtifactEventLines + `
-exit 1
-`
+var alwaysArtifactEvents = generationArtifactEvents
 
 // TestRunJailedSkipsFallbackRetryWhenBudgetShort pins the deadline gate:
 // with less than fallbackRetryFloor of activity budget left, an exhausted
@@ -316,35 +314,59 @@ func TestRunJailedFallbackAlsoExhaustedBenchesBoth(t *testing.T) {
 }
 
 // TestRunJailedArtifactRoundKeepsPrimaryUp pins the dry-hold exemption's
-// primary side: a hands round that dies on the generation-artifact face
+// primary side: a hands ride that dies on the generation-artifact face
 // still fails over (the face keeps ErrAPIExhausted on its chain) but does
 // not bench the primary — the artifact says the model's turn came back
 // broken, not the wire, and holding the provider here would park the
 // workflow's capped short retries through the hourly crawl under a false
 // exhaustion label. The exact negative of TestRunJailedFailsOverOnExhaustion's
-// hold assertions, on the same branch-on-key failover shape.
+// hold assertions, on the branch-on-key failover shape — observable
+// serve-side as two rides on the one worktree daemon: the daemon's grants
+// derive from the primary and fallback faces together at the first spawn,
+// so the leg transition recycles nothing and the fallback ride joins the
+// primary's daemon, tagged -fb on the transport.
 func TestRunJailedArtifactRoundKeepsPrimaryUp(t *testing.T) {
 	resetProviderState(t)
 	armFallback(t)
 	handsNoDeliveryRoundEnv(t)
 	t.Setenv("ANTHROPIC_API_KEY", "sk-primary")
 	log := newStubLog(t)
-	stubBin(t, "ai-jail", artifactPrimaryStubBody)
-	wt := gitRepo(t)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(
+		round(
+			generationArtifactEvents...,
+		),
+		roundTagged("-fb",
+			deliveredEvents...,
+		),
+	))
 
-	_, err := runJailed(context.Background(), "", wt, "do the thing")
-	if err != nil {
+	if _, err := runJailed(context.Background(), "", wt, "do the thing"); err != nil {
 		t.Fatalf("runJailed: %v", err)
 	}
 	calls := readCalls(t, log)
-	if len(calls) != 2 {
-		t.Fatalf("got %d jailed calls, want 2 (primary then fallback)", len(calls))
+	if len(calls) != 1 {
+		t.Fatalf("got %d jailed calls, want 1 — one daemon spawn for both legs: the grants derive from both provider faces at the first spawn, so the failover leg's egress matches and the daemon is reused", len(calls))
 	}
-	if got := calls[0].Env["ANTHROPIC_API_KEY"]; got != "sk-primary" {
-		t.Errorf("first round key = %q, want the primary's", got)
+	frames := readServeTransport(t, transport)
+	if len(frames) != 4 {
+		t.Fatalf("transport holds %d frames, want two start/attach handshakes (primary, fallback)", len(frames))
 	}
-	if got := calls[1].Env["ANTHROPIC_API_KEY"]; got != "sk-backup" {
-		t.Errorf("retry round key = %q, want the fallback's", got)
+	primaryID := frames[0].Request.RoundID
+	if frames[2].Request == nil || frames[2].Request.RoundID != primaryID+"-fb" {
+		t.Errorf("fallback round id = %v, want the primary's id tagged -fb — the leg tag keeps the failover round from colliding with the terminal-failed round it follows", frames[2].Request)
+	}
+	// The fallback family here is anthropic (armFallback's default), so
+	// the fallback leg's staged config resolves to the openai section the
+	// ambient env still carries — the anthropic override never reaches
+	// hands's openai-family bridge. The jail does not change legs either:
+	// the grant union already carries both provider hosts at the first
+	// spawn (hosts collapse on first sight), so the key is leg-stable and
+	// the daemon serves both rides — that is the calls==1 face above.
+	f, _ := readStagedHandsConfig(t, wt)
+	if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example/v1" || f.Provider.Key != "sk-local" {
+		t.Errorf("staged provider after the failover = %+v, want the openai wiring the ambient env still stages under an anthropic-family fallback", f.Provider)
 	}
 	providerState.Lock()
 	defer providerState.Unlock()
@@ -357,7 +379,7 @@ func TestRunJailedArtifactRoundKeepsPrimaryUp(t *testing.T) {
 }
 
 // TestRunJailedFallbackAlsoArtifactBenchesNeither pins the exemption's
-// fallback side: a fallback retry that also dies on a generation artifact
+// fallback side: a fallback ride that also dies on a generation artifact
 // benches neither provider, and the round returns the typed artifact face.
 // The exact negative of TestRunJailedFallbackAlsoExhaustedBenchesBoth's
 // both-benched assertion, on the same always-fail shape — without the
@@ -369,26 +391,38 @@ func TestRunJailedFallbackAlsoArtifactBenchesNeither(t *testing.T) {
 	handsNoDeliveryRoundEnv(t)
 	t.Setenv("ANTHROPIC_API_KEY", "sk-primary")
 	log := newStubLog(t)
-	stubBin(t, "ai-jail", alwaysArtifactStubBody)
-	wt := gitRepo(t)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(
+		round(
+			generationArtifactEvents...,
+		),
+		roundTagged("-fb",
+			alwaysArtifactEvents...,
+		),
+	))
 
-	_, err := runJailed(context.Background(), "", wt, "prompt")
-	if err == nil {
-		t.Fatal("want error when both rounds die on a generation artifact")
-	}
-	var ae *APIError
-	if !errors.As(err, &ae) || ae.Kind != APIGenerationArtifact {
-		t.Fatalf("error = %v, want the typed artifact face", err)
-	}
-	if !strings.Contains(err.Error(), "generation artifact") || strings.Contains(err.Error(), "api exhausted") {
-		t.Errorf("error %q must ride the artifact label, never the exhaustion wording the hourly crawl routes on", err)
+	if _, err := runJailed(context.Background(), "", wt, "prompt"); err == nil {
+		t.Fatal("want error when both rides die on a generation artifact")
+	} else {
+		var ae *APIError
+		if !errors.As(err, &ae) || ae.Kind != APIGenerationArtifact {
+			t.Fatalf("error = %v, want the typed artifact face", err)
+		}
+		if !strings.Contains(err.Error(), "generation artifact") || strings.Contains(err.Error(), "api exhausted") {
+			t.Errorf("error %q must ride the artifact label, never the exhaustion wording the hourly crawl routes on", err)
+		}
 	}
 	calls := readCalls(t, log)
-	if len(calls) != 2 {
-		t.Fatalf("got %d jailed calls, want 2 (primary round then fallback retry)", len(calls))
+	if len(calls) != 1 {
+		t.Fatalf("got %d jailed calls, want 1 — the grants are leg-stable (both provider faces derive at the first spawn), so the fallback ride joins the primary's daemon without a recycle", len(calls))
 	}
-	if got := calls[1].Env["ANTHROPIC_API_KEY"]; got != "sk-backup" {
-		t.Errorf("retry round key = %q, want the fallback's — the fallback-side gate is the branch under test", got)
+	frames := readServeTransport(t, transport)
+	if len(frames) != 4 {
+		t.Fatalf("transport holds %d frames, want two start/attach handshakes (primary, fallback)", len(frames))
+	}
+	if frames[2].Request == nil || !strings.HasSuffix(frames[2].Request.RoundID, "-fb") {
+		t.Errorf("fallback round id = %v, want the -fb leg tag — the fallback-side gate is the branch under test", frames[2].Request)
 	}
 	providerState.Lock()
 	defer providerState.Unlock()
@@ -762,8 +796,8 @@ func countEnv(env []string, name string) int {
 // RoleTriage (the entry classification) stages from the same reviewer
 // chain — the same per-role wiring a reviewer round dials.
 func TestReviewerEnvOverridesReviewerRoundsOnly(t *testing.T) {
-	t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
-	t.Setenv(		config.ProviderReviewerKeyEnv, "sk-review")
+	t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+	t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
 
 	untouched := reviewerRoundBaseEnv()
 	for _, role := range []SessionRole{RoleDev, RoleTest, ""} {
@@ -812,8 +846,8 @@ func TestReviewerEnvPartialOverride(t *testing.T) {
 		{"key only", "", "sk-review", "https://primary.example", "sk-review", "https://oai.example", "sk-review"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(		config.ProviderReviewerURLEnv, c.url)
-			t.Setenv(		config.ProviderReviewerKeyEnv, c.key)
+			t.Setenv(config.ProviderReviewerURLEnv, c.url)
+			t.Setenv(config.ProviderReviewerKeyEnv, c.key)
 			got := reviewerEnv(reviewerRoundBaseEnv(), RoleDevReview)
 			for name, want := range map[string]string{
 				"ANTHROPIC_BASE_URL": c.wantURL,
@@ -842,7 +876,7 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 	const model = "qwen3-review"
 
 	t.Run("model-only keeps endpoint, key, and relays", func(t *testing.T) {
-		t.Setenv(	config.ProviderReviewerModelEnv, model)
+		t.Setenv(config.ProviderReviewerModelEnv, model)
 		base := append(reviewerRoundBaseEnv(),
 			config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1",
 			config.MetricsRelayAnthropicEnv+"=http://127.0.0.1:7778",
@@ -874,8 +908,8 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 	})
 
 	t.Run("url and model compose, relays drop", func(t *testing.T) {
-		t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
-		t.Setenv(	config.ProviderReviewerModelEnv, model)
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerModelEnv, model)
 		base := append(reviewerRoundBaseEnv(),
 			config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1",
 			config.MetricsRelayAnthropicEnv+"=http://127.0.0.1:7778",
@@ -902,7 +936,7 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 	})
 
 	t.Run("non-reviewer roles untouched with the model set", func(t *testing.T) {
-		t.Setenv(	config.ProviderReviewerModelEnv, model)
+		t.Setenv(config.ProviderReviewerModelEnv, model)
 		untouched := reviewerRoundBaseEnv()
 		for _, role := range []SessionRole{RoleDev, RoleTest, ""} {
 			if got := reviewerEnv(slices.Clone(untouched), role); !slices.Equal(got, untouched) {
@@ -1115,10 +1149,10 @@ func TestDevEnvOverridesDevRoundsOnly(t *testing.T) {
 // cannot outlive a knob that says nothing.
 func TestWireThinkingEnv(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		role  SessionRole
+		name        string
+		role        SessionRole
 		openai, dev string // worker-export values; "" leaves the var unset
-		wantSet bool
+		wantSet     bool
 	}{
 		{"dev round reads the dev knob", RoleDev, "", "off", true},
 		{"dev round falls back to the openai knob", RoleDev, "off", "", true},
@@ -1179,10 +1213,10 @@ func lookupTestEnv(env []string, name string) (string, bool) {
 // and neither leaks across roles.
 func TestRoundResolvesWireThinking(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		role  SessionRole
+		name        string
+		role        SessionRole
 		openai, dev string
-		want  string
+		want        string
 	}{
 		{"reviewer round reads the provider knob", RoleDevReview, "off", "", "off"},
 		{"dev round falls back to the provider knob", RoleDev, "off", "", "off"},
@@ -1213,8 +1247,8 @@ func TestRoundResolvesWireThinking(t *testing.T) {
 // reviewer endpoint's on both wire families, with the model untouched —
 // while a dev round spawned through the same invoker keeps the primary's.
 func TestReviewerRoundDialsReviewerEndpoint(t *testing.T) {
-	t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
-	t.Setenv(		config.ProviderReviewerKeyEnv, "sk-review")
+	t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+	t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
 	log := newStubLog(t)
 	stubBin(t, "ai-jail", "exit 0\n")
 
@@ -1299,8 +1333,8 @@ func TestRoundRoleStagingDevAndFinalReview(t *testing.T) {
 	t.Run("final-review round dials the reviewer chain and skips the pi edit guardrail", func(t *testing.T) {
 		piTestHome(t)
 		stubPiNode(t)
-		t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
-		t.Setenv(		config.ProviderReviewerKeyEnv, "sk-review")
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
 		log := newStubLog(t)
 		stubBin(t, "ai-jail", "exit 0\n")
 		// The round env carries the serving model (pi cannot bridge an
@@ -1353,7 +1387,7 @@ func TestEndpointOverridesDropToolRelayURL(t *testing.T) {
 	})
 
 	t.Run("reviewer round with url override", func(t *testing.T) {
-		t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
 		base := reviewerRoundBaseEnv()
 		base = append(base, config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1")
 		for _, role := range []SessionRole{RoleDevReview, RoleTestReview} {
@@ -1419,7 +1453,7 @@ func TestEndpointOverridesDropMetricsRelayURL(t *testing.T) {
 	})
 
 	t.Run("reviewer round with url override", func(t *testing.T) {
-		t.Setenv(		config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
 		base := reviewerRoundBaseEnv()
 		base = append(base, anthropic+"=http://127.0.0.1:7778", openai+"=http://127.0.0.1:7778")
 		for _, role := range []SessionRole{RoleDevReview, RoleTestReview} {
@@ -1428,7 +1462,7 @@ func TestEndpointOverridesDropMetricsRelayURL(t *testing.T) {
 	})
 
 	t.Run("reviewer round with the key-only override", func(t *testing.T) {
-		t.Setenv(		config.ProviderReviewerKeyEnv, "sk-review")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
 		base := reviewerRoundBaseEnv()
 		base = append(base, anthropic+"=http://127.0.0.1:7778", openai+"=http://127.0.0.1:7778")
 		for _, role := range []SessionRole{RoleDevReview, RoleTestReview} {

@@ -259,6 +259,14 @@ func runGit(ctx context.Context, args ...string) (string, error) {
 // agent round are swept, so they cannot churn the tree the steps below
 // snapshot and delete.
 func cleanWorktree(ctx context.Context, input WorktreeInput, worktreePath string, logger log.Logger) error {
+	// The worktree serve daemon first: SIGTERM gives hands's own
+	// cooperative shutdown a chance (its child rounds end durably and the
+	// store heals on the next resume), SIGKILL to the group is the
+	// escalation. Before the straggler sweep and the preserve, so the
+	// round cannot edit under the snapshot and the sweep finds no daemon.
+	if stopped, err := StopHandsServeDaemon(worktreePath); err != nil {
+		logger.Warn("Hands serve daemon stop failed", "Worktree", worktreePath, "Stopped", stopped, "Error", err)
+	}
 	killWorktreeStragglers(logger, worktreePath)
 	step := func(name string, fn func() error) error {
 		start := time.Now()

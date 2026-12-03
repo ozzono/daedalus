@@ -296,7 +296,9 @@ func TestWatchTranscriptsStopsWhenClosed(t *testing.T) {
 // start shrinks it), a stuck round (the ruled no-retry face: a fresh
 // session would re-enter the very silence the round was killed for), a
 // no-delivery round (same ruled face: a fresh session would regenerate the
-// same prose into the same deliver-contract kill), a local-integration
+// same prose into the same deliver-contract kill), a detached round (same
+// ruled face: the daemon already drives the conversation — a fresh start
+// would put a second driver on it), a local-integration
 // failure (same ruled face: the dead MCP transport, hook, or missing
 // ai-memory command is there regardless of which conversation serves the
 // round), a cancelled or expired context — keeps the round as it is.
@@ -315,6 +317,7 @@ func TestBrokenResume(t *testing.T) {
 		{"window preflight refusal", fmt.Errorf("run jailed: %w: pi round refused before launch", ErrPromptOverWindow), false},
 		{"stuck round", fmt.Errorf("wrap: %w", ErrAgentStuck), false},
 		{"no-delivery round", fmt.Errorf("wrap: %w", ErrAgentNoDelivery), false},
+		{"detached round", fmt.Errorf("wrap: %w", ErrAgentDetached), false},
 		{"local-integration failure", fmt.Errorf("wrap: %w", ErrAgentIntegration), false},
 		{"cancelled", fmt.Errorf("wrap: %w", context.Canceled), false},
 		{"deadline exceeded", context.DeadlineExceeded, false},
@@ -853,6 +856,56 @@ func TestCleanupWorktreeActivityRemovesSessionRecord(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("session record survived the worktree's cleanup (stat err = %v)", err)
+	}
+}
+
+// TestCleanupWorktreeActivityStopsHandsServeDaemon pins the cleanup's
+// first step: a recorded hands serve daemon dies before the worktree does
+// — the SIGTERM→SIGKILL face, its record and socket going with it — so
+// the daemon's mounts and socket go with a stopped daemon rather than a
+// live one. The socket file's removal is the ordering witness: only the
+// deliberate stop removes it; a straggler sweep never touches records or
+// sockets.
+func TestCleanupWorktreeActivityStopsHandsServeDaemon(t *testing.T) {
+	home := fakeHome(t)
+	newStubLog(t)
+	stubBin(t, "git", "exit 0")
+	wt := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
+	dummy := startDummyProcess(t, "hands", "serve", wt)
+	pidFile := handsServePidPath(wt)
+	if err := os.MkdirAll(filepath.Dir(pidFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf(`{"pid":%d,"key":"k"}`, dummy.pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	socket := handsServeSocketPath(wt)
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(socket, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CleanupWorktreeActivity(context.Background(), WorktreeInput{
+		RepoPath:   "/repo",
+		TaskQueue:  "daedalus",
+		IssueID:    "42",
+		BranchName: "feat/issue-42-7",
+	}); err != nil {
+		t.Fatalf("CleanupWorktreeActivity: %v", err)
+	}
+
+	select {
+	case <-dummy.done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("hands serve daemon pid %d survived the cleanup", dummy.pid)
+	}
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Errorf("pid record survived the cleanup (stat err = %v)", err)
+	}
+	if _, err := os.Stat(socket); !os.IsNotExist(err) {
+		t.Errorf("socket file survived the cleanup (stat err = %v)", err)
 	}
 }
 

@@ -1515,6 +1515,7 @@ func brokenResume(err error) bool {
 		!errors.Is(err, ErrAgentUnattributed) &&
 		!errors.Is(err, ErrAgentStuck) &&
 		!errors.Is(err, ErrAgentNoDelivery) &&
+		!errors.Is(err, ErrAgentDetached) &&
 		!errors.Is(err, ErrAgentIntegration) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded)
