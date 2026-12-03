@@ -49,6 +49,9 @@ func TestKeysCheckFormFaces(t *testing.T) {
 		if code != http.StatusOK || !strings.Contains(body, "the managed pool is not wired") {
 			t.Errorf("POST /keys/check in memory mode = (%d, %q), want the refusal", code, body)
 		}
+		if strings.Contains(body, "data-check-flash") {
+			t.Errorf("verdict = %q, want no data-check-flash — the marker is the row flash's alone", body)
+		}
 	})
 
 	h := newKeysHarness(t)
@@ -189,6 +192,50 @@ func TestKeysCheckFormFaces(t *testing.T) {
 			t.Errorf("the stub saw %d rounds after the skipped check, want the quota read alone (+1 from %d)", got, before)
 		}
 	})
+
+	t.Run("no form verdict face carries the row flash's marker", func(t *testing.T) {
+		// The form's inline verdict renders the compact frag_key_check
+		// beside the submit — never the row flash's marked card. The
+		// data-check-flash marker is the fade's handle on the #keys-flash
+		// card alone, so sweeping every face the form answers — each loud
+		// gate, the green live, the refused red, the failed check, the
+		// failed quota read, the skip, and the quota refresh — pins the
+		// whole fragment to the marker-free verdict. The not-wired face
+		// (pool nil) is pinned in the memory-mode run above.
+		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":{}}`))
+		}))
+		defer bad.Close()
+		for _, c := range []struct {
+			name string
+			want string
+			form url.Values
+		}{
+			{"wire gate", "pick a wire.", url.Values{}},
+			{"url gate", "the upstream url needs a scheme and a host.", url.Values{"wire": {"anthropic"}, "key": {"sk"}}},
+			{"key gate", "paste the key material to check.", url.Values{"wire": {"anthropic"}, "url": {up.URL}}},
+			{"quota format gate", "the quota provider is plan-quota, openrouter-key, claude, openai, or empty for off.",
+				url.Values{"wire": {"anthropic"}, "url": {up.URL}, "key": {"sk"}, "quota_format": {"junk"}}},
+			{"live green", "key live — status", url.Values{"wire": {"anthropic"}, "url": {up.URL}, "key": {"sk-live-material"}}},
+			{"refused red", "key refused", url.Values{"wire": {"openai"}, "url": {bad.URL}, "key": {"sk-refused-material"}}},
+			{"check failed", "check failed", url.Values{"wire": {"anthropic"}, "url": {"http://127.0.0.1:1"}, "key": {"sk-dead-material"}}},
+			{"skipped", "live verified — fields unchanged", url.Values{"wire": {"anthropic"}, "url": {up.URL}, "key": {"sk-live-material"},
+				"quota_format": {"claude"}, "skip_live": {"1"}}},
+			{"quota refreshed", "quota refreshed", url.Values{"wire": {"openai"}, "url": {up.URL}, "key": {"sk-pq-material"},
+				"quota_format": {"plan-quota"}, "skip_live": {"1"}}},
+			{"quota read failed", "quota read failed", url.Values{"wire": {"openai"}, "url": {"http://127.0.0.1:1"}, "key": {"sk-dead-material"},
+				"quota_format": {"plan-quota"}, "skip_live": {"1"}}},
+		} {
+			_, _, body := h.postForm(t, "/keys/check", c.form)
+			if !strings.Contains(body, c.want) {
+				t.Errorf("%s verdict = %q, want the %s face", c.name, body, c.name)
+			}
+			if strings.Contains(body, "data-check-flash") {
+				t.Errorf("%s verdict = %q, want no data-check-flash — the marker is the row flash's alone", c.name, body)
+			}
+		}
+	})
 }
 
 func TestKeysCheckRowFaces(t *testing.T) {
@@ -319,6 +366,7 @@ func TestKeysCheckFadeScript(t *testing.T) {
 	for _, want := range []string{
 		`document.getElementById('keys-flash')`,
 		`document.querySelector('div[hx-get="/keys/body"]')`,
+		`poll.addEventListener('htmx:afterSwap', function(){`,
 		`flash.querySelector('[data-check-flash]')`,
 		`if (++rounds < 2) return;`,
 	} {
