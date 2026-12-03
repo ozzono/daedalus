@@ -270,8 +270,8 @@ func TestRunWorkerReviewerSplitEnvExports(t *testing.T) {
 	os.Unsetenv(config.OpenAIThinkingEnv)
 	if err := runWorker(config.Config{
 		Provider: &config.ProviderConfig{
-			Type: config.FallbackTypeOpenAI,
-			Reviewer: config.ProviderReviewerConfig{Model: "qwen3-review"},
+			Type:            config.FallbackTypeOpenAI,
+			Reviewer:        config.ProviderReviewerConfig{Model: "qwen3-review"},
 			DisableThinking: true,
 		},
 		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
@@ -449,17 +449,17 @@ func TestRunWorkerRoleOverrideEnvExports(t *testing.T) {
 	// The set branches: every configured Dev field rides its own var, and the
 	// thinking knob exports only the off value.
 	if err := runWorker(config.Config{
-		Dev: config.RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true},
+		Dev:     config.RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true},
 		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
 	}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 	}
 	for name, wantVal := range map[string]string{
-		config.DevURLEnv:        "https://dev.example",
-		config.DevKeyEnv:        "sk-dev",
-		config.DevModelEnv:      "qwen3-dev",
+		config.DevURLEnv:           "https://dev.example",
+		config.DevKeyEnv:           "sk-dev",
+		config.DevModelEnv:         "qwen3-dev",
 		config.DevContextTokensEnv: "131072",
-		config.DevThinkingEnv:   "off",
+		config.DevThinkingEnv:      "off",
 	} {
 		if got := os.Getenv(name); got != wantVal {
 			t.Errorf("%s = %q, want %q", name, got, wantVal)
@@ -474,7 +474,7 @@ func TestRunWorkerRoleOverrideEnvExports(t *testing.T) {
 	os.Unsetenv(config.DevThinkingEnv)
 	os.Unsetenv(config.DevModelEnv)
 	if err := runWorker(config.Config{
-		Dev: config.RoleOverrideConfig{Model: "qwen3-dev"},
+		Dev:     config.RoleOverrideConfig{Model: "qwen3-dev"},
 		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
 	}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")

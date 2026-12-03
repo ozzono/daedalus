@@ -942,9 +942,41 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  </div>
  {{end}}
  <div id="key-auth-slot" class="mb-3">{{template "frag_key_auth" .Auth}}</div>
- <div hx-get="/keys/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+  <div hx-get="/keys/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
 {{template "frag_keys" .View}}
- </div>
+  </div>
+  <script>
+  /* the Check Now flash fades after 2 refresh rounds: the row check faces
+     render frag_flash_check carrying data-check-flash; the page counts
+     the polled /keys/body div's round completions (its after-swap, the
+     round boundary) since the marked flash landed — the mid-flight round
+     plus one full round — then fades the card out and removes it, leaving
+     the slot empty. A hidden tab runs no rounds (the poll trigger's guard),
+     so the fade waits for rounds to resume. Another action's flash
+     (delete, re-enable, seat) replaces the node and drops the fade with
+     it; a re-check re-arms from zero. The flash slot itself is never
+     swapped by the poll, and the form's Check verdict is a different
+     slot — both untouched here. */
+  (function(){
+   var flash = document.getElementById('keys-flash'), poll = document.querySelector('div[hx-get="/keys/body"]');
+   if (!flash || !poll) return;
+   var node = null, rounds = 0;
+   flash.addEventListener('htmx:afterSwap', function(){
+    node = flash.querySelector('[data-check-flash]');
+    rounds = 0;
+   });
+   poll.addEventListener('htmx:afterSwap', function(){
+    if (!node) return;
+    if (!node.isConnected) { node = null; return; }
+    if (++rounds < 2) return;
+    var el = node;
+    node = null;
+    el.classList.add('transition-opacity','duration-700','opacity-0');
+    el.addEventListener('transitionend', function(){ el.remove(); });
+    setTimeout(function(){ if (el.isConnected) el.remove(); }, 800);
+   });
+  })();
+  </script>
  <div id="key-test" class="mb-4"></div>
  <div id="key-form-slot">{{template "frag_key_form" .KeyForm}}</div>
  <div id="seat-form-slot" class="mt-4">{{template "frag_seat_form" .SeatForm}}</div>
@@ -1394,6 +1426,10 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "frag_flash"}}
 <div class="card p-3 text-sm">{{.}}</div>
+{{end}}
+
+{{define "frag_flash_check"}}{{/* the row Check Now flash's marked variant (the check fade): the same card carrying the check-only marker the page's round-anchored fade keys off — delete, re-enable, and seat delete render the plain frag_flash and never fade. */}}
+<div class="card p-3 text-sm" data-check-flash="1">{{.}}</div>
 {{end}}
 
 {{define "frag_decision_form"}}{{/* the Decision API entry's inline form (D6/D10): url and model required — the repair layer's own on-rule — and the key write-only optional. The Probe button dials the entered endpoint once (the systemone classify contract) without persisting anything; the save rides POST /keys on the kind field (D11). */}}

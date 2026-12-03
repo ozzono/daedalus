@@ -1673,14 +1673,17 @@ func (s *uiServer) checkKeyForm(w http.ResponseWriter, req *http.Request) {
 // (CK-G), joined to the per-row action family: the stored entry's quota
 // check through the standing QuotaCheck — persistence intended, the
 // triple and recheck schedule refresh exactly the QA1 save-time posture —
-// with the refreshed triple flashed into #keys-flash. Not-wired,
-// unknown-alias, and expired reuse the row family's loud answers — an
-// expired entry runs no provider traffic (D23, the same edit-only rule
-// ProbeKey refuses on).
+// with the refreshed triple flashed into #keys-flash. The flash renders
+// the check-only marked variant (frag_flash_check) so the page's
+// round-anchored fade retires it after 2 refresh rounds; the action
+// family's other flashes (delete, re-enable, seat delete) stay unmarked.
+// Not-wired, unknown-alias, and expired reuse the row family's loud
+// answers — an expired entry runs no provider traffic (D23, the same
+// edit-only rule ProbeKey refuses on).
 func (s *uiServer) checkKeyRow(w http.ResponseWriter, req *http.Request) {
 	alias := req.PathValue("alias")
 	flash := func(msg string) {
-		s.render(w, http.StatusOK, "frag_flash", msg)
+		s.render(w, http.StatusOK, "frag_flash_check", msg)
 	}
 	if s.pool == nil || s.mstore == nil {
 		flash("the managed pool is not wired")
