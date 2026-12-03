@@ -53,6 +53,18 @@ func handsStateHome(worktreePath string) string {
 	return filepath.Join(worktreePath, handsScratchDir)
 }
 
+// HandsSessionsDir is the per-worktree dir holding daedalus's mirrored
+// hands faces — one <conversation uuid>.txt per session, each the last
+// chain of thought the round's stream carried (handsCotWatcher's
+// overwrites). It mirrors PiSessionsDir's per-worktree convention: one
+// addressable session dir per worktree, keyed by the worktree path —
+// here the scratch dir itself, so the exclusion that keeps the staged
+// config out of git (excludeAgentArtifacts in stageHandsProvider) covers
+// the mirrors too, and a wiped worktree takes its stale mirrors with it.
+func HandsSessionsDir(worktree string) string {
+	return filepath.Join(handsStateHome(worktree), "sessions")
+}
+
 // handsWireDefaults are the numeric defaults `hands config init` writes
 // (probe-recorded 2026-10-25). They are staged explicitly — not left to
 // hands's loader — because zero and unset are indistinguishable to a yaml

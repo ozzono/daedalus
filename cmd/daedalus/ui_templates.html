@@ -427,7 +427,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 {{define "frag_runs"}}
 {{range .Rows}}
  <tr class="mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40">
-  <td class="mcell p-3" data-th="Workflow id"><a class="mono text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.WorkflowID}}">{{.WorkflowID}}</a></td>
+  <td class="mcell p-3" data-th="Workflow id"><a class="mono text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.WorkflowID}}/{{.RunID}}">{{.WorkflowID}}</a></td>
   <td class="mcell" data-th="Status"><span class="badge {{.Badge}}">{{.Status}}</span></td>
   <td class="mcell mono" data-th="Issue">{{if .Issue}}#{{.Issue}}{{else}}-{{end}}</td>
   <td class="mcell mono" data-th="Repo">{{if .Repo}}{{.Repo}}{{else}}-{{end}}</td>
@@ -443,7 +443,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "page_run"}}{{template "head" .Chrome.Title}}{{template "header" .Chrome}}
 <main class="mx-auto max-w-[103.7rem] px-4 py-6">
-<div hx-get="/runs/{{.D.WorkflowID}}/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+<div hx-get="/runs/{{.D.WorkflowID}}/{{.D.RunID}}/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
 {{template "frag_run" .D}}
 </div>
 </main>
@@ -566,9 +566,9 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 </details>
 
 <details class="card p-4 mb-4">
- <summary class="text-sm font-medium">Last round CoT</summary>
- <div hx-get="/runs/{{.WorkflowID}}/cot" hx-trigger="toggle once from:closest details" hx-swap="innerHTML">
-  <p class="text-sm text-slate-500 mt-2">Loads on first open — the CoT walk reads the run's whole Temporal history, so it stays out of the polled body; a round in flight keeps the box on its own 5s poll until the round ends.</p>
+ <summary class="text-sm font-medium">Last CoT</summary>
+ <div hx-get="/runs/{{.WorkflowID}}/{{.RunID}}/cot" hx-trigger="toggle once from:closest details" hx-swap="innerHTML">
+  <p class="text-sm text-slate-500 mt-2">Loads on first open — the box keeps its own 5s poll while it is open, so a round in flight updates live.</p>
  </div>
 </details>
 {{end}}
@@ -577,16 +577,15 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card p-4 text-sm text-red-600 dark:text-red-400">{{.}}</div>
 {{end}}
 
-{{define "frag_cot"}}{{/* .Poll arms the box's own poll on the wrapper, or on the placeholder <p> when the walk found no sections yet (hx-swap outerHTML keeps the arm self-replacing): a live section re-fetches until its round ends so the `last write` stamp advances, and a lagging idle serve re-fetches until the walk catches up. The client holds the fetches while the box is closed (the foot script's beforeRequest veto). */}}
+{{define "frag_cot"}}{{/* the addressed execution's last CoT, bare. .Poll arms the box's own poll on the wrapper, or on the placeholder <p> when the execution has no CoT output yet (hx-swap outerHTML keeps the arm self-replacing). The client holds the fetches while the box is closed (the foot script's beforeRequest veto). */}}
 {{if .Err}}
 <div class="text-sm text-red-600 dark:text-red-400">{{.Err}}</div>
 {{else if .Body}}
-<div{{if .Poll}} hx-get="/runs/{{.ID}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>
-<div class="mono text-xs text-slate-500 mb-1">{{.Head}}</div>
+<div{{if .Poll}} hx-get="/runs/{{.ID}}/{{.Run}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>
 <pre class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.Body}}</pre>
 </div>
 {{else}}
-<p class="text-sm text-slate-500 mt-2"{{if .Poll}} hx-get="/runs/{{.ID}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>No jailed agent rounds in this run's history yet.</p>
+<p class="text-sm text-slate-500 mt-2"{{if .Poll}} hx-get="/runs/{{.ID}}/{{.Run}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>No CoT output from this execution yet.</p>
 {{end}}
 {{end}}
 
@@ -919,7 +918,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400">{{.Error}} <span class="text-slate-500">Form state preserved.</span></div>
 {{else if .OK}}
 <div class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm">
- <div>Task submitted to <span class="mono">{{.Queue}}</span>. Workflow <a class="mono text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.Workflow}}">{{.Workflow}}</a></div>
+ <div>Task submitted to <span class="mono">{{.Queue}}</span>. Workflow <a class="mono text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.Workflow}}/{{.RunID}}">{{.Workflow}}</a></div>
  {{if .Warning}}<div class="mt-1 text-amber-700 dark:text-amber-400 text-xs">{{.Warning}}</div>{{end}}
  <div class="mt-2 flex gap-2">
   <a class="btn text-xs" href="/runs?queue={{.Queue}}">View in Runs Feed</a>

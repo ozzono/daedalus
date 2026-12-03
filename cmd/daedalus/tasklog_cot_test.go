@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,27 +22,31 @@ import (
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/ozzono/daedalus/internal/activities"
+	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/metricsrelay"
 )
 
 // fakeCotServer is an in-process stand-in for the Temporal frontend the
-// -cot view walks: per workflow id the execution rows listWorkflowRuns
-// pages out, per run id that execution's full history, and the live
-// describe the tail block reads. Everything else is unreachable for a
-// -cot dump and left unimplemented: calling it fails the RPC, which is
-// the stub saying so.
+// -cot view walks: per workflow id the execution rows listWorkflowExecutions
+// pages out (and the bare-id describe resolves against — the newest start
+// wins), per run id that execution's full history. Everything else is
+// unreachable for a -cot dump and left unimplemented: calling it fails the
+// RPC, which is the stub saying so.
 type fakeCotServer struct {
 	workflowservice.UnimplementedWorkflowServiceServer
 
 	rows    []*workflowpb.WorkflowExecutionInfo  // served to WorkflowId queries
-	history map[string][]*historypb.HistoryEvent // run id → the execution's events ("" = the latest-run fallback)
+	history map[string][]*historypb.HistoryEvent // run id → the execution's events
 	status  enums.WorkflowExecutionStatus        // the describe's live status
 
-	queries []string // every list query, in order
-	reads   []string // every history read, as workflowID/runID
+	queries   []string // every list query, in order
+	describes []string // every describe, as workflowID/runID
+	reads     []string // every history read, as workflowID/runID
 }
 
 func (s *fakeCotServer) GetSystemInfo(_ context.Context, _ *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
@@ -72,17 +77,29 @@ func (s *fakeCotServer) GetWorkflowExecutionHistory(_ context.Context, req *work
 }
 
 func (s *fakeCotServer) DescribeWorkflowExecution(_ context.Context, req *workflowservice.DescribeWorkflowExecutionRequest) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	id := req.GetExecution().GetWorkflowId()
+	s.describes = append(s.describes, id+"/"+req.GetExecution().GetRunId())
+	var newest *workflowpb.WorkflowExecutionInfo
+	for _, row := range s.rows {
+		if row.GetExecution().GetWorkflowId() != id {
+			continue
+		}
+		if newest == nil || row.GetStartTime().AsTime().After(newest.GetStartTime().AsTime()) {
+			newest = row
+		}
+	}
+	if newest == nil {
+		return nil, status.Error(codes.NotFound, "workflow not found: "+id)
+	}
 	return &workflowservice.DescribeWorkflowExecutionResponse{
-		WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{Status: s.status},
+		WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{Execution: newest.GetExecution(), Status: s.status},
 	}, nil
 }
 
-// startCotServer serves fake on a loopback port and resolves the -cot
-// config lookup (./config.yaml in a fresh working directory) at it. The
-// task log dir moves aside too: no task log file exists for the probed id,
-// which is what keeps the live section empty and the tail's last-log stamp
-// degraded — the completed-round walk is what these tests pin.
-func startCotServer(t *testing.T, fake *fakeCotServer) {
+// serveCotFake binds the fake on a loopback port, registers it, and returns
+// the address — the one leg both the in-process dial and the child-process
+// config hang off.
+func serveCotFake(t *testing.T, fake *fakeCotServer) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -92,11 +109,43 @@ func startCotServer(t *testing.T, fake *fakeCotServer) {
 	workflowservice.RegisterWorkflowServiceServer(srv, fake)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
+	return lis.Addr().String()
+}
 
+// startCotServer serves fake on a loopback port and resolves the -cot config
+// lookup (./config.yaml in a fresh working directory) at it. The task log
+// dir moves aside too: no task log file exists for the probed ids, which is
+// what keeps the live face empty and the walk the only source — the
+// finished-round render is what these tests pin. The daemon dir moves aside
+// as well: the walk resolves the relay from the ambient metrics.pid record,
+// and on a host running a live daemon every round would legitimately stamp
+// source: temporal through it — these tests' unstamped dumps are pinned
+// against a daemon-less dir. Tests wanting the stub daemon re-seed the dir
+// after (useMetricsDaemonDir).
+func startCotServer(t *testing.T, fake *fakeCotServer) string {
+	t.Helper()
+	addr := serveCotFake(t, fake)
 	useTaskLogDir(t)
+	useDaemonDir(t)
 	t.Chdir(t.TempDir())
-	cfg := "agent: claude\ntemporal:\n  host: " + lis.Addr().String() + "\n"
+	cfg := "agent: claude\ntemporal:\n  host: " + addr + "\n"
 	if err := os.WriteFile("config.yaml", []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+// startCotChildServer points child-process invocations (runMainIn re-execs
+// the test binary with dir as its working directory) at the fake frontend:
+// dir/config.yaml names the fake's address, so the child's resolution lands
+// on the same stub this process can observe.
+func startCotChildServer(t *testing.T, dir, addr string) {
+	t.Helper()
+	cfg := "agent: claude\ntemporal:\n  host: " + addr + "\n"
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -205,8 +254,10 @@ func cotDeadRound(t *testing.T, dc converter.DataConverter, id int64, when time.
 // older execution holds one dev round, the newer one three reviewer
 // rounds — native thinking first, then a Thinking-less round whose inline
 // <think> fence must fall back, then a round with neither. The runs list
-// carries the newest execution first (as visibility lists them), so the
-// oldest-first walk order is on trial.
+// carries the newest execution first (as visibility lists them). The
+// addressed-execution dump — one run per invocation — is what puts the
+// per-run scoping on trial. Run ids are hex-and-dash — the only spelling
+// validRunAddress lets through.
 func seedCotRun(t *testing.T) *fakeCotServer {
 	t.Helper()
 	dc := converter.GetDefaultDataConverter()
@@ -215,14 +266,15 @@ func seedCotRun(t *testing.T) *fakeCotServer {
 	}
 	fake := &fakeCotServer{
 		rows: []*workflowpb.WorkflowExecutionInfo{
-			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-cot", RunId: "run-new-bb"}, StartTime: timestamppb.New(at(60))},
-			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-cot", RunId: "run-old-aa"}, StartTime: timestamppb.New(at(0))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-cot", RunId: "bbbb2222-0000-0000-0000-000000000002"}, StartTime: timestamppb.New(at(60))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-cot", RunId: "aaaa1111-0000-0000-0000-000000000001"}, StartTime: timestamppb.New(at(0))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-cot", RunId: "cccc3333-0000-0000-0000-000000000003"}, StartTime: timestamppb.New(at(30))},
 		},
 		history: map[string][]*historypb.HistoryEvent{
-			"run-old-aa": cotRound(t, dc, 1, at(5), "RunJailedClaudeActivity",
+			"aaaa1111-0000-0000-0000-000000000001": cotRound(t, dc, 1, at(5), "RunJailedClaudeActivity",
 				activities.AgentRunInput{Role: activities.RoleDev},
 				activities.AgentRunResult{Thinking: "dev reasoning", Text: "dev answer"}),
-			"run-new-bb": append(
+			"bbbb2222-0000-0000-0000-000000000002": append(
 				cotRound(t, dc, 1, at(65), "RunJailedReviewerActivity",
 					activities.ReviewInput{Role: activities.RoleDevReview},
 					activities.ReviewResult{Approved: false, Comments: "looks off\n<think>fenced review thought</think>\nCHANGES_REQUESTED", Thinking: "reviewer native reasoning"}),
@@ -234,7 +286,7 @@ func seedCotRun(t *testing.T) *fakeCotServer {
 		status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
 	}
 	// The third reviewer round: no Thinking, no fence — the no-CoT render.
-	fake.history["run-new-bb"] = append(fake.history["run-new-bb"],
+	fake.history["bbbb2222-0000-0000-0000-000000000002"] = append(fake.history["bbbb2222-0000-0000-0000-000000000002"],
 		cotRound(t, dc, 5, at(125), "RunJailedReviewerActivity",
 			activities.ReviewInput{Role: activities.RoleDevReview},
 			activities.ReviewResult{Approved: true, Comments: "plain review\nAPPROVED"})...)
@@ -242,121 +294,136 @@ func seedCotRun(t *testing.T) *fakeCotServer {
 	return fake
 }
 
-// TestTaskLogCotRendersRounds pins the completed-round render end to end,
-// in-process against the fake frontend: one section per jailed round across
-// every execution of the id, oldest first, each numbered and stamped with
+// TestTaskLogCotRendersRounds pins the -cot-n render end to end,
+// in-process against the fake frontend: the dump covers the addressed
+// execution alone — the sibling execution's history stays unread — one
+// section per jailed round, oldest first, each numbered and stamped with
 // its run id (the task-log blocks' 8-char-prefix convention); reviewer
 // rounds prefer their native Thinking over the inline <think> fence, a
 // Thinking-less round falls back to the fence, a round with neither says so
-// rather than rendering an empty section; and the dump's tail is the bare
-// freshness line — divider then the last log arrival stamp, no "=== log
-// tail:" header and no temporal-state clause (the plain `log` mode keeps
-// the full footer).
+// rather than rendering an empty section; and no tail follows — the
+// sections are all there is, no live face, no freshness line.
 func TestTaskLogCotRendersRounds(t *testing.T) {
 	fake := seedCotRun(t)
 
-	out := captureStdout(t, func() { runTaskLogCot("wf-cot", -1) })
+	out := captureStdout(t, func() { runTaskLogCot("wf-cot/bbbb", 5) })
 
 	for _, want := range []string{
-		"=== round 1: dev (run run-old-) @",
-		"dev reasoning",
-		"=== round 2: dev-review (run run-new-) @",
+		"=== round 1: dev-review (run bbbb2222) @",
 		"reviewer native reasoning",
-		"=== round 3: dev-review (run run-new-) @",
+		"=== round 2: dev-review (run bbbb2222) @",
 		"fenced fallback",
-		"=== round 4: dev-review (run run-new-) @",
+		"=== round 3: dev-review (run bbbb2222) @",
 		"no CoT captured for this round",
 	} {
 		if !strings.Contains(out, want) {
-			t.Errorf("-cot output should contain %q; got:\n%s", want, out)
+			t.Errorf("-cot-n output should contain %q; got:\n%s", want, out)
 		}
 	}
-	// The tail is the bare freshness line: divider then the last log
-	// arrival stamp — no "=== log tail:" header and no temporal-state
-	// clause, on a live run as much as a finished one. A final/not-final
-	// verdict is the plain mode's job. The stamp degrades to its named
-	// unknown here: the test host holds no task log for the id.
-	for _, absent := range []string{"=== log tail:", "temporal state"} {
-		if strings.Contains(out, absent) {
-			t.Errorf("-cot output carries the plain mode's tail block (%q present):\n%s", absent, out)
-		}
-	}
-	trimmed := strings.TrimRight(out, "\n")
-	last := trimmed[strings.LastIndex(trimmed, "\n")+1:]
-	if last != "unknown (task log not readable on this host)" {
-		if _, perr := time.Parse(time.RFC3339, last); perr != nil {
-			t.Errorf("-cot tail line = %q, want the arrival stamp or its named unknown: %v", last, perr)
-		}
-	}
-	if !strings.HasSuffix(out, "=====================================\n"+last+"\n") {
-		t.Errorf("-cot tail is not divider-then-stamp; output ends:\n%s", trimmed[strings.LastIndex(trimmed, "====="):])
+	// The sibling execution's round renders nowhere in this dump — the
+	// argument addresses one execution.
+	if strings.Contains(out, "dev reasoning") || strings.Contains(out, "aaaa1111") {
+		t.Errorf("-cot-n leaked the sibling execution's round into the dump:\n%s", out)
 	}
 	// Native thinking wins over the fenced part of the same round.
 	if strings.Contains(out, "fenced review thought") {
-		t.Errorf("-cot output rendered the inline fence of a round with native thinking:\n%s", out)
+		t.Errorf("-cot-n output rendered the inline fence of a round with native thinking:\n%s", out)
 	}
-	// Oldest execution first: the dev round's section precedes every
-	// reviewer round's.
-	if strings.Index(out, "round 1:") > strings.Index(out, "round 2:") {
-		t.Errorf("-cot output ordered the newer execution first:\n%s", out)
+	// The tail is the plain mode's, never this view's: sections only.
+	if strings.Contains(out, "log tail") || strings.Contains(out, "source: ") {
+		t.Errorf("-cot-n output grew a tail or a source stamp:\n%s", out)
 	}
-	// The walk queried by the workflow id.
+	if !strings.HasSuffix(strings.TrimRight(out, "\n"), "no CoT captured for this round") {
+		t.Errorf("-cot-n output should end at its last section; output ends:\n%s",
+			out[strings.LastIndex(out, "====="):])
+	}
+	// The prefix resolved against the id's executions, then the one
+	// execution's history was read under its own run id.
 	if len(fake.queries) != 1 || fake.queries[0] != "WorkflowId = 'wf-cot'" {
-		t.Errorf("list queries = %v, want one WorkflowId query", fake.queries)
+		t.Errorf("list queries = %v, want the one WorkflowId query the prefix resolution issues", fake.queries)
 	}
-	// Each execution's history was read under its own run id.
-	if strings.Join(fake.reads, "|") != "wf-cot/run-old-aa|wf-cot/run-new-bb" {
-		t.Errorf("history reads = %v, want one per execution, oldest first", fake.reads)
+	if strings.Join(fake.reads, "|") != "wf-cot/bbbb2222-0000-0000-0000-000000000002" {
+		t.Errorf("history reads = %v, want the addressed execution alone", fake.reads)
+	}
+	if len(fake.describes) != 0 {
+		t.Errorf("describes = %v, want none — a run-addressed argument never describes", fake.describes)
 	}
 }
 
 // TestTaskLogCotTailKeepsLastSections pins -cot-n: the tail keeps whole
-// sections only — the last N completed rounds, never a truncation inside
-// one — and rounds older than the window print nothing.
+// sections only — the last N of the addressed execution's finished rounds,
+// never a truncation inside one — and rounds older than the window print
+// nothing.
 func TestTaskLogCotTailKeepsLastSections(t *testing.T) {
 	seedCotRun(t)
 
-	out := captureStdout(t, func() { runTaskLogCot("wf-cot", 2) })
-	for _, want := range []string{"round 3:", "round 4:"} {
+	out := captureStdout(t, func() { runTaskLogCot("wf-cot/bbbb2222-0000-0000-0000-000000000002", 2) })
+	for _, want := range []string{"round 2:", "round 3:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("-cot-n 2 output should keep %q; got:\n%s", want, out)
 		}
 	}
-	for _, absent := range []string{"round 1:", "round 2:"} {
+	for _, absent := range []string{"round 1:", "reviewer native reasoning"} {
 		if strings.Contains(out, absent) {
 			t.Errorf("-cot-n 2 output should drop %q; got:\n%s", absent, out)
 		}
 	}
 }
 
-// TestTaskLogCotVisibilityLagFallbackHasNoAttribution pins the fallback's
-// own shape: when visibility answers no executions (a very fresh run, or a
-// lagging backend), the walk reads the latest run without a run id — and
-// those sections carry no "(run …)" attribution, the omission that says
-// the walk could not see executions rather than a lost field.
-func TestTaskLogCotVisibilityLagFallbackHasNoAttribution(t *testing.T) {
+// TestTaskLogCotLastFace pins the default `-cot` face end to end: the bare
+// CoT the addressed execution last outputted — no header, no divider, no
+// tail, the newest CoT-bearing finished round winning — and an execution
+// that produced nothing printing nothing (exit 0, empty stdout).
+func TestTaskLogCotLastFace(t *testing.T) {
 	dc := converter.GetDefaultDataConverter()
-	when := time.Date(2026, 10, 14, 10, 0, 0, 0, time.UTC)
+	at := func(mins int) time.Time {
+		return time.Date(2026, 10, 14, 10, 0, 0, 0, time.UTC).Add(time.Duration(mins) * time.Minute)
+	}
 	fake := &fakeCotServer{
+		rows: []*workflowpb.WorkflowExecutionInfo{
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-last", RunId: "bead0000-0000-0000-0000-00000000000b"}, StartTime: timestamppb.New(at(0))},
+		},
 		history: map[string][]*historypb.HistoryEvent{
-			"": cotRound(t, dc, 1, when, "RunJailedClaudeActivity",
-				activities.AgentRunInput{Role: activities.RoleDev},
-				activities.AgentRunResult{Thinking: "latest-run reasoning", Text: "answer"}),
+			"bead0000-0000-0000-0000-00000000000b": append(append(
+				cotRound(t, dc, 1, at(5), "RunJailedClaudeActivity",
+					activities.AgentRunInput{Role: activities.RoleDev},
+					activities.AgentRunResult{Thinking: "earlier reasoning", Text: "answer"}),
+				cotRound(t, dc, 3, at(15), "RunJailedReviewerActivity",
+					activities.ReviewInput{Role: activities.RoleDevReview},
+					activities.ReviewResult{Approved: true, Comments: "plain review\nAPPROVED"})...),
+				cotRound(t, dc, 5, at(25), "RunJailedClaudeActivity",
+					activities.AgentRunInput{Role: activities.RoleDev},
+					activities.AgentRunResult{Thinking: "newest reasoning", Text: "answer"})...),
 		},
 		status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
 	}
 	startCotServer(t, fake)
 
-	out := captureStdout(t, func() { runTaskLogCot("wf-lagging", -1) })
+	out := captureStdout(t, func() { runTaskLogCot("wf-last", -1) })
+	if strings.TrimSpace(out) != "newest reasoning" {
+		t.Errorf("-cot face = %q, want the bare newest CoT alone", out)
+	}
+	for _, absent := range []string{"=== round", "earlier reasoning", "source: ", "====="} {
+		if strings.Contains(out, absent) {
+			t.Errorf("-cot face carries round framing (%q present):\n%s", absent, out)
+		}
+	}
+	// The bare id resolved through the empty-run-id describe.
+	if len(fake.describes) != 1 || fake.describes[0] != "wf-last/" {
+		t.Errorf("describes = %v, want the one empty-run-id resolve", fake.describes)
+	}
 
-	if !strings.Contains(out, "=== round 1: dev @") || !strings.Contains(out, "latest-run reasoning") {
-		t.Errorf("fallback output should render the latest run's round; got:\n%s", out)
+	// An execution that produced nothing prints nothing.
+	fake2 := &fakeCotServer{
+		rows: []*workflowpb.WorkflowExecutionInfo{
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-nocot", RunId: "f00d0000-0000-0000-0000-00000000000f"}, StartTime: timestamppb.New(at(0))},
+		},
+		history: map[string][]*historypb.HistoryEvent{},
+		status:  enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
 	}
-	if strings.Contains(out, "(run ") {
-		t.Errorf("fallback sections must carry no run attribution; got:\n%s", out)
-	}
-	if strings.Join(fake.reads, "|") != "wf-lagging/" {
-		t.Errorf("history reads = %v, want the empty-run-id read alone", fake.reads)
+	startCotServer(t, fake2)
+	if out := captureStdout(t, func() { runTaskLogCot("wf-nocot", -1) }); out != "" {
+		t.Errorf("-cot face for a round-less execution = %q, want empty stdout", out)
 	}
 }
 
@@ -380,10 +447,10 @@ func TestTaskLogCotRendersDeadRounds(t *testing.T) {
 	}
 	fake := &fakeCotServer{
 		rows: []*workflowpb.WorkflowExecutionInfo{
-			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-dead", RunId: "run-dead"}, StartTime: timestamppb.New(at(0))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-dead", RunId: "dead0000-0000-0000-0000-00000000000d"}, StartTime: timestamppb.New(at(0))},
 		},
 		history: map[string][]*historypb.HistoryEvent{
-			"run-dead": append(append(append(
+			"dead0000-0000-0000-0000-00000000000d": append(append(append(
 				cotDeadRound(t, dc, 1, at(5), "RunJailedClaudeActivity",
 					activities.AgentRunInput{Role: activities.RoleDev},
 					"failed", "jailed agent killed by signal: signal: killed\nsecond line\ttabbed tail"),
@@ -405,13 +472,13 @@ func TestTaskLogCotRendersDeadRounds(t *testing.T) {
 	port := stub.srv.Listener.Addr().(*net.TCPAddr).Port
 	useMetricsDaemonDir(t, metricsStatusDoc{PID: os.Getpid(), Updated: time.Now().UTC(), RelayPort: port})
 
-	out := captureStdout(t, func() { runTaskLogCot("wf-dead", -1) })
+	out := captureStdout(t, func() { runTaskLogCot("wf-dead/dead0000", 5) })
 
 	// Round 1, failed: the face carries the failure message flattened onto
 	// one line — every word, none of the newlines — and the body is the
 	// round's relay capture, matched by the scheduled event's activity id.
 	for _, want := range []string{
-		"=== round 1: dev (run run-dead) @ " + stamp(5) + " ===",
+		"=== round 1: dev (run dead0000) @ " + stamp(5) + " ===",
 		"round failed: jailed agent killed by signal: signal: killed second line tabbed tail\n",
 		"source: relay",
 		"--- prompt ---\nthe staged prompt",
@@ -425,7 +492,7 @@ func TestTaskLogCotRendersDeadRounds(t *testing.T) {
 	// and the body renders the round's otel usage alone, a dead round having
 	// no Temporal text to stamp it over.
 	for _, want := range []string{
-		"=== round 2: dev (run run-dead) @ " + stamp(25) + " ===",
+		"=== round 2: dev (run dead0000) @ " + stamp(25) + " ===",
 		"round cancelled\n",
 		"source: otel",
 		"usage: in 10, out 5, cache read 2/write 1\n",
@@ -438,7 +505,7 @@ func TestTaskLogCotRendersDeadRounds(t *testing.T) {
 	// round, degrading to the stamped no-CoT note with neither capture nor
 	// ledger entry.
 	for _, want := range []string{
-		"=== round 3: test (run run-dead) @ " + stamp(35) + " ===",
+		"=== round 3: test (run dead0000) @ " + stamp(35) + " ===",
 		"round timed out\n",
 		"source: temporal\nno CoT captured for this round\n",
 	} {
@@ -487,8 +554,11 @@ func TestTaskLogCotLeavesTheLiveRoundToTheLivePath(t *testing.T) {
 		},
 	}
 	fake := &fakeCotServer{
+		rows: []*workflowpb.WorkflowExecutionInfo{
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-inflight", RunId: "feed0000-0000-0000-0000-00000000000f"}, StartTime: timestamppb.New(when)},
+		},
 		history: map[string][]*historypb.HistoryEvent{
-			"": append(cotRound(t, dc, 1, when, "RunJailedClaudeActivity",
+			"feed0000-0000-0000-0000-00000000000f": append(cotRound(t, dc, 1, when, "RunJailedClaudeActivity",
 				activities.AgentRunInput{Role: activities.RoleDev},
 				activities.AgentRunResult{Thinking: "finished reasoning", Text: "answer"}), pending),
 		},
@@ -496,9 +566,9 @@ func TestTaskLogCotLeavesTheLiveRoundToTheLivePath(t *testing.T) {
 	}
 	startCotServer(t, fake)
 
-	out := captureStdout(t, func() { runTaskLogCot("wf-inflight", -1) })
+	out := captureStdout(t, func() { runTaskLogCot("wf-inflight/feed0000", 5) })
 
-	if !strings.Contains(out, "=== round 1: dev @") || !strings.Contains(out, "finished reasoning") {
+	if !strings.Contains(out, "=== round 1: dev (run feed0000) @") || !strings.Contains(out, "finished reasoning") {
 		t.Errorf("the completed round should render as the walk's only section; got:\n%s", out)
 	}
 	if n := strings.Count(out, "=== round "); n != 1 {
@@ -577,21 +647,21 @@ func TestTaskLogCotLiveDaemonPrecedence(t *testing.T) {
 	}
 	fake := &fakeCotServer{
 		rows: []*workflowpb.WorkflowExecutionInfo{
-			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-live", RunId: "run-live"}, StartTime: timestamppb.New(at(0))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-live", RunId: "cafe0000-0000-0000-0000-00000000000a"}, StartTime: timestamppb.New(at(0))},
 		},
 		history: map[string][]*historypb.HistoryEvent{
-			"run-live": append(round(1, 5, "capture round"), round(3, 15, "plain round")...),
+			"cafe0000-0000-0000-0000-00000000000a": append(round(1, 5, "capture round"), round(3, 15, "plain round")...),
 		},
 		status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
 	}
-	fake.history["run-live"] = append(fake.history["run-live"], round(5, 25, "otel round")...)
+	fake.history["cafe0000-0000-0000-0000-00000000000a"] = append(fake.history["cafe0000-0000-0000-0000-00000000000a"], round(5, 25, "otel round")...)
 	startCotServer(t, fake)
 
 	stub := startCotStubRelay(t, "wf-live")
 	port := stub.srv.Listener.Addr().(*net.TCPAddr).Port
 	useMetricsDaemonDir(t, metricsStatusDoc{PID: os.Getpid(), Updated: time.Now().UTC(), RelayPort: port})
 
-	out := captureStdout(t, func() { runTaskLogCot("wf-live", -1) })
+	out := captureStdout(t, func() { runTaskLogCot("wf-live/cafe0000", 5) })
 
 	// Round 1: the relay capture — the walk's own CoT must not surface.
 	for _, want := range []string{
@@ -628,6 +698,142 @@ func TestTaskLogCotLiveDaemonPrecedence(t *testing.T) {
 	}
 	if strings.Count(out, "source: ") != 3 {
 		t.Errorf("every live section stamps its source once; got:\n%s", out)
+	}
+}
+
+// TestResolveCotRun pins the argument's resolution as a unit against the
+// fake frontend: a bare workflow id describes the newest execution (the
+// empty-run-id describe), a full run id passes through with no RPC, and a
+// proper prefix lists the id's executions — the discriminating prefix
+// resolving to exactly the one execution, oldest and newest alike. The
+// ambiguous- and unknown-prefix exits are subprocess pins
+// (TestMainLogCotResolveExits), exitf being an os.Exit.
+func TestResolveCotRun(t *testing.T) {
+	at := func(mins int) time.Time {
+		return time.Date(2026, 10, 14, 10, 0, 0, 0, time.UTC).Add(time.Duration(mins) * time.Minute)
+	}
+	full := "0f0e0d0c-1111-2222-3333-444455556666"
+	older := "0f0e0d0c-9999-8888-7777-666655554444"
+	fake := &fakeCotServer{
+		rows: []*workflowpb.WorkflowExecutionInfo{
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-res", RunId: full}, StartTime: timestamppb.New(at(60))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-res", RunId: older}, StartTime: timestamppb.New(at(0))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-other", RunId: "ffff0000-1234-5678-9abc-def012345678"}, StartTime: timestamppb.New(at(0))},
+		},
+		status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
+	}
+	addr := startCotServer(t, fake)
+	c, err := newClient(config.Config{Temporal: config.TemporalConfig{Host: addr}})
+	if err != nil {
+		t.Fatalf("dial the fake: %v", err)
+	}
+	defer c.Close()
+
+	// The bare id describes: the newest execution's run id answers.
+	if got := resolveCotRun(c, "wf-res", ""); got != full {
+		t.Errorf("resolveCotRun(bare id) = %q, want the newest execution's %q", got, full)
+	}
+	if len(fake.describes) != 1 || fake.describes[0] != "wf-res/" {
+		t.Errorf("describes = %v, want the one empty-run-id describe", fake.describes)
+	}
+
+	// A full run id addresses Temporal directly: no list, no describe.
+	fake.queries, fake.describes = nil, nil
+	if got := resolveCotRun(c, "wf-res", full); got != full {
+		t.Errorf("resolveCotRun(full id) = %q, want pass-through", got)
+	}
+	if len(fake.queries) != 0 || len(fake.describes) != 0 {
+		t.Errorf("full-id resolution issued RPCs (queries %v, describes %v), want none", fake.queries, fake.describes)
+	}
+
+	// A discriminating prefix resolves against the id's executions.
+	if got := resolveCotRun(c, "wf-res", "0f0e0d0c-9"); got != older {
+		t.Errorf("resolveCotRun(older prefix) = %q, want %q", got, older)
+	}
+	if got := resolveCotRun(c, "wf-res", "0f0e0d0c-1"); got != full {
+		t.Errorf("resolveCotRun(newest prefix) = %q, want %q", got, full)
+	}
+	if len(fake.queries) != 2 || fake.queries[0] != "WorkflowId = 'wf-res'" || fake.queries[1] != "WorkflowId = 'wf-res'" {
+		t.Errorf("prefix resolution queries = %v, want one WorkflowId query per resolve", fake.queries)
+	}
+
+	// Another id's prefix never resolves this id's executions.
+	if got := resolveCotRun(c, "wf-other", "ffff0000"); !strings.HasPrefix(got, "ffff0000-") {
+		t.Errorf("resolveCotRun(other id's prefix) = %q, want that id's own execution", got)
+	}
+}
+
+// TestValidRunAddress pins the run-spelling guard: plain hex and dashes, at
+// most a full run id's 36 characters — everything else (an empty part, an
+// over-long one, a non-hex character, a quote, a slash) is refused before
+// any Temporal traffic.
+func TestValidRunAddress(t *testing.T) {
+	for _, s := range []string{"a", "0f0e0d0c", "DEADBEEF", strings.Repeat("a", 36)} {
+		if !validRunAddress(s) {
+			t.Errorf("validRunAddress(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", strings.Repeat("a", 37), "0f0e0d0c g", "g", "0f/0e", "'", `\x`, "."} {
+		if validRunAddress(s) {
+			t.Errorf("validRunAddress(%q) = true, want false", s)
+		}
+	}
+}
+
+// TestMainLogCotResolveExits pins the resolution's failure exits through
+// the CLI (subprocess: every one of these calls exitf): an ambiguous
+// prefix, an unknown one, a bare id with no execution, a run part no
+// hex-and-dash spelling can carry, a workflow id that cannot ride the
+// visibility query, and a -cot-n invocation whose execution holds no
+// finished rounds — each exiting 1 with its own diagnostic.
+func TestMainLogCotResolveExits(t *testing.T) {
+	dc := converter.GetDefaultDataConverter()
+	at := func(mins int) time.Time {
+		return time.Date(2026, 10, 14, 10, 0, 0, 0, time.UTC).Add(time.Duration(mins) * time.Minute)
+	}
+	fake := &fakeCotServer{
+		rows: []*workflowpb.WorkflowExecutionInfo{
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-res", RunId: "aaaa1111-0000-0000-0000-000000000001"}, StartTime: timestamppb.New(at(0))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-res", RunId: "aaaa2222-0000-0000-0000-000000000002"}, StartTime: timestamppb.New(at(60))},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-res", RunId: "eeee0000-0000-0000-0000-000000000003"}, StartTime: timestamppb.New(at(30))},
+		},
+		history: map[string][]*historypb.HistoryEvent{
+			"aaaa1111-0000-0000-0000-000000000001": cotRound(t, dc, 1, at(5), "RunJailedClaudeActivity",
+				activities.AgentRunInput{Role: activities.RoleDev},
+				activities.AgentRunResult{Thinking: "old reasoning", Text: "answer"}),
+		},
+		status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
+	}
+	addr := serveCotFake(t, fake)
+
+	for _, c := range []struct {
+		name  string
+		arg   string
+		flags []string
+		want  string
+	}{
+		{"an ambiguous prefix names the count", "wf-res/aaaa", []string{"-cot"}, `matches 2 executions of wf-res`},
+		{"an unknown prefix names the miss", "wf-res/ffff", []string{"-cot"}, `no execution of wf-res has a run id matching "ffff"`},
+		{"a bare id with no execution exits on the describe", "wf-ghost", []string{"-cot"}, "resolve wf-ghost"},
+		{"a hostile run part is a usage refusal", "wf-res/../etc", []string{"-cot"}, `got run part "../etc"`},
+		{"a hostile workflow id is a usage refusal", "wf'res", []string{"-cot"}, "wants a plain workflow id"},
+		{"a round-less execution refuses the tail", "wf-res/eeee0000", []string{"-cot", "-cot-n", "2"}, "no jailed agent rounds in wf-res"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			startCotChildServer(t, dir, addr)
+			args := append([]string{"log", c.arg}, c.flags...)
+			stdout, stderr, code := runMainIn(t, dir, args...)
+			if code != 1 {
+				t.Errorf("daedalus log %s %v exit code = %d, want 1", c.arg, c.flags, code)
+			}
+			if stdout != "" {
+				t.Errorf("daedalus log %s %v stdout = %q, want empty", c.arg, c.flags, stdout)
+			}
+			if !strings.Contains(stderr, c.want) {
+				t.Errorf("daedalus log %s %v stderr = %q, want %q", c.arg, c.flags, stderr, c.want)
+			}
+		})
 	}
 }
 
@@ -670,36 +876,38 @@ func TestCotRoundBody(t *testing.T) {
 		}
 	})
 
-	t.Run("otel usage stamps the walk's text", func(t *testing.T) {
+	t.Run("otel stamps usage over the walk's text", func(t *testing.T) {
 		live := true
 		got := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "4", "", "walk text")
-		if want := "source: otel\nusage: in 10, out 5, cache read 2/write 1\nwalk text\n"; got != want {
-			t.Errorf("body = %q, want the usage stamp over the walk", got)
+		want := "source: otel\nusage: in 10, out 5, cache read 2/write 1\nwalk text\n"
+		if got != want {
+			t.Errorf("body = %q, want %q", got, want)
 		}
-		// Without Temporal text the stamp is all there is.
+		// A dead round walked no result: the counts alone render.
 		got = cotRoundBody(stub.URL, &live, otel, "wf", "dev", "4", "", "")
-		if want := "source: otel\nusage: in 10, out 5, cache read 2/write 1\n"; got != want {
+		if got != "source: otel\nusage: in 10, out 5, cache read 2/write 1\n" {
 			t.Errorf("body = %q, want the usage stamp alone", got)
 		}
 	})
 
 	t.Run("the walk alone stamps temporal", func(t *testing.T) {
 		live := true
-		if got, want := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "9", "", "walk text"), "source: temporal\nwalk text\n"; got != want {
-			t.Errorf("body = %q, want %q", got, want)
+		if got := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "3", "", "walk text"); got != "source: temporal\nwalk text\n" {
+			t.Errorf("body = %q, want the stamped walk", got)
 		}
-		if got, want := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "9", "", ""), "source: temporal\nno CoT captured for this round\n"; got != want {
-			t.Errorf("body = %q, want %q", got, want)
+		if got := cotRoundBody(stub.URL, &live, otel, "wf", "dev", "3", "", ""); got != "source: temporal\nno CoT captured for this round\n" {
+			t.Errorf("body = %q, want the stamped no-CoT note", got)
+		}
+		if !live {
+			t.Errorf("answered-but-unserved lookups must not flip the dump's liveness off")
 		}
 	})
 
-	t.Run("a daemon dying mid-dump degrades the rest unstamped", func(t *testing.T) {
-		// Unreachability — not an answered error — is the death: a 404 or
-		// 500 only degrades that one round to the next source.
+	t.Run("a dying daemon degrades the whole dump unstamped", func(t *testing.T) {
 		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 		deadURL := dead.URL
-		dead.Close()
 		live := true
+		dead.Close()
 		got := cotRoundBody(deadURL, &live, otel, "wf", "dev", "1", "", "walk text")
 		if got != "walk text\n" {
 			t.Errorf("body = %q, want the unstamped walk for the dying daemon", got)
@@ -841,38 +1049,14 @@ func TestCotOtelUsageFold(t *testing.T) {
 	}
 }
 
-// TestLastRoundExit pins the task log's round-exit stamp parse: the newest
-// "jailed … round exited" header's timestamp, later headers winning,
-// everything else — started blocks, review verdicts, malformed stamps,
-// non-header lines — ignored, and a log with no exited round reading zero.
-func TestLastRoundExit(t *testing.T) {
-	early := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
-	late := early.Add(5 * time.Minute)
-	log := strings.Join([]string{
-		"run started: issue 42",
-		"=== " + early.Format(time.RFC3339) + " jailed claude round started: stage=dev worktree=/wt pgid=5 (run 01234567) ===",
-		"=== " + early.Format(time.RFC3339) + " jailed claude round exited after 1m0s (run 01234567) ===",
-		"=== " + early.Format(time.RFC3339) + " reviewer: CHANGES_REQUESTED (run 01234567) ===",
-		"=== " + late.Format(time.RFC3339) + " jailed claude round exited after 2m0s (run 89abcdef) ===",
-		"=== not-a-stamp jailed claude round exited after 3m0s (run fedcba98) ===",
-		"=== " + late.Add(time.Hour).Format(time.RFC3339) + " jailed claude round exited after 4m0s",
-		"garbage line",
-	}, "\n")
-	if got := lastRoundExit(log); !got.Equal(late) {
-		t.Errorf("lastRoundExit = %v, want the newest well-formed exited stamp %v", got, late)
-	}
-	if got := lastRoundExit("no headers at all"); !got.IsZero() {
-		t.Errorf("lastRoundExit(headerless log) = %v, want zero", got)
-	}
-}
-
 // TestRoundStarts pins the round-count parse the CoT box's lag arm answers
 // against: only the writer's own "jailed … round started" headers count —
 // the same strict grammar lastRoundState walks, never a raw substring
-// count — so a suite block whose embedded test command echoes the round
-// grammar, an escaped body line replaying a header, and plain stdout
-// quoting the phrase must all stay inert, while exits, verdicts, and
-// submit notes never count as starts.
+// count — so a suite event embeds the test command in a writer header, the
+// writer escapes suite output lines that begin header-shaped, and stdout
+// quoting the phrase carries no header at all — a substring count would
+// read all three as rounds — while exits, verdicts, and submit notes never
+// count as starts.
 func TestRoundStarts(t *testing.T) {
 	started := func(ts, agent, stage string) string {
 		return "=== " + ts + " jailed " + agent + " round started: stage=" + stage +
@@ -942,24 +1126,6 @@ func TestRoundStarts(t *testing.T) {
 	})
 }
 
-// TestLastCoTAge pins the runs feed's Last-CoT cell: the age of the log's
-// newest exited round, and the dash for a run with no readable log —
-// relTime renders the zero time as a dash, so a run that never completed a
-// round reads the same as one with no log file.
-func TestLastCoTAge(t *testing.T) {
-	useTaskLogDir(t)
-	now := time.Now()
-	stamp := now.Add(-5 * time.Minute)
-	writeTaskLogFile(t, "wf-aged",
-		"=== "+stamp.Format(time.RFC3339)+" jailed claude round exited after 1m0s (run 01234567) ===")
-	if got := lastCoTAge("wf-aged", now); got != "5m ago" {
-		t.Errorf("lastCoTAge = %q, want %q", got, "5m ago")
-	}
-	if got := lastCoTAge("wf-missing", now); got != "-" {
-		t.Errorf("lastCoTAge(no log) = %q, want the dash", got)
-	}
-}
-
 // TestTaskLogCotRendersRenamedAgentRounds pins the rename's forward face on
 // the -cot walk: a round recorded after the agent activity's rename carries
 // "RunJailedAgentActivity" as its history type, and its section decodes
@@ -970,10 +1136,10 @@ func TestTaskLogCotRendersRenamedAgentRounds(t *testing.T) {
 	when := time.Date(2026, 10, 14, 10, 0, 0, 0, time.UTC)
 	fake := &fakeCotServer{
 		rows: []*workflowpb.WorkflowExecutionInfo{
-			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-renamed", RunId: "run-renamed"}, StartTime: timestamppb.New(when)},
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-renamed", RunId: "a11ce000-0000-0000-0000-00000000000e"}, StartTime: timestamppb.New(when)},
 		},
 		history: map[string][]*historypb.HistoryEvent{
-			"run-renamed": cotRound(t, dc, 1, when, "RunJailedAgentActivity",
+			"a11ce000-0000-0000-0000-00000000000e": cotRound(t, dc, 1, when, "RunJailedAgentActivity",
 				activities.AgentRunInput{Role: activities.RoleDev},
 				activities.AgentRunResult{Thinking: "renamed-round reasoning", Text: "renamed answer"}),
 		},
@@ -981,9 +1147,9 @@ func TestTaskLogCotRendersRenamedAgentRounds(t *testing.T) {
 	}
 	startCotServer(t, fake)
 
-	out := captureStdout(t, func() { runTaskLogCot("wf-renamed", -1) })
+	out := captureStdout(t, func() { runTaskLogCot("wf-renamed/a11ce000", 1) })
 
-	if !strings.Contains(out, "=== round 1: dev (run run-rena") || !strings.Contains(out, "renamed-round reasoning") {
+	if !strings.Contains(out, "=== round 1: dev (run a11ce000") || !strings.Contains(out, "renamed-round reasoning") {
 		t.Errorf("-cot output should render the renamed activity's round; got:\n%s", out)
 	}
 }

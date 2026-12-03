@@ -914,15 +914,17 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 // latestCaptureAt reads the run's newest relay capture stamp: GET
 // /capture/latest for the run's task key (the scrubbed workflow id — the
 // same attribution the round's synthetic key stages, which the relay
-// files captures under). ok is false when the run carries no identity,
-// the worker staged no relay root (metrics off), the relay is
-// unreachable or answers anything but a record — every one of those
-// degrades the caller to the transcript mtime, never an error. The root
-// reads off the worker's own environ, the boot export the round staging
-// reads back (RelayPoolLivenessActivity's shape); the request rides the
-// loop's ctx, so an ended round cannot leave a dial behind.
+// files captures under) narrowed to this run's run id, so a concurrent
+// same-id execution's capture can advance nothing here. ok is false when
+// the run carries no identity, the worker staged no relay root (metrics
+// off), the relay is unreachable or answers anything but a record — every
+// one of those degrades the caller to the transcript mtime, never an
+// error. The root reads off the worker's own environ, the boot export the
+// round staging reads back (RelayPoolLivenessActivity's shape); the
+// request rides the loop's ctx, so an ended round cannot leave a dial
+// behind.
 func latestCaptureAt(ctx context.Context) (time.Time, bool) {
-	workflowID, _ := taskLogIdentity(ctx)
+	workflowID, runID := taskLogIdentity(ctx)
 	if workflowID == "" {
 		return time.Time{}, false
 	}
@@ -944,7 +946,8 @@ func latestCaptureAt(ctx context.Context) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	u.Path = "/capture/latest"
-	u.RawQuery = "task=" + url.QueryEscape(attributionScrub.Replace(workflowID))
+	u.RawQuery = "task=" + url.QueryEscape(attributionScrub.Replace(workflowID)) +
+		"&run=" + url.QueryEscape(runID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return time.Time{}, false
@@ -2216,12 +2219,24 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// flow — pi's json stream carries every tool call — killing the round
 	// once toolLoopThreshold consecutive calls are identical (the
 	// degenerate livelock: every call succeeds, so nothing but the budget
-	// would ever end it; see ErrAgentLoop). Other agents have no structured
-	// tool-call face here and run unwrapped.
+	// would ever end it; see ErrAgentLoop). hands rounds tee their stream
+	// through the cot watcher the same way (no kill): its json stream
+	// carries the conversation id and every prose turn, mirrored
+	// relay-independent into the hands sessions dir (HandsSessionsDir) so
+	// the freshness faces can attribute and serve the round mid-flight
+	// with the metrics relay off. Other agents have no structured
+	// stream face here and run unwrapped.
 	var loopWatch *piToolLoopWatcher
+	var handsWatch *handsCotWatcher
 	if selected == "pi" {
 		loopWatch = &piToolLoopWatcher{kill: func() { killGroup(cmd) }}
 		cmd.Stdout = io.MultiWriter(&stdout, loopWatch)
+	} else if selected == "hands" {
+		handsWatch = &handsCotWatcher{
+			worktree: worktreePath,
+			claim:    func(id string) { recordClaimSession(ctx, worktreePath, id) },
+		}
+		cmd.Stdout = io.MultiWriter(&stdout, handsWatch)
 	} else {
 		cmd.Stdout = &stdout
 	}

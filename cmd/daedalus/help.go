@@ -74,7 +74,7 @@ The daemon hosts two listeners. The relay binds 127.0.0.1:<relay_port>
 (default 7778): the reverse proxy every metrics-enabled worker's provider
 rounds stage their calls onto, where the usage ledger is written. The
 dashboard binds :<port> (default 7777) and serves the browser UI's routes
-(/, /workers, /runs, /runs/<id>, /new, /metrics). The daemon is
+(/, /workers, /runs, /runs/<id>/<run>, /new, /metrics). The daemon is
 host-global — one per machine, its ports read from the config of the start
 (or restart) that launched it — while per-project configs only decide
 whether their workers participate (metrics.enabled).
@@ -393,7 +393,8 @@ USAGE
   daedalus log <workflow-id>
   daedalus log <workflow-id> --status
   daedalus log <workflow-id> -cot
-  daedalus log <workflow-id> -cot -cot-n <N>
+  daedalus log <workflow-id>[/<run-id>] -cot
+  daedalus log <workflow-id>[/<run-id>] -cot -cot-n <N>
 
 Prints the task log ~/.local/state/daedalus/<workflow-id>.log: one block per jailed
 agent or reviewer round — full stdout and stderr, untruncated — and one per
@@ -403,7 +404,7 @@ byte.) Each block header stamps the temporal run id
 (first 8 characters), so a continued session's runs are distinguishable in
 one file. Files untouched for 7 days are pruned along with the worker logs.
 The plain dump ends with a tail block (--status needs none, it is itself
-the brief; -cot carries a bare timestamp line instead — see below):
+the brief; neither does -cot — it prints the bare CoT only, see below):
 
   === log tail: last log 2026-10-07T18:04:05Z — workflow daedalus-42 — <state> ===
 
@@ -451,69 +452,71 @@ database. Aider keeps no addressable session state and shows
 "last update: unknown" even while running; the task log itself is complete
 for every agent.
 
-With -cot, prints the run's chain-of-thought logs instead of the task
-log: one complete section per jailed round (implementation and review),
-read from Temporal history, never truncated. Every section opens with a
-"=====================================" divider, and its header stamps
-the round's Temporal completion time ("=== round 2: dev-review (claude) @
-2026-10-05 14:32:11 UTC ==="), so consecutive rounds read as separate
-blocks instead of one unbroken blob. Rounds with a native
-thinking channel (claude, pi) show their captured thinking;
-openai-wire rounds whose reasoning arrived inline in the answer show the
-<think>-fenced part when the model fenced it (tagless inline CoT cannot
-be told apart from the answer, so it is not guessed at); rounds with no
-CoT at all (aider, opencode, codex) say so per round. Needs the Temporal
-service up: it dials the resolved config's host, or the default when no
-config is found. Reviewer rounds' native thinking is not in history (the
-reviewer activity discards it at capture), so review sections surface
-only fenced inline CoT. A retry of a round appears as its own section —
-each attempt's CoT is its own.
+With -cot, prints the last chain of thought the API outputted for the
+addressed session instead of the task log: the bare CoT text — no
+header, no section framing, no freshness footer. An execution that has
+produced no CoT (still in prefill, a text-less turn, nothing at all)
+prints nothing and exits 0. The argument addresses one execution: a
+bare workflow id resolves its latest execution; <workflow-id>/<run-id>
+pins one exactly — a full temporal run id, or a prefix matching exactly
+one of the id's executions (an ambiguous or unknown prefix fails the
+invocation). Two concurrent executions of one workflow id are legal,
+and every face below is scoped to the addressed execution alone — a
+sibling execution's rounds, captures, and transcripts can advance or
+fill nothing.
 
--cot-n <N> (only with -cot) tails the view to the last N completed
-rounds' sections — whole sections only, never truncated mid-section.
+-cot-n <N> (only with -cot) prints instead the addressed execution's
+last N finished rounds' sections from Temporal history — whole sections
+only, never truncated mid-section, oldest first; no live face and no
+footer. Every section opens with a "====================================="
+divider, and its header stamps the round's Temporal completion time
+("=== round 2: dev-review (claude) @ 2026-10-05 14:32:11 UTC ==="), so
+consecutive rounds read as separate blocks instead of one unbroken
+blob. Rounds with a native thinking channel (claude, pi) show their
+captured thinking; openai-wire rounds whose reasoning arrived inline in
+the answer show the <think>-fenced part when the model fenced it
+(tagless inline CoT cannot be told apart from the answer, so it is not
+guessed at); rounds with no CoT at all (aider, opencode, codex) say so
+per round. Needs the Temporal service up: it dials the resolved
+config's host, or the default when no config is found. Reviewer rounds'
+native thinking is not in history (the reviewer activity discards it at
+capture), so review sections surface only fenced inline CoT. A retry of
+a round appears as its own section — each attempt's CoT is its own.
 Round numbers keep their place in the run's full history, so a tailed
 view can open above round 1. 0 prints no completed sections; a negative
-value is a usage error. A live in-flight section, when one exists, always
-follows regardless of the tail — it is newer than every completed round.
+value is a usage error.
 
-The -cot dump ends at the newest material there is — the live section
-while a round is in flight, else the newest finished section — followed
-by one freshness line: a divider and the task log's last-write stamp
-(the timestamp when the last output material arrived), nothing else. No
-state clause and no final/not-final verdict ride on it; the sections'
-own headers carry their completion stamps, and the plain "daedalus log"
-mode keeps its "=== log tail:" footer naming the last log arrival and
-the run's state — run that mode when a verdict is what is needed.
+The bare -cot face follows one state machine. While a round is in
+flight for the addressed execution, the face is that round's own
+content, and it stays empty until the round's first token lands — the
+previous round's material never opens the in-flight face. The content
+comes from the round's own sources, keyed to its persisted ownership
+claim: the round-scoped relay capture (one per completed provider
+call), else the claimed session's transcript — claude's and pi's
+transcript files render continuously as the agent writes them; hands's
+mirrored stream file (its stdout stream's last text or delivery prose,
+kept in the worktree's .daedalus-hands/sessions dir) advances per text
+event with no relay involved; codex, opencode, and aider carry only the
+per-call capture leg and stay dark with the relay off until the round
+completes. Attribution is the claim, never a newest-file guess — with
+the claims on record, a transcript that cannot be tied to the round in
+flight (another execution's session in the same worktree, an old run
+with no claim) renders nothing, and the lost-claim race described above
+is the exception here too: in its sole-survivor gap the claim-less
+sibling's transcript can render as the round in flight until the
+survivor's own material lands. A round with neither a usable capture
+nor an attributable transcript yet renders an empty face, not a status
+line.
 
-While a round is in flight, a live section follows the completed ones:
-the in-flight round's response as the relay captured it — the newest
-capture recorded for this workflow id, rendered for every agent alike.
-With no capture yet, a claude or pi round whose transcript is
-attributable renders that transcript's thinking and text as the agent
-writes it: attributable means the round's claimed session's file, or the
-single unclaimed transcript written since the round started. Attribution
-comes from the round's persisted ownership claim, never a newest-file
-guess — with the claims on record, a transcript that cannot be tied to
-the round in flight (another run's session in the same worktree, an old
-run with no claim, an ambiguous window) renders nothing. The lost-claim
-race described above is the exception here too: in its sole-survivor
-gap the claim-less sibling's transcript can render as the round in
-flight until the survivor's own transcript lands. A round with neither
-a usable capture nor an attributable transcript carrying assistant
-output renders the same one agent-agnostic in-flight line instead: the
-round's stage and start, then that its CoT appears here when the round
-completes; the line claims nothing about transcripts. Between rounds
-there is no live section —
-no transcript renders outside the round that owns it, save the
-lost-claim gap above. Transcript rendering never truncates, and neither
-does the captured response: the live section writes the captured
-response text whole, whatever its length. The relay's 1 MiB cap and its
-inline truncation marker bound the captured prompt instead — the request
-side, which this face never renders (it stays reachable through the
-capture record, /capture). The capture is task-scoped: until the
-in-flight round's first capture lands, the newest capture for the task is
-the previous round's response, so the live section can open by repeating
-that completed section's material under the in-flight label.
+Between rounds — no round in flight — the face is the last content the
+API outputted for the execution: the run-scoped newest relay capture,
+else the last round's claimed transcript, else the newest CoT-bearing
+finished round from the addressed execution's Temporal history (the
+daemon-down or aged-out fallback). The captured response renders whole,
+whatever its length; the relay's 1 MiB cap and its inline truncation
+marker bound the captured prompt instead — the request side, which this
+face never renders (it stays reachable through the capture record,
+/capture).
 
 -c/--config is rejected for every log mode: the raw log and --status read
 the file by name alone, no config needed; -cot dials the resolved
@@ -524,6 +527,7 @@ EXAMPLES
   $ daedalus log daedalus-42
   $ daedalus log daedalus-42 --status
   $ daedalus log daedalus-42 -cot
+  $ daedalus log daedalus-42/1a2b3c4d -cot
   $ daedalus log daedalus-42 -cot -cot-n 3
 `,
 	"worker": `daedalus worker — manage the Temporal worker daemon.

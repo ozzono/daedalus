@@ -362,17 +362,31 @@ func (f *uiFrontend) ListWorkflowExecutions(_ context.Context, req *workflowserv
 }
 
 // GetWorkflowExecutionHistory serves the workflow-id-keyed histories when
-// the read names no run id (the dashboard walks history by workflow id) and
-// a run-id-keyed full event list when one is staged there (the CoT box's
-// walk pairs scheduled and terminal events, more than the close-event
-// serving can hold); anything else falls back to the embedded run-id-keyed
-// serving — the close-event probe the status derivation issues.
+// the read names no run id and a run-id-keyed full event list when one is
+// staged there (the dashboard walks history by execution now, and the CoT
+// box pairs scheduled and terminal events, more than the close-event
+// serving can hold) — the run's canned close event (fakeListServer's) rides
+// the same history when staged, a real frontend's history holding started
+// rounds and the close together, which is what the outcome probes read.
+// Anything else falls back to the embedded run-id-keyed serving — the
+// close-event probe the status derivation issues.
 func (f *uiFrontend) GetWorkflowExecutionHistory(ctx context.Context, req *workflowservice.GetWorkflowExecutionHistoryRequest) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
 	if runID := req.GetExecution().GetRunId(); runID != "" {
 		f.mu.Lock()
 		evs, ok := f.wfHistory[runID]
+		close, hasClose := f.history[runID]
 		f.mu.Unlock()
 		if ok {
+			// The close-event filter (the outcome probes' read) answers the
+			// close event alone, the way a real frontend's filtered read does.
+			if req.GetHistoryEventFilterType() == enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT && hasClose && close != nil {
+				return &workflowservice.GetWorkflowExecutionHistoryResponse{
+					History: &historypb.History{Events: []*historypb.HistoryEvent{close}},
+				}, nil
+			}
+			if hasClose && close != nil {
+				evs = append(append([]*historypb.HistoryEvent{}, evs...), close)
+			}
 			return &workflowservice.GetWorkflowExecutionHistoryResponse{
 				History: &historypb.History{Events: evs},
 			}, nil
@@ -670,7 +684,7 @@ func TestUIQueueWorkCard(t *testing.T) {
 	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
 		uiRow(t, "listq-iss42", "run-42", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, time.Now().Add(-time.Hour), nil),
 	}
-	h.fake.wfHistory["listq-iss42"] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-42"] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "/repo/alpha"}),
 	}
 
@@ -708,7 +722,7 @@ func TestUIRunsViewFilters(t *testing.T) {
 		uiRow(t, "listq-wait", "run-wait", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusWaiting, started.Add(30*time.Minute), nil),
 		uiRow(t, "listq-done", "run-done", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, workflows.StatusApproved, started, &closed),
 	}
-	h.fake.wfHistory["listq-live"] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-live"] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "/repo/alpha"}),
 	}
 
@@ -1000,7 +1014,7 @@ func TestUIPolledFragmentsAnswer204WhenUnchanged(t *testing.T) {
 	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
 		uiRow(t, "listq-live", "run-live", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, started, nil),
 	}
-	h.fake.wfHistory["listq-live"] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-live"] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "", Flow: "feature-dev"}),
 	}
 	h.fake.describes["listq-live"] = &workflowservice.DescribeWorkflowExecutionResponse{
@@ -1046,10 +1060,10 @@ func TestUIPolledFragmentsAnswer204WhenUnchanged(t *testing.T) {
 	}
 
 	// The run-detail fragment dedupes the same way.
-	if code, out := h.poll(t, "/runs/listq-live/body"); code != http.StatusOK || !strings.Contains(out, "listq-live") {
-		t.Fatalf("first /runs/listq-live/body poll = %d, want 200 with the detail", code)
+	if code, out := h.poll(t, "/runs/listq-live/run-live/body"); code != http.StatusOK || !strings.Contains(out, "listq-live") {
+		t.Fatalf("first /runs/listq-live/run-live/body poll = %d, want 200 with the detail", code)
 	}
-	if code, _ := h.poll(t, "/runs/listq-live/body"); code != http.StatusNoContent {
+	if code, _ := h.poll(t, "/runs/listq-live/run-live/body"); code != http.StatusNoContent {
 		t.Errorf("unchanged detail poll = %d, want 204", code)
 	}
 
@@ -1113,7 +1127,7 @@ func TestUIPolledFragmentsAnswer204WhenUnchanged(t *testing.T) {
 func TestUIRunDetailErrorFaceHeals(t *testing.T) {
 	h := newUIHarness(t)
 	started := time.Now().Add(-time.Hour)
-	h.fake.wfHistory["listq-live"] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-live"] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "", Flow: "feature-dev"}),
 	}
 	describe := &workflowservice.DescribeWorkflowExecutionResponse{
@@ -1127,27 +1141,27 @@ func TestUIRunDetailErrorFaceHeals(t *testing.T) {
 	h.fake.describes["listq-live"] = describe
 
 	// Healthy: the detail fragment sends.
-	if code, out := h.poll(t, "/runs/listq-live/body"); code != http.StatusOK || !strings.Contains(out, "listq-live") {
+	if code, out := h.poll(t, "/runs/listq-live/run-live/body"); code != http.StatusOK || !strings.Contains(out, "listq-live") {
 		t.Fatalf("healthy poll = %d, want 200 with the detail", code)
 	}
 
 	// The walk fails: the error face rides a 200 too — it must swap in.
 	delete(h.fake.describes, "listq-live")
-	if code, out := h.poll(t, "/runs/listq-live/body"); code != http.StatusOK || !strings.Contains(out, "workflow not found: listq-live") {
+	if code, out := h.poll(t, "/runs/listq-live/run-live/body"); code != http.StatusOK || !strings.Contains(out, "workflow not found: listq-live") {
 		t.Fatalf("erroring poll = %d, want 200 with the describe diagnostic", code)
 	}
 	// The identical error dedupes — harmless, the DOM already holds it.
-	if code, out := h.poll(t, "/runs/listq-live/body"); code != http.StatusNoContent || out != "" {
+	if code, out := h.poll(t, "/runs/listq-live/run-live/body"); code != http.StatusNoContent || out != "" {
 		t.Errorf("same-error poll = %d, %q; want 204 with no body", code, out)
 	}
 
 	// Recovery: the healthy bytes differ from the cached error, so the
 	// fragment re-sends — never 204 while the DOM holds the error face.
 	h.fake.describes["listq-live"] = describe
-	if code, out := h.poll(t, "/runs/listq-live/body"); code != http.StatusOK || !strings.Contains(out, "listq-live") {
+	if code, out := h.poll(t, "/runs/listq-live/run-live/body"); code != http.StatusOK || !strings.Contains(out, "listq-live") {
 		t.Fatalf("recovery poll = %d, want 200 re-sending the detail", code)
 	}
-	if code, _ := h.poll(t, "/runs/listq-live/body"); code != http.StatusNoContent {
+	if code, _ := h.poll(t, "/runs/listq-live/run-live/body"); code != http.StatusNoContent {
 		t.Errorf("stable poll = %d, want 204", code)
 	}
 }
@@ -1210,7 +1224,7 @@ func TestUIRunDetailPage(t *testing.T) {
 		},
 	}
 	at := time.Now().Add(-30 * time.Minute)
-	h.fake.wfHistory[id] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-9"] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "9", RepoPath: "", Flow: "feature-dev"}),
 		uiScheduled(t, 4, at, "RunJailedClaudeActivity", activities.AgentRunInput{Agent: "pi", Role: activities.RoleDev}),
 		completedEvent(t, 4, at.Add(time.Minute), activities.AgentRunResult{Usage: activities.Usage{InputTokens: 100, OutputTokens: 50, CostUSD: 0.25}}),
@@ -1220,7 +1234,7 @@ func TestUIRunDetailPage(t *testing.T) {
 		completedEvent(t, 8, at.Add(5*time.Minute), activities.TestResult{Passed: true, Command: "go test ./...", Logs: "ok\nPASS\n"}),
 	}
 
-	out := h.get(t, "/runs/"+id)
+	out := h.get(t, "/runs/"+id+"/run-9")
 	for _, want := range []string{
 		id, "run-9", "#9", "feature-dev", "listq-dep", ">running</span>",
 		"implement", "review", "pi", "claude",
@@ -1247,7 +1261,7 @@ func TestUIRunDetailPage(t *testing.T) {
 	// branch page_run's embed exercises through .D, so a regression that
 	// hands frag_run the chrome wrapper ships green without this pin (it
 	// 500s here: h.get fails on any non-200).
-	body := h.get(t, "/runs/"+id+"/body")
+	body := h.get(t, "/runs/"+id+"/run-9/body")
 	for _, want := range []string{id, ">running</span>", "implement", "APPROVED"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("polled body lacks %q", want)
@@ -1260,11 +1274,11 @@ func TestUIRunDetailPage(t *testing.T) {
 // page and its polled body endpoint; neither fails the request whole.
 func TestUIRunDetailUnknownRun(t *testing.T) {
 	h := newUIHarness(t)
-	out := h.get(t, "/runs/listq-ghost")
+	out := h.get(t, "/runs/listq-ghost/ghost-run")
 	if !strings.Contains(out, "describe listq-ghost") {
 		t.Errorf("unknown-run page = %q, want the describe diagnostic", out)
 	}
-	if body := h.get(t, "/runs/listq-ghost/body"); !strings.Contains(body, "describe listq-ghost") {
+	if body := h.get(t, "/runs/listq-ghost/ghost-run/body"); !strings.Contains(body, "describe listq-ghost") {
 		t.Errorf("unknown-run body = %q, want the describe diagnostic", body)
 	}
 }
@@ -1301,7 +1315,7 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 			}}
 		}
 		h.fake.describes[id] = &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: info}
-		h.fake.wfHistory[id] = hist
+		h.fake.wfHistory[runID] = hist
 	}
 	labels := workflows.PipelineInput{IssueID: "42", RepoPath: "/repo/alpha", Flow: "feature-dev"}
 	agentRound := func(id int64, at time.Time) []*historypb.HistoryEvent {
@@ -1315,7 +1329,7 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 			[]*historypb.HistoryEvent{uiStartedEvent(t, labels)})
 		h.fake.history["run-hold"] = greenClose(t, workflows.ParkedResult("reviewer halted the run"))
 
-		out := h.get(t, "/runs/listq-hold")
+		out := h.get(t, "/runs/listq-hold/run-hold")
 		for _, want := range []string{
 			"park reason: reviewer halted the run",
 			"daedalus continue listq-hold",
@@ -1338,7 +1352,7 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 		hist = append(hist, uiFailedEvent(6, at.Add(2*time.Minute), "the suite fell over after round 2"))
 		build(t, "listq-fell", "run-fell", enums.WORKFLOW_EXECUTION_STATUS_FAILED, workflows.StatusFailed, true, hist)
 
-		out := h.get(t, "/runs/listq-fell")
+		out := h.get(t, "/runs/listq-fell/run-fell")
 		for _, want := range []string{
 			"failure: the suite fell over after round 2",
 			"daedalus continue listq-fell",
@@ -1359,7 +1373,7 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 		build(t, "listq-abort", "run-abort", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", true,
 			[]*historypb.HistoryEvent{uiStartedEvent(t, labels)})
 
-		out := h.get(t, "/runs/listq-abort")
+		out := h.get(t, "/runs/listq-abort/run-abort")
 		if !strings.Contains(out, "daedalus continue listq-abort") {
 			t.Errorf("aborted detail lacks the resumable hint:\n%s", out)
 		}
@@ -1372,7 +1386,7 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 		build(t, "listq-open", "run-open", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", false,
 			[]*historypb.HistoryEvent{uiStartedEvent(t, labels)})
 
-		out := h.get(t, "/runs/listq-open")
+		out := h.get(t, "/runs/listq-open/run-open")
 		for _, want := range []string{"daedalus continue", "park reason: ", "failure: "} {
 			if strings.Contains(out, want) {
 				t.Errorf("running detail carries the closed-run face %q:\n%s", want, out)
@@ -1381,310 +1395,113 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 	})
 }
 
-// TestUIRunCotBoxTailsTheKilledRound pins the run detail's last-round CoT
-// box on a cancelled round: the box serves the walk's tail-1 view, so the
-// newest finished section — the killed round's degraded one, not the
-// completed predecessor before it — is what opens, and the in-flight face
-// stays out (a dead round is not in flight).
-// TestUIRunCotBoxMatchesTheCLIWalk pins the box's idle face on CLI parity:
-// every finished section of every execution renders, oldest first — the
-// killed round included, its predecessors above it, never a tail that
-// hides them — with the live face following when a round is in flight.
-func TestUIRunCotBoxMatchesTheCLIWalk(t *testing.T) {
-	h := newUIHarness(t)
-	// The live face reads the task log, so the log dir moves aside: no
-	// wf-kill log exists there, the probe answers no round in flight, and
-	// the walk's sections are all there is.
-	useTaskLogDir(t)
-	dc := converter.GetDefaultDataConverter()
-	started := time.Now().Add(-time.Hour)
-	closed := started.Add(30 * time.Minute)
-	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
-		uiRow(t, "wf-kill", "run-kill", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", started, &closed),
-	}
-	h.fake.wfHistory["run-kill"] = append(
-		cotRound(t, dc, 1, started.Add(-time.Minute), "RunJailedClaudeActivity",
-			activities.AgentRunInput{Role: activities.RoleDev},
-			activities.AgentRunResult{Thinking: "predecessor reasoning", Text: "answer"}),
-		cotDeadRound(t, dc, 3, closed, "RunJailedClaudeActivity",
-			activities.AgentRunInput{Role: activities.RoleDev},
-			"canceled", "")...,
-	)
-
-	out := h.get(t, "/runs/wf-kill/cot")
-	for _, want := range []string{
-		"=== round 1: dev (run run-kill) @",
-		"predecessor reasoning",
-		"=== round 2: dev (run run-kill) @",
-		"round cancelled",
-		"no CoT captured for this round",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("the CoT box lacks %q:\n%s", want, out)
-		}
-	}
-	// CLI order: the killed round's section follows its predecessor's.
-	if i, j := strings.Index(out, "round 1:"), strings.Index(out, "round 2:"); i > j {
-		t.Errorf("the CoT box ordered the newer section first:\n%s", out)
-	}
-	for _, absent := range []string{"in-flight round", "round in flight"} {
-		if strings.Contains(out, absent) {
-			t.Errorf("an idle run's box must carry no live face (%q present):\n%s", absent, out)
-		}
-	}
-}
-
-// TestUIRunCotBoxPollArm pins the box's own poll as the responses arm and
-// disarm it. A round in flight follows the finished sections and arms the
-// poll (the live face is the stream's tail); a contentless live status
-// never empties the box and arms it too; a caught-up idle face stays
-// fetch-once; the exactly-one-round-behind walk — a round whose task-log
-// line landed while its history event had not — arms the poll on the body
-// face, and the same lag shape on an empty history arms it on the
-// placeholder; a wider mismatch and a visibility miss are permanent
-// degradations whose faces stay fetch-once, arming there would re-walk
-// forever.
-func TestUIRunCotBoxPollArm(t *testing.T) {
-	startedLine := func(ts, worktree string) string {
-		return "=== " + ts + " jailed claude round started: stage=dev worktree=" + worktree +
-			" pgid=4242 (run abcd1234) ==="
-	}
-	exitedLine := func(ts string) string {
-		return "=== " + ts + " jailed claude round exited after 5m0s (run abcd1234) ==="
-	}
-	pollAttrs := func(id string) string {
-		return `hx-get="/runs/` + id + `/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"`
+// TestUIRunCotBox pins the run detail's CoT box on the shared last-CoT
+// face: the addressed execution's own last output, bare — content or the
+// armed placeholder — with a sibling execution's history never leaking in,
+// and the box's own poll armed on every response (the face is cheap now:
+// two HTTP GETs plus at most one file read, no history walk in the common
+// path), the client holding its fetches while the box is closed (the foot
+// script's beforeRequest veto, pinned in TestUIPolledPageFaces).
+func TestUIRunCotBox(t *testing.T) {
+	pollAttrs := func(id, run string) string {
+		return `hx-get="/runs/` + id + `/` + run + `/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"`
 	}
 
-	t.Run("a round in flight follows the finished sections and arms the poll", func(t *testing.T) {
+	t.Run("a finished round renders bare from the addressed execution alone", func(t *testing.T) {
 		h := newUIHarness(t)
-		useTaskLogDir(t)
-		dc := converter.GetDefaultDataConverter()
-		at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
-		// A finished round in history — the walk renders it above the live
-		// face, the same CLI order a `log -cot` dump prints.
-		h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
-			uiRow(t, "wf-live", "run-live", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at, nil),
-		}
-		h.fake.wfHistory["run-live"] = cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
-			activities.AgentRunInput{Role: activities.RoleDev},
-			activities.AgentRunResult{Thinking: "finished reasoning", Text: "answer"})
-		// The round in flight: an unpaired started block, its ownership
-		// claim on record, and its transcript under the worktree it named —
-		// the claim is what lets the live face render the transcript at all
-		// (uncorrelated here, so the single transcript written since the
-		// claim's start is the bounded window the face reads). The window
-		// scan resolves claude's project dir under the redirected HOME, so
-		// the transcript seeds there, not through the cmd-level dir vars
-		// this face no longer reads.
-		t.Setenv("HOME", t.TempDir()) // the claim record resolves off the home
-		wt := t.TempDir()
-		writeTaskLogFile(t, "wf-live", startedLine(at.Format(time.RFC3339), wt))
-		plantClaims(t, wt, claimFor("ui-live", "claude", "dev", "abcd1234ffffffff", "",
-			at.Add(-time.Minute)))
-		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
-		seedClaudeTranscript(t, wt, "sess-live",
-			`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"live reasoning"},{"type":"text","text":"live answer"}]}}`,
-			at)
-
-		out := h.get(t, "/runs/wf-live/cot")
-		for _, want := range []string{
-			// The wrapper div carries the poll; outerHTML keeps the arm
-			// self-replacing until a response retires it.
-			`<div ` + pollAttrs("wf-live") + `>`,
-			"=== round 1: dev (run run-live) @",
-			"finished reasoning",
-			"=== in-flight round (stage=dev, live, last write " + at.UTC().Format(time.RFC3339),
-			"live reasoning",
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("the live box lacks %q:\n%s", want, out)
-			}
-		}
-		// CLI order: the finished section rides above the live face.
-		if i, j := strings.Index(out, "round 1:"), strings.Index(out, "in-flight round"); i > j {
-			t.Errorf("the live face must follow the finished sections:\n%s", out)
-		}
-	})
-
-	t.Run("a contentless live status never empties the box", func(t *testing.T) {
-		h := newUIHarness(t)
-		useTaskLogDir(t)
-		at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
-		h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
-			uiRow(t, "wf-first", "run-first", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at, nil),
-		}
-		// A first round in flight: no finished section in history, an
-		// unpaired started block in the log, and no transcript the view
-		// reads yet — the one-line status is the whole stream.
-		h.fake.wfHistory["run-first"] = []*historypb.HistoryEvent{
-			uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "/repo/alpha"}),
-		}
-		wt := t.TempDir()
-		writeTaskLogFile(t, "wf-first", startedLine(at.Format(time.RFC3339), wt))
-		claudeDir := t.TempDir()
-		resetC := claudeProjectsDir
-		t.Cleanup(func() { claudeProjectsDir = resetC })
-		claudeProjectsDir = func(string) (string, error) { return claudeDir, nil }
-		resetP := piSessionsDir
-		t.Cleanup(func() { piSessionsDir = resetP })
-		piSessionsDir = func(string) (string, error) { return t.TempDir(), nil }
-		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
-
-		out := h.get(t, "/runs/wf-first/cot")
-		for _, want := range []string{
-			`<div ` + pollAttrs("wf-first") + `>`,
-			"round in flight (stage=dev) since " + at.UTC().Format(time.RFC3339),
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("the first-round box lacks %q:\n%s", want, out)
-			}
-		}
-		// The single-line stream renders as the body — the placeholder must
-		// never trip under a live status, or a first round would read as no
-		// rounds at all.
-		if strings.Contains(out, "No jailed agent rounds in this run's history yet.") {
-			t.Errorf("the live status emptied the box onto the placeholder:\n%s", out)
-		}
-	})
-
-	t.Run("a caught-up idle face is fetch-once", func(t *testing.T) {
-		h := newUIHarness(t)
-		useTaskLogDir(t)
+		useTaskLogDir(t) // no task log: the history walk is the only source
 		dc := converter.GetDefaultDataConverter()
 		at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
 		h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
-			uiRow(t, "wf-idle", "run-idle", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at, nil),
+			uiRow(t, "wf-box", "run-box", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at, nil),
+			uiRow(t, "wf-box", "run-sib", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at.Add(time.Minute), nil),
 		}
-		h.fake.wfHistory["run-idle"] = cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
+		// Two finished rounds: the newest CoT-bearing one answers, the
+		// trailing no-CoT round does not blank the face.
+		h.fake.wfHistory["run-box"] = append(
+			cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
+				activities.AgentRunInput{Role: activities.RoleDev},
+				activities.AgentRunResult{Thinking: "box reasoning", Text: "answer"}),
+			cotRound(t, dc, 3, at.Add(15*time.Minute), "RunJailedReviewerActivity",
+				activities.ReviewInput{Role: activities.RoleDevReview},
+				activities.ReviewResult{Approved: true, Comments: "plain review\nAPPROVED"})...,
+		)
+		// The sibling execution's round must not leak into this box.
+		h.fake.wfHistory["run-sib"] = cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
 			activities.AgentRunInput{Role: activities.RoleDev},
-			activities.AgentRunResult{Thinking: "caught-up reasoning", Text: "answer"})
-		// One started-and-exited round: the walk's one section answers the
-		// log's one start — nothing lags, so the box must not re-fetch.
-		writeTaskLogFile(t, "wf-idle",
-			startedLine(at.Format(time.RFC3339), "/wt"),
-			exitedLine(at.Add(5*time.Minute).Format(time.RFC3339)))
+			activities.AgentRunResult{Thinking: "sibling reasoning", Text: "answer"})
 
-		out := h.get(t, "/runs/wf-idle/cot")
-		if !strings.Contains(out, "=== round 1: dev (run run-idle) @") || !strings.Contains(out, "caught-up reasoning") {
-			t.Errorf("the idle box lost the tail-1 section:\n%s", out)
+		out := h.get(t, "/runs/wf-box/run-box/cot")
+		if !strings.Contains(out, "box reasoning") {
+			t.Errorf("the box lost the addressed execution's last CoT:\n%s", out)
 		}
-		if strings.Contains(out, pollAttrs("wf-idle")) {
-			t.Errorf("a caught-up box must stay fetch-once, not carry a poll arm:\n%s", out)
-		}
-	})
-
-	t.Run("a round finished under the walk re-arms the poll", func(t *testing.T) {
-		h := newUIHarness(t)
-		useTaskLogDir(t)
-		dc := converter.GetDefaultDataConverter()
-		at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
-		h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
-			uiRow(t, "wf-lag", "run-lag", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at, nil),
-		}
-		// The walk answers one finished round while the task log says two
-		// rounds ran — the second's history event had not landed: exactly
-		// one round behind, the transient shape the arm exists for.
-		h.fake.wfHistory["run-lag"] = cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
-			activities.AgentRunInput{Role: activities.RoleDev},
-			activities.AgentRunResult{Thinking: "walked reasoning", Text: "answer"})
-		writeTaskLogFile(t, "wf-lag",
-			startedLine(at.Format(time.RFC3339), "/wt"),
-			exitedLine(at.Add(5*time.Minute).Format(time.RFC3339)),
-			startedLine(at.Add(10*time.Minute).Format(time.RFC3339), "/wt"),
-			exitedLine(at.Add(15*time.Minute).Format(time.RFC3339)))
-
-		out := h.get(t, "/runs/wf-lag/cot")
-		for _, want := range []string{
-			`<div ` + pollAttrs("wf-lag") + `>`,
-			"=== round 1: dev (run run-lag) @",
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("the lagging box lacks %q:\n%s", want, out)
+		for _, absent := range []string{"=== round", "sibling reasoning", "source: ", "log tail"} {
+			if strings.Contains(out, absent) {
+				t.Errorf("the box carries framing it must not (%q present):\n%s", absent, out)
 			}
 		}
+		// The poll rides the wrapper div, run-scoped, always armed.
+		if !strings.Contains(out, `<div `+pollAttrs("wf-box", "run-box")+`>`) {
+			t.Errorf("the contentful box lost its run-scoped poll arm:\n%s", out)
+		}
 	})
 
-	t.Run("the empty face carries the arm on its placeholder", func(t *testing.T) {
+	t.Run("an execution with no CoT output arms the placeholder", func(t *testing.T) {
 		h := newUIHarness(t)
 		useTaskLogDir(t)
 		at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
 		h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
 			uiRow(t, "wf-empty", "run-empty", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at, nil),
 		}
-		// History holds no jailed round yet — the no-sections face — while
-		// the log's one exited round is the lag shape, so the arm rides the
-		// placeholder and the first finished section re-renders into the box.
+		// History holds no jailed round yet — the empty face.
 		h.fake.wfHistory["run-empty"] = []*historypb.HistoryEvent{
 			uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "/repo/alpha"}),
 		}
-		writeTaskLogFile(t, "wf-empty",
-			startedLine(at.Format(time.RFC3339), "/wt"),
-			exitedLine(at.Add(5*time.Minute).Format(time.RFC3339)))
 
-		out := h.get(t, "/runs/wf-empty/cot")
-		want := `<p class="text-sm text-slate-500 mt-2" ` + pollAttrs("wf-empty") + `>No jailed agent rounds in this run's history yet.</p>`
+		out := h.get(t, "/runs/wf-empty/run-empty/cot")
+		want := `<p class="text-sm text-slate-500 mt-2" ` + pollAttrs("wf-empty", "run-empty") + `>No CoT output from this execution yet.</p>`
 		if !strings.Contains(out, want) {
-			t.Errorf("the empty face must carry the poll arm on the placeholder; got:\n%s", out)
+			t.Errorf("the empty face must carry the poll arm on its placeholder; got:\n%s", out)
+		}
+		if strings.Contains(out, "No jailed agent rounds") {
+			t.Errorf("the placeholder still names the old per-id walk:\n%s", out)
 		}
 	})
 
-	t.Run("a wider mismatch stays fetch-once", func(t *testing.T) {
+	t.Run("a round in flight renders its claimed transcript live", func(t *testing.T) {
 		h := newUIHarness(t)
 		useTaskLogDir(t)
-		dc := converter.GetDefaultDataConverter()
 		at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
 		h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
-			uiRow(t, "wf-wide", "run-wide", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at, nil),
+			uiRow(t, "wf-live", "run-live", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, at, nil),
 		}
-		// One finished section against three logged starts: not the
-		// one-behind transient — arming here would re-walk full history
-		// every tick forever.
-		h.fake.wfHistory["run-wide"] = cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
-			activities.AgentRunInput{Role: activities.RoleDev},
-			activities.AgentRunResult{Thinking: "wide reasoning", Text: "answer"})
-		writeTaskLogFile(t, "wf-wide",
-			startedLine(at.Format(time.RFC3339), "/wt"), exitedLine(at.Add(5*time.Minute).Format(time.RFC3339)),
-			startedLine(at.Add(10*time.Minute).Format(time.RFC3339), "/wt"), exitedLine(at.Add(15*time.Minute).Format(time.RFC3339)),
-			startedLine(at.Add(20*time.Minute).Format(time.RFC3339), "/wt"), exitedLine(at.Add(25*time.Minute).Format(time.RFC3339)))
+		// The round in flight: an unpaired started block, its ownership
+		// claim on record, and its transcript under the worktree it named —
+		// the claim is what lets the live face render the transcript at all.
+		t.Setenv("HOME", t.TempDir()) // the claim record resolves off the home
+		wt := t.TempDir()
+		writeTaskLogFile(t, "wf-live",
+			"=== "+at.Format(time.RFC3339)+" jailed claude round started: stage=dev worktree="+wt+" pgid=4242 (run run-live) ===")
+		plantClaims(t, wt, claimFor("ui-live", "claude", "dev", "run-liveffffffff", "",
+			at.Add(-time.Minute)))
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		seedClaudeTranscript(t, wt, "sess-live",
+			`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"live reasoning"},{"type":"text","text":"live answer"}]}}`,
+			at)
 
-		out := h.get(t, "/runs/wf-wide/cot")
-		if !strings.Contains(out, "=== round 1: dev (run run-wide) @") {
-			t.Errorf("the wide-mismatch box lost the tail-1 section:\n%s", out)
-		}
-		if strings.Contains(out, pollAttrs("wf-wide")) {
-			t.Errorf("a permanently-mismatched face must stay fetch-once:\n%s", out)
-		}
-	})
-
-	t.Run("a visibility miss keeps its degraded face fetch-once", func(t *testing.T) {
-		h := newUIHarness(t)
-		useTaskLogDir(t)
-		dc := converter.GetDefaultDataConverter()
-		at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
-		// Visibility answers nothing: the fallback walks the latest
-		// execution alone while the task log counts rounds across every
-		// execution — the mismatch never closes, so no arm even in the lag
-		// shape. The history rides the workflow-id key (the empty-run-id
-		// read), and its section carries no run attribution.
-		h.fake.wfHistory["wf-fall"] = cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
-			activities.AgentRunInput{Role: activities.RoleDev},
-			activities.AgentRunResult{Thinking: "fallback reasoning", Text: "answer"})
-		writeTaskLogFile(t, "wf-fall",
-			startedLine(at.Format(time.RFC3339), "/wt"), exitedLine(at.Add(5*time.Minute).Format(time.RFC3339)),
-			startedLine(at.Add(10*time.Minute).Format(time.RFC3339), "/wt"), exitedLine(at.Add(15*time.Minute).Format(time.RFC3339)))
-
-		out := h.get(t, "/runs/wf-fall/cot")
+		out := h.get(t, "/runs/wf-live/run-live/cot")
 		for _, want := range []string{
-			"=== round 1: dev @",
-			"fallback reasoning",
+			`<div ` + pollAttrs("wf-live", "run-live") + `>`,
+			"live reasoning",
 		} {
 			if !strings.Contains(out, want) {
-				t.Errorf("the fallback box lacks %q:\n%s", want, out)
+				t.Errorf("the live box lacks %q:\n%s", want, out)
 			}
 		}
-		if strings.Contains(out, pollAttrs("wf-fall")) {
-			t.Errorf("the visibility-miss face must stay fetch-once — its lag never closes:\n%s", out)
+		for _, absent := range []string{"=== round", "in-flight round (", "round in flight ("} {
+			if strings.Contains(out, absent) {
+				t.Errorf("the live face must render bare text (%q present):\n%s", absent, out)
+			}
 		}
 	})
 }
@@ -1705,7 +1522,7 @@ func TestUIPolledPageFaces(t *testing.T) {
 	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
 		uiRow(t, "listq-live", "run-live", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, started, nil),
 	}
-	h.fake.wfHistory["listq-live"] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-live"] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "", Flow: "feature-dev"}),
 	}
 	h.fake.describes["listq-live"] = &workflowservice.DescribeWorkflowExecutionResponse{
@@ -1718,7 +1535,7 @@ func TestUIPolledPageFaces(t *testing.T) {
 	}
 	index := h.get(t, "/workers")
 	runs := h.get(t, "/runs")
-	detail := h.get(t, "/runs/listq-live")
+	detail := h.get(t, "/runs/listq-live/run-live")
 
 	t.Run("background tabs stop polling", func(t *testing.T) {
 		if i := strings.Index(index, `id="wlist" hx-get="/workers/rows" hx-trigger="every 5s [!document.hidden]"`); i < 0 {
@@ -2086,8 +1903,8 @@ func TestUISubmitNew(t *testing.T) {
 		form.Set("agent", "pi")
 		form.Set("prefix", "px/")
 		out := h.postForm(t, "/new", form)
-		if !strings.Contains(out, "Task submitted to") || !strings.Contains(out, `/runs/listq-iss1`) {
-			t.Fatalf("submit panel = %q, want the confirmation naming the run", out)
+		if !strings.Contains(out, "Task submitted to") || !strings.Contains(out, `/runs/listq-iss1/run-1`) {
+			t.Fatalf("submit panel = %q, want the confirmation naming the dispatched execution", out)
 		}
 		if len(h.fake.starts) != 1 {
 			t.Fatalf("the fake served %d starts, want 1", len(h.fake.starts))
@@ -2264,7 +2081,7 @@ func TestLandingPageServesTheRunsFeed(t *testing.T) {
 	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
 		uiRow(t, "listq-live", "run-live", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, started, nil),
 	}
-	h.fake.wfHistory["listq-live"] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-live"] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "", Flow: "feature-dev"}),
 	}
 
@@ -2285,35 +2102,42 @@ func TestLandingPageServesTheRunsFeed(t *testing.T) {
 }
 
 // TestRunsFeedCarriesTheLastCoTCell pins the runs table's time-since-last-
-// CoT column: a run whose task log carries an exited round renders that
-// round's age in the cell, computed from the log's own round-exit stamps —
-// the same grammar `daedalus log` parses — so the operator sees staleness
-// without opening the log.
+// CoT column: the row's own LastActivityAt attribute — the stamp the
+// cot-progress signal advances as the API last outputted CoT — rendered as
+// a relative age, and the dash before the attribute exists (relTime renders
+// the zero time as a dash). The task log plays no part: the cell is
+// per-execution from visibility alone.
 func TestRunsFeedCarriesTheLastCoTCell(t *testing.T) {
 	h := newUIHarness(t)
-	useTaskLogDir(t)
 	started := time.Now().Add(-time.Hour)
-	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
-		uiRow(t, "listq-live", "run-live", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, started, nil),
+	attrs := func(at time.Time) *commonpb.SearchAttributes {
+		payload, err := converter.GetDefaultDataConverter().ToPayload(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{
+			"LastActivityAt": payload,
+		}}
 	}
-	h.fake.wfHistory["listq-live"] = []*historypb.HistoryEvent{
-		uiStartedEvent(t, workflows.PipelineInput{IssueID: "42", RepoPath: "", Flow: "feature-dev"}),
-	}
+	fresh := uiRow(t, "listq-live", "run-live", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, started, nil)
+	fresh.SearchAttributes = attrs(time.Now().Add(-5 * time.Minute))
+	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{fresh}
 
 	runs := h.get(t, "/runs")
 	if !strings.Contains(runs, "<th scope=\"col\">Last CoT</th>") {
 		t.Errorf("the runs table lost the Last CoT column:\n%s", runs)
 	}
-	if !strings.Contains(runs, ">-<") && !strings.Contains(runs, ">-</td>") {
-		t.Errorf("a run with no log renders the dash cell; got:\n%s", runs)
+	if !strings.Contains(runs, "5m ago") {
+		t.Errorf("the Last CoT cell does not render the attribute's age:\n%s", runs)
 	}
 
-	stamp := time.Now().Add(-5 * time.Minute).Format(time.RFC3339)
-	writeTaskLogFile(t, "listq-live",
-		"=== "+stamp+" jailed claude round exited after 1m0s (run run-live-) ===")
-	runs = h.get(t, "/runs")
-	if !strings.Contains(runs, "5m ago") {
-		t.Errorf("the Last CoT cell does not render the newest exited round's age:\n%s", runs)
+	// A run the attribute never stamped reads the dash.
+	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{
+		uiRow(t, "listq-old", "run-old", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, started, nil),
+	}
+	runs = h.get(t, "/runs/rows")
+	if !strings.Contains(runs, `data-th="Last CoT">-</td>`) && !strings.Contains(runs, ">-<") {
+		t.Errorf("a run with no LastActivityAt renders the dash cell; got:\n%s", runs)
 	}
 }
 
@@ -2342,13 +2166,13 @@ func TestUIRunDetailReadsRenamedAgentRounds(t *testing.T) {
 		},
 	}
 	at := time.Now().Add(-30 * time.Minute)
-	h.fake.wfHistory[id] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-3"] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "3", RepoPath: "", Flow: "feature-dev"}),
 		uiScheduled(t, 4, at, "RunJailedAgentActivity", activities.AgentRunInput{Agent: "hands", Role: activities.RoleDev}),
 		completedEvent(t, 4, at.Add(time.Minute), activities.AgentRunResult{Usage: activities.Usage{InputTokens: 30, OutputTokens: 7, CostUSD: 0.3}}),
 	}
 
-	out := h.get(t, "/runs/"+id)
+	out := h.get(t, "/runs/"+id+"/run-3")
 	for _, want := range []string{"implement", "hands", ">30</td>", ">7</td>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("detail page lacks %q", want)

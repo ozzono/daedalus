@@ -398,6 +398,27 @@ func TestSessionTranscriptFor(t *testing.T) {
 		}
 	})
 
+	t.Run("hands resolves its mirrored stream file", func(t *testing.T) {
+		// The mirror dir hangs off the worktree alone (the scratch store)
+		// — no home is consulted.
+		wt := t.TempDir()
+		mirror := filepath.Join(HandsSessionsDir(wt), "sess-hands.txt")
+		if err := os.MkdirAll(filepath.Dir(mirror), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(mirror, []byte("the mirrored prose"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		path, mtime, ok := SessionTranscriptFor("hands", wt, "sess-hands")
+		if !ok || path != mirror || mtime.IsZero() {
+			t.Errorf("SessionTranscriptFor = (%q, %v, %v), want the mirror %q with a stamp", path, mtime, ok, mirror)
+		}
+		if _, _, ok := SessionTranscriptFor("hands", wt, "sess-gone"); ok {
+			t.Error("a session hands holds no mirror for answered, want not-ok")
+		}
+	})
+
 	t.Run("codex resolves its rollout by id alone", func(t *testing.T) {
 		fakeHome(t)
 		cxHome := fakeCodexHome(t)
@@ -888,22 +909,25 @@ func encodeRecord(t *testing.T, cr metricsrelay.CapturedRound) string {
 }
 
 // TestLatestCaptureAt pins the cot-progress loop's relay stamp: the run's
-// task key (the scrubbed workflow id) names the lookup, a record answers
-// its stamp, and every degraded shape — no identity, no relay root, an
-// unreachable relay, a non-200, an undecodable body, a stamp-less record —
-// reports not-ok rather than an error, so the caller falls back to the
-// transcript stamp.
+// task key (the scrubbed workflow id) names the lookup and the run id
+// narrows it to this execution — a concurrent same-id execution's capture
+// can advance nothing here — a record answers its stamp, and every
+// degraded shape — no identity, no relay root, an unreachable relay, a
+// non-200, an undecodable body, a stamp-less record — reports not-ok
+// rather than an error, so the caller falls back to the transcript stamp.
 func TestLatestCaptureAt(t *testing.T) {
 	at := claimBase.Add(45 * time.Minute)
 	body := encodeRecord(t, metricsrelay.CapturedRound{At: at, Response: "words"})
 
 	t.Run("the run's scrubbed task answers with its stamp", func(t *testing.T) {
 		gotTask := make(chan string, 1)
-		var gotWF string
+		gotRun := make(chan string, 1)
+		var gotWF, gotRunID string
 		var gotAt time.Time
 		ok := false
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotTask <- r.URL.Query().Get("task")
+			gotRun <- r.URL.Query().Get("run")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(body))
 		}))
@@ -913,6 +937,7 @@ func TestLatestCaptureAt(t *testing.T) {
 		inActivityEnv(t, func(ctx context.Context) error {
 			info := activity.GetInfo(ctx)
 			gotWF = info.WorkflowExecution.ID
+			gotRunID = info.WorkflowExecution.RunID
 			gotAt, ok = latestCaptureAt(ctx)
 			return nil
 		})
@@ -923,6 +948,14 @@ func TestLatestCaptureAt(t *testing.T) {
 		case task := <-gotTask:
 			if want := AttributionScrub.Replace(gotWF); task != want {
 				t.Errorf("task param = %q, want the scrubbed workflow id %q", task, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("the relay never answered the capture lookup")
+		}
+		select {
+		case run := <-gotRun:
+			if run != gotRunID {
+				t.Errorf("run param = %q, want this execution's run id %q", run, gotRunID)
 			}
 		case <-time.After(2 * time.Second):
 			t.Error("the relay never answered the capture lookup")
