@@ -1516,7 +1516,7 @@ func isAgentKilled(err error) bool {
 // stream's terminal failed event, class "stuck"). Same boundary note as
 // isAPIExhaustion: the sentinel travels as error text, so a substring
 // match carries it. The genuine classification is structured (the
-// activities' handsStuck reads the stream's class field under the
+// activities' handsWatchdogStuck reads the stream's class field under the
 // hands-only gate), but this match runs on the composed error string and
 // the sibling wraps embed round output verbatim — the generic death path
 // carries stdout+stderr, the exhaustion wraps the same — so a round of
@@ -1531,13 +1531,27 @@ func isAgentStuck(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAgentStuck.Error())
 }
 
+// isAgentDetached reports whether err is the activities'
+// ErrAgentDetached — a hands round whose riding activity stopped (a worker
+// restart's context cancel, or the worker's own stop) while the round ran
+// on under its worktree serve daemon. Same boundary note as isAgentStuck:
+// the sentinel travels as error text, so a substring match carries it —
+// and it is machine-derived in the worker (the ride's disconnect outcome),
+// never output text an agent could plant. The workflow parks on it (D1,
+// detach-default): the round is never re-run while the daemon may still be
+// driving it, and `daedalus continue` resumes from the preserved tree.
+func isAgentDetached(err error) bool {
+	return err != nil && strings.Contains(err.Error(), activities.ErrAgentDetached.Error())
+}
+
 // isAgentNoDelivery reports whether err is the activities'
 // ErrAgentNoDelivery — a jailed hands round the harness killed on its
 // deliver contract (its structured stream's terminal failed event, class
 // "no-delivery"). Same boundary note as isAgentStuck: the genuine
-// classification is structured (the activities' handsNoDelivery reads the
-// stream's class field under the hands-only gate), but this match runs on
-// the composed error string and the sibling wraps embed round output —
+// classification is structured (the activities' handsWatchdogNoDeliver
+// reads the stream's class field under the hands-only gate), but this
+// match runs on the composed error string and the sibling wraps embed
+// round output —
 // though only the no-delivery wrap embeds the labeled salvage envelope,
 // and a planted envelope merely shapes what a salvage-armed caller feeds
 // its parser, never the classification itself. ponytail: the sentinel

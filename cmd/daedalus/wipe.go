@@ -181,6 +181,12 @@ func wipePipeline(cfg config.Config, workflowID string, yes bool) error {
 	}
 
 	fmt.Printf("Erasing:\n")
+	// The hands serve daemon, if one survives (a crashed run's cleanup never
+	// ran): SIGTERM → SIGKILL by the record, orphan sweep on a record miss —
+	// before the worktree removal, so the daemon's mounts and socket go with
+	// a stopped daemon rather than a live one.
+	handsStopped, handsErr := activities.StopHandsServeDaemon(worktree)
+	erase("hands daemon", handsStopped, handsErr)
 	// The worktree, plus the target repo's .git/worktrees/ admin metadata —
 	// `worktree remove --force` for a registered tree, `worktree prune` so
 	// a stale registration (a crashed run's) is cleaned too, and a plain

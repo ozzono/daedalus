@@ -274,6 +274,17 @@ type handsEvent struct {
 		// they sit directly on this struct below.
 		Payload json.RawMessage `json:"payload"`
 
+		// Call is kind "tool_call"'s payload face — the invoked tool's
+		// name and its raw arguments object ({"call":{"name":...,
+		// "args":{...}}}, probe-settled), captured at decode so the
+		// frame-domain salvage (handsStrandedText on the serve ride's
+		// frames) never needs the raw line the one-shot scrape
+		// re-unmarshaled. The re-encode round-trips it unchanged.
+		Call struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
+		} `json:"call"`
+
 		InputTokens      int64   `json:"input_tokens"`
 		OutputTokens     int64   `json:"output_tokens"`
 		CacheReadTokens  int64   `json:"cache_read_tokens"`
@@ -510,7 +521,8 @@ func parseRoundOutput(agent, stdout string) (thinking, text, session string, usa
 // drop alike, emits no failed event at all; a refused connection or an
 // exhausted-retry 500 surfaces as class retriable; the other observed
 // classes are round-level — "no-delivery" and "delivery-invalid"
-// (handsNoDelivery), the loop guard (handsStuck), and "terminal", a
+// (handsWatchdogNoDeliver), the loop guard (handsWatchdogStuck), and
+// "terminal", a
 // response hands could not use — and stay off the api-error report). One rider reclassifies at this
 // boundary: a non-retriable failed event whose reason carries a transient
 // provider serving signature (transientProviderReason) reports anyway —
@@ -751,7 +763,23 @@ func authConfigRejection(reason string) bool {
 	return false
 }
 
-// handsStuck reports a hands round's structured stream declaring its own
+// handsEventsFromStream decodes a hands event stream — one json event per
+// line, the shape `hands round --format json` prints and the serve socket
+// re-delivers as replayed event frames — into its events. Undecodable lines
+// are skipped (the parsers' standing tolerance).
+func handsEventsFromStream(stream string) []handsEvent {
+	var events []handsEvent
+	for line := range strings.SplitSeq(stream, "\n") {
+		var e handsEvent
+		if json.Unmarshal([]byte(line), &e) != nil {
+			continue
+		}
+		events = append(events, e)
+	}
+	return events
+}
+
+// handsWatchdogStuck reports a hands round's event stream declaring its own
 // death stuck, "" when none: the failed event carrying class "stuck" —
 // hands's watchdog verdict that the round went silent, zero wire events
 // for its whole silence window (prompt-prefill time included), with the
@@ -765,15 +793,13 @@ func authConfigRejection(reason string) bool {
 // totality reason: a failed event is stream-terminal (the process exits
 // right after it), so no later clean event can exist to clear it. Every
 // other class stays untracked here: retriable belongs to agentAPIError,
-// no-delivery and delivery-invalid to handsNoDelivery, the rest to the
-// generic failure path.
-func handsStuck(stdout string) string {
+// no-delivery and delivery-invalid to handsWatchdogNoDeliver, the rest to
+// the generic failure path. Consumes decoded events — the serve-socket
+// ride's frames land here directly; the stdout form is the one-shot
+// scrape's adapter.
+func handsWatchdogStuck(events []handsEvent) string {
 	reason := ""
-	for line := range strings.SplitSeq(stdout, "\n") {
-		var e handsEvent
-		if json.Unmarshal([]byte(line), &e) != nil {
-			continue
-		}
+	for _, e := range events {
 		if e.Kind == "failed" && e.Payload.Class == "stuck" {
 			reason = "class stuck: " + e.Payload.Reason
 		}
@@ -781,11 +807,19 @@ func handsStuck(stdout string) string {
 	return reason
 }
 
-// handsNoDelivery is handsStuck for the deliver contract's watchdog
-// family: the failed event carrying class "no-delivery" — hands's verdict
-// that every model turn completed but none ended in the forced delivery
-// tool call, so its no-tool-call strike budget killed the round with the
-// turns' prose stranded in the stream (the strike count rides the
+// handsStuck is handsWatchdogStuck over a captured stdout stream — the
+// retired one-shot scrape's adapter. It has no production caller (the
+// serve ride consumes handsWatchdogStuck on decoded frames); the stdout
+// form stays only as the face the classification pins hold in place.
+func handsStuck(stdout string) string {
+	return handsWatchdogStuck(handsEventsFromStream(stdout))
+}
+
+// handsWatchdogNoDeliver is handsWatchdogStuck for the deliver contract's
+// watchdog family: the failed event carrying class "no-delivery" — hands's
+// verdict that every model turn completed but none ended in the forced
+// delivery tool call, so its no-tool-call strike budget killed the round
+// with the turns' prose stranded in the stream (the strike count rides the
 // reason) — or the same family's schema-refusal face, class
 // "delivery-invalid": the delivery came but violated the deliver
 // contract's schema, and the second refusal is terminal (live-proven
@@ -797,18 +831,16 @@ func handsStuck(stdout string) string {
 // consumer fires) with the same composite, "class <matched class>:
 // <reason>", the matched class named verbatim so the logs stay truthful.
 // Same parse-from-the-class-field shape, same last-wins totality argument
-// as handsStuck — a failed event is stream-terminal, so nothing can clear
-// it. The classes are mutually exclusive (one class per terminal event),
-// so a stream can never hit both parsers. Every other class stays
-// untracked here: stuck belongs to handsStuck, retriable to
-// agentAPIError, the rest to the generic failure path.
-func handsNoDelivery(stdout string) string {
+// as handsWatchdogStuck — a failed event is stream-terminal, so nothing
+// can clear it. The classes are mutually exclusive (one class per
+// terminal event), so a stream can never hit both parsers. Every other
+// class stays untracked here: stuck belongs to handsWatchdogStuck,
+// retriable to agentAPIError, the rest to the generic failure path.
+// Consumes decoded events — the serve-socket ride's frames land here
+// directly; the stdout form is the one-shot scrape's adapter.
+func handsWatchdogNoDeliver(events []handsEvent) string {
 	reason := ""
-	for line := range strings.SplitSeq(stdout, "\n") {
-		var e handsEvent
-		if json.Unmarshal([]byte(line), &e) != nil {
-			continue
-		}
+	for _, e := range events {
 		if e.Kind == "failed" && (e.Payload.Class == "no-delivery" || e.Payload.Class == "delivery-invalid") {
 			reason = "class " + e.Payload.Class + ": " + e.Payload.Reason
 		}
@@ -816,7 +848,16 @@ func handsNoDelivery(stdout string) string {
 	return reason
 }
 
-// handsTextEvents returns the text of a hands round's last substantive
+// handsNoDelivery is handsWatchdogNoDeliver over a captured stdout stream
+// — the retired one-shot scrape's adapter. It has no production caller
+// (the serve ride consumes handsWatchdogNoDeliver on decoded frames); the
+// stdout form stays only as the face the classification pins hold in
+// place.
+func handsNoDelivery(stdout string) string {
+	return handsWatchdogNoDeliver(handsEventsFromStream(stdout))
+}
+
+// handsStrandedText returns the text of a hands round's last substantive
 // output — the prose the deliver contract refused, which survives only in
 // the stream when the kill lands before any accepted delivery (the
 // stranded plan or review a salvage feeds onward; parseHandsStream never
@@ -839,14 +880,11 @@ func handsNoDelivery(stdout string) string {
 // park, never to a wrong plan). Turn-level events are the observed grain
 // (the live kill rode its full plan as whole per-turn events); a
 // per-delta emitter would degrade to a fragment, which spends the parse
-// round's re-ask rather than fabricating a plan.
-func handsTextEvents(stdout string) string {
+// round's re-ask rather than fabricating a plan. Consumes decoded events
+// — the serve-socket ride's frames land here directly.
+func handsStrandedText(events []handsEvent) string {
 	text := ""
-	for line := range strings.SplitSeq(stdout, "\n") {
-		var e handsEvent
-		if json.Unmarshal([]byte(line), &e) != nil {
-			continue
-		}
+	for _, e := range events {
 		var candidate string
 		switch e.Kind {
 		case "text":
@@ -870,18 +908,9 @@ func handsTextEvents(stdout string) string {
 			}
 		case "tool_call":
 			// A refused delivery is salvage prose only when it is the
-			// forced deliver tool's call. The call rides flat on the
-			// payload object ({"kind":"tool_call","payload":{"call":
-			// {...}}}, probe-settled), not under a nested payload key,
-			// so the raw payload bytes come from a re-unmarshal of the
-			// line — the typed struct has no RawMessage at this level.
-			var envelope struct {
-				Payload json.RawMessage `json:"payload"`
-			}
-			var tc handsToolCall
-			if json.Unmarshal([]byte(line), &envelope) != nil ||
-				json.Unmarshal(envelope.Payload, &tc) != nil ||
-				tc.Call.Name != "deliver" {
+			// forced deliver tool's call — captured at decode on the
+			// payload (probe-settled flat shape).
+			if e.Payload.Call.Name != "deliver" {
 				continue
 			}
 			// Content-only decode: the refused args can carry
@@ -892,7 +921,7 @@ func handsTextEvents(stdout string) string {
 			var d struct {
 				Content string `json:"content"`
 			}
-			if json.Unmarshal(tc.Call.Args, &d) == nil {
+			if json.Unmarshal(e.Payload.Call.Args, &d) == nil {
 				candidate = d.Content
 			}
 		default:
@@ -904,6 +933,14 @@ func handsTextEvents(stdout string) string {
 		}
 	}
 	return text
+}
+
+// handsTextEvents is handsStrandedText over a captured stdout stream — the
+// retired one-shot scrape's adapter. It has no production caller (the
+// serve ride consumes handsStrandedText on decoded frames); the stdout
+// form stays only as the face the classification pins hold in place.
+func handsTextEvents(stdout string) string {
+	return handsStrandedText(handsEventsFromStream(stdout))
 }
 
 // toolLoopThreshold is the consecutive-identical-call count at which a pi

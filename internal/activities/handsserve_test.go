@@ -1,0 +1,1262 @@
+package activities
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// ---- The fake hands serve daemon -----------------------------------------
+//
+// hands rounds no longer run as one-shot jailed processes: they ride a
+// per-worktree serve daemon over a websocket unix socket. The tests speak
+// the pinned wire shapes to a fake daemon, never a hands build — the same
+// posture the parsers' tests take. Two pieces:
+//
+//   - stubHandsServeDaemon installs a stubbed `ai-jail` whose body is the
+//     test binary re-exec'd as the daemon (TestHandsServeHelperProcess):
+//     it binds the worktree's socket path, logs every caller frame it
+//     receives to a transport log the test pins, and plays one script per
+//     attached ride. Running it through the real spawn path pins the
+//     daemon's jail argv, the pid record, the socket probe, and reuse.
+//   - startFakeServe is an in-process fake for the ride loop alone: no
+//     spawn, no records — dial the socket directly and run
+//     rideHandsServeRound against scripted frames.
+
+// TestHandsServeHelperProcess is the daemon body the stubbed ai-jail
+// execs. It is a helper process, never a test the suite runs for its own
+// assertions: without the activation env the stub sets, it skips.
+func TestHandsServeHelperProcess(t *testing.T) {
+	if os.Getenv(daemonHelperEnv) == "" {
+		t.Skip("hands serve daemon helper process")
+	}
+	runHandsServeHelper(t)
+}
+
+// TestHandsServeDummyProcess is the dummy body the process-liveness tests
+// re-exec: a live child whose /proc cmdline the test controls, blocking
+// until signaled. It is a helper process, never a test the suite runs for
+// its own assertions: without the activation env the spawner sets, it
+// skips.
+func TestHandsServeDummyProcess(t *testing.T) {
+	if os.Getenv(dummyProcEnv) == "" {
+		t.Skip("hands serve dummy process body")
+	}
+	select {}
+}
+
+// dummyProcEnv activates the re-exec'd dummy body.
+const dummyProcEnv = "DAEDALUS_TEST_HANDS_DUMMY"
+
+// daemonHelperEnv activates the re-exec'd daemon helper. The stub script
+// sets it explicitly at exec time: the round-env allow-list gate strips it
+// from the spawn env, exactly like stubBin's STUB_LOG.
+const daemonHelperEnv = "DAEDALUS_TEST_HANDS_SERVE"
+
+// daemonScriptEnv / daemonTransportEnv carry the script file and the
+// transport log into the helper, set alongside the activation env.
+const (
+	daemonScriptEnv    = "DAEDALUS_TEST_HANDS_SERVE_SCRIPT"
+	daemonTransportEnv = "DAEDALUS_TEST_HANDS_SERVE_LOG"
+)
+
+// handsServeStep is one scripted daemon move. Exactly one field drives:
+// Event emits {"op":"event","event":<raw>} verbatim — the tests author the
+// raw event bytes, so the wire shapes stay pinned by the scripts, never by
+// the helper's own typing; Close drops the connection without a close
+// handshake (the death face); Hang blocks forever (a ride that never ends
+// — the detach face); SleepMS parks before the next step.
+type handsServeStep struct {
+	Event   json.RawMessage `json:"event,omitempty"`
+	Close   bool            `json:"close,omitempty"`
+	Hang    bool            `json:"hang,omitempty"`
+	SleepMS int             `json:"sleep_ms,omitempty"`
+}
+
+// handsServeRound is one scripted ride: the steps to play for an attach
+// whose round id carries the entry's leg tag. The tags matter because one
+// test can ride more than one daemon process: a failover leg whose egress
+// grants differ recycles the worktree daemon, and the recycled spawn
+// plays its own entry, not the next one.
+type handsServeRound struct {
+	Tag   string           `json:"tag,omitempty"`
+	Steps []handsServeStep `json:"steps,omitempty"`
+}
+
+// handsServeScript is one daemon-stub playbook: every process spawned
+// from it starts with the entries unconsumed, and each attach consumes
+// the first unclaimed entry its round id's longest matching tag names.
+type handsServeScript struct {
+	Rounds []handsServeRound `json:"rounds"`
+}
+
+// handsServeScriptOf composes a playbook.
+func handsServeScriptOf(rounds ...handsServeRound) handsServeScript {
+	return handsServeScript{Rounds: rounds}
+}
+
+// round composes an untagged entry — the next ride in order plays it.
+func round(steps ...handsServeStep) handsServeRound {
+	return handsServeRound{Steps: steps}
+}
+
+// roundTagged composes one leg-tagged entry: it plays for an attach whose
+// round id carries the tag ("−fb" failover leg, "−r" evicted-recovery
+// retry), preferred over untagged entries by the longest-suffix match.
+func roundTagged(tag string, steps ...handsServeStep) handsServeRound {
+	return handsServeRound{Tag: tag, Steps: steps}
+}
+
+// pickServeRound selects the entry an attach rides: the unconsumed entry
+// whose tag is the longest suffix of the round id, earliest first.
+func pickServeRound(rounds []handsServeRound, consumed []bool, roundID string) int {
+	best := -1
+	bestLen := -1
+	for i, r := range rounds {
+		if consumed[i] || !strings.HasSuffix(roundID, r.Tag) || len(r.Tag) <= bestLen {
+			continue
+		}
+		best = i
+		bestLen = len(r.Tag)
+	}
+	return best
+}
+
+// stubHandsServeDaemon installs the stubbed ai-jail that serves as the
+// worktree's hands serve daemon and returns the transport log path. The
+// preamble is stubBin's (the jail argv lands in the invocation log the way
+// the one-shot rounds' argv did); the body execs the test binary in daemon
+// mode with the jail's own argv trailing — "-- hands serve" stays the
+// cmdline tail the pid checks identify. The activation env travels in the
+// exec line itself, immune to the spawn's round-env allow-list.
+func stubHandsServeDaemon(t *testing.T, script handsServeScript) string {
+	t.Helper()
+	scriptPath := filepath.Join(t.TempDir(), "script.json")
+	data, err := json.Marshal(script)
+	if err != nil {
+		t.Fatalf("marshal daemon script: %v", err)
+	}
+	if err := os.WriteFile(scriptPath, data, 0o600); err != nil {
+		t.Fatalf("write daemon script: %v", err)
+	}
+	transport := filepath.Join(t.TempDir(), "transport.jsonl")
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test binary: %v", err)
+	}
+	body := fmt.Sprintf("%s=1 %s=%s %s=%s exec %s -test.run '^TestHandsServeHelperProcess$' -- \"$@\"",
+		daemonHelperEnv,
+		daemonScriptEnv, strconv.Quote(scriptPath),
+		daemonTransportEnv, strconv.Quote(transport),
+		strconv.Quote(bin))
+	stubBin(t, "ai-jail", body)
+	return transport
+}
+
+// runHandsServeHelper is the daemon body: bind the socket path derived
+// from the cwd (the spawn sets cmd.Dir to the worktree), log every caller
+// frame, play the script of the n-th attach.
+func runHandsServeHelper(t *testing.T) {
+	data, err := os.ReadFile(os.Getenv(daemonScriptEnv))
+	if err != nil {
+		t.Fatalf("read daemon script: %v", err)
+	}
+	var script handsServeScript
+	if err := json.Unmarshal(data, &script); err != nil {
+		t.Fatalf("decode daemon script: %v", err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("daemon cwd: %v", err)
+	}
+	socket := handsServeSocketPath(wd)
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		t.Fatalf("daemon state dir: %v", err)
+	}
+	// A dead predecessor's socket file must not block the bind — the same
+	// posture a real daemon's boot takes.
+	_ = os.Remove(socket)
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatalf("bind daemon socket %s: %v", socket, err)
+	}
+
+	var mu sync.Mutex
+	consumed := make([]bool, len(script.Rounds))
+	logf := func(f handsServeFrame) {
+		line, err := json.Marshal(f)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		file, err := os.OpenFile(os.Getenv(daemonTransportEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+		defer file.Close()
+		_, _ = file.Write(append(line, '\n'))
+	}
+
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var f handsServeFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				continue
+			}
+			logf(f)
+			if f.Op == "attach" {
+				mu.Lock()
+				n := pickServeRound(script.Rounds, consumed, f.RoundID)
+				if n >= 0 {
+					consumed[n] = true
+				}
+				mu.Unlock()
+				if n >= 0 {
+					playServeSteps(conn, ctx, script.Rounds[n].Steps)
+				}
+			}
+		}
+	})}
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		t.Logf("hands serve helper exited: %v", err)
+	}
+	// The daemon only ever ends by its owner's signal; reaching here
+	// uninvited is a harness failure shape, not a scripted one.
+	os.Exit(0)
+}
+
+// playServeSteps plays one round's script on an accepted daemon-side
+// connection, shared by both fakes.
+func playServeSteps(conn *websocket.Conn, ctx context.Context, steps []handsServeStep) {
+	for _, st := range steps {
+		switch {
+		case st.Event != nil:
+			env, _ := json.Marshal(handsServeEnvelope{Op: "event"})
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(env, &m); err != nil {
+				return
+			}
+			m["event"] = st.Event
+			out, _ := json.Marshal(m)
+			_ = conn.Write(ctx, websocket.MessageText, out)
+		case st.Close:
+			conn.CloseNow()
+			return
+		case st.Hang:
+			select {}
+		case st.SleepMS > 0:
+			time.Sleep(time.Duration(st.SleepMS) * time.Millisecond)
+		}
+	}
+}
+
+// ---- event builders --------------------------------------------------------
+
+// serveEvent is the raw event json a script step emits: one line of
+// hands's own protocol, authored by the test.
+type serveEvent string
+
+func (e serveEvent) step() handsServeStep {
+	return handsServeStep{Event: json.RawMessage(e)}
+}
+
+func serveStarted(seq int, session string) serveEvent {
+	return serveEvent(fmt.Sprintf(`{"round_id":"r-1","seq":%d,"kind":"started","payload":{"session":%q}}`, seq, session))
+}
+
+func serveText(seq int, text string) serveEvent {
+	return serveEvent(fmt.Sprintf(`{"round_id":"r-1","seq":%d,"kind":"text","payload":{"text":%q}}`, seq, text))
+}
+
+func serveUsage(seq int) serveEvent {
+	return serveUsageFigures(seq, 10, 2, 0.01)
+}
+
+func serveUsageFigures(seq int, in, out int64, cost float64) serveEvent {
+	return serveEvent(fmt.Sprintf(`{"round_id":"r-1","seq":%d,"kind":"usage","payload":{"input_tokens":%d,"output_tokens":%d,"cost_dollars":%v}}`, seq, in, out, cost))
+}
+
+func serveDelivered(seq int, summary string) serveEvent {
+	return serveEvent(fmt.Sprintf(`{"round_id":"r-1","seq":%d,"kind":"delivered","payload":{"payload":{"summary":%q,"files_changed":["a.go"]}}}`, seq, summary))
+}
+
+func serveFailed(seq int, class, reason string) serveEvent {
+	return serveEvent(fmt.Sprintf(`{"round_id":"r-1","seq":%d,"kind":"failed","payload":{"class":%q,"reason":%q}}`, seq, class, reason))
+}
+
+// serveReject builds the connection-local reject face: seq -1, class
+// terminal, the daemon's message in the reason.
+func serveReject(reason string) serveEvent {
+	return serveEvent(fmt.Sprintf(`{"round_id":"","seq":-1,"kind":"failed","payload":{"class":"terminal","reason":%q}}`, reason))
+}
+
+// ---- transport log ---------------------------------------------------------
+
+// readServeTransport parses the daemon's transport log: every caller frame
+// it received, in order. The typed round-trip pins handsServeFrame's wire
+// shape — an omitted after_seq stays omitted (the nil pointer), -1 stays
+// -1.
+func readServeTransport(t *testing.T, log string) []handsServeFrame {
+	t.Helper()
+	data, err := os.ReadFile(log)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		t.Fatalf("read transport log %s: %v", log, err)
+	}
+	var frames []handsServeFrame
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var f handsServeFrame
+		if err := json.Unmarshal([]byte(line), &f); err != nil {
+			t.Fatalf("decode transport frame %q: %v", line, err)
+		}
+		frames = append(frames, f)
+	}
+	return frames
+}
+
+// waitForTransportFrames polls the transport log until it holds n frames —
+// the deterministic barrier for a cancel that must land mid-ride (after
+// the handshake is on the daemon's side, while the ride waits in select).
+func waitForTransportFrames(t *testing.T, log string, n int) []handsServeFrame {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if frames := readServeTransport(t, log); len(frames) >= n {
+			return frames
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("transport log %s never reached %d frames", log, n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// ---- the in-process ride fake ----------------------------------------------
+
+// fakeServeDaemon serves the pinned wire shapes in-process for the ride
+// loop's tests: no spawn, no pid record — the test dials the socket and
+// rides scripted frames. Attached closes the first time a ride's attach
+// frame lands on the daemon side, so a test can cancel while the ride
+// waits in select.
+type fakeServeDaemon struct {
+	socket   string
+	attached chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	consumed []bool
+	script   []handsServeRound
+}
+
+func startFakeServe(t *testing.T, script ...[]handsServeStep) *fakeServeDaemon {
+	t.Helper()
+	socket := filepath.Join(t.TempDir(), "hands.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatalf("bind fake daemon socket: %v", err)
+	}
+	var rounds []handsServeRound
+	for _, steps := range script {
+		rounds = append(rounds, handsServeRound{Steps: steps})
+	}
+	d := &fakeServeDaemon{socket: socket, attached: make(chan struct{}), script: rounds, consumed: make([]bool, len(rounds))}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var f handsServeFrame
+			if err := json.Unmarshal(data, &f); err != nil {
+				continue
+			}
+			if f.Op == "attach" {
+				d.once.Do(func() { close(d.attached) })
+				d.mu.Lock()
+				n := pickServeRound(d.script, d.consumed, f.RoundID)
+				if n >= 0 {
+					d.consumed[n] = true
+				}
+				d.mu.Unlock()
+				if n >= 0 {
+					playServeSteps(conn, ctx, d.script[n].Steps)
+				}
+			}
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { srv.Close() })
+	return d
+}
+
+// ---- dummy process helper --------------------------------------------------
+
+// shortGitRepo is gitRepo rooted at a deliberately short temp path: the
+// daemon's socket nests four dirs deep under the worktree
+// (<wt>/.daedalus-hands/.config/hands/hands.sock), and a unix socket path
+// dies past the 108-byte sun_path limit — t.TempDir() under a subtest's
+// long name sails right past it, while the production worktree paths
+// (/home/.../worktrees/<queue>/<issue>) stay far under.
+func shortGitRepo(t *testing.T) string {
+	t.Helper()
+	base, err := os.MkdirTemp("", "hs")
+	if err != nil {
+		t.Fatalf("mkdir short base: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	if out, err := exec.Command("git", "-C", base, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	return base
+}
+
+// dummyProc is a live child whose /proc cmdline the tests control: the
+// test binary re-exec'd with the tokens appended after the go-test flags —
+// "hands serve" for a daemon-shaped cmdline, the worktree path for a
+// sweep-shaped one. Every kill/stop/sweep face needs a real, killable,
+// identifiable process; there is no honest way to fake /proc in-process.
+type dummyProc struct {
+	pid    int
+	done   chan struct{}
+	killed bool
+}
+
+func (d *dummyProc) cmdline() []string {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", d.pid))
+	if err != nil {
+		return nil
+	}
+	return strings.Split(string(bytes.TrimRight(data, "\x00")), "\x00")
+}
+
+func (d *dummyProc) kill(t *testing.T) {
+	t.Helper()
+	if d.killed {
+		return
+	}
+	d.killed = true
+	_ = syscall.Kill(d.pid, syscall.SIGKILL)
+	select {
+	case <-d.done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("dummy pid %d ignored SIGKILL", d.pid)
+	}
+}
+
+// startDummyProcess starts the re-exec'd dummy and arms its cleanup.
+func startDummyProcess(t *testing.T, args ...string) *dummyProc {
+	t.Helper()
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test binary: %v", err)
+	}
+	argv := append([]string{"-test.run", "^TestHandsServeDummyProcess$"}, args...)
+	cmd := exec.Command(bin, argv...)
+	cmd.Env = append(os.Environ(), dummyProcEnv+"=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start dummy process: %v", err)
+	}
+	d := &dummyProc{pid: cmd.Process.Pid, done: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(d.done) }()
+	// The child must be up and /proc-visible before the test asserts on it.
+	for i := 0; i < 100; i++ {
+		if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", d.pid)); err == nil && len(data) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Cleanup(func() { d.kill(t) })
+	return d
+}
+
+// ---- pure-function pins ----------------------------------------------------
+
+// TestHandsServeRejectClass pins the reject classification: the shape gate
+// (seq -1, kind failed, class terminal) decides reject-hood, and the
+// reason fragments decide the class — "duplicate" is the adoption
+// primitive, "no such round" with an evict/recover/store fragment names
+// the store recovery path, a bare "no such round" stays the unknown
+// bucket, "shut" is the shutdown retry, "attached" the second-attach
+// refusal — and an unrecognized reason stays a reject that fails the round
+// loudly with the reason carried, never a silent anything.
+func TestHandsServeRejectClass(t *testing.T) {
+	cases := []struct {
+		name  string
+		event string
+		want  string
+		ok    bool
+	}{
+		{"duplicate adopt", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"duplicate round id: already running"}}`, "duplicate", true},
+		{"evicted via evict", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"no such round: evicted from the replay buffer"}}`, "evicted", true},
+		{"evicted via recover", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"no such round to recover"}}`, "evicted", true},
+		{"evicted via store", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"no such round in store"}}`, "evicted", true},
+		{"bare no-such-round stays unknown", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"no such round"}}`, "unknown", true},
+		{"shutdown", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"shutting down"}}`, "shutdown", true},
+		{"second attach refused", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"round already attached"}}`, "attached", true},
+		{"unrecognized reason still a reject", `{"seq":-1,"kind":"failed","payload":{"class":"terminal","reason":"something entirely unexpected"}}`, "reject", true},
+		{"wrong seq is not a reject", `{"seq":3,"kind":"failed","payload":{"class":"terminal","reason":"duplicate"}}`, "", false},
+		{"wrong kind is not a reject", `{"seq":-1,"kind":"delivered","payload":{"class":"terminal","reason":"duplicate"}}`, "", false},
+		{"wrong class is not a reject", `{"seq":-1,"kind":"failed","payload":{"class":"stuck","reason":"duplicate"}}`, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var ev handsEvent
+			if err := json.Unmarshal([]byte(c.event), &ev); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			got, ok := handsServeRejectClass(ev)
+			if got != c.want || ok != c.ok {
+				t.Errorf("handsServeRejectClass(%s) = (%q, %v), want (%q, %v)", c.event, got, ok, c.want, c.ok)
+			}
+		})
+	}
+}
+
+// TestHandsEventsFromStream pins the stream decoder: one json event per
+// line — the `hands round --format json` shape the serve socket replays —
+// decoded in order, undecodable lines skipped (the parsers' standing
+// tolerance), an empty stream empty.
+func TestHandsEventsFromStream(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"s-1"}}`,
+		"not json at all",
+		`{"round_id":"r-1","seq":1,"kind":"text","payload":{"text":"prose"}}`,
+		`{"seq":2,"kind":"failed","payload":{"class":"stuck","reason":"silent"}}`,
+	}, "\n") + "\n"
+	events := handsEventsFromStream(stream)
+	if len(events) != 3 {
+		t.Fatalf("handsEventsFromStream decoded %d events, want 3 (the junk line skipped)", len(events))
+	}
+	if events[0].Payload.Session != "s-1" || events[1].Payload.Text != "prose" || events[2].Payload.Class != "stuck" {
+		t.Errorf("decoded events drifted: %+v", events)
+	}
+	if got := handsEventsFromStream(""); got != nil {
+		t.Errorf("handsEventsFromStream(\"\") = %v, want nil", got)
+	}
+}
+
+// TestIsHandsServeArgv pins the daemon identification: consecutive
+// "hands", "serve" tokens anywhere in the argv — flag position irrelevant,
+// the jailed daemon's argv ends in "-- hands serve" whether ai-jail execs
+// the daemon or holds it as a child — and near misses (the round argv, a
+// flag between the words, the words apart or reversed) never match.
+func TestIsHandsServeArgv(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"ai-jail", "--worktree", "--", "hands", "serve"}, true},
+		{[]string{"hands", "serve"}, true},
+		{[]string{"--rw-map", "/w/.daedalus-hands/.config/hands:/home/x/.config/hands", "--", "hands", "serve"}, true},
+		{[]string{"hands", "--verbose", "serve"}, false},
+		{[]string{"serve", "hands"}, false},
+		{[]string{"hands"}, false},
+		{[]string{"hands", "round", "--format", "json"}, false},
+		{nil, false},
+	}
+	for _, c := range cases {
+		if got := isHandsServeArgv(c.args); got != c.want {
+			t.Errorf("isHandsServeArgv(%v) = %v, want %v", c.args, got, c.want)
+		}
+	}
+}
+
+// TestIsHandsServeDaemon pins the pid-reuse guard: only a live process
+// whose cmdline is a hands serve command line counts — the test's own pid
+// never does, a dead or nonexistent pid never does, and a live process
+// without the argv never does. The live faces ride a re-exec'd dummy whose
+// cmdline carries "hands serve" — the only honest way to hold a matching
+// /proc entry in a unit test.
+func TestIsHandsServeDaemon(t *testing.T) {
+	if isHandsServeDaemon(0) || isHandsServeDaemon(-3) {
+		t.Error("nonpositive pids must never read as a daemon")
+	}
+	if isHandsServeDaemon(os.Getpid()) {
+		t.Error("the test process itself must never read as a daemon")
+	}
+	if isHandsServeDaemon(999999999) {
+		t.Error("a pid with no /proc entry must never read as a daemon")
+	}
+	dummy := startDummyProcess(t, "hands", "serve")
+	if !isHandsServeDaemon(dummy.pid) {
+		t.Errorf("dummy daemon pid %d (cmdline %v) must read as a hands serve daemon", dummy.pid, dummy.cmdline())
+	}
+	sleeper := startDummyProcess(t, "sleep", "300")
+	if isHandsServeDaemon(sleeper.pid) {
+		t.Errorf("sleeper pid %d (cmdline %v) must not read as a hands serve daemon", sleeper.pid, sleeper.cmdline())
+	}
+}
+
+// TestProcessAlive pins the liveness poll: the test process and a live
+// child are alive; a reaped dead child is not; nonpositive pids never are.
+func TestProcessAlive(t *testing.T) {
+	if !processAlive(os.Getpid()) {
+		t.Error("the test process must read alive")
+	}
+	dummy := startDummyProcess(t, "hands", "serve")
+	if !processAlive(dummy.pid) {
+		t.Errorf("live dummy pid %d must read alive", dummy.pid)
+	}
+	dummy.kill(t)
+	if processAlive(dummy.pid) {
+		t.Errorf("reaped dummy pid %d must read dead", dummy.pid)
+	}
+	if processAlive(-1) || processAlive(0) {
+		t.Error("nonpositive pids must read dead")
+	}
+}
+
+// TestHandsRoundID pins the caller-supplied round id: the process-stable
+// synthetic "hands-<pid>" outside a real activity context (the unit
+// tests' shape), with the provider leg tag appended verbatim — the tag
+// that keeps a failover leg's round from colliding with the
+// terminal-failed round it follows.
+func TestHandsRoundID(t *testing.T) {
+	id := handsRoundID(context.Background(), "")
+	if id != fmt.Sprintf("hands-%d", os.Getpid()) {
+		t.Errorf("handsRoundID() = %q, want the synthetic process-stable id hands-%d", id, os.Getpid())
+	}
+	if got := handsRoundID(context.Background(), "-fb"); got != id+"-fb" {
+		t.Errorf("handsRoundID(-fb) = %q, want %q (base plus the leg tag)", got, id+"-fb")
+	}
+}
+
+// TestReadHandsServeRecord pins the pid record's gate: a missing file, a
+// corrupt file, and a nonpositive pid are all no record at all — only a
+// decoded record with a real pid counts, because every record-driven
+// signal decision stands on it.
+func TestReadHandsServeRecord(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "serve.pid")
+	if _, ok := readHandsServeRecord(file); ok {
+		t.Error("a missing record file must read as no record")
+	}
+	if err := os.WriteFile(file, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readHandsServeRecord(file); ok {
+		t.Error("a corrupt record file must read as no record")
+	}
+	if err := os.WriteFile(file, []byte(`{"pid":0,"key":"k"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readHandsServeRecord(file); ok {
+		t.Error("a nonpositive pid must read as no record")
+	}
+	if err := os.WriteFile(file, []byte(`{"pid":4321,"key":"abc"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := readHandsServeRecord(file)
+	if !ok || rec.PID != 4321 || rec.Key != "abc" {
+		t.Errorf("readHandsServeRecord = (%+v, %v), want the planted record", rec, ok)
+	}
+}
+
+// ---- StopHandsServeDaemon --------------------------------------------------
+
+// TestStopHandsServeDaemon pins the deliberate kill face by its outcomes:
+// a record miss (nothing to stop, the sweep finds no orphan) and a stale
+// record (the pid was recycled — nothing managed to stop, nothing is
+// signalled) both report stopped=false and clear the record; a live
+// recorded daemon is SIGTERMed to death, its record and socket file going
+// with it, and the stop is reported.
+func TestStopHandsServeDaemon(t *testing.T) {
+	plantRecord := func(t *testing.T, wt, content string) string {
+		t.Helper()
+		pidFile := handsServePidPath(wt)
+		if err := os.MkdirAll(filepath.Dir(pidFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pidFile, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return pidFile
+	}
+
+	t.Run("record miss sweeps and reports nothing", func(t *testing.T) {
+		wt := t.TempDir()
+		stopped, err := StopHandsServeDaemon(wt)
+		if err != nil || stopped {
+			t.Errorf("StopHandsServeDaemon(no record) = (%v, %v), want (false, nil)", stopped, err)
+		}
+	})
+
+	t.Run("stale record stops nothing and clears itself", func(t *testing.T) {
+		wt := t.TempDir()
+		pidFile := plantRecord(t, wt, `{"pid":999999999,"key":"k"}`)
+		stopped, err := StopHandsServeDaemon(wt)
+		if err != nil || stopped {
+			t.Errorf("StopHandsServeDaemon(stale record) = (%v, %v), want (false, nil)", stopped, err)
+		}
+		if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+			t.Errorf("stale record survived the stop (stat err = %v), want it removed", err)
+		}
+	})
+
+	t.Run("corrupt record falls to the sweep path", func(t *testing.T) {
+		wt := t.TempDir()
+		plantRecord(t, wt, "garbage")
+		stopped, err := StopHandsServeDaemon(wt)
+		if err != nil || stopped {
+			t.Errorf("StopHandsServeDaemon(corrupt record) = (%v, %v), want (false, nil)", stopped, err)
+		}
+	})
+
+	t.Run("live recorded daemon dies with its record and socket", func(t *testing.T) {
+		wt := t.TempDir()
+		dummy := startDummyProcess(t, "hands", "serve")
+		pidFile := plantRecord(t, wt, fmt.Sprintf(`{"pid":%d,"key":"k"}`, dummy.pid))
+		socket := handsServeSocketPath(wt)
+		if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(socket, []byte(""), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		stopped, err := StopHandsServeDaemon(wt)
+		if err != nil || !stopped {
+			t.Errorf("StopHandsServeDaemon(live daemon) = (%v, %v), want (true, nil)", stopped, err)
+		}
+		select {
+		case <-dummy.done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("recorded daemon pid %d survived the stop", dummy.pid)
+		}
+		if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+			t.Errorf("pid record survived the stop (stat err = %v)", err)
+		}
+		if _, err := os.Stat(socket); !os.IsNotExist(err) {
+			t.Errorf("socket file survived the stop (stat err = %v)", err)
+		}
+	})
+}
+
+// TestStopHandsServeDaemonSweepsOrphan pins the record-miss sweep's
+// identification: a live pid-less daemon bound to this worktree — a hands
+// serve argv AND the worktree path in the command line — is absorbed
+// (SIGTERM to death) and reported; another worktree's daemon and any
+// process merely carrying the path are left alone.
+func TestStopHandsServeDaemonSweepsOrphan(t *testing.T) {
+	wt := t.TempDir()
+
+	t.Run("absorbs this worktree's orphan", func(t *testing.T) {
+		dummy := startDummyProcess(t, "hands", "serve", wt)
+		stopped, err := StopHandsServeDaemon(wt)
+		if err != nil || !stopped {
+			t.Errorf("StopHandsServeDaemon(orphan) = (%v, %v), want (true, nil)", stopped, err)
+		}
+		select {
+		case <-dummy.done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("orphan daemon pid %d survived the sweep", dummy.pid)
+		}
+	})
+
+	t.Run("leaves another worktree's daemon alone", func(t *testing.T) {
+		dummy := startDummyProcess(t, "hands", "serve", t.TempDir())
+		stopped, err := StopHandsServeDaemon(wt)
+		if err != nil || stopped {
+			t.Errorf("StopHandsServeDaemon(other tree's daemon) = (%v, %v), want (false, nil)", stopped, err)
+		}
+		select {
+		case <-dummy.done:
+			t.Error("another worktree's daemon was killed by this worktree's sweep")
+		case <-time.After(300 * time.Millisecond):
+		}
+	})
+
+	t.Run("leaves a non-daemon carrying the path alone", func(t *testing.T) {
+		dummy := startDummyProcess(t, "editor", wt)
+		stopped, err := StopHandsServeDaemon(wt)
+		if err != nil || stopped {
+			t.Errorf("StopHandsServeDaemon(non-daemon) = (%v, %v), want (false, nil)", stopped, err)
+		}
+		select {
+		case <-dummy.done:
+			t.Error("a process that is no hands serve daemon was killed by the sweep")
+		case <-time.After(300 * time.Millisecond):
+		}
+	})
+}
+
+// ---- ensureHandsServeDaemon ------------------------------------------------
+
+// TestEnsureHandsServeDaemon pins the record-driven reuse/recycle
+// decisions: a live, socket-answering daemon with a matching grant key is
+// reused untouched; one whose recorded key drifted from the grants the
+// rounds now need is recycled (stopped, respawned fresh); a spawn whose
+// jailer cannot start fails the ensure loudly. The daemons here are the
+// stubbed ai-jail helper through the real spawn path.
+func TestEnsureHandsServeDaemon(t *testing.T) {
+	handsNoDeliveryRoundEnv(t)
+	env := append([]string{}, os.Environ()...)
+
+	t.Run("reuses a live key-matching daemon", func(t *testing.T) {
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		stubHandsServeDaemon(t, handsServeScriptOf())
+		pid1, err := ensureHandsServeDaemon(context.Background(), wt, env, "", nil)
+		if err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		pid2, err := ensureHandsServeDaemon(context.Background(), wt, env, "", nil)
+		if err != nil {
+			t.Fatalf("second ensure: %v", err)
+		}
+		if pid1 != pid2 {
+			t.Errorf("second ensure returned pid %d, want the recorded daemon %d reused", pid2, pid1)
+		}
+		if !processAlive(pid1) {
+			t.Errorf("reused daemon pid %d died", pid1)
+		}
+	})
+
+	t.Run("recycles a grant-drifted daemon", func(t *testing.T) {
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		stubHandsServeDaemon(t, handsServeScriptOf(round(), round()))
+		pid1, err := ensureHandsServeDaemon(context.Background(), wt, env, "", nil)
+		if err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		// Forge the drift: the running daemon's record no longer matches
+		// what the grants derive (an endpoint rotation's face).
+		pidFile := handsServePidPath(wt)
+		if err := os.WriteFile(pidFile, []byte(fmt.Sprintf(`{"pid":%d,"key":"rotated"}`, pid1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pid2, err := ensureHandsServeDaemon(context.Background(), wt, env, "", nil)
+		if err != nil {
+			t.Fatalf("ensure after drift: %v", err)
+		}
+		if pid2 == pid1 {
+			t.Errorf("drifted daemon pid %d was reused, want a fresh spawn", pid2)
+		}
+		if processAlive(pid1) {
+			t.Errorf("drifted daemon pid %d survived the recycle", pid1)
+		}
+		rec, ok := readHandsServeRecord(pidFile)
+		if !ok || rec.PID != pid2 {
+			t.Errorf("record after recycle = (%+v, %v), want the fresh daemon's", rec, ok)
+		}
+	})
+
+	t.Run("fails loud when the jailer cannot start", func(t *testing.T) {
+		wt := shortGitRepo(t)
+		t.Setenv("PATH", t.TempDir())
+		_, err := ensureHandsServeDaemon(context.Background(), wt, env, "", nil)
+		if !errors.Is(err, errAgentStart) {
+			t.Fatalf("ensure without ai-jail = %v, want the errAgentStart wrap", err)
+		}
+	})
+}
+
+// ---- rideHandsServeRound ---------------------------------------------------
+
+// rideScript drives one ride against the in-process fake: dial, send the
+// pinned start+attach handshake, and run rideHandsServeRound to its
+// outcome. Returns the outcome beside everything it folds: the events, the
+// body, the recorded session, the watcher's claims, and the watcher's
+// worktree (where its mirrors land).
+func rideScript(t *testing.T, roundID string, script []handsServeStep) (
+	handsServeRideResult, []handsEvent, *strings.Builder, string, []string, string,
+) {
+	t.Helper()
+	d := startFakeServe(t, script)
+	c, err := dialHandsServe(context.Background(), d.socket)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(c.close)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := c.send(ctx, handsServeFrame{V: 1, Op: "start", Request: &handsServeRequest{RoundID: roundID, Args: []string{"round"}, Stdin: "the prompt"}}); err != nil {
+		t.Fatalf("send start: %v", err)
+	}
+	after := -1
+	if err := c.send(ctx, handsServeFrame{V: 1, Op: "attach", RoundID: roundID, AfterSeq: &after}); err != nil {
+		t.Fatalf("send attach: %v", err)
+	}
+	events := &[]handsEvent{}
+	var body strings.Builder
+	session := ""
+	var claims []string
+	watcherTree := t.TempDir()
+	watcher := &handsCotWatcher{
+		worktree: watcherTree,
+		claim:    func(id string) { claims = append(claims, id) },
+	}
+	ride := rideHandsServeRound(ctx, c, "", watcherTree, watcher, events, &body, &session)
+	return ride, *events, &body, session, claims, watcherTree
+}
+
+// TestRideHandsServeRoundTerminal pins the ride's happy end: a terminal
+// event ends the ride with every real frame folded — the events slice,
+// the jsonl body the downstream parsers speak (a byte-level round-trip of
+// the frames), the session recorded the moment its started frame lands
+// (the watcher's claim with it), and the cot watcher mirrored last-wins.
+func TestRideHandsServeRoundTerminal(t *testing.T) {
+	ride, events, body, session, claims, watcherTree := rideScript(t, "r-ride-1", []handsServeStep{
+		serveStarted(0, "sess-ride-1").step(),
+		serveText(1, "the prose turn").step(),
+		serveUsage(2).step(),
+		serveDelivered(3, "the deliverable").step(),
+	})
+	if ride.outcome != handsRideTerminal {
+		t.Fatalf("ride outcome = %v, want handsRideTerminal (reason %q)", ride.outcome, ride.reason)
+	}
+	if ride.event.Kind != "delivered" || ride.event.Seq != 3 {
+		t.Errorf("terminal event = %+v, want the delivered frame", ride.event)
+	}
+	if len(events) != 4 {
+		t.Fatalf("folded %d events, want all 4 real frames", len(events))
+	}
+	if session != "sess-ride-1" {
+		t.Errorf("session = %q, want sess-ride-1 recorded at its started frame", session)
+	}
+	if len(claims) != 1 || claims[0] != "sess-ride-1" {
+		t.Errorf("claims = %v, want the one started frame claimed", claims)
+	}
+	// The body is the parsers' face: re-decoding it must yield the same
+	// frames the ride folded — the one-shot scrape's parsers consume this
+	// jsonl unchanged.
+	if got := handsEventsFromStream(body.String()); len(got) != 4 || got[3].Kind != "delivered" {
+		t.Errorf("ride body round-trip = %d events, want the 4 folded frames", len(got))
+	}
+	// The cot watcher rode the frames: the delivered summary overwrites the
+	// text event's prose — last-wins, the one-shot tee's exact semantics.
+	mirror, err := os.ReadFile(filepath.Join(HandsSessionsDir(watcherTree), "sess-ride-1.txt"))
+	if err != nil {
+		t.Fatalf("read the hands mirror: %v", err)
+	}
+	if got := string(mirror); got != "the deliverable" {
+		t.Errorf("hands mirror = %q, want the delivery prose last-wins", got)
+	}
+}
+
+// TestRideHandsServeRoundDetached pins the detach primitive: the caller's
+// context dies (a worker restart's face) while the round is live — the
+// ride disconnects and reports detached, having killed nothing.
+func TestRideHandsServeRoundDetached(t *testing.T) {
+	t.Helper()
+	d := startFakeServe(t, []handsServeStep{{Hang: true}})
+	c, err := dialHandsServe(context.Background(), d.socket)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(c.close)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := c.send(ctx, handsServeFrame{V: 1, Op: "start", Request: &handsServeRequest{RoundID: "r-detach"}}); err != nil {
+		t.Fatalf("send start: %v", err)
+	}
+	after := -1
+	if err := c.send(ctx, handsServeFrame{V: 1, Op: "attach", RoundID: "r-detach", AfterSeq: &after}); err != nil {
+		t.Fatalf("send attach: %v", err)
+	}
+	events := &[]handsEvent{}
+	var body strings.Builder
+	session := ""
+
+	done := make(chan handsServeRideResult, 1)
+	go func() {
+		done <- rideHandsServeRound(ctx, c, "", t.TempDir(), &handsCotWatcher{worktree: t.TempDir()}, events, &body, &session)
+	}()
+	select {
+	case <-d.attached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the daemon never saw the attach")
+	}
+	cancel()
+	select {
+	case ride := <-done:
+		if ride.outcome != handsRideDetached {
+			t.Errorf("ride outcome = %v, want handsRideDetached", ride.outcome)
+		}
+		if len(*events) != 0 {
+			t.Errorf("detached ride folded %d events, want none", len(*events))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ride ignored the caller cancel")
+	}
+}
+
+// TestRideHandsServeRoundLost pins the death face: the daemon's
+// connection dies with no cancel behind it — a deliberate stop's group
+// kill, a crash — and the ride reports lost with the connection error's
+// text, keeping every frame that landed before the death.
+func TestRideHandsServeRoundLost(t *testing.T) {
+	ride, events, _, session, claims, _ := rideScript(t, "r-lost", []handsServeStep{
+		serveStarted(0, "sess-lost").step(),
+		handsServeStep{Close: true},
+	})
+	if ride.outcome != handsRideLost {
+		t.Fatalf("ride outcome = %v, want handsRideLost (reason %q)", ride.outcome, ride.reason)
+	}
+	if ride.reason == "" {
+		t.Error("lost ride carries no reason, want the connection error's text")
+	}
+	if len(events) != 1 || events[0].Payload.Session != "sess-lost" {
+		t.Errorf("folded events = %+v, want the started frame that landed before the death", events)
+	}
+	if session != "sess-lost" || len(claims) != 1 {
+		t.Errorf("session %q claims %v, want the pre-death started frame recorded", session, claims)
+	}
+}
+
+// TestRideHandsServeRoundRejects pins the reject routing: evicted names
+// the store recovery path (its frames never fold — the abandoned round is
+// not this ride's outcome), shutting-down is the caller-level retry, an
+// unrecognized reject fails loudly with its reason, and a seq -1 frame
+// that is not a reject shape at all is ignored outright (the ride lives
+// on to the real frames).
+func TestRideHandsServeRoundRejects(t *testing.T) {
+	t.Run("evicted keeps the abandon out of the fold", func(t *testing.T) {
+		ride, events, _, _, _, _ := rideScript(t, "r-evict", []handsServeStep{
+			serveText(0, "abandoned prose").step(),
+			serveReject("no such round: evicted from the store").step(),
+		})
+		if ride.outcome != handsRideEvicted {
+			t.Fatalf("ride outcome = %v, want handsRideEvicted (reason %q)", ride.outcome, ride.reason)
+		}
+		if ride.reason != "no such round: evicted from the store" {
+			t.Errorf("evicted reason = %q, want the daemon's message carried", ride.reason)
+		}
+		if len(events) != 1 || events[0].Kind != "text" {
+			t.Errorf("folded events = %+v, want the pre-reject text alone (the reject never folds)", events)
+		}
+	})
+
+	t.Run("shutdown", func(t *testing.T) {
+		ride, _, _, _, _, _ := rideScript(t, "r-shut", []handsServeStep{
+			serveReject("the daemon is shutting down").step(),
+		})
+		if ride.outcome != handsRideShutdown {
+			t.Fatalf("ride outcome = %v, want handsRideShutdown (reason %q)", ride.outcome, ride.reason)
+		}
+	})
+
+	t.Run("unrecognized reject fails loudly", func(t *testing.T) {
+		ride, _, _, _, _, _ := rideScript(t, "r-reject", []handsServeStep{
+			serveReject("something entirely unexpected").step(),
+		})
+		if ride.outcome != handsRideRejected {
+			t.Fatalf("ride outcome = %v, want handsRideRejected", ride.outcome)
+		}
+		if ride.reason != "something entirely unexpected" {
+			t.Errorf("reject reason = %q, want it carried verbatim", ride.reason)
+		}
+	})
+
+	t.Run("non-reject seq -1 frames are ignored", func(t *testing.T) {
+		ride, events, _, _, _, _ := rideScript(t, "r-skip", []handsServeStep{
+			serveFailed(-1, "stuck", "a seq -1 frame that is no reject shape").step(),
+			serveStarted(0, "sess-skip").step(),
+			serveDelivered(1, "done").step(),
+		})
+		if ride.outcome != handsRideTerminal {
+			t.Fatalf("ride outcome = %v, want the ride to live past the odd frame", ride.outcome)
+		}
+		if len(events) != 2 {
+			t.Errorf("folded %d events, want the two real frames (the seq -1 frame never folds)", len(events))
+		}
+	})
+
+	t.Run("duplicate round id is adoption", func(t *testing.T) {
+		ride, _, _, session, _, _ := rideScript(t, "r-dup", []handsServeStep{
+			serveReject("duplicate round id: already running").step(),
+			serveStarted(0, "sess-adopted").step(),
+			serveDelivered(1, "replayed").step(),
+		})
+		if ride.outcome != handsRideTerminal {
+			t.Fatalf("ride outcome = %v, want the ride to adopt and reach the replayed terminal", ride.outcome)
+		}
+		if session != "sess-adopted" {
+			t.Errorf("session = %q, want the replayed started frame recorded", session)
+		}
+	})
+}
+
+// ---- runHandsServeRound: the serve faces the one-shot path never had ----
+
+// TestHandsRoundDetachesOnCallerCancel pins the detach-default ruling at
+// the round boundary: a caller cancel mid-ride (a worker restart's face)
+// returns ErrAgentDetached — no kill, no remediation family — while the
+// daemon and its round keep running, the terminal frame left uncollected.
+// The handshake is awaited on the daemon's transport before the cancel, so
+// the ride is deterministically in select when it lands.
+func TestHandsRoundDetachesOnCallerCancel(t *testing.T) {
+	handsNoDeliveryRoundEnv(t)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(
+		round(
+			handsServeStep{Hang: true},
+		),
+	))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunJailedAgentActivity(ctx, AgentRunInput{WorktreePath: wt, Prompt: "plan the work"})
+		done <- err
+	}()
+	waitForTransportFrames(t, transport, 2) // start + attach are on the daemon's side
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrAgentDetached) {
+			t.Fatalf("error = %v, want ErrAgentDetached", err)
+		}
+		if errors.Is(err, ErrAgentKilled) || errors.Is(err, ErrAPIExhausted) {
+			t.Errorf("error %v rides a remediation family, want the bare detached face — a retry here would drive the conversation while the daemon drives it", err)
+		}
+		if !strings.Contains(err.Error(), "uncollected") {
+			t.Errorf("error %q should name the uncollected terminal frame", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the round ignored the caller cancel")
+	}
+	// The round survived the detach: the daemon is still on record, still
+	// alive — `daedalus continue` resumes from the preserved tree.
+	rec, ok := readHandsServeRecord(handsServePidPath(wt))
+	if !ok || !processAlive(rec.PID) {
+		t.Errorf("daemon after detach: record (%+v, %v), want it alive — the round was left running, never killed", rec, ok)
+	}
+}
+
+// TestHandsRoundEvictedRecoversFresh pins the evicted round's store
+// branch: the reject ends the ride, a cancel of the abandoned round goes
+// out before the client leaves, and the retry runs as a fresh round under
+// a "-r"-suffixed id — the abandoned frames never folding into the
+// outcome. No session is on record (the round died before its started
+// frame), so no resume is attempted.
+func TestHandsRoundEvictedRecoversFresh(t *testing.T) {
+	handsNoDeliveryRoundEnv(t)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(
+		round(
+			serveText(0, "abandoned prose").step(),
+			serveReject("no such round: evicted from the store").step(),
+		),
+		roundTagged("-r",
+			serveStarted(0, "sess-evicted-2").step(),
+			serveDelivered(1, "the real outcome").step(),
+		),
+	))
+
+	res, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: wt,
+		Prompt:       "plan the work",
+	})
+	if err != nil {
+		t.Fatalf("round after eviction: %v", err)
+	}
+	if res.Text != "the real outcome" {
+		t.Errorf("res.Text = %q, want the retry's delivery — the abandoned round's prose must never fold into the outcome", res.Text)
+	}
+	if res.SessionID != "sess-evicted-2" {
+		t.Errorf("res.SessionID = %q, want the retry's session", res.SessionID)
+	}
+	frames := readServeTransport(t, transport)
+	if len(frames) != 5 {
+		t.Fatalf("transport holds %d frames, want start+attach, cancel, start+attach", len(frames))
+	}
+	base := frames[0].Request.RoundID
+	if frames[0].Op != "start" || frames[1].Op != "attach" {
+		t.Errorf("first handshake = %s/%s, want start/attach", frames[0].Op, frames[1].Op)
+	}
+	if frames[2].Op != "cancel" || frames[2].RoundID != base {
+		t.Errorf("evicted branch frame = %s (round %q), want the abandoned round cancelled first", frames[2].Op, frames[2].RoundID)
+	}
+	if frames[3].Op != "start" || frames[3].Request == nil || frames[3].Request.RoundID != base+"-r" {
+		t.Errorf("retry start = %s (round %v), want the -r-suffixed fresh round", frames[3].Op, frames[3].Request)
+	}
+	if frames[4].Op != "attach" {
+		t.Errorf("retry handshake = %s, want attach", frames[4].Op)
+	}
+}
+
+// TestHandsRoundShutdownRetriesOnTheSameDaemon pins the shutdown reject's
+// caller-level retry: the daemon going away re-ensures — and a daemon
+// still answering its socket with a matching grant key is reused, not
+// respawned — then the round starts over fresh on the same process.
+func TestHandsRoundShutdownRetriesOnTheSameDaemon(t *testing.T) {
+	handsNoDeliveryRoundEnv(t)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	log := newStubLog(t)
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(
+		round(
+			serveReject("the daemon is shutting down").step(),
+		),
+		round(
+			serveStarted(0, "sess-shutdown-2").step(),
+			serveDelivered(1, "delivered after the retry").step(),
+		),
+	))
+
+	res, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: wt,
+		Prompt:       "plan the work",
+	})
+	if err != nil {
+		t.Fatalf("round after shutdown reject: %v", err)
+	}
+	if res.Text != "delivered after the retry" {
+		t.Errorf("res.Text = %q, want the retry ride's delivery", res.Text)
+	}
+	calls := readCalls(t, log)
+	if len(calls) != 1 {
+		t.Errorf("ai-jail called %d times, want 1 — the shutdown retry re-ensures onto the still-answering daemon, it never respawns", len(calls))
+	}
+	frames := readServeTransport(t, transport)
+	if len(frames) != 4 {
+		t.Fatalf("transport holds %d frames, want two start/attach handshakes", len(frames))
+	}
+	if frames[0].Op != "start" || frames[2].Op != "start" {
+		t.Errorf("handshakes = %s,%s,%s,%s, want start/attach/start/attach", frames[0].Op, frames[1].Op, frames[2].Op, frames[3].Op)
+	}
+	// No session was on record when the reject landed, so the retry is a
+	// fresh round under the same id, not a resume.
+	if frames[2].Request.RoundID != frames[0].Request.RoundID {
+		t.Errorf("retry round id = %q, want the same base id (nothing to resume)", frames[2].Request.RoundID)
+	}
+}

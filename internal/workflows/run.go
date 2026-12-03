@@ -912,6 +912,16 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 		// externally killed round may well have printed before it
 		// died — a kill must not park the run in the quota heartbeat.
 		killed := isAgentKilled(err)
+		if !killed && isAgentDetached(err) {
+			// A detached round parks (D1, detach-default): the worker
+			// stopped while the round ran on under its worktree serve
+			// daemon, and the ride went home without the terminal frame.
+			// No retry, no failover — the daemon drives the conversation;
+			// a second driver is the failure class the design exists to
+			// prevent. The operator's `daedalus continue` resumes from the
+			// preserved tree. Same precedence slot as the stuck park below.
+			return activities.AgentRunResult{}, r.park(fmt.Sprintf("agent round detached to its serve daemon (stage %q): %v — the round was left running and unwatched", stage, err))
+		}
 		if !killed && isAgentStuck(err) {
 			// A stuck-classified round parks, per the routing ruling — the
 			// api-exhausted family's terminal (work preserved on the
@@ -1279,6 +1289,12 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		// reviewer must not park in the quota heartbeat over output
 		// text it printed before dying.
 		killed := isAgentKilled(err)
+		if !killed && isAgentDetached(err) {
+			// Same detach-default park as the agent rounds: a reviewer
+			// round riding under its serve daemon when the worker stopped
+			// was left running and unwatched — park, never re-run.
+			return result, r.park(fmt.Sprintf("reviewer round detached to its serve daemon (focus %q): %v — the round was left running and unwatched", focus, err))
+		}
 		if !killed && isAgentStuck(err) {
 			// Same park as the agent rounds: a stuck reviewer round is
 			// preserved for the operator — never re-run, never failed

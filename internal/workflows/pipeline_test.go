@@ -6251,6 +6251,164 @@ func TestFeatureDevWorkflowReviewerNoDeliveryParks(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// errDetachedStub is a hands round whose riding activity stopped while the
+// round ran on under its worktree serve daemon, as the workflow sees it:
+// the ErrAgentDetached sentinel in runHandsServeRound's own wrap shape
+// (the round id, the elapsed time, and the uncollected-terminal note),
+// matched by substring across the worker→workflow boundary, like
+// errStuckStub.
+var errDetachedStub = fmt.Errorf("%w: hands round hands-9 detached after 4m0s — the worker stopped while the round ran on under its worktree serve daemon; its terminal frame was left uncollected",
+	activities.ErrAgentDetached)
+
+// TestIsAgentDetached pins the classification: the sentinel matches bare,
+// wrapped, and riding its own wrap text, while the near-miss shapes — the
+// sibling stuck, no-delivery, killed, and exhaustion sentinels, an
+// ordinary failure, no error — do not.
+func TestIsAgentDetached(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"bare sentinel", activities.ErrAgentDetached, true},
+		{"sentinel with the ride wrap", errDetachedStub, true},
+		{"wrapped deeper", fmt.Errorf("review %q: %w", "the implementation", errDetachedStub), true},
+		{"stuck sentinel", errStuckStub, false},
+		{"no-delivery sentinel", errNoDeliveryBareStub, false},
+		{"killed round", errKilledStub, false},
+		{"quota exhaustion", errQuotaStub, false},
+		{"near-miss words without the sentinel", errors.New("the round was detached from its output stream"), false},
+		{"ordinary failure", errAgentStub, false},
+		{"no error", nil, false},
+	} {
+		if got := isAgentDetached(c.err); got != c.want {
+			t.Errorf("isAgentDetached(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestFeatureDevWorkflowAgentDetachedParks pins the detach-default routing:
+// a round left running and unwatched under its serve daemon parks the run
+// in one step — no re-run, no failover, no heartbeat (a retry would drive
+// the conversation while the daemon already drives it, the two-drivers
+// failure class the design exists to prevent) — and the deferred cleanup
+// still preserves the attempt's work.
+func TestFeatureDevWorkflowAgentDetachedParks(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(activities.AgentRunResult{}, errDetachedStub)
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked after a detached round")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent round detached to its serve daemon",
+		`stage "implement"`,
+		"left running and unwatched",
+		errDetachedStub.Error(),
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("agent calls = %d, want 1 — a detached round is never re-run while its daemon may still be driving it", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowReviewerDetachedParks pins the same routing on the
+// review loop: a reviewer round riding under its serve daemon when the
+// worker stopped parks the run with the focus in the park reason — never
+// re-run, never failed over.
+func TestFeatureDevWorkflowReviewerDetachedParks(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+	rec := &agentRecorder{env: env}
+	rec.record()
+	var reviewCalls int
+	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+		Return(func(ctx context.Context, in activities.ReviewInput) (activities.ReviewResult, error) {
+			reviewCalls++
+			return activities.ReviewResult{}, errDetachedStub
+		})
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked after a detached reviewer round")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"reviewer round detached to its serve daemon",
+		`focus "the implementation. The task:`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if reviewCalls != 1 {
+		t.Errorf("review calls = %d, want 1 — a detached reviewer round is never re-run", reviewCalls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowKillOutranksDetached pins the other precedence
+// edge: a kill embedded in the same error as a detached report routes to
+// the continuation recovery, never to a park — a round whose death the
+// harness owns (the wait-status face) is recoverable, exactly as a kill
+// outranks a stuck report or exhaustion markers a killed round may have
+// printed.
+func TestFeatureDevWorkflowKillOutranksDetached(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+	var prompts []string
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			for _, a := range args {
+				if in, ok := a.(activities.AgentRunInput); ok {
+					prompts = append(prompts, in.Prompt)
+				}
+			}
+		}).
+		Return(func(ctx context.Context, in activities.AgentRunInput) (activities.AgentRunResult, error) {
+			calls++
+			if calls == 1 {
+				return activities.AgentRunResult{}, fmt.Errorf("%w: %w", errKilledStub, activities.ErrAgentDetached)
+			}
+			return activities.AgentRunResult{Text: "done"}, nil
+		})
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("agent calls = %d, want 3 (killed round, continuation, tests round)", calls)
+	}
+	if len(prompts) < 2 || !strings.Contains(prompts[1], "killed mid-round") {
+		t.Errorf("kill+detached error did not route to kill recovery; retry prompt: %q", prompts[1])
+	}
+	env.AssertExpectations(t)
+}
+
 // TestFeatureDevWorkflowDiscoveryNoDeliveryParks pins the routing on
 // test-command discovery: the jailed discovery round dying on the deliver
 // contract parks the run under the same step-named wrap the other discovery

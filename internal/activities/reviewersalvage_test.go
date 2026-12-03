@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,38 +12,45 @@ import (
 	"github.com/ozzono/daedalus/internal/config"
 )
 
-// reviewerNoDeliveryStream is a jailed hands reviewer round whose stream
-// carries one prose turn as a text event and dies on a terminal failed
-// event of class "no-delivery" (non-zero exit) — the same shape
-// TestHandsRoundNoDeliveryKillClassifies pins, with the review prose in the
-// text event. An empty prose drops the text event entirely: the kill ships
-// bare (no salvage envelope), the shape a round killed before any turn
-// crosses with.
-func reviewerNoDeliveryStream(prose string) string {
-	stream := `printf '%s\n' \
-  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-2a8464029e36"}}'`
+// reviewerNoDeliveryRounds is a hands reviewer ride whose frames carry one
+// prose turn as a text event and die on a terminal failed event of class
+// "no-delivery" — the same shape TestHandsRoundNoDeliveryKillClassifies
+// pins, with the review prose in the text event. An empty prose drops the
+// text event entirely: the kill ships bare (no salvage envelope), the
+// shape a round killed before any turn crosses with.
+func reviewerNoDeliveryRounds(prose string) []handsServeStep {
+	steps := []handsServeStep{serveStarted(0, "conv-2a8464029e36").step()}
 	if prose != "" {
-		stream += ` \
-  '{"round_id":"r-1","seq":1,"kind":"text","payload":{"text":"` + strings.ReplaceAll(prose, "\n", `\n`) + `"}}'`
+		steps = append(steps, serveText(1, prose).step())
 	}
-	stream += ` \
-  '{"round_id":"r-1","seq":2,"kind":"failed","payload":{"class":"no-delivery","reason":"2 turns with no delivery tool call"}}'
-exit 1`
-	return stream
+	steps = append(steps, serveFailed(2, "no-delivery", "2 turns with no delivery tool call").step())
+	return steps
 }
 
-// salvageReviewerRound stages RunJailedReviewerActivity for a hands round
+// salvageReviewerRound stages RunJailedReviewerActivity for a hands ride
 // killed on the deliver contract: the serving-provider env from the
 // kill-classification pins, the git stub the diff and digest collections
-// share, and the ai-jail stub playing the kill stream. The prose rides one
-// text event (handsTextEvents takes the last event, never a concatenation).
+// share, and the worktree daemon stub playing the kill frames. The prose
+// rides one text event (handsStrandedText takes the last event, never a
+// concatenation).
 func salvageReviewerRound(t *testing.T, prose string) {
 	t.Helper()
 	handsNoDeliveryRoundEnv(t)
 	newStubLog(t)
 	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
 exit 0`)
-	stubBin(t, "ai-jail", reviewerNoDeliveryStream(prose))
+	stubHandsServeDaemon(t, handsServeScriptOf(round(reviewerNoDeliveryRounds(prose)...)))
+}
+
+// salvageReviewerWorktree is the short-path worktree the salvage cases
+// drive — short because the daemon's socket nests four dirs under it and
+// a unix socket path dies past the 108-byte sun_path limit — with the
+// daemon's stop armed for the test's end.
+func salvageReviewerWorktree(t *testing.T) string {
+	t.Helper()
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	return wt
 }
 
 // salvageReviewerInput is the review input every salvage case drives.
@@ -62,30 +70,27 @@ func assertSalvageEnvelopeCarried(t *testing.T, err error) {
 	}
 }
 
-// reviewerDeliveryInvalidStream is a jailed hands reviewer round killed on
-// the deliver contract's schema-refusal face — the live 2026-11-30 shape:
-// the complete review rides the refused deliver tool call's args.content
-// (the delivery the contract rejected, its files_changed a string where
-// the schema wants an array — the field that triggered the class), the
-// last text event is bare whitespace, and the terminal failed event
-// carries class "delivery-invalid" (non-zero exit). Empty content keeps
-// the deliver call off the stream: the kill ships bare.
-func reviewerDeliveryInvalidStream(content string) string {
-	stream := `printf '%s\n' \
-  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-2a8464029e36"}}'`
+// reviewerDeliveryInvalidRounds is a hands reviewer ride killed on the
+// deliver contract's schema-refusal face — the live 2026-11-30 shape: the
+// complete review rides the refused deliver tool call's args.content (the
+// delivery the contract rejected, its files_changed a string where the
+// schema wants an array — the field that triggered the class), the last
+// text event is bare whitespace, and the terminal failed event carries
+// class "delivery-invalid". Empty content keeps the deliver call off the
+// stream: the kill ships bare.
+func reviewerDeliveryInvalidRounds(content string) []handsServeStep {
+	steps := []handsServeStep{serveStarted(0, "conv-2a8464029e36").step()}
 	if content != "" {
-		stream += ` \
-  '{"round_id":"r-1","seq":1,"kind":"tool_call","payload":{"call":{"id":"call_04012700","name":"deliver","args":{"summary":"Plan review complete","files_changed":"","content":"` + strings.ReplaceAll(content, "\n", `\n`) + `"}}}}'`
+		steps = append(steps, serveEvent(`{"round_id":"r-1","seq":1,"kind":"tool_call","payload":{"call":{"id":"call_04012700","name":"deliver","args":{"summary":"Plan review complete","files_changed":"","content":`+strconv.Quote(content)+`}}}}`).step())
 	}
-	stream += ` \
-  '{"round_id":"r-1","seq":2,"kind":"text","payload":{"text":"\n\n"}}' \
-  '{"round_id":"r-1","seq":3,"kind":"failed","payload":{"class":"delivery-invalid","reason":"the delivery violates the schema again: payload.files_changed is not a array"}}'
-exit 1`
-	return stream
+	steps = append(steps,
+		serveText(2, "\n\n").step(),
+		serveFailed(3, "delivery-invalid", "the delivery violates the schema again: payload.files_changed is not a array").step())
+	return steps
 }
 
 // salvageDeliveryInvalidReviewerRound stages RunJailedReviewerActivity for
-// a hands round killed on the schema-refusal face: the same scaffolding
+// a hands ride killed on the schema-refusal face: the same scaffolding
 // salvageReviewerRound stages, with the refused deliver call carrying the
 // review instead of a text event.
 func salvageDeliveryInvalidReviewerRound(t *testing.T, content string) {
@@ -94,7 +99,7 @@ func salvageDeliveryInvalidReviewerRound(t *testing.T, content string) {
 	newStubLog(t)
 	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
 exit 0`)
-	stubBin(t, "ai-jail", reviewerDeliveryInvalidStream(content))
+	stubHandsServeDaemon(t, handsServeScriptOf(round(reviewerDeliveryInvalidRounds(content)...)))
 }
 
 // TestRunJailedReviewerActivityDeliveryInvalidSalvage pins the end-to-end
@@ -111,7 +116,7 @@ func TestRunJailedReviewerActivityDeliveryInvalidSalvage(t *testing.T) {
 	cs := newClassifyServer(t, "APPROVED", 0.99)
 	armVerdictRepair(t, cs, "")
 
-	res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+	res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 	if err != nil {
 		t.Fatalf("RunJailedReviewerActivity: %v", err)
 	}
@@ -161,7 +166,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 		cs := newClassifyServer(t, "APPROVED", 0.99)
 		armVerdictRepair(t, cs, "")
 
-		res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+		res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 		if err != nil {
 			t.Fatalf("RunJailedReviewerActivity: %v", err)
 		}
@@ -191,7 +196,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 		cs := newClassifyServer(t, "CHANGES_REQUESTED", 0.8)
 		armVerdictRepair(t, cs, "")
 
-		res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+		res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 		if err != nil {
 			t.Fatalf("RunJailedReviewerActivity: %v", err)
 		}
@@ -217,7 +222,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 		cs := newClassifyServer(t, "APPROVED", 0.95)
 		armVerdictRepair(t, cs, "")
 
-		res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+		res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 		if err != nil {
 			t.Fatalf("RunJailedReviewerActivity: %v", err)
 		}
@@ -231,7 +236,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 		cs := newClassifyServer(t, "NEEDS_MAINTAINER", 0.95)
 		armVerdictRepair(t, cs, "")
 
-		res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+		res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 		if err != nil {
 			t.Fatalf("RunJailedReviewerActivity: %v", err)
 		}
@@ -248,7 +253,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 		cs := newClassifyServer(t, "APPROVED", 0.99)
 		armVerdictRepair(t, cs, "")
 
-		_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+		_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 		if !errors.Is(err, ErrAgentNoDelivery) {
 			t.Fatalf("error = %v, want ErrAgentNoDelivery preserved", err)
 		}
@@ -268,7 +273,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 		t.Setenv(config.VerdictRepairURLEnv, "")
 		t.Setenv(config.VerdictRepairModelEnv, "")
 
-		_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+		_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 		if !errors.Is(err, ErrAgentNoDelivery) {
 			t.Fatalf("error = %v, want ErrAgentNoDelivery preserved", err)
 		}
@@ -282,7 +287,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 			cs.status = http.StatusInternalServerError
 			armVerdictRepair(t, cs, "")
 
-			_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+			_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 			if !errors.Is(err, ErrAgentNoDelivery) {
 				t.Fatalf("error = %v, want ErrAgentNoDelivery preserved", err)
 			}
@@ -297,7 +302,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 			cs := newClassifyServer(t, "APPROVED", 1.5)
 			armVerdictRepair(t, cs, "")
 
-			_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(t.TempDir()))
+			_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
 			if !errors.Is(err, ErrAgentNoDelivery) {
 				t.Fatalf("error = %v, want ErrAgentNoDelivery preserved", err)
 			}
@@ -315,7 +320,7 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		_, err := RunJailedReviewerActivity(ctx, salvageReviewerInput(t.TempDir()))
+		_, err := RunJailedReviewerActivity(ctx, salvageReviewerInput(salvageReviewerWorktree(t)))
 		if !errors.Is(err, ErrAgentNoDelivery) {
 			t.Fatalf("error = %v, want ErrAgentNoDelivery preserved", err)
 		}

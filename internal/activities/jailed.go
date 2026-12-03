@@ -1104,7 +1104,7 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 	if env == nil {
 		return jailResult{}, fmt.Errorf("%w: primary and fallback providers are both in dry holds", ErrAPIExhausted)
 	}
-	res, err := runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, folders, extraArgs, agentArgs...)
+	res, err := runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, folders, extraArgs, "", agentArgs...)
 	if err == nil || !errors.Is(err, ErrAPIExhausted) {
 		return res, err
 	}
@@ -1131,7 +1131,7 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 			return res, err
 		}
 		logger.Info("failing round over to fallback provider", "side", otherSide)
-		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, extraArgs, agentArgs...)
+		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, extraArgs, "-fb", agentArgs...)
 		if err2 == nil {
 			return res2, nil
 		}
@@ -1504,7 +1504,7 @@ func roundEnvCarries(env []string, name string) bool {
 // the conversation id is on record for retry resume within seconds of the
 // session starting, before any ceiling can land.
 func runJailedRound(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, nil, nil, agentArgs...)
+	return runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, nil, nil, "", agentArgs...)
 }
 
 // runJailedRoundFolders is runJailedRound with the run's granted host
@@ -1514,7 +1514,7 @@ func runJailedRound(ctx context.Context, env []string, role SessionRole, agent, 
 // slim planner's pinned `--skip-tool-check` contract is the one consumer —
 // and dropped for every other CLI, whose argv carries no such flags (see
 // AgentRunInput.ExtraArgs). nil keeps the argv byte-identical.
-func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, agentArgs ...string) (jailResult, error) {
+func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, roundTag string, agentArgs ...string) (jailResult, error) {
 	// Reviewer rounds dial the config's own reviewer chain when one is
 	// configured (see reviewerEnv); dev rounds dial the dev section's (see
 	// devEnv); every other role keeps the serving provider's environment
@@ -1613,6 +1613,16 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	case <-ctx.Done():
 		agentWaiters.Add(-1)
 		return jailResult{}, fmt.Errorf("agent slot: %w", ctx.Err())
+	}
+	// hands rounds divert here, off the process path: the round runs on a
+	// per-worktree hands serve daemon (D1, detach-default) — the activity
+	// ensures the daemon, sends start, attaches, and rides event frames to
+	// the terminal, so a worker restart detaches instead of killing (see
+	// runHandsServeRound). Everything below composes and waits on a round
+	// process, which hands no longer has; the daemon's own jail carries
+	// the grants (handsServeGrants).
+	if selected == "hands" {
+		return runHandsServeRound(ctx, env, role, worktreePath, prompt, folders, extraArgs, agentArgs, roundTag, captureEndpoint)
 	}
 	// --no-save-config keeps ai-jail 2.x from persisting the composed grants
 	// into a .ai-jail spec: daedalus supplies every grant on this argv each
@@ -1783,23 +1793,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		}
 		args = append(args, mounts...)
 	}
-	// Same for hands: ai-jail's agent-state dirs bridge ~/.claude and ~/.pi,
-	// not ~/.config/hands — and the provider config the child reads must be
-	// the staged per-worktree one, never an ambient host config. The scratch
-	// dir (stageHandsProvider writes into it below) mounts read-write onto
-	// the real path, so the child reads the staged provider and its session
-	// store lands back in the scratch — per-worktree resume state that
-	// survives a worker restart and stays out of git (see handsJailMounts).
-	// hands carries the generic vouched-env riders like every agent; unlike
-	// every other agent no builder --env beyond them exists — its whole
-	// provider bridge is the staged file.
-	if selected == "hands" {
-		mounts, err := handsJailMounts(worktreePath)
-		if err != nil {
-			return jailResult{}, err
-		}
-		args = append(args, mounts...)
-	}
 	// The jailed ai-memory option (config ai_memory, exported as the
 	// resolved state dir): mounted for every agent when armed — memory is
 	// an agent-agnostic capability of the shared launcher, not an agent
@@ -1839,19 +1832,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			env = setEnvVar(env, "OPENCODE_CONFIG", cfgPath)
 			args = append(args, "--env", "OPENCODE_CONFIG")
 			opencodeModelArgs = modelArgs
-		}
-	}
-	// hands reads no provider env var at all — no flag, no env channel
-	// (probe-verified against the installed binary): its whole provider
-	// bridge is the staged config file, which handsJailMounts maps in above.
-	// Staged from the round env as the failover/metrics steps at the top of
-	// this function resolved it (a relay-on round stages the relay's URL —
-	// pure staging, no relay change). A half-specified section fails the
-	// round here, before launch (the stagePiProvider posture). No argv
-	// contribution — the file is the whole bridge.
-	if selected == "hands" {
-		if err := stageHandsProvider(env, worktreePath); err != nil {
-			return jailResult{}, err
 		}
 	}
 	// The bug-file mirror (bug_filing.mirror), mounted read-write into the
@@ -2031,34 +2011,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		}
 	}
 	args = append(args, headless...)
-	// Per-round argv extras (AgentRunInput.ExtraArgs) land behind the
-	// headless set, and for hands only — the resolved CLI is known here
-	// (DAEDALUS_AGENT included), so a run without a -cli override still
-	// reaches its hands contract. Every other CLI drops them: the flags are
-	// hands's own (`--skip-tool-check`), and an unknown flag would kill the
-	// round at execve. Resumed hands rounds keep the precomposed
-	// `hands resume` argv alone (the caller passes no extras for those),
-	// so this append fires on the fresh `hands round` shape — the surface
-	// the pinned contract was verified on.
-	if selected == "hands" {
-		args = append(args, extraArgs...)
-	}
-	// The slim sampler knobs stage as repeatable `--sampler k=v` flags on
-	// the fresh `hands round` shape — the subcommand the flags belong to
-	// (ruling D1's transport) — rendered by slimSamplerFlags from the
-	// resolved set the worker installed: the slim defaults under the
-	// config's own per-knob overrides, armed by slim.enabled alone. A
-	// non-slim worker installs nothing and the argv stays byte-identical,
-	// as it does for every non-hands agent. A resumed round is the
-	// precomposed `hands resume` argv (agentResumeArgs), whose flag surface
-	// is not the receiver this contract was verified against — the flags
-	// skip it, so a resumed round keeps the serving defaults where the
-	// fresh shape overrides them. ponytail: `hands resume`'s --sampler
-	// tolerance is unpinned; extend the staging to resumed rounds once that
-	// surface is verified, not before.
-	if selected == "hands" && len(agentArgs) == 0 {
-		args = append(args, slimSamplerFlags()...)
-	}
 	// codex reads no provider env var natively, so an openai-served codex
 	// round is bridged per invocation: stageCodexProvider returns the -c
 	// overrides selecting the staged provider and -m the model, layered
@@ -2219,24 +2171,12 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// flow — pi's json stream carries every tool call — killing the round
 	// once toolLoopThreshold consecutive calls are identical (the
 	// degenerate livelock: every call succeeds, so nothing but the budget
-	// would ever end it; see ErrAgentLoop). hands rounds tee their stream
-	// through the cot watcher the same way (no kill): its json stream
-	// carries the conversation id and every prose turn, mirrored
-	// relay-independent into the hands sessions dir (HandsSessionsDir) so
-	// the freshness faces can attribute and serve the round mid-flight
-	// with the metrics relay off. Other agents have no structured
-	// stream face here and run unwrapped.
+	// would ever end it; see ErrAgentLoop). Other agents have no
+	// structured stream face here and run unwrapped.
 	var loopWatch *piToolLoopWatcher
-	var handsWatch *handsCotWatcher
 	if selected == "pi" {
 		loopWatch = &piToolLoopWatcher{kill: func() { killGroup(cmd) }}
 		cmd.Stdout = io.MultiWriter(&stdout, loopWatch)
-	} else if selected == "hands" {
-		handsWatch = &handsCotWatcher{
-			worktree: worktreePath,
-			claim:    func(id string) { recordClaimSession(ctx, worktreePath, id) },
-		}
-		cmd.Stdout = io.MultiWriter(&stdout, handsWatch)
 	} else {
 		cmd.Stdout = &stdout
 	}
@@ -2275,22 +2215,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		recordFn(ctx, known, worktreePath, role)
 	}
 	res := jailResult{Stdout: stdout.String(), Stderr: stderr.String()}
-	// hands's session id is recorded from the round's own stream before any
-	// classification return: the started event is minted before the first
-	// model turn, so even a round killed at its first provider failure
-	// leaves a resumable session behind — exactly the death a fix-round
-	// resume recovers from.
-	if selected == "hands" {
-		if id, ok := handsSessionID(res.Stdout); ok {
-			if role != "" {
-				recordSession(ctx, worktreePath, role, id)
-			}
-			// The claim takes the id for every hands round: the session id
-			// is the attribution invariant, and hands's stream carries it
-			// whether or not the round chains a role.
-			recordClaimSession(ctx, worktreePath, id)
-		}
-	}
 	// Task-log round-exit block: the full output, captured before
 	// classification — killed and exhausted rounds included,
 	// whose output the callers otherwise discard.
@@ -2316,20 +2240,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// from (the provider is not dry; runJailedKindFolders) — and hands the
 	// workflow a short-timer re-run instead of the hourly crawl.
 	apiErr, apiErrKind := agentAPIError(selected, res.Stdout)
-	// hands's stuck class is a face of its own, parsed beside the api-error
-	// report but never folded into it: the routing ruling (park to the
-	// preserved branch, no re-run, no failover) needs the face unmixed, so
-	// it must not inherit ErrAPIExhausted's failover-and-heartbeat rescue —
-	// the workflow parks on the bare sentinel instead. hands's protocol is
-	// the only one carrying a class field, so only its stream is scanned —
-	// another agent's stdout can never mint this face by printing the event
-	// shape.
-	stuck := ""
-	noDelivery := ""
-	if selected == "hands" {
-		stuck = handsStuck(res.Stdout)
-		noDelivery = handsNoDelivery(res.Stdout)
-	}
 	if err != nil && !isWaitDelay(err) {
 		// The loop watcher's own kill lands here as a signal death (it
 		// SIGKILLs the group from the stream), so this check outranks the
@@ -2352,52 +2262,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			// above, and embedding output here would let agent text forge
 			// the workflow-side classification.
 			return res, fmt.Errorf("%w: %w", ErrAgentKilled, err)
-		}
-		if stuck != "" {
-			// Checked here — under the signal death, over the api-error
-			// report — for the same reasons as everything above it: the
-			// wait-status-derived death outranks any stream report, and
-			// the two classes cannot coexist (one terminal failed event
-			// per stream, one class per event). The wrap names the class
-			// and the harness's reason (handsStuck's composite is never
-			// empty on a match, so an event without a reason still lands
-			// here, not on the generic path), and deliberately carries no
-			// other output — classification rides the structured event,
-			// never text the round printed.
-			return res, fmt.Errorf("%w: %s round died on a stuck kill: %s",
-				ErrAgentStuck, selected, stuck)
-		}
-		if noDelivery != "" {
-			// Checked symmetric with the stuck kill, and for the same
-			// reasons: the wait-status-derived death outranks the stream
-			// report, and the classes cannot coexist (one terminal failed
-			// event per stream, one class per event). The wrap names the
-			// class and the harness's reason (handsNoDelivery's composite
-			// is never empty on a match) and — like the stuck wrap —
-			// carries no raw round output: classification rides the
-			// structured event. It wraps no ErrAPIExhausted: the provider
-			// was healthy by definition here (every turn completed with
-			// tokens flowing — hands killed the round on its deliver
-			// contract, not the wire), so the exhaustion rescue would only
-			// re-run the kill whose byte-identical regeneration is the
-			// proven failure mode. The stranded prose does ride, as the
-			// salvage envelope (NoDeliveryCapturedText), so the slim
-			// planner seat can hand the killed round's plan text to the
-			// parse round instead of losing it, and the reviewer seat can
-			// likewise route it through the verdict parse → repair as a
-			// synthetic verdict; the envelope is omitted
-			// when the capture is empty or already carries a marker — a
-			// capture that could collide with the envelope degrades to
-			// unsalvageable, never to a mis-sliced plan.
-			noDelErr := fmt.Errorf("%w: %s round died on a no-delivery kill: %s",
-				ErrAgentNoDelivery, selected, noDelivery)
-			if captured := handsTextEvents(res.Stdout); captured != "" &&
-				!strings.Contains(captured, noDeliveryCaptureBegin) &&
-				!strings.Contains(captured, noDeliveryCaptureEnd) {
-				noDelErr = fmt.Errorf("%w\n%s\n%s\n%s", noDelErr,
-					noDeliveryCaptureBegin, captured, noDeliveryCaptureEnd)
-			}
-			return res, noDelErr
 		}
 		if apiErr != "" {
 			return res, apiReportError(apiErrKind, selected, apiErr)
@@ -3098,6 +2962,21 @@ var ErrAgentStuck = errors.New("jailed agent round stuck")
 // start re-entering the same contract kill. The class and reason still
 // reach the task log's round-exit dump and the park reason.
 var ErrAgentNoDelivery = errors.New("jailed agent round delivered nothing")
+
+// ErrAgentDetached marks a hands round whose riding activity stopped
+// without the round ending — a worker restart's context cancel, or the
+// worker's own stop channel. The round runs on under its worktree serve
+// daemon (D1, detach-default): the activity disconnected its socket client
+// and returned this face while the round keeps going, its terminal frame
+// left uncollected. It wraps nothing and inherits no remediation family:
+// the workflow's isAgentDetached branches park (work preserved on the
+// aborted/ branch, operator restarts via `daedalus continue`), never
+// re-run and never fail over — a retry here would drive the conversation
+// while the daemon already drives it, the two-drivers failure class the
+// design exists to prevent. brokenResume excludes it for the same reason:
+// the activity-level fresh-start fallback must never spend a detached
+// round's session on a second concurrent driver.
+var ErrAgentDetached = errors.New("jailed agent round detached to its serve daemon")
 
 // ErrAgentIntegration marks a jailed round that failed because a local
 // integration the agent's own configuration reaches for — an MCP server

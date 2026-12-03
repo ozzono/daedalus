@@ -266,13 +266,16 @@ func handsTranscriptExists(worktreePath, id string) bool {
 	return cmd.Run() == nil
 }
 
-// handsSessionID extracts the session id a hands round minted, from the
-// round's captured stdout: the started event's payload.session — a uuid
-// distinct from round_id, emitted before the first model turn (the
-// transcript watchers have no hands face; this stream is the only source).
-// The last started event wins, though one round mints exactly one. A line
-// that does not parse, or a stream with no started event (a round killed
+// handsSessionID extracts the session id a hands round minted, from a
+// captured stdout stream: the started event's payload.session — a uuid
+// distinct from round_id, emitted before the first model turn. The last
+// started event wins, though one round mints exactly one. A line that
+// does not parse, or a stream with no started event (a round killed
 // before hands wrote anything), reports false and nothing is recorded.
+// Retired with the one-shot stdout scrape: production records the session
+// from the serve ride's decoded frames (rideHandsServeRound), so this
+// adapter has no production caller — it stays only as the stdout-parse
+// face the classification pins hold in place.
 func handsSessionID(stdout string) (string, bool) {
 	id := ""
 	for _, line := range strings.Split(stdout, "\n") {
