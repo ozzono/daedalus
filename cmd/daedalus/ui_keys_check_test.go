@@ -241,6 +241,21 @@ func TestKeysCheckRowFaces(t *testing.T) {
 		}
 	})
 
+	t.Run("every check flash is the marked card the fade retires", func(t *testing.T) {
+		// The page's round-anchored fade keys off data-check-flash: the
+		// row check renders the marked variant on every face it answers —
+		// the refreshed triple and the loud refusals alike — so the card
+		// retires after two refresh rounds, whatever the check said.
+		_, _, body := h.postForm(t, "/keys/k-claude/check", url.Values{})
+		if !strings.Contains(body, `class="card p-3 text-sm" data-check-flash="1"`) {
+			t.Errorf("checked flash = %q, want the marked card", body)
+		}
+		_, _, body = h.postForm(t, "/keys/ghost/check", url.Values{})
+		if !strings.Contains(body, `class="card p-3 text-sm" data-check-flash="1"`) {
+			t.Errorf("refused flash = %q, want the loud answer on the same marked card", body)
+		}
+	})
+
 	t.Run("a failed check is the loud flash", func(t *testing.T) {
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(`not json`))
@@ -256,6 +271,61 @@ func TestKeysCheckRowFaces(t *testing.T) {
 			t.Errorf("flash = %q, want the failure naming the read's face", body)
 		}
 	})
+}
+
+// TestKeysActionFlashStaysUnmarked pins the fade's exclusivity: the
+// action family's other flashes — delete, re-enable, seat delete — render
+// the plain frag_flash with no data-check-flash, so the page's
+// round-anchored fade never retires them; only the row check's flash is
+// marked for the fade.
+func TestKeysActionFlashStaysUnmarked(t *testing.T) {
+	h := newKeysHarness(t)
+	enrollKey(t, h, "k-act", nil)
+	if err := h.store.SetKeyDry("k-act", metricsrelay.DryTransient, time.Now().Add(5*time.Minute), time.Now().Add(-time.Hour)); err != nil {
+		t.Fatalf("SetKeyDry: %v", err)
+	}
+	if err := h.store.PutSeat(metricsrelay.Seat{Name: "ci", BoundAlias: "k-act", Priority: 1, Enabled: true}); err != nil {
+		t.Fatalf("PutSeat: %v", err)
+	}
+	for _, c := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"re-enable", "/keys/k-act/reenable", "re-enabled k-act"},
+		{"delete", "/keys/k-act/delete", "deleted k-act"},
+		{"seat delete", "/seats/ci/delete", "deleted seat ci"},
+	} {
+		_, _, body := h.postForm(t, c.path, url.Values{})
+		if !strings.Contains(body, c.want) {
+			t.Errorf("%s flash = %q, want the action's answer", c.name, body)
+		}
+		if strings.Contains(body, "data-check-flash") {
+			t.Errorf("%s flash = %q, want the plain card — the fade never touches this family", c.name, body)
+		}
+	}
+}
+
+// TestKeysCheckFadeScript pins the keys page's round-anchored fade as the
+// shells ship it (the TestUIPolledPageFaces posture): the script keys off
+// the #keys-flash slot and the /keys/body poll region — the poll's
+// after-swap is the round boundary — arms on the check-only
+// data-check-flash marker, and retires the card once two rounds complete.
+// The scripts ship inside the shell; this pin holds the fade's decision
+// lines so a template refactor cannot silently drop them.
+func TestKeysCheckFadeScript(t *testing.T) {
+	h := newKeysHarness(t)
+	page := h.get(t, "/keys")
+	for _, want := range []string{
+		`document.getElementById('keys-flash')`,
+		`document.querySelector('div[hx-get="/keys/body"]')`,
+		`flash.querySelector('[data-check-flash]')`,
+		`if (++rounds < 2) return;`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the keys page lacks the check fade's %q:\n%s", want, page)
+		}
+	}
 }
 
 // TestKeysSaveNormalizesEntryURL pins the save-side face of BP-A/BP-D: a
