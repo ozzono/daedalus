@@ -333,11 +333,13 @@ func TestParseSlimPlanTargetGate(t *testing.T) {
 }
 
 // TestSlimWorkflowHappyPath pins the slim flow's shape end to end: the plan
-// round opens the dev conversation, the parse round opens a fresh session of
+// round opens the planner's own conversation (RolePlanner), the parse round
+// opens a fresh session of
 // its own (the plan text rides its prompt verbatim, so the planner's
 // exploration never inflates the parse prompt) and stays out of that
 // conversation for good, each sub-task implements in the chained worker
-// conversation while every review is a
+// conversation — opened cold by the first slim-step, which carries the
+// approved plan as prompt text — while every review is a
 // fresh session judged against exactly that sub-task's acceptance criteria,
 // a red suite blocks approval even under an approving review (its logs ride
 // the fix prompt, green logs stay out of the review prompt), each acceptance
@@ -389,13 +391,19 @@ func TestSlimWorkflowHappyPath(t *testing.T) {
 	}
 
 	// Worker rounds: plan, parse, step 1, fix 1, fix 2, step 2 — the
-	// implementation rounds chain the plan's dev conversation, while the
-	// parse round's fresh session stays out of the chain entirely.
+	// plan and re-plan rounds chain the planner's own conversation
+	// (RolePlanner), the parse round opens a fresh session that stays out
+	// of every chain, and the coding rounds chain the dev conversation
+	// the first slim-step opens cold (the plan reaches it only as prompt
+	// text — never the planner's session state).
 	if len(agents.inputs) != 6 {
 		t.Fatalf("agent ran %d times, want 6 (plan, parse, step, fix, fix, step)", len(agents.inputs))
 	}
 	if got := agents.inputs[0].SessionID; got != "" {
-		t.Errorf("planner SessionID = %q, want empty (the dev conversation starts cold)", got)
+		t.Errorf("planner SessionID = %q, want empty (the planner conversation starts cold)", got)
+	}
+	if got := agents.inputs[0].Role; got != activities.RolePlanner {
+		t.Errorf("plan round Role = %v, want %v (the planner stage is its own role and conversation)", got, activities.RolePlanner)
 	}
 	if p := agents.inputs[0].Prompt; !strings.Contains(p, "implement the feature") || !strings.Contains(p, "PLANNER") {
 		t.Errorf("planner prompt should carry the task through the slim plan template, got:\n%s", p)
@@ -403,18 +411,34 @@ func TestSlimWorkflowHappyPath(t *testing.T) {
 	if got := agents.inputs[1].SessionID; got != "" {
 		t.Errorf("parse round SessionID = %q, want empty (the parse round opens a fresh session — the planner's exploration must not inflate the parse prompt)", got)
 	}
+	if got := agents.inputs[1].Role; got != activities.RoleDev {
+		t.Errorf("parse round Role = %v, want %v (the parse seat is a coding-model round)", got, activities.RoleDev)
+	}
 	if p := agents.inputs[1].Prompt; !strings.Contains(p, twoSubtaskProsePlan) ||
 		!strings.Contains(p, "raw JSON array") || !strings.Contains(p, `"acceptance_criteria"`) {
 		t.Errorf("parse prompt should carry the plan it transcribes and the JSON array contract, got:\n%s", p)
 	}
-	for i, wantSession := range []string{"dev-1", "dev-3", "dev-4", "dev-5"} {
+	for i, wantSession := range []string{"", "dev-3", "dev-4", "dev-5"} {
 		if got := agents.inputs[i+2].SessionID; got != wantSession {
-			t.Errorf("worker round %d SessionID = %q, want %q (the implementation rounds chain the plan's dev conversation)", i+2, got, wantSession)
+			t.Errorf("worker round %d SessionID = %q, want %q (the coding rounds chain the dev conversation the first slim-step opens cold — the planner's session is not theirs)", i+2, got, wantSession)
+		}
+		if got := agents.inputs[i+2].Role; got != activities.RoleDev {
+			t.Errorf("worker round %d Role = %v, want %v (every coding round resolves as dev)", i+2, got, activities.RoleDev)
 		}
 	}
 	if p := agents.inputs[2].Prompt; !strings.Contains(p, "sub-tasks 1 of 2") || !strings.Contains(p, "add the adder") ||
 		!strings.Contains(p, "Add(2,2) returns 4") {
 		t.Errorf("step prompt should carry sub-task 1 of 2 with its own description and criteria, got:\n%s", p)
+	}
+	// The approved plan rides exactly the first slim-step's prompt — the
+	// coding model's conversation opens there and inherits it; the second
+	// sub-task's prompt must not re-carry the plan (its conversation
+	// already holds it from the first prompt).
+	if p := agents.inputs[2].Prompt; !strings.Contains(p, twoSubtaskProsePlan) {
+		t.Errorf("first step prompt should carry the approved plan as context (the planner session is not shared), got:\n%s", p)
+	}
+	if p := agents.inputs[5].Prompt; strings.Contains(p, twoSubtaskProsePlan) {
+		t.Errorf("second step prompt should not re-carry the plan (the first slim-step's prompt already put it in the dev conversation), got:\n%s", p)
 	}
 	if p := agents.inputs[3].Prompt; !strings.Contains(p, "--- FAIL: TestAdd") ||
 		strings.Contains(p, "Reviewer comments") {
@@ -562,8 +586,8 @@ func TestSlimWorkflowParseRetry(t *testing.T) {
 		if strings.Contains(retry, "PLANNER") {
 			t.Errorf("re-ask prompt = the parse round's conversation, never a planner re-run, got:\n%s", retry)
 		}
-		if got := agents.inputs[3].SessionID; got != "dev-1" {
-			t.Errorf("worker step SessionID = %q, want %q (the step resumes the plan's dev conversation — the parse round's session is abandoned once the queue parses)", got, "dev-1")
+		if got := agents.inputs[3].SessionID; got != "" {
+			t.Errorf("worker step SessionID = %q, want empty (the step opens the coding conversation cold — the plan rides its prompt; the planner's and the parse round's sessions are both out of the chain)", got)
 		}
 	})
 	t.Run("second reply parks", func(t *testing.T) {
@@ -727,8 +751,8 @@ func TestSlimWorkflowParseRepair(t *testing.T) {
 		if retry := agents.inputs[2].Prompt; !strings.Contains(retry, "could not be parsed as the required JSON array") {
 			t.Errorf("re-ask prompt should carry the parse failure, got:\n%s", retry)
 		}
-		if got := agents.inputs[3].SessionID; got != "dev-1" {
-			t.Errorf("worker step SessionID = %q, want %q (the step resumes the plan's dev conversation — the parse round's session is abandoned once the queue parses)", got, "dev-1")
+		if got := agents.inputs[3].SessionID; got != "" {
+			t.Errorf("worker step SessionID = %q, want empty (the step opens the coding conversation cold — the plan rides its prompt; the planner's and the parse round's sessions are both out of the chain)", got)
 		}
 		// The two markers are independent: this replay pins only the parse
 		// repair off, so the scope gate still fires at the acceptance of
@@ -1276,6 +1300,9 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		if got := agents.inputs[1].SessionID; got != "dev-1" {
 			t.Errorf("re-plan SessionID = %q, want %q (the planner revises its own draft)", got, "dev-1")
 		}
+		if got := agents.inputs[1].Role; got != activities.RolePlanner {
+			t.Errorf("re-plan Role = %v, want %v (the re-plan rides the planner stage's role and conversation)", got, activities.RolePlanner)
+		}
 		planPrompt, err := template.SlimPlan("implement the feature")
 		if err != nil {
 			t.Fatalf("build SlimPlan: %v", err)
@@ -1629,8 +1656,8 @@ func TestSlimWorkflowParseSalvage(t *testing.T) {
 		if strings.Contains(prompt, twoSubtaskProsePlan) {
 			t.Errorf("salvage prompt rides the capture, never the plan round's own reply, got:\n%s", prompt)
 		}
-		if got := agents.inputs[2].SessionID; got != "dev-1" {
-			t.Errorf("step SessionID = %q, want %q — the implementation rounds chain the plan's dev conversation, never the killed parse round's", got, "dev-1")
+		if got := agents.inputs[2].SessionID; got != "" {
+			t.Errorf("step SessionID = %q, want empty — the coding conversation opens cold at the first slim-step (the plan rides its prompt), never on the planner's or the killed parse round's session", got)
 		}
 		if len(suites.runs) != 2 {
 			t.Errorf("suite ran %d times, want 2 (preflight + the accepted round)", len(suites.runs))

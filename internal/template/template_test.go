@@ -1044,7 +1044,10 @@ func TestReviewTestScopeAndGateWording(t *testing.T) {
 // SlimSubtask JSON array contract, the parse re-ask relays only the parse
 // failure (never the plan — the workflow composes the parse prompt above
 // it), the step prompt frames the sub-task inside the run's progress (index
-// of total), and the fix prompt relays only the failure inputs it was
+// of total) — with the approved plan rendered as context-only framing when
+// carried (the first slim-step, whose round opens the coding model's
+// conversation) and the inherited-conversation clause when not — and the
+// fix prompt relays only the failure inputs it was
 // given.
 func TestSlimPrompts(t *testing.T) {
 	plan, err := SlimPlan("ship the widget")
@@ -1102,6 +1105,33 @@ func TestSlimPrompts(t *testing.T) {
 		if !strings.Contains(step, want) {
 			t.Errorf("SlimStep = %q, want it to contain %q", step, want)
 		}
+	}
+	if !strings.Contains(step, "Plan and earlier sub-tasks are in this conversation") {
+		t.Errorf("SlimStep without a plan = %q, want the inherited-conversation clause (later rounds chain the first step's conversation)", step)
+	}
+
+	// The first sub-task's prompt carries the approved plan as context —
+	// the planner stage runs its own conversation now, so the plan
+	// reaches the coding model only as prompt text on the round that
+	// opens its conversation.
+	firstStep, err := SlimStep(1, 3, SlimSubtask{
+		ID: 1, Type: "implement", TargetFiles: []string{"adder.go"},
+		Description: "add it", AcceptanceCriteria: []string{"works"},
+	}, "Sub-task 1 (implement, adder.go): add the adder.")
+	if err != nil {
+		t.Fatalf("SlimStep with plan: %v", err)
+	}
+	for _, want := range []string{
+		"The approved plan, for context only",
+		"Sub-task 1 (implement, adder.go): add the adder.",
+		"sub-tasks 1 of 3", "add it",
+	} {
+		if !strings.Contains(firstStep, want) {
+			t.Errorf("SlimStep with plan = %q, want it to contain %q", firstStep, want)
+		}
+	}
+	if strings.Contains(firstStep, "Plan and earlier sub-tasks are in this conversation") {
+		t.Errorf("SlimStep with plan = %q, want the inherited-conversation clause replaced by the plan context", firstStep)
 	}
 
 	fix, err := SlimFix("patch it", "FAIL logs", "shape wrong")

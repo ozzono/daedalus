@@ -249,9 +249,12 @@ const (
 	// SlimPlannerURLEnv, SlimPlannerKeyEnv, and SlimPlannerModelEnv
 	// carry the slim.planner endpoint (slim.planner.url / key / model)
 	// into the worker environment. plannerEnv applies them to the slim
-	// plan round (RoleDev, slim-plan step) on the chain
-	// slim.planner → provider (serving). url/key fall back to
-	// provider's url/key when unset; key may be omitted.
+	// flow's planner stage (RolePlanner — the plan and re-plan rounds) on
+	// the chain slim.planner → provider (serving). url/key fall back to
+	// provider's url/key when unset; key may be omitted. Exported only
+	// when set; scrubbed from the daemon spawn (ProviderEnvVars) like
+	// every other provider-derived value — an unset group must leave the
+	// planner stage on the serving values, never on a stale shell export.
 	SlimPlannerURLEnv   = "DAEDALUS_SLIM_PLANNER_BASE_URL"
 	SlimPlannerKeyEnv   = "DAEDALUS_SLIM_PLANNER_API_KEY"
 	SlimPlannerModelEnv = "DAEDALUS_SLIM_PLANNER_MODEL"
@@ -2420,6 +2423,9 @@ func ProviderEnvVars() []string {
 		ProviderReviewerURLEnv,
 		ProviderReviewerKeyEnv,
 		ProviderReviewerModelEnv,
+		SlimPlannerURLEnv,
+		SlimPlannerKeyEnv,
+		SlimPlannerModelEnv,
 		DevURLEnv,
 		DevKeyEnv,
 		DevModelEnv,
@@ -2488,8 +2494,9 @@ func AllWorkerEnvVars() []string {
 // consumes before the jail spawn, so it never needs to reach the round
 // env (RoundEnvVars): the fallback section (provider_failover.go reads it
 // to build failover envs and bench dry providers), the per-role provider
-// endpoints — reviewer, dev, final-reviewer — and the verdict-repair
-// endpoint (reviewerEnv, devEnv, and the repair pass read them
+// endpoints — reviewer, dev, final-reviewer, the slim planner chain —
+// and the verdict-repair
+// endpoint (reviewerEnv, devEnv, plannerEnv, and the repair pass read them
 // worker-side; all carry credentials), the metrics-staging inputs
 // (metricsRelayEnv reads them pre-spawn and stages their output onto the
 // provider vars themselves), and the bug/mirror host paths (the prompt
@@ -2504,6 +2511,9 @@ var roundEnvWorkerSideVars = map[string]bool{
 	"DAEDALUS_FALLBACK_HEARTBEAT_MODEL": true,
 	DevURLEnv:                           true,
 	DevKeyEnv:                           true,
+	SlimPlannerURLEnv:                   true,
+	SlimPlannerKeyEnv:                   true,
+	SlimPlannerModelEnv:                 true,
 	VerdictRepairURLEnv:                 true,
 	VerdictRepairModelEnv:               true,
 	VerdictRepairKeyEnv:                 true,

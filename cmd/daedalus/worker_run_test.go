@@ -316,6 +316,57 @@ func TestRunWorkerReviewerSplitEnvExports(t *testing.T) {
 	}
 }
 
+// TestRunWorkerSlimPlannerEnvExports pins the slim planner stage's env
+// channel at worker startup: a configured slim.planner (url/key/model)
+// exports all three DAEDALUS_SLIM_PLANNER_* vars — plannerEnv's round-time
+// resolution reads them, so absent exports mean the planner stage serves
+// on the coding model, the collapse an unset export must not fake its way
+// out of — and a config that says nothing clears them symmetrically, so a
+// stale shell export cannot arm a planner a config does not configure.
+// runWorker is driven to its first failure (an empty task queue fails
+// worktree preflight before any Temporal dial) purely to observe the
+// exports.
+func TestRunWorkerSlimPlannerEnvExports(t *testing.T) {
+	restoreProcessEnv(t, config.SlimPlannerURLEnv, config.SlimPlannerKeyEnv, config.SlimPlannerModelEnv,
+		"DAEDALUS_AGENT", "DAEDALUS_MAX_CONCURRENT_AGENT_RUNS", "DAEDALUS_MAX_CONCURRENT_TESTS", "DAEDALUS_WORKER_NAME")
+
+	// A configured slim.planner exports the whole group.
+	os.Unsetenv(config.SlimPlannerURLEnv)
+	os.Unsetenv(config.SlimPlannerKeyEnv)
+	os.Unsetenv(config.SlimPlannerModelEnv)
+	if err := runWorker(config.Config{
+		Slim: config.SlimConfig{Enabled: true, Planner: config.SlimPlannerConfig{
+			URL: "https://planner.example", Key: "sk-planner", Model: "glm-planner",
+		}},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.SlimPlannerURLEnv); got != "https://planner.example" {
+		t.Errorf("%s = %q after a slim.planner.url config, want https://planner.example", config.SlimPlannerURLEnv, got)
+	}
+	if got := os.Getenv(config.SlimPlannerKeyEnv); got != "sk-planner" {
+		t.Errorf("%s = %q after a slim.planner.key config, want sk-planner", config.SlimPlannerKeyEnv, got)
+	}
+	if got := os.Getenv(config.SlimPlannerModelEnv); got != "glm-planner" {
+		t.Errorf("%s = %q after a slim.planner.model config, want glm-planner", config.SlimPlannerModelEnv, got)
+	}
+
+	// A config that says nothing clears all three — including stale shell
+	// exports an unset group must not inherit (the collapse shape).
+	t.Setenv(config.SlimPlannerURLEnv, "https://stale.example")
+	t.Setenv(config.SlimPlannerKeyEnv, "sk-stale")
+	t.Setenv(config.SlimPlannerModelEnv, "stale-planner")
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	for _, name := range []string{config.SlimPlannerURLEnv, config.SlimPlannerKeyEnv, config.SlimPlannerModelEnv} {
+		if got := os.Getenv(name); got != "" {
+			t.Errorf("%s = %q after a config without slim.planner, want the stale export cleared — a stale shell export must not stage a planner the config never configured", name, got)
+		}
+	}
+}
+
 // TestRunWorkerManagedBootShadowsReviewerEndpoint pins the Q6 boot face:
 // on a managed deployment the dash pool owns reviewer routing, so a config
 // that also sets provider.reviewer.url/key boots with those exports
