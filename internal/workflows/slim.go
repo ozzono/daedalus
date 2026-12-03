@@ -31,9 +31,15 @@ const maxSlimStepRounds = 8
 // share, so every verdict, cap, park, and the finalize contract are
 // inherited unchanged:
 //
-//  1. Planner: a plan round on the run's dev conversation and a parse
-//     round in a fresh session of its own. The pure-generation plan round
-//     writes the plan in prose — no format pressure, so the planning
+//  1. Planner: a plan round in the planner stage's own conversation —
+//     the RolePlanner session, staged on the configured slim.planner
+//     model (plannerEnv; unset, the serving provider serves it) — and a
+//     parse round in a fresh session of its own. The coding model's
+//     conversation opens later, at the first slim-step: the approved
+//     plan reaches it only as prompt text riding that first round — the
+//     planner stages its own model and its own session, and the coding
+//     model does no planner work. The pure-generation plan round writes
+//     the plan in prose — no format pressure, so the planning
 //     model spends its budget on the plan rather than on the wire shape —
 //     and the parse round transcribes that plan into a strictly ordered
 //     queue of sub-tasks, each at most 1–2 target files, each verifiable
@@ -91,9 +97,11 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 		return "", run.park("slim requires a discoverable native test suite — every sub-task round is gated on its output, and this repository has none")
 	}
 
-	// Phase 1 — planner. The round opens the run's dev conversation, so
-	// the plan itself is the first block of the worker's progressive
-	// context. Pure generation: the plan is prose, and the wire format is
+	// Phase 1 — planner. The round opens the planner stage's own
+	// conversation (RolePlanner, staged on the slim.planner chain — see
+	// plannerEnv), never the coding model's: the plan reaches the coding
+	// rounds as prompt text on the first slim-step, not as shared session
+	// state. Pure generation: the plan is prose, and the wire format is
 	// nobody's job in this round — the delivery IS the final prose
 	// message (template.SlimPlan asks for no tool call), so a hands round
 	// that never calls the forced delivery tool holds the whole plan as
@@ -110,14 +118,16 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	// exactly this round's argv, never any other stage's — the flag is
 	// cleared before the round's result is examined, so the re-ask, the
 	// parse, every slim-step, and every fix round launch with their
-	// existing argv. The CLI gate lives at the activity (the resolved
-	// agent is known there, DAEDALUS_AGENT included), so a worker-default
-	// hands deployment reaches its contract without a -cli override, and
-	// every other CLI drops the flag instead of failing on it.
+	// existing argv. The planner model itself stages by role
+	// (plannerEnv on RolePlanner), not by this flag. The CLI gate lives
+	// at the activity (the resolved agent is known there, DAEDALUS_AGENT
+	// included), so a worker-default hands deployment reaches its
+	// contract without a -cli override, and every other CLI drops the
+	// flag instead of failing on it.
 	run.input.ExtraArgs = []string{"--skip-tool-check"}
 	var salvaged string
 	run.noDeliverySalvage = &salvaged
-	planReply, err := run.runAgent(planPrompt, "slim-plan", activities.RoleDev, &run.devSession)
+	planReply, err := run.runAgent(planPrompt, "slim-plan", activities.RolePlanner, &run.plannerSession)
 	run.input.ExtraArgs = nil
 	run.noDeliverySalvage = nil
 	planText := ""
@@ -141,8 +151,8 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	// Phase 1b — plan review. The plan and reviewer iterate until
 	// approval; only the approved plan proceeds to parsing: one
 	// changes-requested round returns the reviewer's comments to the
-	// planner (a re-plan in the same dev conversation, so it revises its
-	// own draft), and a second non-converging round parks — the parse
+	// planner (a re-plan in the same planner conversation, so it revises
+	// its own draft), and a second non-converging round parks — the parse
 	// seat must never transcribe an unapproved plan. The whole phase is
 	// gated by its version marker (it changes which activities the
 	// workflow issues — see slimPlanReviewChangeID) and skipped on the
@@ -168,7 +178,7 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 			// the not-converging shape a maintainer arbitrates, not a loop
 			// to keep spending rounds on.
 			replanPrompt := planPrompt + "\n\nThe plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:\n\n" + verdict.Comments
-			replanReply, err := run.runAgent(replanPrompt, "slim-plan-reask", activities.RoleDev, &run.devSession)
+			replanReply, err := run.runAgent(replanPrompt, "slim-plan-reask", activities.RolePlanner, &run.plannerSession)
 			if err != nil {
 				return "", fmt.Errorf("plan re-ask round: %w", err)
 			}
@@ -292,9 +302,12 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	}
 	run.logger.Info("Plan atomized", "Subtasks", len(subtasks))
 
-	// Phase 2 — one atomic loop per sub-task, in the plan's order.
+	// Phase 2 — one atomic loop per sub-task, in the plan's order. The
+	// approved plan rides along: the coding model's conversation opens on
+	// the first slim-step with the plan in its prompt (planner context
+	// without planner session state).
 	for i, st := range subtasks {
-		if err := run.slimStep(st, i+1, len(subtasks), command); err != nil {
+		if err := run.slimStep(st, i+1, len(subtasks), command, planText); err != nil {
 			return "", err
 		}
 	}
@@ -387,16 +400,25 @@ func (r *pipelineRun) salvageSlimParse(captured string, repair, targets bool) ([
 // slimStep runs one sub-task's atomic loop: an implement round in the
 // chained dev conversation, then fix rounds until the suite is green AND
 // a fresh reviewer approves against the sub-task's acceptance criteria.
-// index/total are 1-based, for the prompts and the log. The last
-// sub-task's reviews are the run's terminal review — its worktree diff
+// index/total are 1-based, for the prompts and the log. plan is the
+// approved prose plan; it rides exactly the first sub-task's prompt — the
+// coding model's conversation opens there (the planner stage runs its own
+// session now), and every later round in the chain inherits the plan from
+// that first prompt.
+// The last sub-task's reviews are the run's terminal review — its
+// worktree diff
 // carries every earlier sub-task's accepted work, so it alone sees the
 // cumulative diff of the whole plan — and they resolve as RoleFinalReview:
 // the provider.reviewer chain when slim.final_review is on (see
 // activities.reviewerEnv), else the serving provider directly. Every
 // earlier sub-task's reviews resolve as the plain reviewer.
-func (r *pipelineRun) slimStep(st template.SlimSubtask, index, total int, command string) error {
+func (r *pipelineRun) slimStep(st template.SlimSubtask, index, total int, command, plan string) error {
 	r.logger.Info("Slim subtask starting", "ID", st.ID, "Index", index, "Of", total, "Description", st.Description)
-	prompt, err := template.SlimStep(index, total, st)
+	var planCtx []string
+	if index == 1 && plan != "" {
+		planCtx = []string{plan}
+	}
+	prompt, err := template.SlimStep(index, total, st, planCtx...)
 	if err != nil {
 		return fmt.Errorf("build slim step prompt: %w", err)
 	}

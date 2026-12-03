@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"testing"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -1182,8 +1183,8 @@ var ErrPromptOverWindow = errors.New("initial prompt exceeds the staged context 
 // chars/4 estimator class the served models' own prompt sizing uses — so
 // the gate cannot under-count against the arithmetic that governs the wire
 // budget. Gated on a configured window: the round env's ContextTokensEnv
-// (read after the role overrides, so reviewer/dev sections' own windows
-// are honored — the exact value every provider staging consumes); no
+// (read after the role overrides and the served-window clamp, so it is
+// the exact value every provider staging consumes); no
 // staged window, no arithmetic to refuse on, gate off. Refusal, not trim:
 // a round prompt is workflow-composed phase instructions — trimming it
 // would corrupt the phase — and dieting task text is the submit half of
@@ -1517,22 +1518,29 @@ func runJailedRound(ctx context.Context, env []string, role SessionRole, agent, 
 func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, roundTag string, agentArgs ...string) (jailResult, error) {
 	// Reviewer rounds dial the config's own reviewer chain when one is
 	// configured (see reviewerEnv); dev rounds dial the dev section's (see
-	// devEnv); every other role keeps the serving provider's environment
-	// untouched. Both applied before anything reads the round env — pi's
-	// provider staging included.
+	// devEnv); planner rounds dial the slim.planner chain (see plannerEnv);
+	// every other role keeps the serving provider's environment untouched.
+	// All applied before anything reads the round env — pi's provider
+	// staging included.
 	env = reviewerEnv(env, role)
 	env = devEnv(env, role)
-	// The slim-plan round (RoleDev, pinned --skip-tool-check) consults
-	// slim.planner on the chain slim.planner → provider (serving).
-	for _, a := range extraArgs {
-		if a == "--skip-tool-check" {
-			env = plannerEnv(env, role)
-			break
-		}
-	}
+	env = plannerEnv(env, role)
 	// The wire-level thinking knob resolves per role into the round env
 	// (see wireThinkingEnv), before any staging reads it.
 	env = wireThinkingEnv(env, role)
+	// The context window is final here — role overrides have landed — so
+	// clamp it to the serving model's advertised max_model_len before any
+	// staging or the window preflight reads it (see
+	// clampWindowToServedModel): a round must never stage a window the
+	// assigned model will reject. Test binaries skip the clamp: its probe
+	// dials the round env's endpoint, and a test env's endpoint
+	// (jailedPiRoundEnv's https://pi.example among them) cannot answer, so
+	// the bounded dial would stretch the launch path past the timing the
+	// jailed-round pins choreograph. The clamp itself stays pinned by the
+	// direct calls in modelwindow_test.go.
+	if !testing.Testing() {
+		env = clampWindowToServedModel(ctx, env)
+	}
 	// The CLI resolve is hoisted above the metrics staging: the staging
 	// selector dispatches on the resolved binary (claude/codex stage the
 	// agent-native OTLP path when metrics is on and the binary is new
@@ -1563,10 +1571,12 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// pi-served implementing rounds carry a small-model edit-discipline
 	// guardrail (self-hosted models otherwise retry failing edits without
 	// re-reading; wa-termo 2026-09-29). Gated to pi and the edit-carrying
-	// roles — reviewer rounds do not edit — so every flagship prompt stays
-	// byte-identical. Appended per invocation, so a provider-failover retry
-	// (which re-enters with the original prompt) is not double-prefixed.
-	if selected == "pi" && !reviewRole(role) {
+	// roles — reviewer rounds do not edit, and the slim planner stage is
+	// pure generation (its deliverable is the plan prose) — so every
+	// flagship prompt stays byte-identical. Appended per invocation, so a
+	// provider-failover retry (which re-enters with the original prompt)
+	// is not double-prefixed.
+	if selected == "pi" && role != RolePlanner && !reviewRole(role) {
 		prompt += piEditGuardrail
 	}
 	// Round-start window preflight (see windowPreflight): the prompt is

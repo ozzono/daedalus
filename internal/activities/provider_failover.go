@@ -292,17 +292,16 @@ func reviewerEnv(env []string, role SessionRole) []string {
 	)
 }
 
-// plannerEnv applies slim.planner to RoleDev rounds when slim is enabled.
-// The slim-plan round consults slim.planner first; url/key fall back to
-// provider's url/key (already on the round env from AgentEnv), key may be
-// omitted. Unset leaves the serving provider's values untouched. Wired
-// into runJailedRoundFolders for the slim-plan step only
-// (--skip-tool-check in extraArgs).
+// plannerEnv applies slim.planner to RolePlanner rounds — the slim flow's
+// planner stage (SlimWorkflow's plan and re-plan rounds), which dials the
+// planner chain slim.planner → provider (serving); url/key fall back to
+// the serving values already on the round env from AgentEnv, key may be
+// omitted. Unset leaves the serving provider's values untouched — the
+// planner stage then serves on the same model as the coding rounds, the
+// role collapse this chain exists to break. Applied in
+// runJailedRoundFolders before anything reads the round env.
 func plannerEnv(env []string, role SessionRole) []string {
-	if role != RoleDev {
-		return env
-	}
-	if os.Getenv("DAEDALUS_SLIM") != "1" {
+	if role != RolePlanner {
 		return env
 	}
 	return applyRoleOverride(env,

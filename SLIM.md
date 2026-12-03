@@ -46,11 +46,15 @@ A run's flow is fixed at start; `continue` resumes it under the same flow, keepi
 
 ## Per-role provider overrides
 
-Every slim round resolves to one of three roles, and each role can carry its own provider values — model, endpoint url, key, context window, and wire-level thinking toggle — independently of the serving `provider` section. The resolution is by round, not by flow position: the plan, parse, step, and fix rounds (the implementing agent's rounds, session role `dev`) resolve as **dev**; every sub-task's review loop resolves as **reviewer**; and the last sub-task's review loop resolves as **final-reviewer** — that loop is the run's terminal review, and it is the only review whose worktree diff carries every earlier sub-task's accepted work, i.e. the cumulative diff of the whole plan (the motivating case: a larger window or a different brain for exactly that review, where shared-window runs get context-tight).
+Every slim round resolves to one of four roles, and each role can carry its own provider values — model, endpoint url, key, context window, and wire-level thinking toggle — independently of the serving `provider` section. The resolution is by round, not by flow position: the plan and re-plan rounds (session role `planner`) resolve as **planner**; the parse, step, and fix rounds (the coding model's rounds, session role `dev`) resolve as **dev**; every sub-task's review loop resolves as **reviewer**; and the last sub-task's review loop resolves as **final-reviewer** — that loop is the run's terminal review, and it is the only review whose worktree diff carries every earlier sub-task's accepted work, i.e. the cumulative diff of the whole plan (the motivating case: a larger window or a different brain for exactly that review, where shared-window runs get context-tight).
 
-### Dev: slim.planner
+### Planner: slim.planner
 
-The slim-plan step (session role `dev`, the `--skip-tool-check` round) consults `slim.planner` first: `url`/`key`/`model` under `slim.planner`, with `url`/`key` falling back to the serving `provider` values, and `key` may be omitted. An unset `slim.planner` means the planner inherits the serving `provider` values byte-identically.
+The slim-plan step (session role `planner`, the `--skip-tool-check` round, its own conversation separate from the coding model's) consults `slim.planner` first: `url`/`key`/`model` under `slim.planner`, with `url`/`key` falling back to the serving `provider` values, and `key` may be omitted. An unset `slim.planner` means the planner inherits the serving `provider` values byte-identically — one model covering planner and coder, the collapse a configured `slim.planner` exists to break. The planner's output reaches the coding rounds only as prompt text (the approved plan rides the first slim-step prompt), never as shared session state.
+
+### Dev: dev section
+
+The coding model's rounds — parse, step, and fix (session role `dev`) — resolve the `dev` section (`url`/`key`/`model`/`context_tokens`/`disable_thinking`), each unset field falling back to the serving `provider` value. The planner stage never inherits this group: the coding model stages only coding rounds.
 
 ### Reviewer: provider.reviewer
 

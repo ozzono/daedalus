@@ -40,20 +40,29 @@ import (
 // ErrAgentKilled wrap note in runJailedRound). The record is keyed to the
 // worktree path, the workflow run id, and the role, so it can never resume
 // into another tree, another run (sessions do not cross runs), or the
-// wrong one of the run's five conversations.
+// wrong one of the run's six conversations.
 
 // SessionRole names which of a run's chained conversations a jailed round
-// belongs to. The dev agent, the test agent, the two reviewers, and the
-// triage classifier run five separate conversations in the same worktree
-// (see FeatureDevWorkflow), so one role's id must never resume another's.
-// The workflow stamps the role into the activity input; an empty role
+// belongs to. The dev agent, the test agent, the two reviewers, the
+// triage classifier, and the slim flow's planner run separate
+// conversations in the same worktree (see FeatureDevWorkflow and
+// SlimWorkflow), so one role's id must never resume another's. The
+// workflow stamps the role into the activity input; an empty role
 // (one-shot rounds like test-command discovery, which never chain) skips
 // session tracking.
 type SessionRole string
 
 const (
-	// RoleDev scopes the implementation, fix, and rebuild rounds.
+	// RoleDev scopes the implementation, fix, and rebuild rounds — the
+	// coding model's conversation.
 	RoleDev SessionRole = "dev"
+	// RolePlanner scopes the slim flow's planner stage — the plan (and
+	// re-plan) rounds that run on the configured slim.planner model in
+	// their own conversation, before the coding model writes anything.
+	// The planner's output reaches the coding rounds only as prompt text
+	// (the approved plan rides the first slim-step prompt), never as
+	// shared session state — the coding model does no planner work.
+	RolePlanner SessionRole = "planner"
 	// RoleTest scopes the tests and test-fix rounds.
 	RoleTest SessionRole = "test"
 	// RoleDevReview scopes the code reviews.
@@ -88,6 +97,7 @@ type sessionState struct {
 // worktree, plus that run's round claims.
 type runRecord struct {
 	Dev         string             `json:"dev,omitempty"`
+	Planner     string             `json:"planner,omitempty"`
 	Test        string             `json:"test,omitempty"`
 	DevReview   string             `json:"dev_review,omitempty"`
 	TestReview  string             `json:"test_review,omitempty"`
@@ -104,6 +114,7 @@ type legacySessionState struct {
 	Worktree    string             `json:"worktree"`
 	RunID       string             `json:"run_id"`
 	Dev         string             `json:"dev,omitempty"`
+	Planner     string             `json:"planner,omitempty"`
 	Test        string             `json:"test,omitempty"`
 	DevReview   string             `json:"dev_review,omitempty"`
 	TestReview  string             `json:"test_review,omitempty"`
@@ -262,6 +273,8 @@ func mutateSessionState(worktree string, fn func(sessionState) sessionState) {
 
 func (r *runRecord) role(role SessionRole) string {
 	switch role {
+	case RolePlanner:
+		return r.Planner
 	case RoleTest:
 		return r.Test
 	case RoleDevReview:
@@ -279,6 +292,8 @@ func (r *runRecord) role(role SessionRole) string {
 
 func (r *runRecord) set(role SessionRole, id string) {
 	switch role {
+	case RolePlanner:
+		r.Planner = id
 	case RoleTest:
 		r.Test = id
 	case RoleDevReview:
@@ -297,7 +312,7 @@ func (r *runRecord) set(role SessionRole, id string) {
 // recordFromLegacy converts a pre-fix single-run record into a runRecord.
 func recordFromLegacy(l legacySessionState) runRecord {
 	return runRecord{
-		Dev: l.Dev, Test: l.Test, DevReview: l.DevReview,
+		Dev: l.Dev, Planner: l.Planner, Test: l.Test, DevReview: l.DevReview,
 		TestReview: l.TestReview, FinalReview: l.FinalReview,
 		Triage: l.Triage, Rounds: l.Rounds,
 	}

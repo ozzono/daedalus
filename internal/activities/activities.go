@@ -44,9 +44,10 @@ type AgentRunInput struct {
 	// prompt cache. Empty starts a fresh session; agents without an
 	// id-addressable session (aider) ignores it.
 	SessionID string
-	// Role scopes the recorded-session fallback to one of the run's four
-	// chained conversations (RoleDev, RoleTest, RoleDevReview,
-	// RoleTestReview): when SessionID is empty on a genuine retry
+	// Role scopes the recorded-session fallback to one of the run's
+	// chained conversations (RoleDev, RolePlanner, RoleTest,
+	// RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage): when
+	// SessionID is empty on a genuine retry
 	// (RetryAttempt) — the continuation of a round whose earlier attempt
 	// was killed at its ceiling — the round resumes the conversation the
 	// session watcher recorded for this role, if any. Empty role (one-shot
@@ -83,8 +84,9 @@ type AgentRunInput struct {
 	// the conversation the killed attempt recorded, continuing its progress
 	// instead of restarting from zero. A first attempt never sets it, so a
 	// fresh round can never inherit another phase's conversation — the
-	// same-run same-role leak where the slim parse round (RoleDev like the
-	// planner) opened on the planner's whole exploration. recordedSession's
+	// same-run same-role leak where the slim parse round (RoleDev like
+	// every coding round) opened on an earlier phase's recorded
+	// conversation. recordedSession's
 	// doc has always scoped the fallback to retries; this flag is the
 	// workflow-side license that makes the code match (the activity-level
 	// Attempt counter cannot: every agent-round schedule carries a

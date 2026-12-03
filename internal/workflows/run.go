@@ -243,6 +243,13 @@ type pipelineRun struct {
 	devSession, testSession             string
 	devReviewSession, testReviewSession string
 
+	// plannerSession carries the slim flow's planner stage conversation
+	// id (RolePlanner): the plan and re-plan rounds chain there — their
+	// own session on the slim.planner model — never the coding model's
+	// devSession, whose rounds consume the approved plan only as prompt
+	// text (see SlimWorkflow).
+	plannerSession string
+
 	// triageSession carries the test-phase entry classification's own
 	// conversation id (RoleTriage), stored back after a round like every
 	// reviewer's. Cleared at every arm so each entry classification starts

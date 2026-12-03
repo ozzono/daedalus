@@ -212,6 +212,41 @@ func runWorker(cfg config.Config, workerType string) error {
 	} else if err := os.Unsetenv(config.SlimParserModelEnv); err != nil {
 		return fmt.Errorf("unset %s: %w", config.SlimParserModelEnv, err)
 	}
+	// The slim planner stage rides the same channel: the jailed-round
+	// builder resolves DAEDALUS_SLIM_PLANNER_* onto the plan and re-plan
+	// rounds' env (plannerEnv — the slim.planner → serving chain; the
+	// planner is its own role and its own conversation now, so this
+	// export is what decides whether the configured planner model is
+	// invoked at all). Set only when configured — absent means the
+	// planner stage inherits the serving provider's values, exactly the
+	// planner/coder collapse an unset export must not fake its way out of
+	// — and unset symmetrically (both in the daemon spawn scrub,
+	// config.ProviderEnvVars), so a stale shell export cannot retarget a
+	// config that says nothing, on the foreground path too. The names
+	// ride the literals, not the config constants — this package's export
+	// sites name scrub-list members by literal value (the managed-wires
+	// export's convention).
+	if cfg.Slim.Planner.URL != "" {
+		if err := os.Setenv("DAEDALUS_SLIM_PLANNER_BASE_URL", cfg.Slim.Planner.URL); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimPlannerURLEnv, err)
+		}
+	} else if err := os.Unsetenv("DAEDALUS_SLIM_PLANNER_BASE_URL"); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimPlannerURLEnv, err)
+	}
+	if cfg.Slim.Planner.Key != "" {
+		if err := os.Setenv("DAEDALUS_SLIM_PLANNER_API_KEY", cfg.Slim.Planner.Key); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimPlannerKeyEnv, err)
+		}
+	} else if err := os.Unsetenv("DAEDALUS_SLIM_PLANNER_API_KEY"); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimPlannerKeyEnv, err)
+	}
+	if cfg.Slim.Planner.Model != "" {
+		if err := os.Setenv("DAEDALUS_SLIM_PLANNER_MODEL", cfg.Slim.Planner.Model); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimPlannerModelEnv, err)
+		}
+	} else if err := os.Unsetenv("DAEDALUS_SLIM_PLANNER_MODEL"); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimPlannerModelEnv, err)
+	}
 	// The slim sampler knobs install as typed worker state, not an env
 	// channel: the jailed-round builder renders this resolved set — the
 	// slim defaults under the config's own per-knob overrides, armed by

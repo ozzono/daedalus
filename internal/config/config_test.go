@@ -3394,6 +3394,27 @@ func TestProviderEnvVarsIncludesReviewerEnvs(t *testing.T) {
 	}
 }
 
+// TestSlimPlannerEnvsScrubbedAndWorkerSide pins the slim planner channel's
+// list membership on both ends: the three DAEDALUS_SLIM_PLANNER_* vars
+// ride ProviderEnvVars (the daemon-spawn scrub — a stale shell export must
+// not retarget a config that says nothing, which would fake a configured
+// planner the operator never wrote), and they sit in
+// roundEnvWorkerSideVars (consumed by plannerEnv before the jail spawn),
+// so the credentials never reach a round env.
+func TestSlimPlannerEnvsScrubbedAndWorkerSide(t *testing.T) {
+	for _, name := range []string{SlimPlannerURLEnv, SlimPlannerKeyEnv, SlimPlannerModelEnv} {
+		if !slices.Contains(ProviderEnvVars(), name) {
+			t.Errorf("ProviderEnvVars() = %v, want %s listed", ProviderEnvVars(), name)
+		}
+		if !roundEnvWorkerSideVars[name] {
+			t.Errorf("%s is not worker-side; the planner credentials must stop at the spawn gate", name)
+		}
+		if slices.Contains(RoundEnvVars(), name) {
+			t.Errorf("RoundEnvVars() carries %s; planner credentials must not ride the round env", name)
+		}
+	}
+}
+
 // TestProviderEnvVarsIncludesThinkingEnvs pins the wire-level thinking
 // channel's three names in the scrub/restore list: the two per-role worker
 // exports (DAEDALUS_OPENAI_THINKING / DAEDALUS_REVIEWER_THINKING, from the

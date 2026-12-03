@@ -1050,6 +1050,86 @@ func TestReviewerEnvProviderReviewerChain(t *testing.T) {
 	})
 }
 
+// TestPlannerEnvOverridesPlannerRoundsOnly pins the slim planner chain's
+// role gate and dimensions: the planner stage's rounds (RolePlanner — the
+// slim plan and re-plan rounds) get both wire families pointed at the
+// slim.planner endpoint, keyed, and modeled, while every other role — the
+// coding rounds (RoleDev) included, whose flag-keyed planner staging this
+// role gate replaces — keeps the serving provider's environment. The relay
+// contract matches the other role overrides: an endpoint or key override
+// strips the relay vars, an all-unset slim.planner passes through
+// byte-identical (the planner then serves on the coding model — the
+// collapse the chain exists to break, rendered exactly as the serving
+// values, never a synthesized override).
+func TestPlannerEnvOverridesPlannerRoundsOnly(t *testing.T) {
+	relayBase := append(reviewerRoundBaseEnv(),
+		config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1",
+		config.MetricsRelayAnthropicEnv+"=http://127.0.0.1:7778",
+		config.MetricsRelayOpenAIEnv+"=http://127.0.0.1:7778",
+	)
+
+	t.Run("url and key rewire both families and drop the relays", func(t *testing.T) {
+		t.Setenv(config.SlimPlannerURLEnv, "https://planner.example")
+		t.Setenv(config.SlimPlannerKeyEnv, "sk-planner")
+		got := plannerEnv(slices.Clone(relayBase), RolePlanner)
+		for name, want := range map[string]string{
+			"ANTHROPIC_BASE_URL": "https://planner.example",
+			"ANTHROPIC_API_KEY":  "sk-planner",
+			"OPENAI_BASE_URL":    "https://planner.example",
+			"OPENAI_API_BASE":    "https://planner.example",
+			"OPENAI_API_KEY":     "sk-planner",
+			"ANTHROPIC_MODEL":    "claude-opus-5",
+		} {
+			if v := envValue(got, name); v != want {
+				t.Errorf("planner round %s = %q, want %q", name, v, want)
+			}
+			if n := countEnv(got, name); n != 1 {
+				t.Errorf("planner round left %d entries for %s, want exactly one", n, name)
+			}
+		}
+		for _, kv := range got {
+			if name, _, ok := cutEnv(kv); ok && name == config.ToolRelayURLEnv {
+				t.Errorf("planner override env still carries %q; the relay must not route an overridden round", kv)
+			}
+		}
+	})
+
+	t.Run("model applies and keeps the serving endpoint", func(t *testing.T) {
+		t.Setenv(config.SlimPlannerModelEnv, "glm-planner")
+		got := plannerEnv(slices.Clone(relayBase), RolePlanner)
+		for name, want := range map[string]string{
+			"ANTHROPIC_MODEL":    "glm-planner",
+			"OPENAI_MODEL":       "glm-planner",
+			"ANTHROPIC_BASE_URL": "https://primary.example",
+			"ANTHROPIC_API_KEY":  "sk-primary",
+		} {
+			if v := envValue(got, name); v != want {
+				t.Errorf("planner round %s = %q, want %q", name, v, want)
+			}
+		}
+		if n := countEnv(got, config.ToolRelayURLEnv); n != 1 {
+			t.Errorf("planner round left %d entries for %s, want exactly one (a model-only override keeps the relay)", n, config.ToolRelayURLEnv)
+		}
+	})
+
+	t.Run("every other role stays untouched", func(t *testing.T) {
+		t.Setenv(config.SlimPlannerURLEnv, "https://planner.example")
+		t.Setenv(config.SlimPlannerKeyEnv, "sk-planner")
+		t.Setenv(config.SlimPlannerModelEnv, "glm-planner")
+		for _, role := range []SessionRole{RoleDev, RoleTest, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage, ""} {
+			if got := plannerEnv(slices.Clone(relayBase), role); !slices.Equal(got, relayBase) {
+				t.Errorf("plannerEnv(%q) rewired a non-planner round: %v", role, got)
+			}
+		}
+	})
+
+	t.Run("all-unset slim.planner passes through untouched", func(t *testing.T) {
+		if got := plannerEnv(slices.Clone(relayBase), RolePlanner); !slices.Equal(got, relayBase) {
+			t.Errorf("plannerEnv(RolePlanner) rewired an unconfigured slim.planner: %v", got)
+		}
+	})
+}
+
 // TestDevEnvOverridesDevRoundsOnly pins the dev override's role gate and
 // dimensions: the implementing agent's rounds (RoleDev) get both wire
 // families pointed at the dev section's endpoint and the dev window staged
@@ -1361,6 +1441,65 @@ func TestRoundRoleStagingDevAndFinalReview(t *testing.T) {
 		}
 		if calls[0].Stdin != "review prompt" {
 			t.Errorf("final-review round stdin = %q, want the bare prompt (review roles never carry the edit guardrail)", calls[0].Stdin)
+		}
+	})
+}
+
+// TestRoundRoleStagingPlanner pins the planner stage's two round-boundary
+// resolutions — the composition unit test on plannerEnv cannot see:
+// runJailedRound actually applies the slim.planner override for a
+// RolePlanner round (a dropped call site would silently collapse the
+// planner onto the coding model — the bug this staging exists to break),
+// and the planner round skips pi's edit-discipline guardrail (the planner
+// stage is pure generation; its deliverable is the plan prose, and the
+// guardrail must never leak into it).
+func TestRoundRoleStagingPlanner(t *testing.T) {
+	t.Run("planner round dials the slim.planner chain", func(t *testing.T) {
+		t.Setenv(config.SlimPlannerURLEnv, "https://planner.example")
+		t.Setenv(config.SlimPlannerKeyEnv, "sk-planner")
+		t.Setenv(config.SlimPlannerModelEnv, "glm-planner")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0\n")
+		base := append(reviewerRoundBaseEnv(), "PATH="+os.Getenv("PATH"))
+		if _, err := runJailedRound(context.Background(), slices.Clone(base), RolePlanner, "claude", t.TempDir(), "plan prompt"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		for name, want := range map[string]string{
+			"ANTHROPIC_BASE_URL": "https://planner.example",
+			"ANTHROPIC_API_KEY":  "sk-planner",
+			"OPENAI_BASE_URL":    "https://planner.example",
+			"OPENAI_API_KEY":     "sk-planner",
+			"ANTHROPIC_MODEL":    "glm-planner",
+			"OPENAI_MODEL":       "glm-planner",
+		} {
+			if got := calls[0].Env[name]; got != want {
+				t.Errorf("planner round %s = %q, want %q", name, got, want)
+			}
+		}
+	})
+
+	t.Run("planner round skips the pi edit guardrail", func(t *testing.T) {
+		piTestHome(t)
+		stubPiNode(t)
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0\n")
+		base := append(reviewerRoundBaseEnv(),
+			"OPENAI_MODEL=qwen2.5-coder:3b",
+			"PATH="+os.Getenv("PATH"),
+		)
+		if _, err := runJailedRound(context.Background(), slices.Clone(base), RolePlanner, "pi", t.TempDir(), "plan prompt"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if calls[0].Stdin != "plan prompt" {
+			t.Errorf("planner round stdin = %q, want the bare prompt (the planner stage is pure generation — no edit guardrail)", calls[0].Stdin)
 		}
 	})
 }

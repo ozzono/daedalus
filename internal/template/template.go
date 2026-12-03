@@ -930,13 +930,24 @@ func SlimParseReask(parseErr string) (string, error) {
 type slimStepData struct {
 	Index, Total int
 	Subtask      SlimSubtask
+	// Plan, when set, is the approved prose plan — the planner stage's
+	// deliverable, delivered into the coding model's first round prompt
+	// as context (the plan lives in the planner conversation now; the
+	// worker conversation opens on this round and inherits it from here).
+	Plan string
 }
 
 // SlimStep builds the slim worker prompt for one sub-task (1-based index
-// of total): implement only this sub-task, in the dev conversation that
-// already carries the plan and every completed sub-task before it.
-func SlimStep(index, total int, st SlimSubtask) (string, error) {
-	return render("slim_step", slimStepData{index, total, st})
+// of total): implement only this sub-task. The optional plan argument is
+// the approved prose plan, carried by the first sub-task's prompt — the
+// one that opens the coding model's conversation, which every chained
+// round after it inherits.
+func SlimStep(index, total int, st SlimSubtask, plan ...string) (string, error) {
+	data := slimStepData{Index: index, Total: total, Subtask: st}
+	if len(plan) > 0 {
+		data.Plan = plan[0]
+	}
+	return render("slim_step", data)
 }
 
 // slimFixData is slim_fix.md's data.

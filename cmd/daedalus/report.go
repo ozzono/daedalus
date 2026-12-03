@@ -13,8 +13,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -78,11 +80,12 @@ func runReport(configPath string, args []string) error {
 	defer c.Close()
 
 	rep := &usageReport{
-		Generated: time.Now(),
-		Queues:    queues,
-		Sessions:  make(map[string]usageTotals),
-		Days:      make(map[string]usageTotals),
-		ByWorker:  make(map[string]usageTotals),
+		Generated:   time.Now(),
+		Queues:      queues,
+		Sessions:    make(map[string]usageTotals),
+		Days:        make(map[string]usageTotals),
+		ByWorker:    make(map[string]usageTotals),
+		StageModels: stageModelsOf(cfg),
 	}
 	rep.Workers = collectWorkerRows()
 	for _, q := range queues {
@@ -150,6 +153,13 @@ type usageReport struct {
 	Days      map[string]usageTotals `json:"days"`
 	ByWorker  map[string]usageTotals `json:"by_worker"`
 	Total     usageTotals            `json:"total"`
+	// StageModels names each flow stage's configured model — the
+	// planner/coder split the slim role staging makes load-bearing, shown
+	// so an operator can tell at a glance which model each stage dials
+	// and when the planner stage is collapsed onto the coding model
+	// (slim.planner unset). "(serving provider)" names the fallback: the
+	// stage carries no model of its own and dials the serving section.
+	StageModels map[string]string `json:"stage_models,omitempty"`
 }
 
 // statusStaleAfter is how long after a publish a status file is trusted:
@@ -428,6 +438,43 @@ func dayAdd(m map[string]usageTotals, day string, u activities.Usage) usageTotal
 	return t
 }
 
+// servingModelFallback names a stage that carries no model of its own: its
+// rounds dial the serving provider section's model.
+const servingModelFallback = "(serving provider)"
+
+// stageModelsOf resolves each flow stage's configured model from the
+// loaded config — the round-time staging's own resolution, rendered: the
+// coding rounds dial dev.model, falling back to the serving provider
+// model; the slim planner stage dials slim.planner.model (falling back to
+// serving — the collapse shape the report exists to expose); the slim
+// parser seat and the reviewer chain carry their own groups. Planner and
+// parser rows appear only on a slim config, matching the stages it runs.
+func stageModelsOf(cfg config.Config) map[string]string {
+	coder := servingModelFallback
+	if cfg.Dev.Model != "" {
+		coder = cfg.Dev.Model
+	} else if cfg.Provider != nil && cfg.Provider.Model != "" {
+		coder = cfg.Provider.Model
+	}
+	rows := map[string]string{"coder": coder}
+	if cfg.Provider != nil && cfg.Provider.Reviewer.Model != "" {
+		rows["reviewer"] = cfg.Provider.Reviewer.Model
+	}
+	if cfg.Slim.Enabled {
+		rows["planner"] = orFallback(cfg.Slim.Planner.Model)
+		rows["parser"] = orFallback(cfg.Slim.Parser.Model)
+	}
+	return rows
+}
+
+// orFallback is the model-or-serving-fallback rendering.
+func orFallback(model string) string {
+	if model == "" {
+		return servingModelFallback
+	}
+	return model
+}
+
 // printReportTable renders the report as tabwriter sections.
 func printReportTable(rep *usageReport) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
@@ -466,6 +513,14 @@ func printReportTable(rep *usageReport) {
 	writeUsageSection("BY SESSION", rep.Sessions)
 	writeUsageSection("BY DAY", rep.Days)
 	writeUsageSection("BY WORKER", rep.ByWorker)
+	if len(rep.StageModels) > 0 {
+		fmt.Fprintln(w, "STAGE MODELS")
+		fmt.Fprintln(w, "STAGE\tMODEL")
+		for _, stage := range slices.Sorted(maps.Keys(rep.StageModels)) {
+			fmt.Fprintf(w, "%s\t%s\n", stage, rep.StageModels[stage])
+		}
+		fmt.Fprintln(w, "")
+	}
 	fmt.Fprintln(w, "TOTAL")
 	fmt.Fprintln(w, "\tROUNDS\tCOST USD\tTOKENS IN\tTOKENS OUT\tCACHE READ\tCACHE WRITE\tTIME")
 	writeTotalsRow(w, "all", rep.Total)

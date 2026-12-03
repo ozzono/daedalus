@@ -36,6 +36,7 @@ func TestPathSlug(t *testing.T) {
 func TestSessionStateRoleAccessors(t *testing.T) {
 	ids := map[SessionRole]string{
 		RoleDev:         "d",
+		RolePlanner:     "p",
 		RoleTest:        "t",
 		RoleDevReview:   "dr",
 		RoleTestReview:  "tr",
@@ -67,7 +68,7 @@ func TestRecordedSessionRoundTrip(t *testing.T) {
 	if id != "sess-t" || stale {
 		t.Fatalf("recordedSession = %q (stale=%v), want sess-t live", id, stale)
 	}
-	for _, role := range []SessionRole{RoleDev, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage} {
+	for _, role := range []SessionRole{RoleDev, RolePlanner, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage} {
 		if id, _ := recordedSession(ctx, wt, role); id != "" {
 			t.Errorf("role %s resumed %q; one role's session must not serve another", role, id)
 		}
