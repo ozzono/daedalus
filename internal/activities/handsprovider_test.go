@@ -1128,7 +1128,9 @@ func TestHandsRoundStagesSamplerFlags(t *testing.T) {
 // TestHandsRoundRecordsKilledSessionAndResumes pins the hands tracking
 // loop end to end: a round killed at its first provider failure still
 // leaves its started event behind, the id is recorded from the round's
-// own stdout (no transcript face exists for the watchers), the staleness
+// own stdout (no transcript face exists for the watchers), the cot
+// watcher riding the round's stdout tee mirrors the last prose into the
+// hands sessions dir for the freshness faces, the staleness
 // check shells `hands export` with HOME pointed at the scratch store, and
 // the retry resumes that conversation — `resume <id>` replacing the round
 // subcommand, the format flags trailing.
@@ -1195,6 +1197,22 @@ func TestHandsRoundRecordsKilledSessionAndResumes(t *testing.T) {
 	}
 	if res.Usage.CostUSD != 0.42 || res.Usage.InputTokens != 100 {
 		t.Errorf("res.Usage = %+v, want the summed usage figures", res.Usage)
+	}
+	// The cot watcher rode the round's stdout tee: the delivered summary
+	// is mirrored into the hands sessions dir — the file the freshness
+	// faces serve hands mid-round, no relay — and the prose-less killed
+	// round left no mirror of its own. The literal path: the mirror lives
+	// in the scratch store, where the staged config's git exclusion and
+	// the worktree's wipe cover it.
+	mirror, mirrorErr := os.ReadFile(filepath.Join(wt, handsScratchDir, "sessions", "sess-hands-2.txt"))
+	if mirrorErr != nil {
+		t.Fatalf("read the hands mirror: %v", mirrorErr)
+	}
+	if got := string(mirror); got != "resumed and delivered" {
+		t.Errorf("hands mirror = %q, want the delivery summary last-wins", got)
+	}
+	if _, err := os.Stat(filepath.Join(wt, handsScratchDir, "sessions", "sess-hands-1.txt")); !os.IsNotExist(err) {
+		t.Errorf("the prose-less killed round left a mirror behind: %v", err)
 	}
 
 	src := filepath.Join(wt, handsScratchDir, ".config", "hands")

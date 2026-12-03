@@ -114,6 +114,50 @@ func listCompletionIDs(runningOnly bool, configPath string) []string {
 	return ids
 }
 
+// runCompletionIDs lists one workflow id's run uuids from Temporal
+// visibility — the `log <wf>/<run>` candidates, each spelled with its
+// workflow prefix so the shell's prefix filter sees the whole word. A
+// guard or query failure returns empty, never an error (the completion
+// scripts fall back to shell file completion on empty). Package var so
+// the suite can stub it, like the id sources above.
+var runCompletionIDs = func(configPath, workflowID string) []string {
+	if strings.ContainsAny(workflowID, "'\\") {
+		return nil
+	}
+	given := configPath
+	if given == "" {
+		given = defaultConfigPath
+	}
+	path, err := resolveConfigPath(given)
+	if err != nil {
+		return nil
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), completionIDTimeout)
+	defer cancel()
+	c, err := newClient(cfg)
+	if err != nil {
+		return nil
+	}
+	defer c.Close()
+	resp, err := c.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+		Namespace: "default",
+		PageSize:  100,
+		Query:     fmt.Sprintf("WorkflowId = '%s'", workflowID),
+	})
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range resp.GetExecutions() {
+		out = append(out, workflowID+"/"+e.GetExecution().GetRunId())
+	}
+	return out
+}
+
 // complete returns the completion candidates for the word being completed.
 // words is the command line so far with the partial word last ("" when only
 // tab was pressed). Depth follows the CLI's own grammar: top-level commands;
@@ -222,9 +266,16 @@ func complete(words []string) []string {
 	case "continue", "log", "wipe":
 		// The workflow id from the recent set: all three address closed
 		// sessions as readily as running ones, and the freshness bound
-		// keeps the listing from aging into noise.
+		// keeps the listing from aging into noise. `log -cot` also
+		// addresses one execution — after a `wf/` prefix the word
+		// completes to that workflow id's run uuids.
 		rest := positionalWords(typed[pos+1:])
 		if len(rest) == 0 {
+			if typed[pos] == "log" {
+				if wf, _, hasSlash := strings.Cut(toComplete, "/"); hasSlash && wf != "" {
+					return prefixed(runCompletionIDs(cfgPath, wf), toComplete)
+				}
+			}
 			return prefixed(recentWorkflowIDs(cfgPath), toComplete)
 		}
 	case "init":

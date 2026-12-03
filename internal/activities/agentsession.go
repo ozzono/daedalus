@@ -549,8 +549,10 @@ func roundAttributionByID(ctx context.Context, worktree string) (RoundAttributio
 
 // SessionTranscriptFor locates one session's host-side transcript: the path
 // and its newest mtime for the file-based agents (claude's project dir, pi's
-// session dir, codex's rollout tree — the id a UUID, so the file name alone
-// identifies the session wherever its recorded cwd points), and for
+// session dir, codex's rollout tree, hands's mirrored stream file — the id
+// a UUID, so the file name alone identifies the session wherever its
+// recorded cwd points; hands's mirror dir is per-worktree by construction,
+// so the worktree picks the file outright), and for
 // opencode the empty path with its session database's updated stamp (no
 // stat-able file exists — the same convention newestTranscript's opencode
 // leg holds). ok is false when the agent keeps no addressable session of
@@ -576,6 +578,11 @@ func SessionTranscriptFor(agent, worktree, sessionID string) (path string, mtime
 		if path, found = codexRolloutPath(sessionID); !found {
 			return "", time.Time{}, false
 		}
+	case "hands":
+		// daedalus's own mirror (handsCotWatcher): the file exists once
+		// the round's stream carried prose, and its mtime is the face's
+		// freshness stamp.
+		path = filepath.Join(HandsSessionsDir(worktree), sessionID+".txt")
 	case "opencode":
 		sessions, listed := opencodeSessionList()
 		if !listed {

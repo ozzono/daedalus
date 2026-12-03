@@ -1,9 +1,7 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,12 +15,13 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
-	"go.temporal.io/api/workflowservice/v1"
-	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/ozzono/daedalus/internal/activities"
+	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/metricsrelay"
 )
 
@@ -560,6 +559,15 @@ func seedPiTranscript(t *testing.T, worktree, id, content string, mtime time.Tim
 	seedTranscriptFile(t, dir, "20260920_101010_"+id+".jsonl", content, mtime)
 }
 
+// seedHandsMirror plants a hands mirror named <id>.txt in the worktree's
+// hands sessions dir (the scratch store handsCotWatcher overwrites), with
+// content and mtime — the plain-prose file the freshness faces serve
+// verbatim.
+func seedHandsMirror(t *testing.T, worktree, id, content string, mtime time.Time) {
+	t.Helper()
+	seedTranscriptFile(t, activities.HandsSessionsDir(worktree), id+".txt", content, mtime)
+}
+
 // seedTranscriptFile writes content into dir/name and stamps its mtime —
 // the mtime is what every freshness face reports.
 func seedTranscriptFile(t *testing.T, dir, name, content string, mtime time.Time) {
@@ -824,23 +832,6 @@ func TestTaskLogTailWindow(t *testing.T) {
 			t.Error("taskLogTail emitted the split rune's bytes")
 		}
 	})
-}
-
-// fakeTailClient answers only DescribeWorkflowExecution — the one client
-// call the contentful live face makes (its activity half). The embedded nil
-// interface keeps the rest of client.Client unreachable: a panic there is
-// the test failing loudly, not a silent wrong clause.
-type fakeTailClient struct {
-	client.Client
-	resp       *workflowservice.DescribeWorkflowExecutionResponse
-	describeEr error
-	workflowID string
-	runID      string
-}
-
-func (f *fakeTailClient) DescribeWorkflowExecution(_ context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
-	f.workflowID, f.runID = workflowID, runID
-	return f.resp, f.describeEr
 }
 
 // TestLogTail pins the tail block's identity fields: the arrival stamp is
@@ -1507,9 +1498,11 @@ func TestNewestTranscript(t *testing.T) {
 
 // TestTranscriptCoT pins the live CoT render from one transcript file: the
 // assistant's thinking and text blocks in transcript order, joined by blank
-// lines and never truncated; tool calls, results, and non-assistant entries
-// are omitted; unparsable (mid-write) lines are skipped; and a file with no
-// assistant output at all reports found=false so the caller can say so.
+// lines and never truncated; hands's mirrored stream file is plain prose
+// and renders verbatim (a mirror nothing landed in is not found); tool
+// calls, results, and non-assistant entries are omitted; unparsable
+// (mid-write) lines are skipped; and a file with no assistant output at all
+// reports found=false so the caller can say so.
 func TestTranscriptCoT(t *testing.T) {
 	write := func(t *testing.T, content string) string {
 		t.Helper()
@@ -1554,6 +1547,21 @@ func TestTranscriptCoT(t *testing.T) {
 		}
 	})
 
+	t.Run("hands's mirror renders verbatim", func(t *testing.T) {
+		// The mirror is the last cot only, plain text: it renders as the
+		// single piece — no thinking channel, no per-line schema.
+		path := write(t, "hands mid-round words")
+		if cot, found := transcriptCoT(path, "hands"); !found || cot != "hands mid-round words" {
+			t.Errorf("transcriptCoT = (%q, %v), want the mirror's prose verbatim", cot, found)
+		}
+		// A mirror nothing has landed in yet is not found — the caller
+		// keeps its empty face.
+		path = write(t, "  \n\n")
+		if cot, found := transcriptCoT(path, "hands"); found || cot != "" {
+			t.Errorf("transcriptCoT(blank mirror) = (%q, %v), want not found", cot, found)
+		}
+	})
+
 	t.Run("a trailing partial entry is skipped", func(t *testing.T) {
 		path := write(t, `{"type":"assistant","message":{"content":[{"type":"text","text":"complete"}]}}`+"\n"+`{"type":"assi`)
 
@@ -1578,371 +1586,330 @@ func TestTranscriptCoT(t *testing.T) {
 	})
 }
 
-// TestLiveCotSection pins the -cot live section as a function of its file
-// inputs — the redirected task log, the round-ownership record, and the
-// transcript dirs under a faked home. The section renders the round's OWN
-// material only: the relay's newest capture for this run's task first
-// (agent-agnostic — it is how codex and opencode render live at all),
-// else the claimed session's transcript or the bounded window for a
-// claude/pi round. Every unattributable or contentless shape renders as
-// ONE status line — never a foreign pick, never a placeholder block. The
-// nil-client subtests pin the unknown activity half; the fake-client ones
-// pin what a live describe adds; the httptest relay pins the capture face
-// and its task key. Every subtest fakes its own HOME — the transcript dirs
-// hang off it, and a seeded file that outlived its subtest would turn a
-// sibling's bounded window ambiguous.
+// TestLiveCotSection pins the last-CoT face as a function of its inputs —
+// the addressed execution's run id against the redirected task log, the
+// round-ownership record, and the transcript dirs under a faked home, an
+// httptest relay for the two capture legs, and a fake frontend for the
+// history fallback. The face renders the execution's OWN material only —
+// the in-flight round's keyed capture or claimed transcript, the idle
+// execution's run-scoped latest capture, claimed transcript, or history —
+// bare text, content or empty: never a foreign pick, never a status line,
+// never a sibling execution's material. Every subtest fakes its own HOME —
+// the transcript dirs hang off it, and a seeded file that outlived its
+// subtest would turn a sibling's bounded window ambiguous.
 func TestLiveCotSection(t *testing.T) {
 	useDaemonDir(t) // the capture face starts from a daemon-less dir
-	startedLine := func(agent, stage string) string {
+	// The log headers carry the 8-char run prefix; the addressed run id is
+	// the full spelling that prefix names — the mutual-prefix match is what
+	// scopes the shared per-workflow log to one execution.
+	const runID = "abcd1234ffffffff"
+	startedLine := func(agent, stage, prefix string) string {
 		return "=== 2026-09-25T10:00:00Z jailed " + agent + " round started: stage=" + stage +
-			" worktree=/wt pgid=1 (run abcd1234) ==="
+			" worktree=/wt pgid=1 (run " + prefix + ") ==="
+	}
+	exitedLine := func(agent, prefix string) string {
+		return "=== 2026-09-25T10:05:00Z jailed " + agent + " round exited after 5m0s (run " + prefix + ") ==="
 	}
 	base := time.Date(2026, 10, 8, 9, 0, 0, 0, time.UTC)
 	cotMtime := time.Date(2026, 10, 8, 11, 22, 33, 0, time.FixedZone("CET", 2*3600))
 	claudeCoT := `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"the reasoning"},{"type":"text","text":"the answer"}]}}`
+	foreignCoT := `{"type":"assistant","message":{"content":[{"type":"text","text":"someone else's round"}]}}`
 
-	t.Run("no task log is no section", func(t *testing.T) {
+	// startRelayStub mounts an httptest relay answering the per-round
+	// /capture (200 only for the claim's own activity id) and
+	// /capture/latest (200 only when serveLatest), recording every query it
+	// saw — the legs' attribution is on trial beside their precedence.
+	startRelayStub := func(t *testing.T, serveLatest bool) (root string, queries func() []url.Values) {
+		t.Helper()
+		var seen []url.Values
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			seen = append(seen, req.URL.Query())
+			w.Header().Set("Content-Type", "application/json")
+			switch req.URL.Path {
+			case "/capture":
+				if req.URL.Query().Get("round") == "own" {
+					json.NewEncoder(w).Encode(metricsrelay.CapturedRound{At: base, Response: "live provider words"})
+					return
+				}
+			case "/capture/latest":
+				if serveLatest {
+					json.NewEncoder(w).Encode(metricsrelay.CapturedRound{At: base, Response: "idle provider words"})
+					return
+				}
+			}
+			http.Error(w, "no capture", http.StatusNotFound)
+		}))
+		t.Cleanup(srv.Close)
+		u, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, err := strconv.Atoi(u.Port())
+		if err != nil {
+			t.Fatal(err)
+		}
+		useMetricsDaemonDir(t, metricsStatusDoc{PID: os.Getpid(), Updated: time.Now(), RelayPort: port})
+		return srv.URL, func() []url.Values { return seen }
+	}
+
+	t.Run("an empty run id answers empty", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		if got := liveCotSectionWith("wf-live-none", nil); got != "" {
+		if got := liveCotSectionWith(nil, "wf-live-none", "", ""); got != "" {
+			t.Errorf("liveCotSectionWith(empty run) = %q, want empty — a CoT face is one addressed execution", got)
+		}
+	})
+
+	t.Run("no task log is an empty face", func(t *testing.T) {
+		fakeAgentHome(t)
+		useTaskLogDir(t)
+		if got := liveCotSectionWith(nil, "wf-live-none", runID, ""); got != "" {
 			t.Errorf("liveCotSectionWith = %q, want empty with no log file", got)
 		}
 	})
 
-	t.Run("idle log is no section", func(t *testing.T) {
+	t.Run("an idle execution with nothing on record is empty", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-idle", startedLine("claude", "dev"),
-			"=== 2026-09-25T10:05:00Z jailed claude round exited after 5m0s (run abcd1234) ===")
-		if got := liveCotSectionWith("wf-live-idle", nil); got != "" {
-			t.Errorf("liveCotSectionWith = %q, want empty for a finished round", got)
+		writeTaskLogFile(t, "wf-live-idle", startedLine("claude", "dev", "abcd1234"),
+			exitedLine("claude", "abcd1234"))
+		if got := liveCotSectionWith(nil, "wf-live-idle", runID, ""); got != "" {
+			t.Errorf("liveCotSectionWith = %q, want empty for a finished round with no capture, claim, or history", got)
 		}
 	})
 
-	// The contentless face is ONE line, agent-agnostic — no placeholder
-	// block, no header. It keeps the one signal the old block carried (a
-	// round is mid-flight, so the finished capture above is stale),
-	// anchored on the round's start stamp the task-log scan already
-	// parses.
-	t.Run("non-transcript agent gets the one-line status", func(t *testing.T) {
+	t.Run("a round in flight renders its claimed session's transcript", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-aider", startedLine("aider", "dev"))
-
-		want := "round in flight (stage=dev) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-aider", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("codex round gets the same one-line status", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-codex", startedLine("codex", "dev"))
-
-		// codex keeps a host transcript (its rollout tree), but the status
-		// claims nothing about transcripts — the same line every
-		// not-yet-followable round renders.
-		want := "round in flight (stage=dev) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-codex", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("an empty stage reads as unknown in the status line", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-unknown", startedLine("claude", ""))
-
-		// A one-shot round's empty stage matches any claim, but no claim is
-		// on record here — the status line is the render either way.
-		want := "round in flight (stage=unknown) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-unknown", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("a start stamp the parser cannot read degrades to unknown start", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		// lastRoundState keeps the round running off the header grammar
-		// alone — the stamp's parseability is lastRoundStart's business, and
-		// its failure degrades the anchor rather than fabricating an age.
-		writeTaskLogFile(t, "wf-live-nostamp",
-			"=== not-a-stamp jailed claude round started: stage=dev worktree=/wt pgid=1 (run abcd1234) ===")
-
-		want := "round in flight (stage=dev) since unknown start — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-nostamp", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("a claimed session renders its CoT", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-claude", startedLine("claude", "dev"))
-		plantClaims(t, "/wt", claimFor("own", "claude", "dev", "abcd1234ffffffff", "sess-live", base))
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-claude", startedLine("claude", "dev", "abcd1234"))
+		plantClaims(t, "/wt", claimFor("own", "claude", "dev", runID, "sess-live", base))
 		seedClaudeTranscript(t, "/wt", "sess-live", claudeCoT, cotMtime)
 
-		// The mtime feeds the header's `last write` half, so a fixed
-		// non-UTC stamp pins both the sourcing and the UTC rendering —
-		// and a nil client stubs no connection, so `activity unknown`
-		// here is the nil-shape degradation, never a fabricated stamp.
-		want := "=== in-flight round (stage=dev, live, last write 2026-10-08T09:22:33Z|activity unknown) ===\n" +
-			"the reasoning\n\nthe answer\n\n"
-		if got := liveCotSectionWith("wf-live-claude", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
+		want := "the reasoning\n\nthe answer\n"
+		if got := liveCotSectionWith(nil, "wf-live-claude", runID, ""); got != want {
+			t.Errorf("liveCotSectionWith = %q, want the claimed session's bare CoT %q", got, want)
+		}
+	})
+
+	t.Run("a hands round in flight renders its mirrored stream", func(t *testing.T) {
+		fakeAgentHome(t)
+		useTaskLogDir(t)
+		// The hands mirror hangs off the worktree itself (the scratch
+		// store), not the home — so this face's round runs in a real temp
+		// dir, the one the log header names.
+		wt := t.TempDir()
+		writeTaskLogFile(t, "wf-live-hands",
+			"=== 2026-09-25T10:00:00Z jailed hands round started: stage=dev worktree="+wt+" pgid=1 (run abcd1234) ===")
+		plantClaims(t, wt, claimFor("own", "hands", "dev", runID, "sess-hands", base))
+		seedHandsMirror(t, wt, "sess-hands", "hands mid-round words", cotMtime)
+
+		// The mirror renders verbatim as the round's own content — the
+		// relay-free face the watcher's overwrites advance.
+		want := "hands mid-round words"
+		if got := liveCotSectionWith(nil, "wf-live-hands", runID, ""); got != want {
+			t.Errorf("liveCotSectionWith = %q, want the hands mirror's bare prose %q", got, want)
 		}
 	})
 
 	t.Run("the bounded window renders an uncorrelated round's transcript", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-window", startedLine("claude", "dev"))
-		plantClaims(t, "/wt", claimFor("own", "claude", "dev", "abcd1234ffffffff", "", base))
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-window", startedLine("claude", "dev", "abcd1234"))
+		plantClaims(t, "/wt", claimFor("own", "claude", "dev", runID, "", base))
 		seedClaudeTranscript(t, "/wt", "sess-window",
 			`{"type":"assistant","message":{"content":[{"type":"text","text":"window words"}]}}`, cotMtime)
 
-		want := "=== in-flight round (stage=dev, live, last write 2026-10-08T09:22:33Z|activity unknown) ===\n" +
-			"window words\n\n"
-		if got := liveCotSectionWith("wf-live-window", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
+		want := "window words\n"
+		if got := liveCotSectionWith(nil, "wf-live-window", runID, ""); got != want {
+			t.Errorf("liveCotSectionWith = %q, want the bounded window's bare CoT %q", got, want)
 		}
 	})
 
-	t.Run("no claim on record is the status line even with fresh transcripts", func(t *testing.T) {
+	t.Run("no claim on record is an empty face even with fresh transcripts", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-noclaim", startedLine("claude", "dev"))
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-noclaim", startedLine("claude", "dev", "abcd1234"))
 		// A fresh transcript sits in claude's dir — exactly what the
 		// newest-wins scan this face once fell back to would have rendered.
-		// With no persisted claim the face may not: status line, never a
-		// foreign pick.
-		seedClaudeTranscript(t, "/wt", "sess-foreign",
-			`{"type":"assistant","message":{"content":[{"type":"text","text":"someone else's round"}]}}`, cotMtime)
-
-		want := "round in flight (stage=dev) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-noclaim", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
+		// With no persisted claim the face may not: empty, never a foreign
+		// pick.
+		seedClaudeTranscript(t, "/wt", "sess-foreign", foreignCoT, cotMtime)
+		if got := liveCotSectionWith(nil, "wf-live-noclaim", runID, ""); got != "" {
+			t.Errorf("liveCotSectionWith = %q, want empty — no claim, no face", got)
 		}
 	})
 
 	t.Run("a claimed id that misses never falls back to the window", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-miss", startedLine("claude", "dev"))
-		plantClaims(t, "/wt", claimFor("own", "claude", "dev", "abcd1234ffffffff", "sess-pruned", base))
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-miss", startedLine("claude", "dev", "abcd1234"))
+		plantClaims(t, "/wt", claimFor("own", "claude", "dev", runID, "sess-pruned", base))
 		// A fresh foreign transcript is on disk; past a known id a window
 		// hit could only be another session's, and the faces must not
-		// disagree — the status line is the render.
-		seedClaudeTranscript(t, "/wt", "sess-foreign", claudeCoT, cotMtime)
-
-		want := "round in flight (stage=dev) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-miss", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
+		// disagree.
+		seedClaudeTranscript(t, "/wt", "sess-foreign", foreignCoT, cotMtime)
+		if got := liveCotSectionWith(nil, "wf-live-miss", runID, ""); got != "" {
+			t.Errorf("liveCotSectionWith = %q, want empty — a known session id that misses ends the face", got)
 		}
 	})
 
-	t.Run("a sibling's correlated transcript is the status line", func(t *testing.T) {
+	t.Run("an in-flight round with a claim but nothing landed yet is empty", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-sib", startedLine("claude", "dev"))
-		plantClaims(t, "/wt",
-			claimFor("own", "claude", "dev", "abcd1234ffffffff", "", base),
-			claimFor("sib", "claude", "dev", "deadbeef11111111", "sess-sib", base),
-		)
-		// The only fresh transcript is the sibling's correlated session.
-		seedClaudeTranscript(t, "/wt", "sess-sib", claudeCoT, cotMtime)
-
-		want := "round in flight (stage=dev) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-sib", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-prefill", startedLine("claude", "dev", "abcd1234"))
+		plantClaims(t, "/wt", claimFor("prefill", "claude", "dev", runID, "", base.Add(time.Second)))
+		// The relay serves the run-scoped latest capture — the previous
+		// round's content, exactly what mid-flight must not leak — while
+		// this round's keyed capture is absent and no transcript has
+		// landed since the claim's start: the prefill emptiness stands.
+		root, _ := startRelayStub(t, true)
+		if got := liveCotSectionWith(nil, "wf-live-prefill", runID, root); got != "" {
+			t.Errorf("liveCotSectionWith = %q, want empty until the round's first material lands", got)
 		}
 	})
 
-	t.Run("running with no transcript yet is the status line", func(t *testing.T) {
+	t.Run("a round in flight renders its own capture ahead of the transcript", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-notyet", startedLine("claude", "dev"))
-		plantClaims(t, "/wt", claimFor("own", "claude", "dev", "abcd1234ffffffff", "", base))
-
-		want := "round in flight (stage=dev) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-notyet", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("a transcript without assistant output is the status line too", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-empty", startedLine("claude", "dev"))
-		plantClaims(t, "/wt", claimFor("own", "claude", "dev", "abcd1234ffffffff", "sess-quiet", base))
-		// A transcript on disk with no assistant output in it yet is not a
-		// contentful face: no stamped header, no mtime — the one-line
-		// status is all a dump mid-first-round shows.
-		seedClaudeTranscript(t, "/wt", "sess-quiet",
-			`{"type":"user","message":{"content":"the prompt"}}`, cotMtime)
-
-		want := "round in flight (stage=dev) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-empty", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("a pi round renders its claimed session's CoT", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-pi", startedLine("pi", "test-review"))
-		plantClaims(t, "/wt", claimFor("own", "pi", "test-review", "abcd1234ffffffff", "sess-pi", base))
-		seedPiTranscript(t, "/wt", "sess-pi",
-			`{"type":"message","message":{"role":"assistant","content":[{"type":"thinking","thinking":"pi reasoning"},{"type":"text","text":"pi answer"}]}}`,
-			cotMtime)
-
-		want := "=== in-flight round (stage=test-review, live, last write 2026-10-08T09:22:33Z|activity unknown) ===\n" +
-			"pi reasoning\n\npi answer\n\n"
-		if got := liveCotSectionWith("wf-live-pi", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
-		}
-	})
-
-	// The activity half comes off the live describe — the same
-	// empty-run-id call the runs table's decode makes — so these run
-	// through liveCotSectionWith with the fake client. A failed describe
-	// or a run that never backfilled LastActivityAt degrades that half
-	// alone: the section still renders, on the last-write half's own stamp.
-	t.Run("a live describe stamps the activity half", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-act", startedLine("claude", "dev"))
-		plantClaims(t, "/wt", claimFor("own", "claude", "dev", "abcd1234ffffffff", "sess-live", base))
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-capture", startedLine("claude", "dev", "abcd1234"))
+		plantClaims(t, "/wt", claimFor("own", "claude", "dev", runID, "sess-live", base))
 		seedClaudeTranscript(t, "/wt", "sess-live", claudeCoT, cotMtime)
+		root, queries := startRelayStub(t, false)
 
-		// Encoded in a non-UTC zone on purpose: the header renders the
-		// same UTC shape the last-write half is held to.
-		last := time.Date(2026, 10, 8, 12, 30, 5, 0, time.FixedZone("CET", 2*3600))
-		lastPayload, err := converter.GetDefaultDataConverter().ToPayload(last)
-		if err != nil {
-			t.Fatal(err)
+		want := "live provider words"
+		if got := liveCotSectionWith(nil, "wf-live-capture", runID, root); got != want {
+			t.Errorf("liveCotSectionWith = %q, want the round's keyed capture %q", got, want)
 		}
-		c := &fakeTailClient{resp: &workflowservice.DescribeWorkflowExecutionResponse{
-			WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-				Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
-				SearchAttributes: &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{
-					"LastActivityAt": lastPayload,
-				}},
+		// The keyed lookup rode the claim's own attribution: the scrubbed
+		// task, the claim's role, its activity id as the round, and its run.
+		qs := queries()
+		if len(qs) != 1 {
+			t.Fatalf("the capture leg dialed %d times, want once", len(qs))
+		}
+		q := qs[0]
+		if q.Get("task") != ledgerTaskID("wf-live-capture") || q.Get("role") != "dev" ||
+			q.Get("round") != "own" || q.Get("run") != runID {
+			t.Errorf("capture query = %v, want the claim's own attribution", q)
+		}
+	})
+
+	t.Run("an idle execution serves its run-scoped latest capture", func(t *testing.T) {
+		fakeAgentHome(t)
+		useTaskLogDir(t)
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-latest", startedLine("claude", "dev", "abcd1234"),
+			exitedLine("claude", "abcd1234"))
+		root, queries := startRelayStub(t, true)
+
+		want := "idle provider words"
+		if got := liveCotSectionWith(nil, "wf-live-latest", runID, root); got != want {
+			t.Errorf("liveCotSectionWith = %q, want the run-scoped latest capture %q", got, want)
+		}
+		// The latest lookup is scoped to this run: task and run both name it.
+		qs := queries()
+		if len(qs) != 1 {
+			t.Fatalf("the latest leg dialed %d times, want once", len(qs))
+		}
+		if q := qs[0]; q.Get("task") != ledgerTaskID("wf-live-latest") || q.Get("run") != runID {
+			t.Errorf("latest query = %v, want the addressed run's task and run", q)
+		}
+	})
+
+	t.Run("a capture-absent idle execution falls to its claimed transcript", func(t *testing.T) {
+		fakeAgentHome(t)
+		useTaskLogDir(t)
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-after", startedLine("claude", "dev", "abcd1234"),
+			exitedLine("claude", "abcd1234"))
+		plantClaims(t, "/wt", claimFor("own", "claude", "dev", runID, "sess-after", base))
+		seedClaudeTranscript(t, "/wt", "sess-after", claudeCoT, cotMtime)
+		startRelayStub(t, false)
+
+		want := "the reasoning\n\nthe answer\n"
+		if got := liveCotSectionWith(nil, "wf-live-after", runID, "http://unused"); got != want {
+			t.Errorf("liveCotSectionWith = %q, want the last round's claimed transcript %q", got, want)
+		}
+	})
+
+	t.Run("an idle execution with nothing else falls to its history", func(t *testing.T) {
+		fakeAgentHome(t)
+		useTaskLogDir(t)
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		startRelayStub(t, false)
+		dc := converter.GetDefaultDataConverter()
+		when := time.Date(2026, 10, 14, 10, 0, 0, 0, time.UTC)
+		fake := &fakeCotServer{
+			rows: []*workflowpb.WorkflowExecutionInfo{
+				{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-live-history", RunId: runID}, StartTime: timestamppb.New(when)},
 			},
-		}}
-
-		want := "=== in-flight round (stage=dev, live, last write 2026-10-08T09:22:33Z|activity 2026-10-08T10:30:05Z) ===\n" +
-			"the reasoning\n\nthe answer\n\n"
-		if got := liveCotSectionWith("wf-live-act", c); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
+			history: map[string][]*historypb.HistoryEvent{
+				runID: append(
+					cotRound(t, dc, 1, when, "RunJailedClaudeActivity",
+						activities.AgentRunInput{Role: activities.RoleDev},
+						activities.AgentRunResult{Thinking: "walked reasoning", Text: "answer"}),
+					cotRound(t, dc, 3, when.Add(10*time.Minute), "RunJailedReviewerActivity",
+						activities.ReviewInput{Role: activities.RoleDevReview},
+						activities.ReviewResult{Approved: true, Comments: "plain review\nAPPROVED"})...,
+				),
+			},
+			status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
 		}
-		if c.workflowID != "wf-live-act" || c.runID != "" {
-			t.Errorf("DescribeWorkflowExecution = (%q, %q), want (workflow, empty run id)", c.workflowID, c.runID)
+		addr := serveCotFake(t, fake)
+		c, err := newClient(config.Config{Temporal: config.TemporalConfig{Host: addr}})
+		if err != nil {
+			t.Fatalf("dial the fake: %v", err)
+		}
+		defer c.Close()
+
+		// The newest CoT-bearing round wins — the trailing no-CoT round
+		// does not blank the face — and the text is bare.
+		if got := liveCotSectionWith(c, "wf-live-history", runID, "http://unused"); got != "walked reasoning" {
+			t.Errorf("liveCotSectionWith = %q, want the history fallback's bare CoT", got)
+		}
+		if got := liveCotSectionWith(nil, "wf-live-history", runID, "http://unused"); got != "" {
+			t.Errorf("liveCotSectionWith(nil client) = %q, want empty — the history leg skips", got)
 		}
 	})
 
-	t.Run("a describe failure leaves the activity half unknown", func(t *testing.T) {
+	t.Run("a sibling execution neither advances nor stops this face", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-acterr", startedLine("claude", "dev"))
-		plantClaims(t, "/wt", claimFor("own", "claude", "dev", "abcd1234ffffffff", "sess-live", base))
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		// This run started and finished before the sibling started: the
+		// addressed face stays the idle one — this run's own last round —
+		// and the sibling's in-flight material never leaks in.
+		writeTaskLogFile(t, "wf-live-sib", startedLine("claude", "dev", "abcd1234"),
+			exitedLine("claude", "abcd1234"),
+			startedLine("pi", "test-review", "beef0000"))
+		plantClaims(t, "/wt",
+			claimFor("sib", "pi", "test-review", "beef0000aaaaaaaa", "sess-sib", base),
+			claimFor("own", "claude", "dev", runID, "sess-live", base))
+		seedPiTranscript(t, "/wt", "sess-sib",
+			`{"message":{"role":"assistant","content":[{"type":"text","text":"sibling's live round"}]}}`, cotMtime)
 		seedClaudeTranscript(t, "/wt", "sess-live", claudeCoT, cotMtime)
 
-		c := &fakeTailClient{describeEr: errors.New("dial failed")}
-		want := "=== in-flight round (stage=dev, live, last write 2026-10-08T09:22:33Z|activity unknown) ===\n" +
-			"the reasoning\n\nthe answer\n\n"
-		if got := liveCotSectionWith("wf-live-acterr", c); got != want {
-			t.Errorf("liveCotSectionWith(describe error) = %q, want %q", got, want)
+		want := "the reasoning\n\nthe answer\n"
+		if got := liveCotSectionWith(nil, "wf-live-sib", runID, ""); got != want {
+			t.Errorf("liveCotSectionWith = %q, want this execution's own last round %q despite the sibling in flight", got, want)
 		}
 	})
 
-	t.Run("a describe without the attribute degrades alone", func(t *testing.T) {
+	t.Run("a run the log never started has no face", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-actold", startedLine("claude", "dev"))
-		plantClaims(t, "/wt", claimFor("own", "claude", "dev", "abcd1234ffffffff", "sess-live", base))
-		seedClaudeTranscript(t, "/wt", "sess-live", claudeCoT, cotMtime)
-
-		// preflightDescribe carries no search attributes — the old-run
-		// shape that never backfilled LastActivityAt.
-		c := &fakeTailClient{resp: preflightDescribe(enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "")}
-		want := "=== in-flight round (stage=dev, live, last write 2026-10-08T09:22:33Z|activity unknown) ===\n" +
-			"the reasoning\n\nthe answer\n\n"
-		if got := liveCotSectionWith("wf-live-actold", c); got != want {
-			t.Errorf("liveCotSectionWith(no LastActivityAt) = %q, want %q", got, want)
-		}
-	})
-
-	// The capture face, agent-agnostic and keyed to this run's task: the
-	// relay's newest capture for the scrubbed workflow id is the
-	// attributed in-flight material, rendered ahead of any transcript —
-	// how a codex or opencode round shows live work at all.
-	t.Run("the relay's newest capture renders ahead of the transcript", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-capture", startedLine("claude", "dev"))
-		gotTask := make(chan string, 1)
-		captureAt := time.Date(2026, 10, 8, 10, 15, 0, 0, time.UTC)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			gotTask <- req.URL.Query().Get("task")
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(metricsrelay.CapturedRound{At: captureAt, Response: "live provider words"})
-		}))
-		defer srv.Close()
-		u, err := url.Parse(srv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		port, err := strconv.Atoi(u.Port())
-		if err != nil {
-			t.Fatal(err)
-		}
-		useMetricsDaemonDir(t, metricsStatusDoc{PID: os.Getpid(), Updated: time.Now(), RelayPort: port})
-
-		want := "=== in-flight round (stage=dev, live, last write 2026-10-08T10:15:00Z|activity unknown) ===\n" +
-			"live provider words\n"
-		if got := liveCotSectionWith("wf-live-capture", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
-		}
-		select {
-		case task := <-gotTask:
-			if wantTask := ledgerTaskID("wf-live-capture"); task != wantTask {
-				t.Errorf("capture task param = %q, want %q", task, wantTask)
-			}
-		case <-time.After(2 * time.Second):
-			t.Error("the relay never answered the capture lookup")
-		}
-	})
-
-	t.Run("a text-less capture degrades below the capture face", func(t *testing.T) {
-		fakeAgentHome(t)
-		useTaskLogDir(t)
-		writeTaskLogFile(t, "wf-live-toolturn", startedLine("claude", "dev"))
-		// A pure tool-call turn extracts to no response text — the record
-		// is real but renders nothing. With no claim on record either, the
-		// transcript face below has nothing to attribute: the one-line
-		// status is the render, never an empty block.
-		captureAt := time.Date(2026, 10, 8, 10, 20, 0, 0, time.UTC)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(metricsrelay.CapturedRound{At: captureAt})
-		}))
-		defer srv.Close()
-		u, err := url.Parse(srv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		port, err := strconv.Atoi(u.Port())
-		if err != nil {
-			t.Fatal(err)
-		}
-		useMetricsDaemonDir(t, metricsStatusDoc{PID: os.Getpid(), Updated: time.Now(), RelayPort: port})
-
-		want := "round in flight (stage=dev) since 2026-09-25T10:00:00Z — CoT appears here when the round completes\n"
-		if got := liveCotSectionWith("wf-live-toolturn", nil); got != want {
-			t.Errorf("liveCotSectionWith = %q, want %q", got, want)
+		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
+		writeTaskLogFile(t, "wf-live-nosuch", startedLine("pi", "test-review", "beef0000"))
+		plantClaims(t, "/wt", claimFor("sib", "pi", "test-review", "beef0000aaaaaaaa", "sess-sib", base))
+		seedPiTranscript(t, "/wt", "sess-sib",
+			`{"message":{"role":"assistant","content":[{"type":"text","text":"sibling's live round"}]}}`, cotMtime)
+		if got := liveCotSectionWith(nil, "wf-live-nosuch", runID, ""); got != "" {
+			t.Errorf("liveCotSectionWith = %q, want empty — the log holds no round of this run", got)
 		}
 	})
 }

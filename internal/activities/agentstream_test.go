@@ -1,8 +1,11 @@
 package activities
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -178,6 +181,81 @@ func TestPiToolLoopWatcherPartialLines(t *testing.T) {
 	if !w.fired || kills != 1 {
 		t.Errorf("after the third identical call: fired = %v, kills = %d, want the kill fired once", w.fired, kills)
 	}
+}
+
+// TestHandsCotWatcherMirrorsAndClaims pins the mirror the freshness faces
+// serve hands from: the started event names the conversation — correlated
+// into the round's ownership claim through the jailed wiring's
+// recordClaimSession, the mid-flight attribution the leg exists for — and
+// prose-bearing events overwrite <HandsSessionsDir>/<session>.txt
+// last-wins, while blank prose and prose-less kinds (usage) write nothing,
+// prose before a started event has nowhere to land, and a line split
+// across writes folds once its line completes. The one session file is
+// the dir's only content.
+func TestHandsCotWatcherMirrorsAndClaims(t *testing.T) {
+	fakeHome(t) // the claim record hangs off the home
+	wt := t.TempDir()
+
+	inActivityEnv(t, func(ctx context.Context) error {
+		// The jailed wiring: the round claims before spawn, the watcher
+		// correlates the started event's session into that claim.
+		claimRound(ctx, wt, "hands", RoleDev, "")
+		w := &handsCotWatcher{
+			worktree: wt,
+			claim:    func(id string) { recordClaimSession(ctx, wt, id) },
+		}
+		write := func(p string) error {
+			n, err := w.Write([]byte(p))
+			if err != nil || n != len(p) {
+				return fmt.Errorf("Write(%q) = (%d, %v), want (%d, nil)", p, n, err, len(p))
+			}
+			return nil
+		}
+		// Prose with no session yet, then the started line arriving split
+		// across writes; a prose-less usage event and a blank text event
+		// ride between the prose turns.
+		if err := write(`{"kind":"text","payload":{"text":"premature"}}` + "\n"); err != nil {
+			return err
+		}
+		if err := write(`{"round_id":"r-1","seq":0,"kind":"started","pay`); err != nil {
+			return err
+		}
+		if err := write(`load":{"session":"sess-watch"}}` + "\n" +
+			`{"kind":"usage","payload":{"input_tokens":10}}` + "\n" +
+			`{"kind":"text","payload":{"text":"  "}}` + "\n" +
+			`{"kind":"text","payload":{"text":"first words"}}` + "\n"); err != nil {
+			return err
+		}
+		if err := write(`{"kind":"delivered","payload":{"payload":{"summary":"final words","files_changed":["a.go"]}}}` + "\n"); err != nil {
+			return err
+		}
+
+		// The literal layout, not a helper: the mirror must land in the
+		// scratch store's sessions dir — the dir the staged config's git
+		// exclusion covers and a wiped worktree takes with it. A mirror
+		// written anywhere else strands the faces' hands leg.
+		want := filepath.Join(wt, handsScratchDir, "sessions", "sess-watch.txt")
+		data, err := os.ReadFile(want)
+		if err != nil {
+			return fmt.Errorf("read the mirror %s: %v", want, err)
+		}
+		if got := string(data); got != "final words" {
+			return fmt.Errorf("mirror = %q, want the last prose last-wins", got)
+		}
+		entries, err := os.ReadDir(HandsSessionsDir(wt))
+		if err != nil {
+			return fmt.Errorf("list the mirror dir: %v", err)
+		}
+		if len(entries) != 1 {
+			return fmt.Errorf("mirror dir holds %d files, want the one session's alone (prose before a session, blank prose, and usage wrote nothing)", len(entries))
+		}
+
+		claim, ok := RoundAttributionFor(wt, "", "hands", "")
+		if !ok || claim.SessionID != "sess-watch" {
+			return fmt.Errorf("claim = %+v (ok %v), want the hands claim correlated to sess-watch", claim, ok)
+		}
+		return nil
+	})
 }
 
 // TestHandsStuckClassify pins handsStuck's classification table: only the

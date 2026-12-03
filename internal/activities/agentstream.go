@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -360,6 +362,110 @@ func parseHandsUsage(stdout string) (usage Usage) {
 		usage.CacheWriteTokens += e.Payload.CacheWriteTokens
 	}
 	return usage
+}
+
+// handsCotWatcher watches one hands round's json stream live for the
+// round's last chain of thought, mirroring it to a hands sessions file so
+// the freshness faces serve hands mid-round with no relay (the per-call
+// relay capture is the relay-on leg; Q6-A's decision — hands's own stream
+// is the source). It implements io.Writer and rides the round's stdout
+// tee (an io.MultiWriter beside the collection buffer, which keeps its
+// existing role), carrying partial lines between writes and parsing each
+// completed line as a handsEvent — the piToolLoopWatcher pattern, minus
+// the kill: nothing here ends a round. The started event's payload.session
+// names the conversation — minted by hands before any model turn, so
+// nothing the model says can forge it — and is correlated into the round's
+// ownership claim through claim (the transcript watchers' "session state
+// appeared" event's hands analog), so the claim-gated legs can attribute
+// the mirror from its first write. A text event with non-blank
+// payload.text, or a delivered/partial event whose delivery has content
+// (else summary), overwrites <HandsSessionsDir>/<session>.txt with that
+// prose — last cot only, plain text, mtime advancing per event; every
+// other kind (usage, tool_call, tool_result, failed) leaves the file
+// untouched. Writes arrive on exec's stdout-copy goroutine and all
+// complete before cmd.Wait returns (Wait reaps the copiers), so the
+// caller reads the fields after Wait without a lock. Best-effort end to
+// end: Write never fails (the tee must stay transparent), and a mirror
+// that cannot land (no sessions dir, unwritable file) degrades the faces
+// to their other legs, never the round.
+type handsCotWatcher struct {
+	// worktree names the round's worktree — the mirror dir is
+	// per-worktree (HandsSessionsDir).
+	worktree string
+	// claim correlates the conversation id into the round's ownership
+	// claim once the started event lands. Called on exec's
+	// stdout-copy goroutine.
+	claim   func(id string)
+	session string // conversation uuid once the started event landed
+	buf     []byte // partial line carried between writes
+	dirOK   bool   // the sessions dir is created lazily, once
+}
+
+// Write tees the stream through the line scanner. It never fails: the
+// tee must stay transparent, and an error here would corrupt the round's
+// own output collection.
+func (w *handsCotWatcher) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		i := bytes.IndexByte(w.buf, '\n')
+		if i < 0 {
+			break
+		}
+		w.scanLine(w.buf[:i])
+		w.buf = w.buf[i+1:]
+	}
+	return len(p), nil
+}
+
+// scanLine folds one completed stream line into the mirror: the started
+// event names (and claims) the conversation, prose-bearing events
+// overwrite the session file.
+func (w *handsCotWatcher) scanLine(line []byte) {
+	var e handsEvent
+	if json.Unmarshal(line, &e) != nil {
+		return
+	}
+	switch e.Kind {
+	case "started":
+		if e.Payload.Session == "" || e.Payload.Session == w.session {
+			return
+		}
+		w.session = e.Payload.Session
+		if w.claim != nil {
+			w.claim(w.session)
+		}
+	case "text":
+		w.mirror(e.Payload.Text)
+	case "delivered", "partial":
+		var d handsDelivery
+		if json.Unmarshal(e.Payload.Payload, &d) != nil {
+			return
+		}
+		prose := d.Content
+		if prose == "" {
+			prose = d.Summary
+		}
+		w.mirror(prose)
+	}
+}
+
+// mirror overwrites the conversation's sessions file with one piece of
+// prose — the faces read it back verbatim. Blank prose writes nothing,
+// and without a started event there is no file name to write under
+// (hands mints the session before any model turn, so this never loses
+// real content). Errors are swallowed: a lost mirror degrades the faces,
+// never the round.
+func (w *handsCotWatcher) mirror(prose string) {
+	if strings.TrimSpace(prose) == "" || w.session == "" {
+		return
+	}
+	if !w.dirOK {
+		if err := os.MkdirAll(HandsSessionsDir(w.worktree), 0o700); err != nil {
+			return
+		}
+		w.dirOK = true
+	}
+	_ = os.WriteFile(filepath.Join(HandsSessionsDir(w.worktree), w.session+".txt"), []byte(prose), 0o600)
 }
 
 // parseRoundOutput extracts a jailed round's chain of thought, visible

@@ -140,17 +140,20 @@ func (c *Captures) Get(task, role, round, run string) (CapturedRound, bool) {
 
 // GetLatest returns the most recently stored capture for a task — the
 // in-flight face's lookup, scoped to the one task (the scrubbed workflow
-// id) and never a cross-run "latest". Insertion order is the recency order
-// (Put files a round's key when its first capture lands, last write wins
-// on the stored value), so the map path scans backwards; memory mode after
-// a daemon restart starts empty, and the sqlite table answers instead.
-// ok is false when the capture holds no record for the task; a failed
-// table read degrades to capture-absent, logged at the source like Get's.
-func (c *Captures) GetLatest(task string) (CapturedRound, bool) {
+// id) and, when run is non-empty, the one run: a run prefix matches the
+// capture key's run (and the table's run column) so two executions of one
+// workflow never leak each other's latest; empty run keeps the task-only
+// scope. Insertion order is the recency order (Put files a round's key
+// when its first capture lands, last write wins on the stored value), so
+// the map path scans backwards; memory mode after a daemon restart starts
+// empty, and the sqlite table answers instead. ok is false when the
+// capture holds no record under the key; a failed table read degrades to
+// capture-absent, logged at the source like Get's.
+func (c *Captures) GetLatest(task, run string) (CapturedRound, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i := len(c.order) - 1; i >= 0; i-- {
-		if k := c.order[i]; k.task == task {
+		if k := c.order[i]; k.task == task && (run == "" || strings.HasPrefix(k.run, run)) {
 			if cr, ok := c.m[k]; ok {
 				return cr, true
 			}
@@ -159,10 +162,20 @@ func (c *Captures) GetLatest(task string) (CapturedRound, bool) {
 	if c.store == nil {
 		return CapturedRound{}, false
 	}
+	query := `SELECT at, prompt, response FROM relay_captures WHERE task = ?`
+	args := []any{task}
+	if run != "" {
+		// Run ids are UUIDs, but the param rides a URL query — escape the
+		// LIKE wildcards so a hand-typed pattern cannot widen the match
+		// back across runs.
+		pattern := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(run) + "%"
+		query += ` AND run LIKE ? ESCAPE '\'`
+		args = append(args, pattern)
+	}
+	query += ` ORDER BY at DESC LIMIT 1`
 	var at int64
 	var cr CapturedRound
-	err := c.store.db.QueryRow(`SELECT at, prompt, response FROM relay_captures
-		WHERE task = ? ORDER BY at DESC LIMIT 1`, task).Scan(&at, &cr.Prompt, &cr.Response)
+	err := c.store.db.QueryRow(query, args...).Scan(&at, &cr.Prompt, &cr.Response)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			log.Printf("metricsrelay: latest capture read: %v", err)
@@ -174,7 +187,8 @@ func (c *Captures) GetLatest(task string) (CapturedRound, bool) {
 }
 
 // serveLatestCapture answers the newest capture for a task key — the
-// `-cot` live face's endpoint. 404 — not an error shape — is the
+// `-cot` live face's endpoint. An optional run query param narrows the
+// lookup to one run (prefix match). 404 — not an error shape — is the
 // capture-absent case the caller degrades on.
 func (r *Relay) serveLatestCapture(w http.ResponseWriter, req *http.Request) {
 	task := req.URL.Query().Get("task")
@@ -182,7 +196,7 @@ func (r *Relay) serveLatestCapture(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "metricsrelay: task parameter required", http.StatusBadRequest)
 		return
 	}
-	cr, ok := r.captures.GetLatest(task)
+	cr, ok := r.captures.GetLatest(task, req.URL.Query().Get("run"))
 	if !ok {
 		http.Error(w, "metricsrelay: no capture for that task", http.StatusNotFound)
 		return

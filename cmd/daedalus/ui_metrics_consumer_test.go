@@ -138,7 +138,7 @@ func TestUIRunDetailServingAliasColumn(t *testing.T) {
 	const wid = "listq-iss9"
 	setDetailRun(t, h, wid)
 	at := time.Now().Add(-time.Hour)
-	h.fake.wfHistory[wid] = append(h.fake.wfHistory[wid],
+	h.fake.wfHistory["run-"+wid] = append(h.fake.wfHistory["run-"+wid],
 		uiScheduled(t, 4, at, "RunJailedClaudeActivity", activities.AgentRunInput{Agent: "pi", Role: activities.RoleDev}),
 		completedEvent(t, 4, at.Add(time.Minute), activities.AgentRunResult{}),
 		uiScheduled(t, 6, at.Add(2*time.Minute), "RunJailedClaudeActivity", activities.AgentRunInput{Agent: "pi", Role: activities.RoleDev}),
@@ -159,7 +159,7 @@ func TestUIRunDetailServingAliasColumn(t *testing.T) {
 		Round: "6", Alias: "k-b", Model: "mA", InputTokens: 10, Status: 200})
 	// Round 8 never rode the pool: no alias, the dash.
 
-	out := h.get(t, "/runs/"+wid)
+	out := h.get(t, "/runs/"+wid+"/run-"+wid)
 	k1At, k2At := strings.Index(out, `data-th="Key">k1</td>`), strings.Index(out, `data-th="Key">k-b</td>`)
 	dashAt := strings.Index(out, `data-th="Key">-</td>`)
 	if k1At < 0 || k2At < 0 || dashAt < 0 {
