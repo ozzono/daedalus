@@ -1977,10 +1977,11 @@ func TestLegacyWorkerUnmanagedParity(t *testing.T) {
 // TestSeatProxyEndToEnd pins the seat surface (D20): the optional Bearer
 // gates the endpoint (set ⇒ required; unset ⇒ open), the one bound key
 // resolves through the identical pipeline with redirect on a dry binding,
-// attribution rides the seat:<name> pseudo-worker with the seat consumer
-// type, the anthropic gate's Authorization never forwards, and a seat
-// shares nothing else — no assignment residency, no FIFO entry on its
-// refusals.
+// the resolution class is the bound key's, derived per request (the
+// seat's stored column is legacy and never shapes serving), attribution
+// rides the seat:<name> pseudo-worker with the seat consumer type, the
+// anthropic gate's Authorization never forwards, and a seat shares
+// nothing else — no assignment residency, no FIFO entry on its refusals.
 func TestSeatProxyEndToEnd(t *testing.T) {
 	newFixture := func(t *testing.T) (*httptest.Server, *Store, *Pool, *Ledger, string) {
 		t.Helper()
@@ -2082,38 +2083,40 @@ func TestSeatProxyEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("a reviewer-class seat rides reviewer entries", func(t *testing.T) {
+	t.Run("a seat rides its bound key's class", func(t *testing.T) {
 		up, s, _, ledger, root := newFixture(t)
 		mustPutKey(t, s, poolKey("k-dev", WireOpenAI, up.URL))
 		rev := poolKey("k-rev", WireOpenAI, up.URL)
 		rev.RoleClass = ClassReviewer
 		mustPutKey(t, s, rev)
 
-		// The REST upsert carries the seat's class; a cross-class binding
-		// is refused naming both classes.
-		if status, b := doReq(t, http.MethodPost, root+"/seats", http.Header{},
-			[]byte(`{"name":"s-mix","bound_alias":"k-dev","role_class":"reviewer"}`)); status != http.StatusBadRequest || !strings.Contains(b, "reviewer-class seat cannot bind dev-class key") {
-			t.Errorf("cross-class binding = (%d) %s, want 400 naming the mismatch", status, b)
+		// The upsert carries no binding class check: a role_class on the
+		// body is the seat's legacy column, stored verbatim.
+		putSeat(t, root, `{"name":"s-mix","bound_alias":"k-dev","role_class":"reviewer"}`)
+		if stored, found, _ := s.Seat("s-mix"); !found || stored.RoleClass != ClassReviewer {
+			t.Fatalf("stored seat = (%+v, found %v), want the legacy column carried", stored, found)
 		}
-		putSeat(t, root, `{"name":"s-rev","bound_alias":"k-rev","role_class":"reviewer"}`)
-		if stored, found, _ := s.Seat("s-rev"); !found || stored.RoleClass != ClassReviewer {
-			t.Fatalf("stored seat = (%+v, found %v), want the reviewer class carried", stored, found)
-		}
-
-		seatURL := root + "/seat/s-rev/openai/v1/chat/completions"
+		// The column never shapes serving: the class is the bound key's,
+		// derived at request time — k-dev is dev, so a dev entry serves.
+		seatURL := root + "/seat/s-mix/openai/v1/chat/completions"
 		if status, _ := postRelay(t, seatURL, http.Header{}, []byte(`{"model":"m"}`)); status != http.StatusOK {
-			t.Fatalf("reviewer seat round = %d, want the forward through", status)
+			t.Fatalf("dev-bound seat round = %d, want the forward through", status)
 		}
 		entries, total, _ := ledger.Query("", 1, 10)
-		if total != 1 || entries[0].Alias != "k-rev" {
-			t.Fatalf("seat ledger = %+v, want the reviewer entry serving the reviewer-class seat", entries)
+		if total != 1 || entries[0].Alias != "k-dev" || entries[0].Worker != "seat:s-mix" {
+			t.Fatalf("seat ledger = %+v, want the dev entry serving the seat whose column says reviewer", entries)
 		}
 
-		// The classless REST body reads as dev: a seat upserted without a
-		// role_class binds within the default class like a dev seat.
-		putSeat(t, root, `{"name":"s-plain","bound_alias":"k-dev"}`)
-		if stored, _, _ := s.Seat("s-plain"); stored.RoleClass != "" {
-			t.Errorf("classless upsert stored class %q, want the empty dev default carried verbatim", stored.RoleClass)
+		// A seat bound to a reviewer key rides reviewer entries — the
+		// body carries no class at all, the binding is the whole signal.
+		putSeat(t, root, `{"name":"s-rev","bound_alias":"k-rev"}`)
+		seatURL = root + "/seat/s-rev/openai/v1/chat/completions"
+		if status, _ := postRelay(t, seatURL, http.Header{}, []byte(`{"model":"m"}`)); status != http.StatusOK {
+			t.Fatalf("reviewer-bound seat round = %d, want the forward through", status)
+		}
+		entries, total, _ = ledger.Query("", 1, 10)
+		if total != 2 || entries[0].Worker != "seat:s-rev" || entries[0].Alias != "k-rev" {
+			t.Fatalf("seat ledger = %+v, want the reviewer entry serving the reviewer-bound seat", entries)
 		}
 	})
 

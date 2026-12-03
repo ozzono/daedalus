@@ -501,9 +501,10 @@ func TestOpenStoreMigratesLegacyCaptures(t *testing.T) {
 // and PutSeat accept the three spellings ("" the dev default, "dev",
 // "reviewer") and round-trip them, any other value is refused loud (keys,
 // seats, and placement hints alike), the decision wire's entry never takes
-// the reviewer class, and a seat binding rides its own class — a reviewer
-// seat cannot bind a dev key nor a dev seat a reviewer one, while an
-// unknown alias stays the callers' existence check.
+// the reviewer class, and a seat binding carries no class check — a seat's
+// class is its bound key's, derived at request time, so the stored column
+// is legacy and rides verbatim while an unknown alias stays the callers'
+// existence check.
 func TestRoleClassStoreContract(t *testing.T) {
 	s := openTempStore(t, 0)
 
@@ -547,22 +548,19 @@ func TestRoleClassStoreContract(t *testing.T) {
 	rev.RoleClass = ClassReviewer
 	mustPutKey(t, s, rev)
 
-	if err := s.PutSeat(Seat{Name: "s-rev", BoundAlias: "k-dev", RoleClass: ClassReviewer, Priority: 1, Enabled: true}); err == nil ||
-		!strings.Contains(err.Error(), `a reviewer-class seat cannot bind dev-class key "k-dev"`) {
-		t.Errorf("PutSeat(reviewer seat, dev binding) = %v, want the cross-class binding refused", err)
+	// The binding carries no class check: a seat binds any key, and its
+	// stored column is legacy — written verbatim, never shape-checked
+	// against the bound key's class.
+	if err := s.PutSeat(Seat{Name: "s-mix", BoundAlias: "k-dev", RoleClass: ClassReviewer, Priority: 1, Enabled: true}); err != nil {
+		t.Errorf("PutSeat(reviewer column, dev binding) = %v, want it stored — the column never shapes the binding", err)
 	}
-	if err := s.PutSeat(Seat{Name: "s-dev", BoundAlias: "k-rev", RoleClass: ClassDev, Priority: 1, Enabled: true}); err == nil ||
-		!strings.Contains(err.Error(), `a dev-class seat cannot bind reviewer-class key "k-rev"`) {
-		t.Errorf("PutSeat(dev seat, reviewer binding) = %v, want the cross-class binding refused", err)
+	if got, found, _ := s.Seat("s-mix"); !found || got.RoleClass != ClassReviewer || got.BoundAlias != "k-dev" {
+		t.Errorf("stored seat = (%+v, found %v), want the legacy column and binding round-tripped", got, found)
 	}
-	if err := s.PutSeat(Seat{Name: "s-rev", BoundAlias: "k-rev", RoleClass: ClassReviewer, Priority: 1, Enabled: true}); err != nil {
-		t.Errorf("PutSeat(reviewer seat, reviewer binding) = %v, want the within-class binding taken", err)
+	if err := s.PutSeat(Seat{Name: "s-rev", BoundAlias: "k-rev", Priority: 1, Enabled: true}); err != nil {
+		t.Errorf("PutSeat(reviewer binding) = %v, want it stored", err)
 	}
-	if got, found, _ := s.Seat("s-rev"); !found || got.RoleClass != ClassReviewer || got.BoundAlias != "k-rev" {
-		t.Errorf("stored seat = (%+v, found %v), want the class and binding round-tripped", got, found)
-	}
-	// An unknown alias stays the callers' guard: the class read skips it
-	// and the write lands.
+	// An unknown alias stays the callers' guard: the write lands.
 	if err := s.PutSeat(Seat{Name: "s-open", BoundAlias: "ghost", Priority: 1, Enabled: true}); err != nil {
 		t.Errorf("PutSeat(unknown binding) = %v, want it stored (existence is the callers' check)", err)
 	}
