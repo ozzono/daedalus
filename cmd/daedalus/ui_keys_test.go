@@ -17,9 +17,10 @@ import (
 // The Keys tab's pins (D21/D18/D20): the entry table's faces and their
 // degradation, the add/edit form's write-only key and expiry semantics, the
 // D18 controls (test probe, cascade delete, dry re-enable, the alias-
-// collision warning), the seats section's form and re-bind block, the
-// stopped-FIFO strip, and the /metrics tab's managed fold with its parallel
-// Seats section. The harness wires a real sqlite store, the pool over it,
+// collision warning, the replicate prefill), the seats section's form and
+// re-bind block plus the seat's worker-config snippet, the stopped-FIFO
+// strip, and the /metrics tab's managed fold with its parallel Seats
+// section. The harness wires a real sqlite store, the pool over it,
 // and a registry in-process — the daemon's own shape (metrics.go), minus
 // the relay listener.
 
@@ -1023,7 +1024,6 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 		enrollKey(t, h, "k-dis", func(k *metricsrelay.ManagedKey) { k.Enabled = false })
 		past := time.Now().Add(-time.Hour)
 		enrollKey(t, h, "k-exp", func(k *metricsrelay.ManagedKey) { k.ExpiresAt = &past })
-		enrollKey(t, h, "k-rev", func(k *metricsrelay.ManagedKey) { k.RoleClass = metricsrelay.ClassReviewer })
 
 		for _, c := range []struct {
 			name string
@@ -1036,9 +1036,6 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 			{"unknown key", url.Values{"name": {"ci"}, "bound_alias": {"ghost"}, "priority": {"1"}}, "seat ci cannot bind unknown key ghost."},
 			{"disabled key blocked", url.Values{"name": {"ci"}, "bound_alias": {"k-dis"}, "priority": {"1"}}, "key k-dis is disabled — seats bind live keys only."},
 			{"expired key blocked", url.Values{"name": {"ci"}, "bound_alias": {"k-exp"}, "priority": {"1"}}, "key k-exp is expired — seats bind live keys only."},
-			{"class enum", url.Values{"name": {"ci"}, "class": {"sandbox"}, "priority": {"1"}}, "the class is dev or reviewer."},
-			{"reviewer seat on a dev key", url.Values{"name": {"ci"}, "class": {"reviewer"}, "bound_alias": {"k1"}, "priority": {"1"}}, "key k1 is dev class — a reviewer-class seat binds within its own class."},
-			{"dev seat on a reviewer key", url.Values{"name": {"ci"}, "bound_alias": {"k-rev"}, "priority": {"1"}}, "key k-rev is reviewer class — a dev-class seat binds within its own class."},
 		} {
 			_, _, body := h.postForm(t, "/seats", c.form)
 			if !strings.Contains(body, c.want) {
@@ -1050,31 +1047,31 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 		}
 	})
 
-	t.Run("the class select rides the save", func(t *testing.T) {
+	t.Run("a seat binds any live key — its class is the bound key's", func(t *testing.T) {
 		h := newKeysHarness(t)
 		enrollKey(t, h, "k1", nil)
 		enrollKey(t, h, "k-rev", func(k *metricsrelay.ManagedKey) { k.RoleClass = metricsrelay.ClassReviewer })
 
-		// A reviewer seat on a reviewer key stores the class.
-		code, hdr, _ := h.postForm(t, "/seats", url.Values{"name": {"ci-rev"}, "class": {"reviewer"}, "bound_alias": {"k-rev"}, "priority": {"1"}, "enabled": {"on"}})
-		if code != http.StatusSeeOther || hdr.Get("Location") != "/keys?seatSaved=ci-rev" {
-			t.Fatalf("reviewer seat create = (%d, %q), want the seat-saved redirect", code, hdr.Get("Location"))
+		// A reviewer-class key binds from the plain form: the seat has no
+		// class of its own, so the save runs no class check — the bound
+		// key's class is the seat's resolution class at request time.
+		code, hdr, _ := h.postForm(t, "/seats", url.Values{"name": {"ci"}, "bound_alias": {"k-rev"}, "priority": {"1"}, "enabled": {"on"}})
+		if code != http.StatusSeeOther || hdr.Get("Location") != "/keys?seatSaved=ci" {
+			t.Fatalf("reviewer-key binding = (%d, %q), want the seat-saved redirect", code, hdr.Get("Location"))
 		}
-		if st, found, _ := h.store.Seat("ci-rev"); !found || st.RoleClass != metricsrelay.ClassReviewer || st.BoundAlias != "k-rev" {
-			t.Errorf("stored seat = (%+v, found %v), want the reviewer class and binding stored", st, found)
-		}
-
-		// A classless submit reads dev: the seat binds within the default
-		// class and stores it normalized.
-		h.postForm(t, "/seats", url.Values{"name": {"ci-dev"}, "bound_alias": {"k1"}, "priority": {"1"}, "enabled": {"on"}})
-		if st, found, _ := h.store.Seat("ci-dev"); !found || st.RoleClass != metricsrelay.ClassDev {
-			t.Errorf("classless seat = (%+v, found %v), want the dev default stored", st, found)
+		if st, found, _ := h.store.Seat("ci"); !found || st.BoundAlias != "k-rev" {
+			t.Errorf("stored seat = (%+v, found %v), want the binding stored", st, found)
 		}
 
-		// The edit form re-renders the stored class selected.
-		page := h.get(t, "/keys?seat=ci-rev")
-		if !strings.Contains(page, `<option value="reviewer" selected>reviewer</option>`) {
-			t.Errorf("the edit form lost the stored class selection:\n%s", page)
+		// A stale class field in the submit (an old client's payload) is
+		// ignored — no validation, no stored class: the form has no such
+		// field and the legacy column never shapes serving.
+		code, _, _ = h.postForm(t, "/seats", url.Values{"name": {"ci2"}, "class": {"reviewer"}, "bound_alias": {"k1"}, "priority": {"1"}, "enabled": {"on"}})
+		if code != http.StatusSeeOther {
+			t.Fatalf("class-carrying submit = %d, want the save taken — the form dropped the field", code)
+		}
+		if st, found, _ := h.store.Seat("ci2"); !found || st.RoleClass != "" {
+			t.Errorf("stored seat = (%+v, found %v), want the legacy class column left empty", st, found)
 		}
 	})
 
@@ -1126,11 +1123,9 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 			t.Errorf("the priority field lost its selection:\n%s", page)
 		}
 
-		// A key whose class changed after the binding: the seat keeps the
-		// binding visible labeled with the mismatch — the operator sees
-		// the seat riding across classes and picks within its own. The
-		// binding is taken while both sides are dev; the key's class moves
-		// after (the store refuses the cross-class write, the move does not).
+		// A key whose class moved after the binding reads like any live
+		// key: the seat has no class to mismatch, so the binding renders
+		// plain — and the reviewer key stays offered for a new binding.
 		enrollKey(t, h, "k-rev", nil)
 		if err := h.store.PutSeat(metricsrelay.Seat{Name: "ci2", BoundAlias: "k-rev", Priority: 1, Enabled: true}); err != nil {
 			t.Fatalf("bind ci2: %v", err)
@@ -1141,8 +1136,12 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 			t.Fatalf("move k-rev's class: %v", err)
 		}
 		page = h.get(t, "/keys?seat=ci2")
-		if !strings.Contains(page, `<option value="k-rev" selected>k-rev · anthropic · reviewer class — current binding</option>`) {
-			t.Errorf("the selector lost the class-mismatch binding's why:\n%s", page)
+		if !strings.Contains(page, `<option value="k-rev" selected>k-rev · anthropic</option>`) {
+			t.Errorf("the selector lost the class-moved binding's plain row:\n%s", page)
+		}
+		create := h.get(t, "/keys")
+		if !strings.Contains(create, `<option value="k-rev">k-rev · anthropic</option>`) {
+			t.Errorf("the create form's selector lost the reviewer key:\n%s", create)
 		}
 
 		// A binding naming a deleted key reads as a ghost to move off.
@@ -1168,6 +1167,155 @@ func TestSeatsSaveAndDelete(t *testing.T) {
 		}
 		if _, _, body := h.postForm(t, "/seats/ghost/delete", url.Values{}); !strings.Contains(body, "no such seat ghost") {
 			t.Errorf("unknown seat flash = %q", body)
+		}
+	})
+}
+
+// TestSeatSnippetFaces pins the seat's worker-config snippet: it rides
+// both faces that name a seat (the just-saved flash render and the ?seat=
+// detail view), the bound key's wire picks the provider type and the
+// endpoint shape (openai's base ends in /v1 — the agent appends
+// /chat/completions; anthropic's ends at the wire segment — the agent
+// appends /v1/messages), the key line renders only for a secreted seat,
+// and a seat that cannot serve (unknown name, no binding, a deleted
+// bound key) renders nothing.
+func TestSeatSnippetFaces(t *testing.T) {
+	const relayPort = 7778
+
+	t.Run("an openai binding ends its base in /v1", func(t *testing.T) {
+		h := newKeysHarness(t)
+		h.s.cfg.Metrics.RelayPort = relayPort
+		enrollKey(t, h, "k-oai", func(k *metricsrelay.ManagedKey) { k.Wire = metricsrelay.WireOpenAI })
+		h.postForm(t, "/seats", url.Values{"name": {"ci"}, "secret": {"s3cret"}, "bound_alias": {"k-oai"}, "priority": {"1"}, "enabled": {"on"}})
+
+		for _, face := range []string{"/keys?seatSaved=ci", "/keys?seat=ci"} {
+			page := h.get(t, face)
+			if !strings.Contains(page, "Worker config for seat <span class=\"mono\">ci</span>") {
+				t.Errorf("%s: the snippet card is missing:\n%s", face, page)
+			}
+			if !strings.Contains(page, "provider:\n  type: openai\n  url: http://127.0.0.1:7778/seat/ci/openai/v1\n  key: &lt;the seat's secret&gt;") {
+				t.Errorf("%s: the openai block lost its shape (type, /v1 base, key line):\n%s", face, page)
+			}
+		}
+	})
+
+	t.Run("an anthropic binding ends at the wire segment", func(t *testing.T) {
+		h := newKeysHarness(t)
+		h.s.cfg.Metrics.RelayPort = relayPort
+		enrollKey(t, h, "k-cla", nil) // the harness key's wire is anthropic
+		h.postForm(t, "/seats", url.Values{"name": {"ci"}, "bound_alias": {"k-cla"}, "priority": {"1"}, "enabled": {"on"}})
+
+		page := h.get(t, "/keys?seat=ci")
+		if !strings.Contains(page, "provider:\n  type: anthropic\n  url: http://127.0.0.1:7778/seat/ci/anthropic</pre>") {
+			t.Errorf("the anthropic block lost its shape (no /v1 suffix, no key line):\n%s", page)
+		}
+	})
+
+	t.Run("a seat that cannot serve shows nothing", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k1", nil)
+		h.postForm(t, "/seats", url.Values{"name": {"ci"}, "bound_alias": {"k1"}, "priority": {"1"}, "enabled": {"on"}})
+		if err := h.store.PutSeat(metricsrelay.Seat{Name: "s-free", BoundAlias: "", Priority: 1, Enabled: true}); err != nil {
+			t.Fatalf("PutSeat(unbound): %v", err)
+		}
+		if err := h.store.PutSeat(metricsrelay.Seat{Name: "s-ghost", BoundAlias: "k-deleted", Priority: 1, Enabled: true}); err != nil {
+			t.Fatalf("PutSeat(ghost): %v", err)
+		}
+
+		// No seat named in the query: no card, even with seats enrolled.
+		if page := h.get(t, "/keys"); strings.Contains(page, "Worker config for seat") {
+			t.Errorf("the plain page grew a snippet card:\n%s", page)
+		}
+		// The unbound seat cannot shape an endpoint: nothing to show.
+		if page := h.get(t, "/keys?seat=s-free"); strings.Contains(page, "Worker config for seat") {
+			t.Errorf("the unbound seat grew a snippet card:\n%s", page)
+		}
+		// A binding naming a deleted key cannot serve either.
+		if err := h.store.DeleteKey("k1"); err != nil {
+			t.Fatalf("DeleteKey: %v", err)
+		}
+		if page := h.get(t, "/keys?seat=ci"); strings.Contains(page, "Worker config for seat") {
+			t.Errorf("the ghost-bound seat grew a snippet card:\n%s", page)
+		}
+		// An unknown seat name reads empty too.
+		if page := h.get(t, "/keys?seat=ghost"); strings.Contains(page, "Worker config for seat") {
+			t.Errorf("the unknown seat grew a snippet card:\n%s", page)
+		}
+	})
+}
+
+// TestKeysReplicateForm pins the replicate prefill: ?replicate=<alias>
+// shapes the add-key form from the stored entry — the wire, url, models,
+// and caps carried, the alias and key material (and the edit-only faces:
+// the confirm, the dry state, the collision banner) stripped, so the
+// submit stays the plain create path. An unknown alias yields the blank
+// create form.
+func TestKeysReplicateForm(t *testing.T) {
+	t.Run("the entry's shape carries, its identity strips", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k1", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.URL = "https://api.example.net/v4"
+			k.Models = []string{"m-a", "m-b"}
+			k.Tier = 3
+			k.MaxWorkers = 5
+			k.MaxRuns = 7
+		})
+		if err := h.store.SetKeyDry("k1", metricsrelay.DryTransient, time.Now().Add(time.Hour), time.Now()); err != nil {
+			t.Fatalf("SetKeyDry: %v", err)
+		}
+
+		page := h.get(t, "/keys?replicate=k1")
+		if !strings.Contains(page, "Add a pool key") || strings.Contains(page, "Edit key") {
+			t.Errorf("the replicated form kept the edit header:\n%s", page)
+		}
+		if !strings.Contains(page, `placeholder="https://relay.example.net" value="https://api.example.net/v4"`) {
+			t.Errorf("the replicated form lost the stored url:\n%s", page)
+		}
+		if !strings.Contains(page, `placeholder="model-a, model-b" value="m-a, m-b"`) {
+			t.Errorf("the replicated form lost the stored models:\n%s", page)
+		}
+		if !strings.Contains(page, `<option value="3" selected>3</option>`) {
+			t.Errorf("the replicated form lost the stored tier:\n%s", page)
+		}
+		if !strings.Contains(page, `name="max_workers" class="inp mono" inputmode="numeric" value="5"`) {
+			t.Errorf("the replicated form lost the stored worker cap:\n%s", page)
+		}
+		// The identity is gone: an editable empty alias, the create-mode
+		// key placeholder, no edit confirm on the submit.
+		if !strings.Contains(page, `<input id="kf-alias" name="alias" class="inp mono" value="">`) {
+			t.Errorf("the replicated form kept the alias:\n%s", page)
+		}
+		if !strings.Contains(page, `placeholder="paste the key"`) || strings.Contains(page, "saved (") {
+			t.Errorf("the replicated form kept the saved key's mask:\n%s", page)
+		}
+		if !strings.Contains(page, `<form hx-post="/keys" hx-target="#key-form" hx-swap="outerHTML">`) {
+			t.Errorf("the replicated form grew an edit confirm:\n%s", page)
+		}
+		// The edit-only state strips: the dry badge never renders and the
+		// form state carries neither the dry kind nor the edit confirm.
+		if strings.Contains(page, "Dry state:") {
+			t.Errorf("the replicated form kept the dry badge:\n%s", page)
+		}
+		form := h.s.replicateForm("k1")
+		if form.Editing || form.Alias != "" || form.KeyMasked != "" || form.DryKind != "" ||
+			form.Expired || form.SubmitConfirm != "" || form.Collision != nil {
+			t.Errorf("replicateForm(k1) = %+v, want the identity and edit-only faces stripped", form)
+		}
+		if form.Wire != metricsrelay.WireOpenAI || form.URL != "https://api.example.net/v4" ||
+			form.Models != "m-a, m-b" || form.Tier != 3 || form.MaxWorkers != "5" || form.MaxRuns != "7" {
+			t.Errorf("replicateForm(k1) = %+v, want the entry's shape carried", form)
+		}
+	})
+
+	t.Run("an unknown alias replicates nothing", func(t *testing.T) {
+		h := newKeysHarness(t)
+		page := h.get(t, "/keys?replicate=ghost")
+		if !strings.Contains(page, "Add a pool key") {
+			t.Errorf("the unknown-alias replicate lost the create header:\n%s", page)
+		}
+		if !strings.Contains(page, `placeholder="https://relay.example.net" value=""`) {
+			t.Errorf("the unknown-alias replicate is not the blank form:\n%s", page)
 		}
 	})
 }

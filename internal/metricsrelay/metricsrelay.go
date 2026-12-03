@@ -1860,11 +1860,21 @@ func (r *Relay) serveSeatProxy(w http.ResponseWriter, req *http.Request) {
 	}
 	model := requestModel(head)
 	pseudo := "seat:" + st.Name
-	// The seat's class is the role signal its traffic does not carry: it
-	// resolves (and redirects) within its own class only — a
-	// reviewer-class seat rides reviewer entries, a dev-class seat dev
-	// ones ("" reads as dev).
-	k, release, ref := r.pool.acquire(pseudo, wire, model, st.BoundAlias, st.RoleClass, st.Priority)
+	// The seat's class is its bound key's — the role signal the seat's
+	// traffic does not carry. Resolution (and redirect) happens within
+	// that class only: a seat bound to a reviewer entry rides reviewer
+	// entries, a dev-bound seat dev ones. A binding naming a deleted key
+	// has no class to derive, so it rides the default class.
+	bound, boundFound, err := r.pool.store.Key(st.BoundAlias)
+	if err != nil {
+		http.Error(w, "metricsrelay: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var class string
+	if boundFound {
+		class = classWord(bound.RoleClass)
+	}
+	k, release, ref := r.pool.acquire(pseudo, wire, model, st.BoundAlias, class, st.Priority)
 	if ref != nil {
 		log.Printf("metricsrelay: pool refusal seat=%s wire=%s model=%q: %s", st.Name, wire, model, ref.message)
 		writePoolRefusal(w, ref)
