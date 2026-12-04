@@ -473,7 +473,7 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 		extras = nil
 	}
 	start := time.Now()
-	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, extras, runArgs...)
+	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, extras, resume, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
 		// The resumed session died anyway — a missing, pruned, or corrupt
 		// transcript the pre-flight check missed, or a conversation claude
@@ -485,7 +485,7 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 		activityLogger(ctx).Warn("Resumed agent session is broken; retrying the round with a fresh session", "SessionID", resume, "Error", err)
 		// The retry launches fresh (no resume flag), so it needs the mounts
 		// note the resumed first launch skipped.
-		res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+foldersNote, input.Folders, input.ExtraArgs, agentArgs...)
+		res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+foldersNote, input.Folders, input.ExtraArgs, "", agentArgs...)
 	}
 	if err != nil {
 		// The taxonomy kind rides as typed detail data (see typedAPIError):
@@ -694,13 +694,13 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// reasoning as the implementing agent's rounds (see RoundAttribution).
 	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
 	start := time.Now()
-	res, err := runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, runArgs...)
+	res, err := runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, resume, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
 		// Same broken-resume fallback as the agent rounds: one fresh start
 		// instead of failing the review; the record is left for the fresh
 		// round's own transcript to overwrite.
 		activityLogger(ctx).Warn("Resumed reviewer session is broken; retrying the review with a fresh session", "SessionID", resume, "Error", err)
-		res, err = runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, agentArgs...)
+		res, err = runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, "", agentArgs...)
 	}
 	if err != nil {
 		// A no-delivery kill with a salvageable capture is judged, not

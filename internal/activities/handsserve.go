@@ -39,30 +39,66 @@ import (
 // record: caller frames {"v":1,"op":...,"request"?,"round_id"?,"after_seq"?},
 // daemon frames {"op":"event","event":{...}}, rejects as connection-local
 // failed events with seq -1 and class "terminal", and no ack frames — the
-// round's terminal event (delivered/partial/failed) is its ack. A
-// successful start attaches the starting connection itself (hands serve
-// §5.1), so on a fresh round the attach sent beside the start always draws
-// the "already attached" refusal — the ride lives past it; the attach op
-// is the adoption path's cursor subscribe (existing round).
+// round's terminal event (delivered/partial/failed) is its ack. A start
+// attaches the starting connection itself (hands serve §5.1; the
+// auto-attach carries the AfterSeq -1 replay semantics, existing round
+// included), so no attach is sent beside the start — a second attach on
+// the same connection is a typed reject.
 //
 // ponytail: the live probe — a long-lived jailed daemon (spawn, socket
 // reachability through the --rw-map, child-round confinement inheritance)
-// is maintainer-owned and was skipped in this round; the client and the
-// lifecycle here are built against the recorded wire shapes, never against
-// a hands tree. The start request's invocation body (args/stdin) is the
-// one unpinned field group: the doc pins only request.round_id, so the
-// argv-and-stdin transport below is daedalus's composition — a stub or a
-// future hands build must speak it for rounds to launch.
+// is maintainer-owned and was skipped in earlier rounds; the client and
+// the lifecycle here are built against the recorded wire shapes, never
+// against a hands tree. The start request's body is hands's own
+// protocol.Request (mirrored below, pinned by the contract test) — the
+// earlier args/stdin composition was daedalus's invention, never spoke
+// the real daemon, and every serve round staged on it died on hands's
+// "loop: request.worktree is required".
 
-// handsServeRequest is the start op's invocation body: the round id the
-// caller pins (attach/cancel address it), the post-`hands` argv the daemon
-// executes (`round --format json ...` fresh, or the precomposed
-// `resume <id> --format json` shape from agentResumeArgs), and the prompt
-// that rides stdin — the exact transport the one-shot jail argv carried.
+// handsServeRequest mirrors hands's protocol.Request (hands
+// protocol/protocol.go) — the exact shape the daemon decodes from the
+// start frame's `request` field. No field is filled in daemon-side: an
+// empty worktree is what hands's checkReq rejects, and worktree must name
+// an existing dir. A local mirror, not an import — daedalus's go.mod has
+// no hands dependency; the contract pin test holds this mirror to the
+// daemon's decode shape.
 type handsServeRequest struct {
-	RoundID string   `json:"round_id"`
-	Args    []string `json:"args,omitempty"`
-	Stdin   string   `json:"stdin,omitempty"`
+	RoundID  string            `json:"round_id"`         // caller-minted; multiplexes rounds and keys reattach
+	Session  string            `json:"session"`          // session token (uuid or alias, resolved uuid-first); empty = fresh conversation
+	Worktree string            `json:"worktree"`         // jail root; must exist, must be a dir
+	Prompt   string            `json:"prompt"`           // full user prompt; hands owns no task prompts
+	System   []string          `json:"system,omitempty"` // caller-supplied system additions, before hands' own assembly; nil here
+	Delivery handsDeliverySpec `json:"delivery"`         // the closing tool and the shape of its payload
+	Budget   handsBudgetSpec   `json:"budget"`           // the round's opt-in token cap; 0 = unlimited
+}
+
+// handsDeliverySpec mirrors hands's protocol.DeliverySpec.
+type handsDeliverySpec struct {
+	Name   string          `json:"name"`
+	Schema json.RawMessage `json:"schema,omitempty"`
+}
+
+// handsBudgetSpec mirrors hands's protocol.BudgetSpec.
+type handsBudgetSpec struct {
+	MaxTokens int64 `json:"max_tokens"`
+}
+
+// handsCliDelivery mirrors hands's cliDelivery() (cmd/hands/round.go) —
+// the deliver contract every one-shot round closed with, byte for byte, so
+// the serve round's deliver payload and the ride's terminal faces
+// (delivered/partial/failed, the no-delivery watchdog) keep their
+// one-shot semantics.
+var handsCliDelivery = handsDeliverySpec{
+	Name: "deliver",
+	Schema: json.RawMessage(`{
+  "type": "object",
+  "required": ["summary"],
+  "properties": {
+    "summary": {"type": "string", "description": "What this round did and found, for the caller."},
+    "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Worktree-relative paths this round created or edited."},
+    "content": {"type": "string", "description": "The full deliverable this round produced, verbatim — the plan, the parsed output, the artifact text. Omit only when the round produced no deliverable beyond its work."}
+  }
+}`),
 }
 
 // handsServeFrame is one caller frame, envelope version 1. AfterSeq is a
@@ -190,17 +226,17 @@ type handsServeRideResult struct {
 	reason  string     // reject reason (handsRideRejected) or conn error text (handsRideLost)
 }
 
-// rideHandsServeRound consumes one connection's frames from a start+attach
+// rideHandsServeRound consumes one connection's frames from a start
 // handshake to the ride's end, folding every real event into events (and
 // the jsonl body the downstream parsers speak), recording the conversation
 // session the moment its started frame lands (D2 — on disk within
 // milliseconds of round start), and mirroring prose through the same cot
 // watcher the one-shot tee used. Rejects fold into the outcome: a
 // duplicate round id is the adoption primitive (the round already exists —
-// the attach's replay rides it to its terminal), evicted names the store
-// recovery path, shutting-down is retryable at the caller. A caller
-// cancel or a worker stop disconnects and reports detached — never a
-// round kill: the daemon owns the round's lifecycle now.
+// the start's own auto-attach replays it to its terminal), evicted names
+// the store recovery path, shutting-down is retryable at the caller. A
+// caller cancel or a worker stop disconnects and reports detached — never
+// a round kill: the daemon owns the round's lifecycle now.
 func rideHandsServeRound(ctx context.Context, c *handsServeClient, role SessionRole, worktreePath string, watcher *handsCotWatcher, events *[]handsEvent, body *strings.Builder, session *string) handsServeRideResult {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -258,17 +294,19 @@ func rideHandsServeRound(ctx context.Context, c *handsServeClient, role SessionR
 				if class, ok := handsServeRejectClass(ev); ok {
 					switch class {
 					case "duplicate":
-						// The start met an existing round: the attach sent
-						// beside it replays and rides it — adoption, not an
-						// error (a retried activity's round id is stable).
+						// The start met an existing round: the start's own
+						// auto-attach (hands serve §5.1) replays and rides
+						// it — adoption, not an error (a retried activity's
+						// round id is stable).
 						continue
 					case "attached":
-						// A successful start attaches the starting
-						// connection itself (hands serve auto-attach), so
-						// on a fresh round the attach sent beside the start
-						// always draws "serve: already attached to round
-						// <id>" — the connection is already riding, exactly
-						// the state the attach wanted. Live past it.
+						// The client sends no attach beside the start (the
+						// start auto-attaches the starting connection,
+						// hands serve §5.1) and a second attach on one
+						// connection is a typed reject, so this face should
+						// never arrive — if one does, the connection is
+						// already riding, exactly the state wanted. Live
+						// past it.
 						continue
 					case "evicted":
 						return handsServeRideResult{outcome: handsRideEvicted, reason: ev.Payload.Reason}
@@ -743,26 +781,35 @@ func waitHandsStoreSettled(ctx context.Context, worktreePath, sessionID string) 
 // the worktree daemon, stage the round's provider config (the daemon's
 // child rounds read it through the rw mount at their own launch, so
 // failover restaging works against a long-lived daemon), start the round
-// through the socket, attach, and ride the event frames to the terminal.
-// No round process is waited on: a caller cancel or a worker stop
-// disconnects and returns the detached outcome (ErrAgentDetached) while
-// the round runs on under the daemon. The frames' jsonl rendering becomes
-// the round's stdout — every downstream parser keeps its exact shape — and
-// the watchdog classifications read the decoded events.
-func runHandsServeRound(ctx context.Context, env []string, role SessionRole, worktreePath, prompt string, folders []string, extraArgs []string, agentArgs []string, roundTag, captureEndpoint string) (jailResult, error) {
+// through the socket, and ride the event frames to the terminal. No round
+// process is waited on: a caller cancel or a worker stop disconnects and
+// returns the detached outcome (ErrAgentDetached) while the round runs on
+// under the daemon. The frames' jsonl rendering becomes the round's stdout
+// — every downstream parser keeps its exact shape — and the watchdog
+// classifications read the decoded events.
+//
+// The start frame's request body is hands's protocol.Request, not an argv
+// transport (D1-D3): fresh rounds send an empty Session, resume rounds
+// (evicted recovery, post-shutdown retry, a caller-level retry whose
+// recorded conversation arrives via resumeSession — the argv channel
+// agentResumeArgs composed is gone) send the conversation's session uuid
+// or alias. The one-shot argv has no serve transport and is dropped
+// here (rulings D4/D8): the `round`/`resume <id> --format json` heads are
+// subcommand faces the wire has no channel for; --skip-tool-check is a
+// parsed-but-never-consumed flag in hands — the CLI accepts it for the
+// caller contract only, and the no-tool-call tolerance applies regardless —
+// so dropping it loses nothing; the slim --sampler k=v knobs ride only
+// `hands round`'s --sampler flag (never the config file, never the serve
+// wire), so serve rounds run the serving provider's baked defaults. Do not
+// re-add any of it to the frame — a stub speaking daedalus's own shape is
+// the shipped regression this contract pin exists for; a hands-side
+// sampler transport would be a separate hands-repo task. The extraArgs and
+// agentArgs parameters stay in the signature for the shared jailed-round
+// call face but carry nothing on this path — the session travels only in
+// resumeSession and the request field.
+func runHandsServeRound(ctx context.Context, env []string, role SessionRole, worktreePath, prompt string, folders []string, extraArgs []string, agentArgs []string, roundTag, resumeSession, captureEndpoint string) (jailResult, error) {
 	start := time.Now()
 	claimRound(ctx, worktreePath, "hands", role, "")
-	// The round argv exactly as the one-shot jail shape composed it: the
-	// precomposed `hands resume <id>` argv when the caller supplied one,
-	// the fixed headless set plus the hands-only extras (the pinned
-	// per-round flags) and the slim sampler flags on the fresh shape.
-	_, headless, _, _ := jailedAgentCLI("hands")
-	freshArgs := append(append([]string{}, headless...), extraArgs...)
-	freshArgs = append(freshArgs, slimSamplerFlags()...)
-	currentArgs := freshArgs
-	if len(agentArgs) > 0 {
-		currentArgs = agentArgs
-	}
 	if err := stageHandsProvider(env, worktreePath); err != nil {
 		return jailResult{}, err
 	}
@@ -785,6 +832,7 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 	var body strings.Builder
 	session := ""
 	currentID := baseRoundID
+	currentSession := resumeSession
 	reEnsured := false
 	for attempt := 0; attempt < 4; attempt++ {
 		c, err := dialHandsServe(ctx, handsServeSocketPath(worktreePath))
@@ -801,15 +849,11 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 			return jailResult{}, fmt.Errorf("hands serve dial: %w", err)
 		}
 		if err := c.send(ctx, handsServeFrame{V: 1, Op: "start", Request: &handsServeRequest{
-			RoundID: currentID, Args: currentArgs, Stdin: prompt,
+			RoundID: currentID, Session: currentSession, Worktree: worktreePath,
+			Prompt: prompt, Delivery: handsCliDelivery,
 		}}); err != nil {
 			c.close()
 			return jailResult{}, fmt.Errorf("hands serve start %s: %w", currentID, err)
-		}
-		after := -1
-		if err := c.send(ctx, handsServeFrame{V: 1, Op: "attach", RoundID: currentID, AfterSeq: &after}); err != nil {
-			c.close()
-			return jailResult{}, fmt.Errorf("hands serve attach %s: %w", currentID, err)
 		}
 		ride := rideHandsServeRound(ctx, c, role, worktreePath, watcher, &events, &body, &session)
 		if ride.outcome == handsRideEvicted {
@@ -832,11 +876,11 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 			}
 			if sid != "" {
 				waitHandsStoreSettled(ctx, worktreePath, sid)
-				currentArgs = agentResumeArgs("hands", sid, nil)
+				currentSession = sid
 			} else {
 				// No conversation to resume (the round never reached its
 				// started frame): a fresh round is the only path.
-				currentArgs = freshArgs
+				currentSession = ""
 			}
 			currentID = baseRoundID + "-r"
 			// The abandoned round's frames are not this round's outcome —
@@ -897,7 +941,7 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 			events = nil
 			body.Reset()
 			if session != "" {
-				currentArgs = agentResumeArgs("hands", session, nil)
+				currentSession = session
 				currentID = baseRoundID + "-r"
 			}
 			continue

@@ -883,30 +883,27 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 			},
 		), "daemon jail argv")
 
-		// The round rides the socket: the start frame carries the typed
-		// headless set, the prompt rides stdin, the round id is the
-		// synthetic process-stable one (no activity context in the tests),
-		// and the attach pins its replay cursor at the first event.
+		// The round rides the socket: the start frame carries hands's
+		// protocol.Request with the worktree and prompt populated, the
+		// round id is the synthetic process-stable one (no activity
+		// context in the tests), and no attach follows — the start
+		// auto-attaches the starting connection (hands serve §5.1).
 		frames := readServeTransport(t, transport)
-		if len(frames) != 2 {
-			t.Fatalf("transport holds %d frames, want the one start/attach handshake", len(frames))
+		if len(frames) != 1 || frames[0].Request == nil {
+			t.Fatalf("transport holds %d frames (%v), want the one start frame — the start auto-attaches, no attach follows", len(frames), frames)
 		}
 		start := frames[0]
-		if start.V != 1 || start.Op != "start" || start.Request == nil {
+		if start.V != 1 || start.Op != "start" {
 			t.Fatalf("first frame = %+v, want a v1 start frame with a request", start)
 		}
 		if want := fmt.Sprintf("hands-%d", os.Getpid()); start.Request.RoundID != want {
 			t.Errorf("start round id = %q, want the synthetic %q", start.Request.RoundID, want)
 		}
-		if !slices.Equal(start.Request.Args, []string{"round", "--format", "json"}) {
-			t.Errorf("start args = %v, want the typed headless set", start.Request.Args)
+		if start.Request.Worktree != wt {
+			t.Errorf("start worktree = %q, want the round's worktree %q populated", start.Request.Worktree, wt)
 		}
-		if start.Request.Stdin != "fix the bug" {
-			t.Errorf("start stdin = %q, want the prompt (the one-shot jail's stdin transport)", start.Request.Stdin)
-		}
-		attach := frames[1]
-		if attach.Op != "attach" || attach.RoundID != start.Request.RoundID || attach.AfterSeq == nil || *attach.AfterSeq != -1 {
-			t.Errorf("second frame = %+v, want an attach of the same round replaying from seq -1", attach)
+		if start.Request.Prompt != "fix the bug" {
+			t.Errorf("start prompt = %q, want the prompt (the request's own transport)", start.Request.Prompt)
 		}
 		// The bytes the jailed hands reads carry the bridge, the url
 		// verbatim (the version-rooted base hands appends /chat/completions
@@ -922,11 +919,11 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 		}
 	})
 
-	// A resumed round keeps the daemon it already rides: the precomposed
-	// `hands resume` argv is the start frame's args now — the jail argv
-	// never changes per round — and the provider staging runs on this path
-	// too, so a failover restage reaches a long-lived daemon.
-	t.Run("a resumed round rides the precomposed argv and still stages", func(t *testing.T) {
+	// A resuming round keeps the daemon it already rides and stages the
+	// provider on this path too — a failover restage reaches a long-lived
+	// daemon. The jail argv never changes per round; whatever the caller
+	// precomposes rides no frame (the session travels in the request).
+	t.Run("a resuming round still stages and rides the daemon", func(t *testing.T) {
 		scrubBugFilingEnv(t)
 		home := fakeHome(t)
 		t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
@@ -949,14 +946,11 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 			t.Fatalf("ai-jail called %d times, want 1 — the resume rides the daemon, no per-round spawn", len(calls))
 		}
 		frames := readServeTransport(t, transport)
-		if len(frames) != 2 || frames[0].Request == nil {
-			t.Fatalf("transport = %+v, want the one start/attach handshake", frames)
+		if len(frames) != 1 || frames[0].Request == nil {
+			t.Fatalf("transport = %+v, want the one start frame", frames)
 		}
-		if !slices.Equal(frames[0].Request.Args, []string{"resume", "sess-hands-1", "--format", "json"}) {
-			t.Errorf("start args = %v, want the whole post-`hands` argv precomposed", frames[0].Request.Args)
-		}
-		if frames[0].Request.Stdin != "fix the bug" {
-			t.Errorf("start stdin = %q, want the prompt", frames[0].Request.Stdin)
+		if frames[0].Request.Prompt != "fix the bug" {
+			t.Errorf("start prompt = %q, want the prompt", frames[0].Request.Prompt)
 		}
 		src := filepath.Join(wt, handsScratchDir, ".config", "hands")
 		dst := filepath.Join(home, ".config", "hands")
@@ -1021,112 +1015,34 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 	})
 }
 
-// TestHandsRoundStagesSamplerFlags pins the slim sampler knobs' transport
-// seam on the jailed hands round: the worker's installed slim sampler
-// state — the resolved set (config slim.ResolvedSampler) SetSlimSampler
-// installs at startup — rides the fresh round's start frame as repeatable
-// `--sampler k=v` flags appended after the fixed headless set (ruling
-// D1's transport: the knobs travel as argv, never an env the harness
-// reads). Nothing installed — a non-slim worker — stages no flag, so the
-// requests keep the serving stack's own defaults and the argv stays
-// byte-identical. There is no corrupt-payload path to pin: the state is
-// typed config state and config's strict slim unmarshal rejects an
-// unknown knob at load, so staging cannot render a flag hands would
-// refuse. A resumed round — the precomposed `hands resume` argv, whose
-// flag surface the staging contract was not verified against — skips the
-// flags even with the full set installed.
-func TestHandsRoundStagesSamplerFlags(t *testing.T) {
-	// The knobs ride the round's start frame (ruling D1's transport: the
-	// knobs travel as argv, never an env the harness reads) — the daemon
-	// jail's own argv is per-worktree state and never carries them.
-	t.Run("fresh round stages the resolved defaults after the headless set", func(t *testing.T) {
-		handsServeRoundEnv(t)
-		installSlimSampler(t, config.SlimConfig{Enabled: true}.ResolvedSampler())
-		wt := shortGitRepo(t)
-		t.Cleanup(func() { StopHandsServeDaemon(wt) })
-		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
-			serveStarted(0, "sess-sampler-1").step(),
-			serveDelivered(1, "delivered").step(),
-		)))
+// TestHandsServeDropsSlimSamplerKnobs pins ruling D8 on the serve path:
+// the slim sampler knobs ride only `hands round`'s --sampler flag — never
+// the config file, never the serve wire — so serve rounds run the serving
+// provider's baked defaults. The worker's installed slim sampler state
+// (the resolved set config slim.ResolvedSampler SetSlimSampler installs
+// at startup) must therefore never surface on the start frame: the
+// request body has no argv transport to leak into, and the round still
+// completes. The state is typed config state and config's strict slim
+// unmarshal rejects an unknown knob at load, so there is no corrupt-
+// payload face to pin.
+func TestHandsServeDropsSlimSamplerKnobs(t *testing.T) {
+	handsServeRoundEnv(t)
+	installSlimSampler(t, config.SlimConfig{Enabled: true}.ResolvedSampler())
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+		serveStarted(0, "sess-sampler-serve").step(),
+		serveDelivered(1, "delivered on baked defaults").step(),
+	)))
 
-		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
-			WorktreePath: wt,
-			Prompt:       "fix the bug",
-		}); err != nil {
-			t.Fatalf("RunJailedAgentActivity: %v", err)
-		}
+	if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: wt,
+		Prompt:       "fix the bug",
+	}); err != nil {
+		t.Fatalf("RunJailedAgentActivity: %v", err)
+	}
 
-		frames := readServeTransport(t, transport)
-		if len(frames) != 2 || frames[0].Request == nil {
-			t.Fatalf("transport = %+v, want the one start/attach handshake", frames)
-		}
-		assertArgs(t, frames[0].Request.Args, []string{
-			"round",
-			"--format",
-			"json",
-			"--sampler",
-			"temperature=0.7",
-			"--sampler",
-			"min_p=0.05",
-			"--sampler",
-			"repetition_penalty=1.1",
-			"--sampler",
-			"no_repeat_ngram_size=20",
-		}, "fresh round start args")
-	})
-
-	t.Run("nothing installed stages no flag", func(t *testing.T) {
-		handsServeRoundEnv(t)
-		installSlimSampler(t, config.SlimConfig{})
-		wt := shortGitRepo(t)
-		t.Cleanup(func() { StopHandsServeDaemon(wt) })
-		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
-			serveStarted(0, "sess-sampler-2").step(),
-			serveDelivered(1, "delivered").step(),
-		)))
-
-		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
-			WorktreePath: wt,
-			Prompt:       "fix the bug",
-		}); err != nil {
-			t.Fatalf("RunJailedAgentActivity: %v", err)
-		}
-
-		frames := readServeTransport(t, transport)
-		if len(frames) != 2 || frames[0].Request == nil {
-			t.Fatalf("transport = %+v, want the one start/attach handshake", frames)
-		}
-		if slices.Contains(frames[0].Request.Args, "--sampler") {
-			t.Errorf("fresh round staged a --sampler flag without an installed set: %v", frames[0].Request.Args)
-		}
-	})
-
-	t.Run("resumed round skips the flags", func(t *testing.T) {
-		handsServeRoundEnv(t)
-		installSlimSampler(t, config.SlimConfig{Enabled: true}.ResolvedSampler())
-		wt := shortGitRepo(t)
-		t.Cleanup(func() { StopHandsServeDaemon(wt) })
-		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
-			serveStarted(0, "sess-sampler-3").step(),
-			serveDelivered(1, "delivered").step(),
-		)))
-
-		if _, err := runJailedRound(context.Background(), os.Environ(), "", "hands", wt, "fix the bug",
-			agentResumeArgs("hands", "sess-hands-1", nil)...); err != nil {
-			t.Fatalf("runJailedRound: %v", err)
-		}
-
-		frames := readServeTransport(t, transport)
-		if len(frames) != 2 || frames[0].Request == nil {
-			t.Fatalf("transport = %+v, want the one start/attach handshake", frames)
-		}
-		if slices.Contains(frames[0].Request.Args, "--sampler") {
-			t.Errorf("resumed round staged a --sampler flag — the precomposed argv is not the verified receiver: %v", frames[0].Request.Args)
-		}
-		assertArgs(t, frames[0].Request.Args, []string{
-			"resume", "sess-hands-1", "--format", "json",
-		}, "resumed start args")
-	})
+	assertNoArgvTransport(t, transport)
 }
 
 // handsServeRoundEnv is handsNoDeliveryRoundEnv plus the OPENAI_API_BASE
@@ -1145,8 +1061,8 @@ func handsServeRoundEnv(t *testing.T) {
 // the watchers), the cot watcher riding the ride mirrors the last prose
 // into the hands sessions dir for the freshness faces, the staleness
 // check shells `hands export` with HOME pointed at the scratch store, and
-// the retry resumes that conversation — on the same daemon, the
-// precomposed `resume <id>` argv in the retry's start frame.
+// the retry resumes that conversation — on the same daemon, the recorded
+// session carried in the retry's start frame's session field (ruling D2).
 func TestHandsRoundRecordsKilledSessionAndResumes(t *testing.T) {
 	scrubBugFilingEnv(t)
 	fakeHome(t)
@@ -1238,24 +1154,25 @@ func TestHandsRoundRecordsKilledSessionAndResumes(t *testing.T) {
 		t.Errorf("the prose-less killed round left a mirror behind: %v", err)
 	}
 
-	// One daemon spawn carried both rides; the retry's start frame is the
-	// precomposed resume of the recorded conversation.
+	// One daemon spawn carried both rides; the retry's start frame
+	// resumes the recorded conversation — in the request's session field,
+	// the wire's only session channel (ruling D2).
 	calls := readCalls(t, log)
 	if len(calls) != 1 {
 		t.Fatalf("ai-jail called %d times, want 1 (one daemon for the killed round and the retry)", len(calls))
 	}
 	frames := readServeTransport(t, transport)
-	if len(frames) != 4 {
-		t.Fatalf("transport holds %d frames, want two start/attach handshakes", len(frames))
+	if len(frames) != 2 {
+		t.Fatalf("transport holds %d frames, want the two start frames (killed round, retry)", len(frames))
 	}
-	if frames[0].Request == nil || !slices.Equal(frames[0].Request.Args, []string{"round", "--format", "json"}) {
-		t.Errorf("killed round start args = %v, want the fresh typed headless set", frames[0].Request)
+	if frames[0].Request == nil || frames[0].Request.Session != "" {
+		t.Errorf("killed round start = %+v, want a fresh conversation (empty session)", frames[0].Request)
 	}
-	if frames[2].Request == nil || !slices.Equal(frames[2].Request.Args, []string{"resume", "sess-hands-1", "--format", "json"}) {
-		t.Errorf("retry start args = %v, want the precomposed resume of sess-hands-1", frames[2].Request)
+	if frames[1].Request == nil || frames[1].Request.Session != "sess-hands-1" {
+		t.Errorf("retry start = %+v, want the recorded conversation sess-hands-1 resumed in the request's session field", frames[1].Request)
 	}
-	if frames[2].Request != nil && frames[2].Request.Stdin != "continue the work" {
-		t.Errorf("retry stdin = %q, want the retry's own prompt", frames[2].Request.Stdin)
+	if frames[1].Request != nil && frames[1].Request.Prompt != "continue the work" {
+		t.Errorf("retry prompt = %q, want the retry's own prompt", frames[1].Request.Prompt)
 	}
 }
 
@@ -1566,22 +1483,24 @@ func TestHandsRoundGenerationArtifactRidesTypedKind(t *testing.T) {
 	}
 }
 
-// TestHandsRoundCarriesPerRoundExtraArgs pins the per-round extras'
-// transport (AgentRunInput.ExtraArgs — the slim planner's pinned
-// `--skip-tool-check` contract): a fresh hands round's start frame
-// appends them behind the headless set and ahead of the sampler flags,
-// every other CLI drops them (an unknown flag would fail the round at
-// launch), and a resumed hands round keeps its precomposed `hands resume`
-// argv — the activity clears the extras whenever the round resumes a
-// recorded session.
-func TestHandsRoundCarriesPerRoundExtraArgs(t *testing.T) {
-	t.Run("a fresh hands round appends the extras after the headless set", func(t *testing.T) {
+// TestHandsRoundDropsPerRoundExtraArgs pins ruling D4 at the round
+// boundary: the hands-only extras (the slim planner's pinned
+// `--skip-tool-check` staging) ride the other agents' ai-jail argv and are
+// dropped on the serve path — the wire has no channel for them, and
+// --skip-tool-check is a parsed-but-never-consumed flag in hands (the
+// no-tool-call tolerance applies regardless), so dropping it loses
+// nothing. A staged set therefore neither fails the serve round nor
+// surfaces on the start frame. The drop must never reach a non-hands CLI:
+// an unknown flag would fail those rounds at launch, so their argv keeps
+// the extras off.
+func TestHandsRoundDropsPerRoundExtraArgs(t *testing.T) {
+	t.Run("the hands extras never ride the serve frame", func(t *testing.T) {
 		handsServeRoundEnv(t)
 		wt := shortGitRepo(t)
 		t.Cleanup(func() { StopHandsServeDaemon(wt) })
 		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
-			serveStarted(0, "sess-xa-fresh").step(),
-			serveDelivered(1, "delivered").step(),
+			serveStarted(0, "sess-xa-serve").step(),
+			serveDelivered(1, "delivered without the extras").step(),
 		)))
 
 		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
@@ -1592,45 +1511,7 @@ func TestHandsRoundCarriesPerRoundExtraArgs(t *testing.T) {
 			t.Fatalf("RunJailedAgentActivity: %v", err)
 		}
 
-		frames := readServeTransport(t, transport)
-		if len(frames) != 2 || frames[0].Request == nil {
-			t.Fatalf("transport = %+v, want the one start/attach handshake", frames)
-		}
-		assertArgs(t, frames[0].Request.Args, []string{
-			"round", "--format", "json", "--skip-tool-check",
-		}, "fresh hands start args")
-	})
-
-	t.Run("the extras land ahead of the sampler flags", func(t *testing.T) {
-		handsServeRoundEnv(t)
-		installSlimSampler(t, config.SlimConfig{Enabled: true}.ResolvedSampler())
-		wt := shortGitRepo(t)
-		t.Cleanup(func() { StopHandsServeDaemon(wt) })
-		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
-			serveStarted(0, "sess-xa-sampler").step(),
-			serveDelivered(1, "delivered").step(),
-		)))
-
-		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
-			WorktreePath: wt,
-			Prompt:       "plan the work",
-			ExtraArgs:    []string{"--skip-tool-check"},
-		}); err != nil {
-			t.Fatalf("RunJailedAgentActivity: %v", err)
-		}
-
-		frames := readServeTransport(t, transport)
-		if len(frames) != 2 || frames[0].Request == nil {
-			t.Fatalf("transport = %+v, want the one start/attach handshake", frames)
-		}
-		assertArgs(t, frames[0].Request.Args, []string{
-			"round", "--format", "json",
-			"--skip-tool-check",
-			"--sampler", "temperature=0.7",
-			"--sampler", "min_p=0.05",
-			"--sampler", "repetition_penalty=1.1",
-			"--sampler", "no_repeat_ngram_size=20",
-		}, "fresh hands start args")
+		assertNoArgvTransport(t, transport)
 	})
 
 	t.Run("a non-hands CLI drops the extras", func(t *testing.T) {
@@ -1653,65 +1534,6 @@ func TestHandsRoundCarriesPerRoundExtraArgs(t *testing.T) {
 		}
 		if contains(calls[0].Args, "--skip-tool-check") {
 			t.Errorf("claude argv %v carries the hands-only extras — an unknown flag would fail the round at launch", calls[0].Args)
-		}
-	})
-
-	t.Run("a resumed hands round keeps its start args clean", func(t *testing.T) {
-		handsServeRoundEnv(t)
-		wt := shortGitRepo(t)
-		t.Cleanup(func() { StopHandsServeDaemon(wt) })
-		// The staleness face shells `hands export` for the recorded
-		// session; a stub keeps it green and off the real store.
-		newStubLog(t)
-		stubBin(t, "hands", "exit 0")
-		// Round one mints its session, then the daemon connection dies —
-		// the recorded session the retry resumes. One daemon carries both
-		// rides.
-		transport := stubHandsServeDaemon(t, handsServeScriptOf(
-			round(
-				serveStarted(0, "sess-xa-1").step(),
-				serveUsage(1).step(),
-				handsServeStep{Close: true},
-			),
-			round(
-				serveStarted(0, "sess-xa-2").step(),
-				serveDelivered(1, "resumed").step(),
-			),
-		))
-
-		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
-			WorktreePath: wt,
-			Prompt:       "plan the work",
-			Role:         RoleDev,
-			ExtraArgs:    []string{"--skip-tool-check"},
-		}); !errors.Is(err, ErrAgentKilled) {
-			t.Fatalf("first round error = %v, want ErrAgentKilled", err)
-		}
-		if id, stale := recordedAgentSession(context.Background(), "hands", wt, RoleDev); id != "sess-xa-1" || stale {
-			t.Fatalf("recorded session = %q (stale=%v), want sess-xa-1 live", id, stale)
-		}
-
-		// Round two: the retry resumes the recorded session — the extras
-		// must not ride the precomposed resume argv.
-		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
-			WorktreePath: wt,
-			Prompt:       "plan the work",
-			Role:         RoleDev,
-			RetryAttempt: true,
-			ExtraArgs:    []string{"--skip-tool-check"},
-		}); err != nil {
-			t.Fatalf("retry round: %v", err)
-		}
-
-		frames := readServeTransport(t, transport)
-		if len(frames) != 4 {
-			t.Fatalf("transport holds %d frames, want two start/attach handshakes", len(frames))
-		}
-		if frames[0].Request == nil || !slices.Equal(frames[0].Request.Args, []string{"round", "--format", "json", "--skip-tool-check"}) {
-			t.Errorf("killed fresh round start args = %v, want the extras behind the headless set", frames[0].Request)
-		}
-		if frames[2].Request == nil || !slices.Equal(frames[2].Request.Args, []string{"resume", "sess-xa-1", "--format", "json"}) {
-			t.Errorf("resumed round start args = %v, want the precomposed resume argv alone (no extras)", frames[2].Request)
 		}
 	})
 }

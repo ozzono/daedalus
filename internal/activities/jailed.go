@@ -1078,7 +1078,7 @@ func folderMountNote(mounts []FolderMount) string {
 // runJailed are untracked — one-shot rounds like test-command discovery
 // never chain conversations; chained rounds go through runJailedKind.
 func runJailed(ctx context.Context, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedKind(ctx, "", agent, worktreePath, prompt, agentArgs...)
+	return runJailedKind(ctx, "", agent, worktreePath, prompt, "", agentArgs...)
 }
 
 // runJailedKind is runJailed for a round that belongs to a chained
@@ -1086,11 +1086,12 @@ func runJailed(ctx context.Context, agent, worktreePath, prompt string, agentArg
 // RoleTestReview/RoleFinalReview/RoleTriage), and the round's conversation id is
 // recorded for retry resume as soon as the CLI creates its session state
 // (see agentsession.go; claude, pi, opencode, and codex keep session state
-// daedalus can address).
+// daedalus can address). resumeSession threads a wire-level session resume
+// for hands serve rounds (see runJailedKindFolders); "" keeps it fresh.
 // An empty role — discovery, and every direct caller that does not chain —
 // skips the tracking.
-func runJailedKind(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedKindFolders(ctx, role, agent, worktreePath, prompt, nil, nil, agentArgs...)
+func runJailedKind(ctx context.Context, role SessionRole, agent, worktreePath, prompt, resumeSession string, agentArgs ...string) (jailResult, error) {
+	return runJailedKindFolders(ctx, role, agent, worktreePath, prompt, nil, nil, resumeSession, agentArgs...)
 }
 
 // runJailedKindFolders is runJailedKind with the run's granted host folders
@@ -1099,13 +1100,17 @@ func runJailedKind(ctx context.Context, role SessionRole, agent, worktreePath, p
 // that function's and runJailedRound's existing signatures — and the tests
 // pinning them — stay untouched.) extraArgs are the round's per-round argv
 // flags (AgentRunInput.ExtraArgs; see runJailedRoundFolders); nil for every
-// caller but the implementing agent's slim-plan round.
-func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, agentArgs ...string) (jailResult, error) {
+// caller but the implementing agent's slim-plan round. resumeSession
+// threads a wire-level session resume for hands serve rounds
+// (runHandsServeRound sends it in the request's session field — the argv
+// channel agentResumeArgs composed carries nothing there); every other CLI
+// ignores it, and "" keeps the round fresh.
+func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, resumeSession string, agentArgs ...string) (jailResult, error) {
 	env, side := selectProvider()
 	if env == nil {
 		return jailResult{}, fmt.Errorf("%w: primary and fallback providers are both in dry holds", ErrAPIExhausted)
 	}
-	res, err := runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, folders, extraArgs, "", agentArgs...)
+	res, err := runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, folders, extraArgs, "", resumeSession, agentArgs...)
 	if err == nil || !errors.Is(err, ErrAPIExhausted) {
 		return res, err
 	}
@@ -1132,7 +1137,7 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 			return res, err
 		}
 		logger.Info("failing round over to fallback provider", "side", otherSide)
-		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, extraArgs, "-fb", agentArgs...)
+		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, extraArgs, "-fb", resumeSession, agentArgs...)
 		if err2 == nil {
 			return res2, nil
 		}
@@ -1503,9 +1508,13 @@ func roundEnvCarries(env []string, name string) bool {
 // transcript dir before spawn and records any transcript the round's
 // session creates — the file on disk, not anything the round printed — so
 // the conversation id is on record for retry resume within seconds of the
-// session starting, before any ceiling can land.
+// session starting, before any ceiling can land. It carries no
+// resumeSession parameter — every caller-resumed round goes through
+// runJailedKindFolders, whose resumeSession threads the serve wire's
+// session field; this wrapper stays on the fresh-round face its pinned
+// variadic signature serves.
 func runJailedRound(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, nil, nil, "", agentArgs...)
+	return runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, nil, nil, "", "", agentArgs...)
 }
 
 // runJailedRoundFolders is runJailedRound with the run's granted host
@@ -1515,7 +1524,11 @@ func runJailedRound(ctx context.Context, env []string, role SessionRole, agent, 
 // slim planner's pinned `--skip-tool-check` contract is the one consumer —
 // and dropped for every other CLI, whose argv carries no such flags (see
 // AgentRunInput.ExtraArgs). nil keeps the argv byte-identical.
-func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, roundTag string, agentArgs ...string) (jailResult, error) {
+// resumeSession threads a wire-level session resume for hands serve rounds
+// (runHandsServeRound sends it in the request's session field — the argv
+// channel agentResumeArgs composed carries nothing there); every other CLI
+// ignores it, and "" keeps the round fresh.
+func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, roundTag, resumeSession string, agentArgs ...string) (jailResult, error) {
 	// Reviewer rounds dial the config's own reviewer chain when one is
 	// configured (see reviewerEnv); dev rounds dial the dev section's (see
 	// devEnv); planner rounds dial the slim.planner chain (see plannerEnv);
@@ -1632,7 +1645,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// process, which hands no longer has; the daemon's own jail carries
 	// the grants (handsServeGrants).
 	if selected == "hands" {
-		return runHandsServeRound(ctx, env, role, worktreePath, prompt, folders, extraArgs, agentArgs, roundTag, captureEndpoint)
+		return runHandsServeRound(ctx, env, role, worktreePath, prompt, folders, extraArgs, agentArgs, roundTag, resumeSession, captureEndpoint)
 	}
 	// --no-save-config keeps ai-jail 2.x from persisting the composed grants
 	// into a .ai-jail spec: daedalus supplies every grant on this argv each
