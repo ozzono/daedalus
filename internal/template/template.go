@@ -559,7 +559,7 @@ func TestsFix(testLogs, comments string) (string, error) {
 		}
 		parts = append(parts, p)
 	}
-	// Both arms open with the same DAEDALUS PHASE RULES marker line; when
+	// Both arms open with the same PHASE RULES marker line; when
 	// both render, state it once. Keyed on the first part's own opening
 	// line, so an override that dropped (or changed) the marker in one arm
 	// strips nothing — no constant in Go to drift from the embedded text.
