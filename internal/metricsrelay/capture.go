@@ -186,14 +186,75 @@ func (c *Captures) GetLatest(task, run string) (CapturedRound, bool) {
 	return cr, true
 }
 
+// inflightRecord renders one in-flight forward's live record (D4
+// ordering): the request capture and the assistantText extraction off the
+// still-growing response buffer, stamped with the forward's start. ok is
+// false when no forward is in flight under the key or its extraction is
+// still empty — the caller falls through to the stored record, which the
+// empty extraction has not overwritten.
+func (r *Relay) inflightRecord(k captureKey) (CapturedRound, bool) {
+	r.inflightMu.Lock()
+	e, ok := r.inflight[k]
+	r.inflightMu.Unlock()
+	if !ok {
+		return CapturedRound{}, false
+	}
+	resp := assistantText(e.resp.snapshot())
+	if resp == "" {
+		return CapturedRound{}, false
+	}
+	var prompt string
+	if e.req != nil {
+		prompt = e.req.String()
+	}
+	return CapturedRound{At: e.start, Prompt: prompt, Response: resp}, true
+}
+
+// inflightLatest is GetLatest's in-flight face: the newest-starting live
+// forward under the task (run prefix-matched when run is non-empty, the
+// same scope GetLatest holds) whose extraction is non-empty. The map is
+// live calls only — a handful at once — so the scan is cheap.
+func (r *Relay) inflightLatest(task, run string) (CapturedRound, bool) {
+	r.inflightMu.Lock()
+	defer r.inflightMu.Unlock()
+	var best CapturedRound
+	var bestAt time.Time
+	found := false
+	for k, e := range r.inflight {
+		if k.task != task || (run != "" && !strings.HasPrefix(k.run, run)) {
+			continue
+		}
+		resp := assistantText(e.resp.snapshot())
+		if resp == "" {
+			continue
+		}
+		if !found || e.start.After(bestAt) {
+			var prompt string
+			if e.req != nil {
+				prompt = e.req.String()
+			}
+			best, bestAt, found = CapturedRound{At: e.start, Prompt: prompt, Response: resp}, e.start, true
+		}
+	}
+	return best, found
+}
+
 // serveLatestCapture answers the newest capture for a task key — the
 // `-cot` live face's endpoint. An optional run query param narrows the
-// lookup to one run (prefix match). 404 — not an error shape — is the
-// capture-absent case the caller degrades on.
+// lookup to one run (prefix match). The in-flight overlay is consulted
+// first (D4): a keyed forward streaming now serves its live extraction,
+// an in-flight call that has produced no assistant deltas yet falls
+// through to the stored record it has not overwritten. 404 — not an
+// error shape — is the capture-absent case the caller degrades on.
 func (r *Relay) serveLatestCapture(w http.ResponseWriter, req *http.Request) {
 	task := req.URL.Query().Get("task")
 	if task == "" {
 		http.Error(w, "metricsrelay: task parameter required", http.StatusBadRequest)
+		return
+	}
+	if cr, ok := r.inflightLatest(task, req.URL.Query().Get("run")); ok {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(cr)
 		return
 	}
 	cr, ok := r.captures.GetLatest(task, req.URL.Query().Get("run"))
@@ -205,10 +266,18 @@ func (r *Relay) serveLatestCapture(w http.ResponseWriter, req *http.Request) {
 	json.NewEncoder(w).Encode(cr)
 }
 
-// serveCapture answers one round's record for the -cot reader. 404 — not
-// an error shape — is the capture-absent case the caller degrades on.
+// serveCapture answers one round's record for the -cot reader. The
+// in-flight overlay is consulted first (D4): a forward streaming under
+// this key serves its live extraction; an empty one falls through to the
+// stored record. 404 — not an error shape — is the capture-absent case
+// the caller degrades on.
 func (r *Relay) serveCapture(w http.ResponseWriter, req *http.Request) {
 	q := req.URL.Query()
+	if cr, ok := r.inflightRecord(captureKey{q.Get("task"), q.Get("role"), q.Get("round"), q.Get("run")}); ok {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(cr)
+		return
+	}
 	cr, ok := r.captures.Get(q.Get("task"), q.Get("role"), q.Get("round"), q.Get("run"))
 	if !ok {
 		http.Error(w, "metricsrelay: no capture for that round", http.StatusNotFound)
@@ -220,8 +289,14 @@ func (r *Relay) serveCapture(w http.ResponseWriter, req *http.Request) {
 
 // cappedBuffer is an io.Writer that keeps its first cap bytes and discards
 // the rest, remembering that it did — the tee must never fail a forward
-// over capture bookkeeping, and a truncated capture must say so.
+// over capture bookkeeping, and a truncated capture must say so. The
+// mutex guards the buffer across goroutines: the in-flight overlay's
+// response buffer is written by the forward's tee while the capture
+// endpoints extract from it on their poll goroutines (the request side
+// rides the same guard — it is read at record time only, but the type
+// cannot know its writers).
 type cappedBuffer struct {
+	mu       sync.Mutex
 	buf      bytes.Buffer
 	cap      int
 	overflow bool
@@ -230,6 +305,8 @@ type cappedBuffer struct {
 func newCappedBuffer(cap int) *cappedBuffer { return &cappedBuffer{cap: cap} }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if room := c.cap - c.buf.Len(); room > 0 {
 		if len(p) > room {
 			c.buf.Write(p[:room])
@@ -246,11 +323,25 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 // String renders the captured bytes, appending one truncation marker when
 // the cap bit — the reader can tell a bounded capture from a whole one.
 func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	s := c.buf.String()
 	if c.overflow {
 		s += fmt.Sprintf("\n[daedalus: capture truncated at %d bytes]", c.cap)
 	}
 	return s
+}
+
+// snapshot returns a copy of the captured bytes — no truncation marker,
+// the raw prefix the usage and extraction walks parse. The copy is what
+// makes a concurrent read safe: the underlying slice moves under a
+// writing tee.
+func (c *cappedBuffer) snapshot() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]byte, c.buf.Len())
+	copy(out, c.buf.Bytes())
+	return out
 }
 
 // assistantText extracts the assistant-visible text — thinking plus answer

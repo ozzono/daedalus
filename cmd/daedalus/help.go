@@ -455,9 +455,10 @@ for every agent.
 With -cot, prints the last chain of thought the API outputted for the
 addressed session instead of the task log: the bare CoT text — no
 header, no section framing, no freshness footer. An execution that has
-produced no CoT (still in prefill, a text-less turn, nothing at all)
-prints nothing and exits 0. The argument addresses one execution: a
-bare workflow id resolves its latest execution; <workflow-id>/<run-id>
+produced no CoT at all (a text-less turn, nothing yet) prints nothing
+and exits 0; an in-flight one still in prefill shows the previous CoT,
+per the in-flight state machine below. The argument addresses one
+execution: a bare workflow id resolves its latest execution; <workflow-id>/<run-id>
 pins one exactly — a full temporal run id, or a prefix matching exactly
 one of the id's executions (an ambiguous or unknown prefix fails the
 invocation). Two concurrent executions of one workflow id are legal,
@@ -488,25 +489,28 @@ value is a usage error.
 
 The bare -cot face follows one state machine. While a round is in
 flight for the addressed execution, the face is that round's own
-content, and it stays empty until the round's first token lands — the
-previous round's material never opens the in-flight face. The content
-comes from the round's own sources, keyed to its persisted ownership
-claim: the round-scoped relay capture (one per completed provider
-call), else the claimed session's transcript — claude's and pi's
-transcript files render continuously as the agent writes them; hands's
-mirrored stream file (its stdout stream's last text or delivery prose,
-kept in the worktree's .daedalus-hands/sessions dir) advances per text
-event with no relay involved; codex, opencode, and aider carry only the
-per-call capture leg and stay dark with the relay off until the round
+content: the relay serves the ongoing provider call's stream as it
+decodes, so the face advances at token grain mid-call — no waiting for
+the call to land. Until the round's own first material lands, the face
+shows the previous CoT — the run-scoped newest capture, else the
+history fallback — instead of blanking. The content comes from the
+round's own sources, keyed to its persisted ownership claim: the
+round-scoped relay capture (one per completed provider call), else the
+claimed session's transcript — claude's and pi's transcript files render
+continuously as the agent writes them; hands's mirrored stream file (its
+stdout stream's last text or delivery prose, kept in the worktree's
+.daedalus-hands/sessions dir) advances per text event with no relay
+involved; codex, opencode, and aider carry only the per-call capture leg
+and stay on the previous CoT with the relay off until the round
 completes. Attribution is the claim, never a newest-file guess — with
 the claims on record, a transcript that cannot be tied to the round in
 flight (another execution's session in the same worktree, an old run
-with no claim) renders nothing, and the lost-claim race described above
-is the exception here too: in its sole-survivor gap the claim-less
-sibling's transcript can render as the round in flight until the
-survivor's own material lands. A round with neither a usable capture
-nor an attributable transcript yet renders an empty face, not a status
-line.
+with no claim) renders nothing of its own, and the lost-claim race
+described above is the exception here too: in its sole-survivor gap the
+claim-less sibling's transcript can render as the round in flight until
+the survivor's own material lands. A round with neither a usable capture
+nor an attributable transcript yet falls through to the previous CoT,
+scoped to this execution — never another execution's material.
 
 Between rounds — no round in flight — the face is the last content the
 API outputted for the execution: the run-scoped newest relay capture,

@@ -550,16 +550,55 @@ func (r *Registry) Views() []RegistrationView {
 	return views
 }
 
+// inflightCapture is one keyed+inspected forward's overlay entry (D4):
+// the response-side tee buffer still filling as the upstream streams, the
+// request-side capture the final record will carry, and the forward's
+// start. The entry lives only between the forward's start and its capture
+// filing (or an error exit); while it exists, /capture and /capture/latest
+// serve the call's live assistantText extraction off the buffer — the
+// decode-stream face the -cot views poll. An extraction still empty serves
+// nothing: the entry is invisible until the first assistant delta lands,
+// and the stored record shows instead.
+type inflightCapture struct {
+	start time.Time
+	req   *cappedBuffer
+	resp  *cappedBuffer
+}
+
 // Relay is the loopback proxy: the metrics daemon owns its lifecycle.
 type Relay struct {
 	ledger     *Ledger
 	registry   *Registry
 	captures   Captures
-	pool       *Pool // nil = no managed pool wired; every pool face answers off
-	rotateKeys bool  // the --rotate-keys drain ordering, propagated to a wired pool at Start
+	inflightMu sync.Mutex
+	inflight   map[captureKey]inflightCapture // live forwards' capture overlay; nil until first use
+	pool       *Pool                          // nil = no managed pool wired; every pool face answers off
+	rotateKeys bool                           // the --rotate-keys drain ordering, propagated to a wired pool at Start
 	started    time.Time
 	srv        *http.Server
 	listener   net.Listener
+}
+
+// inflightBegin registers a forward's overlay entry: from here until
+// inflightEnd the capture endpoints may serve the call's live extraction
+// off resp's growing buffer. The tee writes resp; req is the request-side
+// capture already teeing on the way upstream.
+func (r *Relay) inflightBegin(k captureKey, req, resp *cappedBuffer, start time.Time) {
+	r.inflightMu.Lock()
+	defer r.inflightMu.Unlock()
+	if r.inflight == nil {
+		r.inflight = map[captureKey]inflightCapture{}
+	}
+	r.inflight[k] = inflightCapture{start: start, req: req, resp: resp}
+}
+
+// inflightEnd removes the overlay entry — the same scope that files the
+// capture via Put, error exits included; after it only the stored record
+// serves.
+func (r *Relay) inflightEnd(k captureKey) {
+	r.inflightMu.Lock()
+	defer r.inflightMu.Unlock()
+	delete(r.inflight, k)
 }
 
 // Option is a Start extension.
@@ -1345,6 +1384,17 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	}
 
 	start := time.Now()
+	var respCap *cappedBuffer
+	if keyed && inspect {
+		// The keyed round's response side joins the in-flight overlay:
+		// from here until the capture files below (or the forward errors)
+		// the capture endpoints serve the stream's live extraction — the
+		// decode-stream face the -cot views poll mid-call.
+		respCap = newCappedBuffer(contentCap)
+		ck := captureKey{task, role, round, run}
+		r.inflightBegin(ck, reqCap, respCap, start)
+		defer r.inflightEnd(ck)
+	}
 	resp, err := http.DefaultTransport.RoundTrip(up)
 	if err != nil {
 		log.Printf("metricsrelay: upstream unreachable worker=%s wire=%s: %v", worker, wire, err)
@@ -1371,7 +1421,11 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(resp.StatusCode)
 	var buf bytes.Buffer
 	if inspect {
-		stream(w, io.TeeReader(resp.Body, &buf))
+		dst := io.Writer(&buf)
+		if respCap != nil {
+			dst = respCap
+		}
+		stream(w, io.TeeReader(resp.Body, dst))
 	} else {
 		stream(w, resp.Body)
 	}
@@ -1383,6 +1437,10 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	// failures during a provider flap is exactly what this ledger exists
 	// to show. Everything else proxies verbatim, unrecorded.
 	if inspect {
+		respBody := buf.Bytes()
+		if respCap != nil {
+			respBody = respCap.snapshot()
+		}
 		e := Entry{
 			At:         start,
 			Worker:     worker,
@@ -1398,7 +1456,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 		if keyed {
 			e.Task, e.Role, e.Round = task, role, round
 		}
-		applyUsage(&e, buf.Bytes())
+		applyUsage(&e, respBody)
 		r.ledger.Append(e)
 		log.Printf("metricsrelay: recorded worker=%s wire=%s model=%s in=%d out=%d status=%d",
 			e.Worker, e.Wire, e.Model, e.InputTokens, e.OutputTokens, e.Status)
@@ -1408,7 +1466,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 			r.captures.Put(task, role, round, run, CapturedRound{
 				At:       start,
 				Prompt:   reqCap.String(),
-				Response: assistantText(buf.Bytes()),
+				Response: assistantText(respBody),
 			})
 		}
 	}
@@ -1517,7 +1575,19 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 		http.Error(w, "metricsrelay: serving entry url has no scheme/host", http.StatusBadGateway)
 		return
 	}
-	fr, ok := r.forwardManaged(w, req, forward, body, wire, k.Key, inspect)
+	var respCap *cappedBuffer
+	if keyed && inspect {
+		// The keyed round's response side joins the in-flight overlay:
+		// from here until observeManaged files the capture (or the
+		// forward errors) the capture endpoints serve the stream's live
+		// extraction — the decode-stream face the -cot views poll
+		// mid-call.
+		respCap = newCappedBuffer(contentCap)
+		ck := captureKey{task, role, round, run}
+		r.inflightBegin(ck, reqCap, respCap, start)
+		defer r.inflightEnd(ck)
+	}
+	fr, ok := r.forwardManaged(w, req, forward, body, wire, k.Key, inspect, respCap)
 	if !ok {
 		return
 	}
@@ -1607,10 +1677,12 @@ func entryForward(k *ManagedKey, upstreamPath, rawQuery string) (string, bool) {
 
 // forwardManaged substitutes the serving entry's credential into the
 // clone of the inbound request, sends it upstream, streams the response
-// back (teeing the body when the shape is inspected), and returns what
-// the observer needs. ok is false when the forward never happened — the
-// error response is already written.
-func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward string, body io.Reader, wire, key string, inspect bool) (forwardResult, bool) {
+// back (teeing the body when the shape is inspected — into respCap, the
+// in-flight overlay's buffer, when one is handed over; seats pass nil and
+// tee nowhere persistent), and returns what the observer needs. ok is
+// false when the forward never happened — the error response is already
+// written.
+func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward string, body io.Reader, wire, key string, inspect bool, respCap *cappedBuffer) (forwardResult, bool) {
 	up, err := http.NewRequestWithContext(req.Context(), req.Method, forward, body)
 	if err != nil {
 		http.Error(w, "metricsrelay: build upstream request: "+err.Error(), http.StatusBadGateway)
@@ -1653,11 +1725,19 @@ func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward
 	w.WriteHeader(resp.StatusCode)
 	var buf bytes.Buffer
 	if inspect {
-		stream(w, io.TeeReader(resp.Body, &buf))
+		dst := io.Writer(&buf)
+		if respCap != nil {
+			dst = respCap
+		}
+		stream(w, io.TeeReader(resp.Body, dst))
+		fwdBody := buf.Bytes()
+		if respCap != nil {
+			fwdBody = respCap.snapshot()
+		}
 		return forwardResult{
 			status:     resp.StatusCode,
 			retryAfter: resp.Header.Get("Retry-After"),
-			body:       buf.Bytes(),
+			body:       fwdBody,
 			headers:    forwardHeaders,
 		}, true
 	}
@@ -1887,7 +1967,7 @@ func (r *Relay) serveSeatProxy(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "metricsrelay: serving entry url has no scheme/host", http.StatusBadGateway)
 		return
 	}
-	fr, ok := r.forwardManaged(w, req, forward, body, wire, k.Key, inspect)
+	fr, ok := r.forwardManaged(w, req, forward, body, wire, k.Key, inspect, nil)
 	if !ok {
 		return
 	}

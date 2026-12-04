@@ -1153,3 +1153,243 @@ func TestTaskLogCotRendersRenamedAgentRounds(t *testing.T) {
 		t.Errorf("-cot output should render the renamed activity's round; got:\n%s", out)
 	}
 }
+
+// cotFallbackStubRelay is the in-process stand-in for the live daemon's
+// capture faces as the in-flight fallback reads them: /capture/latest
+// holds the planted latest records keyed by full run id (a query run
+// prefix-matches, the relay's scoping contract) and /capture the planted
+// round records keyed by activity id; everything else answers 404 — the
+// capture-absent shape the CLI degrades on.
+type cotFallbackStubRelay struct {
+	srv *httptest.Server
+}
+
+// startCotFallbackStubRelay mounts the stub and seeds the daemon record at
+// it, so the -cot dump resolves the relay endpoint to the stub.
+func startCotFallbackStubRelay(t *testing.T, task string, latest map[string]string, rounds map[string]string) *cotFallbackStubRelay {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/capture/latest" && r.URL.Path != "/capture" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("task") != task {
+			http.Error(w, "metricsrelay: no capture for that task", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/capture/latest" {
+			for keyRun, resp := range latest {
+				if strings.HasPrefix(keyRun, q.Get("run")) {
+					json.NewEncoder(w).Encode(metricsrelay.CapturedRound{Response: resp})
+					return
+				}
+			}
+			http.Error(w, "metricsrelay: no capture for that task", http.StatusNotFound)
+			return
+		}
+		if resp, ok := rounds[q.Get("round")]; ok {
+			json.NewEncoder(w).Encode(metricsrelay.CapturedRound{Response: resp})
+			return
+		}
+		http.Error(w, "metricsrelay: no capture for that round", http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	useMetricsDaemonDir(t, metricsStatusDoc{PID: os.Getpid(), Updated: time.Now().UTC(),
+		RelayPort: srv.Listener.Addr().(*net.TCPAddr).Port})
+	return &cotFallbackStubRelay{srv: srv}
+}
+
+// TestTaskLogCotInflightFallback pins the in-flight face's fallback: when
+// the round's own legs miss — no claim on record, or the prefill window
+// before its first material — the face shows the previous CoT instead of
+// blanking: the run-scoped latest capture, then the newest CoT-bearing
+// finished round of the addressed run's history. The fallback stays scoped
+// to the addressed execution (a sibling run's latest capture never
+// answers), the claim's own capture leg still outranks it, and a face with
+// nothing anywhere stays empty.
+func TestTaskLogCotInflightFallback(t *testing.T) {
+	dc := converter.GetDefaultDataConverter()
+	at := time.Date(2026, 10, 14, 10, 0, 0, 0, time.UTC)
+	const (
+		wf       = "wf-ifb"
+		runFull  = "cafebabe-0000-0000-0000-000000000009"
+		runShort = "cafebabe"
+	)
+	// The task log holds the round in flight: an unpaired started header
+	// for this run — and no ownership claim anywhere (a fresh HOME), so
+	// the claim-keyed legs are all misses.
+	inflightLog := func(wt string) string {
+		return "=== " + at.Format(time.RFC3339) + " jailed claude round started: stage=dev worktree=" + wt +
+			" pgid=4242 (run " + runShort + ") ==="
+	}
+	seedRun := func(t *testing.T, thinking string) {
+		fake := &fakeCotServer{
+			rows: []*workflowpb.WorkflowExecutionInfo{
+				{Execution: &commonpb.WorkflowExecution{WorkflowId: wf, RunId: runFull}, StartTime: timestamppb.New(at)},
+			},
+			status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		}
+		if thinking != "" {
+			fake.history = map[string][]*historypb.HistoryEvent{
+				runFull: cotRound(t, dc, 1, at.Add(5*time.Minute), "RunJailedClaudeActivity",
+					activities.AgentRunInput{Role: activities.RoleDev},
+					activities.AgentRunResult{Thinking: thinking, Text: "history answer"}),
+			}
+		}
+		startCotServer(t, fake)
+		writeTaskLogFile(t, wf, inflightLog(t.TempDir()))
+	}
+
+	t.Run("the run-scoped latest capture is the previous CoT", func(t *testing.T) {
+		seedRun(t, "history reasoning")
+		startCotFallbackStubRelay(t, wf, map[string]string{runFull: "the previous round's answer"}, nil)
+
+		out := captureStdout(t, func() { runTaskLogCot(wf+"/"+runShort, -1) })
+		if strings.TrimSpace(out) != "the previous round's answer" {
+			t.Errorf("-cot face = %q, want the run-scoped latest capture instead of a blank", out)
+		}
+		if strings.Contains(out, "history reasoning") {
+			t.Errorf("-cot face rendered the history fallback with a latest capture standing:\n%s", out)
+		}
+	})
+
+	t.Run("the fallback never borrows a sibling execution's capture", func(t *testing.T) {
+		seedRun(t, "history reasoning")
+		// Only the sibling's latest record is on the relay: the addressed
+		// execution's run-scoped lookup misses it and the history leg —
+		// this run's own finished round — serves.
+		startCotFallbackStubRelay(t, wf, map[string]string{"deadbeef-0000-0000-0000-00000000000d": "the sibling's answer"}, nil)
+
+		out := captureStdout(t, func() { runTaskLogCot(wf+"/"+runShort, -1) })
+		if strings.TrimSpace(out) != "history reasoning" {
+			t.Errorf("-cot face = %q, want this run's history CoT, never the sibling's capture", out)
+		}
+		if strings.Contains(out, "the sibling's answer") {
+			t.Errorf("-cot face leaked the sibling execution's latest capture:\n%s", out)
+		}
+	})
+
+	t.Run("nothing anywhere leaves the face empty", func(t *testing.T) {
+		// No daemon record either (startCotServer's daemon-less dir): the
+		// latest-capture leg skips entirely, the history holds no CoT —
+		// the prefill window renders the bare empty face, not an error.
+		seedRun(t, "")
+		out := captureStdout(t, func() { runTaskLogCot(wf+"/"+runShort, -1) })
+		if out != "" {
+			t.Errorf("-cot face = %q, want empty stdout for a round with no material anywhere", out)
+		}
+	})
+
+	t.Run("the claim's own capture outranks the fallback", func(t *testing.T) {
+		seedRun(t, "history reasoning")
+		// The round's ownership claim on record, its activity-id capture
+		// standing on the relay beside the previous round's latest: the
+		// in-flight face is the round's own material, the fallback legs
+		// never reached.
+		wt := t.TempDir()
+		writeTaskLogFile(t, wf, inflightLog(wt))
+		plantClaims(t, wt, claimFor("9", "claude", "dev", runFull, "", at))
+		startCotFallbackStubRelay(t, wf,
+			map[string]string{runFull: "the previous round's answer"},
+			map[string]string{"9": "the round's own words"})
+
+		out := captureStdout(t, func() { runTaskLogCot(wf+"/"+runShort, -1) })
+		if strings.TrimSpace(out) != "the round's own words" {
+			t.Errorf("-cot face = %q, want the claim's own capture, not the fallback", out)
+		}
+	})
+}
+
+// TestRoundOrdinal pins the dash CoT box's frame number: the count of the
+// log's round-start headers whose run prefix matches the addressed run —
+// the same strict started-header grammar roundStarts walks, scoped to the
+// one execution (a sibling's rounds neither count nor stop the count),
+// matching prefixes in both directions (the log's 8-char form against a
+// full run id and vice versa), and zero when the log holds no round of
+// this run at all.
+func TestRoundOrdinal(t *testing.T) {
+	started := func(ts, agent, stage, run string) string {
+		return "=== " + ts + " jailed " + agent + " round started: stage=" + stage +
+			" worktree=/wt pgid=4242 (run " + run + ") ==="
+	}
+	exited := func(ts, agent, run string) string {
+		return "=== " + ts + " jailed " + agent + " round exited after 5m0s (run " + run + ") ==="
+	}
+
+	t.Run("every started header of the run counts once", func(t *testing.T) {
+		log := strings.Join([]string{
+			started("2026-10-22T10:00:00Z", "claude", "dev", "abcd1234"),
+			started("2026-10-22T10:05:00Z", "pi", "test-review", "abcd1234"),
+		}, "\n")
+		if got := roundOrdinal(log, "abcd1234-0000-0000-0000-000000000001"); got != 2 {
+			t.Errorf("roundOrdinal = %d, want one per started header (2)", got)
+		}
+	})
+
+	t.Run("exits and other events of the run count nothing", func(t *testing.T) {
+		log := strings.Join([]string{
+			started("2026-10-22T10:00:00Z", "claude", "dev", "abcd1234"),
+			exited("2026-10-22T10:05:00Z", "claude", "abcd1234"),
+			"=== 2026-10-22T10:06:00Z reviewer: CHANGES_REQUESTED (run abcd1234) ===",
+			"=== 2026-10-22T10:07:00Z native test run finished: go test ./... (run abcd1234) ===",
+		}, "\n")
+		if got := roundOrdinal(log, "abcd1234"); got != 1 {
+			t.Errorf("roundOrdinal = %d, want the started header alone (1)", got)
+		}
+	})
+
+	t.Run("a sibling execution's rounds count nothing", func(t *testing.T) {
+		log := strings.Join([]string{
+			started("2026-10-22T10:00:00Z", "claude", "dev", "aaaa1111"),
+			started("2026-10-22T10:01:00Z", "pi", "dev", "bbbb2222"),
+			started("2026-10-22T10:02:00Z", "claude", "dev", "aaaa1111"),
+		}, "\n")
+		if got := roundOrdinal(log, "aaaa1111"); got != 2 {
+			t.Errorf("roundOrdinal = %d, want only this run's started headers (2)", got)
+		}
+	})
+
+	t.Run("prefixes match in both directions", func(t *testing.T) {
+		// The log's 8-char form against the full run id...
+		log := started("2026-10-22T10:00:00Z", "claude", "dev", "abcd1234")
+		if got := roundOrdinal(log, "abcd1234-0000-0000-0000-000000000009"); got != 1 {
+			t.Errorf("roundOrdinal(full id) = %d, want the 8-char header matched (1)", got)
+		}
+		// ...and a full-run header against the 8-char address.
+		log = started("2026-10-22T10:00:00Z", "claude", "dev", "abcd1234-0000-0000-0000-000000000009")
+		if got := roundOrdinal(log, "abcd1234"); got != 1 {
+			t.Errorf("roundOrdinal(8-char) = %d, want the full-run header matched (1)", got)
+		}
+	})
+
+	t.Run("nothing that is not a started header of the run can inflate", func(t *testing.T) {
+		// The corruption the strict parse exists to resist, mirroring
+		// TestRoundStarts: a suite event embedding the round grammar, an
+		// escaped writer-shaped line, and a sibling's headers together
+		// cannot move this run's count.
+		log := strings.Join([]string{
+			started("2026-10-22T10:00:00Z", "claude", "dev", "abcd1234"),
+			`=== 2026-10-22T10:06:00Z test suite exited after 5s: echo "jailed pi round started: stage=test worktree=/wt pgid=9 (run abcd1234)" (run abcd1234) ===`,
+			" === 2026-10-22T10:07:00Z jailed pi round started: stage=test worktree=/wt pgid=8 (run abcd1234) ===",
+			"progress: jailed pi round started: stage=test worktree=/wt pgid=8",
+			started("2026-10-22T10:08:00Z", "pi", "test", "ffff9999"),
+		}, "\n")
+		if got := roundOrdinal(log, "abcd1234"); got != 1 {
+			t.Errorf("roundOrdinal = %d, want only the writer's own header of this run (1)", got)
+		}
+	})
+
+	t.Run("a log without rounds of this run counts zero", func(t *testing.T) {
+		if got := roundOrdinal(started("2026-10-22T10:00:00Z", "claude", "dev", "aaaa1111"), "abcd1234"); got != 0 {
+			t.Errorf("roundOrdinal = %d, want 0 for a sibling-only log", got)
+		}
+		if got := roundOrdinal("output only\nno headers", "abcd1234"); got != 0 {
+			t.Errorf("roundOrdinal = %d, want 0 for a header-less log", got)
+		}
+		if got := roundOrdinal("", "abcd1234"); got != 0 {
+			t.Errorf("roundOrdinal(empty) = %d, want 0", got)
+		}
+	})
+}
