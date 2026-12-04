@@ -108,6 +108,70 @@ func TestRecordedSessionOtherRunNeverResumes(t *testing.T) {
 	}
 }
 
+// TestRecordedSessionLegacyRecordResumesAcrossUpgrade pins the upgrade
+// path: a record written by the old single-RunID binary — run_id and the
+// role slots at the top level, no runs map — still serves its session to
+// a retry of the same run. (Before the resume lookup rode readSessionState,
+// a raw unmarshal of this shape found no per-run slots and the retry
+// restarted the conversation from zero.)
+func TestRecordedSessionLegacyRecordResumesAcrossUpgrade(t *testing.T) {
+	fakeHome(t)
+	wt := t.TempDir()
+
+	inActivityEnv(t, func(ctx context.Context) error {
+		_, runID := taskLogIdentity(ctx)
+		path, err := sessionStatePath(wt)
+		if err != nil {
+			return err
+		}
+		plantLegacyRecord(t, path, wt, runID, RoleDev, "sess-legacy")
+		plantTranscript(t, wt, "sess-legacy")
+
+		id, stale := recordedSession(ctx, wt, RoleDev)
+		if id != "sess-legacy" || stale {
+			return fmt.Errorf("recordedSession = %q (stale=%v), want sess-legacy live — the old binary's record must still resume", id, stale)
+		}
+		return nil
+	})
+}
+
+// TestRecordedSessionLegacyRecordNeverCrossesTreeOrRun pins the scoping on
+// the folded shape: a legacy record whose stored worktree differs (the
+// slug-collision case) and one left by another run both decode to no
+// slots — neither resumes, and neither reports stale (there was never a
+// session on record for this caller to lose).
+func TestRecordedSessionLegacyRecordNeverCrossesTreeOrRun(t *testing.T) {
+	fakeHome(t)
+	wt := t.TempDir()
+
+	inActivityEnv(t, func(ctx context.Context) error {
+		_, runID := taskLogIdentity(ctx)
+		path, err := sessionStatePath(wt)
+		if err != nil {
+			return err
+		}
+
+		// A foreign tree's record under this tree's path (the slug
+		// collision the read arbitrates by the stored worktree), its run
+		// id matching the caller's: only the stored worktree may refuse it.
+		plantLegacyRecord(t, path, "/somewhere/else", runID, RoleDev, "sess-foreign")
+		plantTranscript(t, wt, "sess-foreign")
+		if id, stale := recordedSession(ctx, wt, RoleDev); id != "" || stale {
+			return fmt.Errorf("foreign-worktree record resumed %q (stale=%v), want no resume across trees", id, stale)
+		}
+
+		// Another run's record in this tree (every old binary's record
+		// carries its own run id): the direct call's empty run id — the
+		// shape unit tests run under — matches nothing of it.
+		plantLegacyRecord(t, path, wt, "run-old", RoleDev, "sess-other")
+		plantTranscript(t, wt, "sess-other")
+		if id, stale := recordedSession(context.Background(), wt, RoleDev); id != "" || stale {
+			return fmt.Errorf("other-run record resumed %q (stale=%v), want no resume across runs", id, stale)
+		}
+		return nil
+	})
+}
+
 // TestRecordedSessionStaleWhenTranscriptGone pins the stale signal: a
 // session WAS on record but claude pruned its transcript — the caller gets
 // stale=true so it can start fresh knowingly instead of resuming blindly.
@@ -344,6 +408,32 @@ func plantTranscript(t *testing.T, worktree, id string) {
 	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"),
 		[]byte("{\"type\":\"system\",\"subtype\":\"init\"}\n"), 0o644); err != nil {
 		t.Fatalf("write transcript: %v", err)
+	}
+}
+
+// plantLegacyRecord writes the session record in the old single-RunID
+// binary's shape — the worktree, the run id, and the role slots all at the
+// top level, no runs map — the on-disk shape a retry across the upgrade
+// must still resume from. The stored worktree and the path it is written
+// to are separate on purpose: the path slug can collide two trees into one
+// file, and the stored worktree is what the read arbitrates by.
+func plantLegacyRecord(t *testing.T, path, storedWorktree, runID string, role SessionRole, id string) {
+	t.Helper()
+	var slots runRecord
+	slots.set(role, id)
+	data, err := json.Marshal(struct {
+		Worktree string `json:"worktree"`
+		RunID    string `json:"run_id"`
+		runRecord
+	}{storedWorktree, runID, slots})
+	if err != nil {
+		t.Fatalf("marshal legacy record: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir record dir: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("write legacy record: %v", err)
 	}
 }
 
