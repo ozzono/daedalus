@@ -739,26 +739,16 @@ func recordedAgentSession(ctx context.Context, agent, worktree string, role Sess
 
 // recordedSessionCheck is the shared body of recordedSession and
 // recordedPiSession; transcriptExists arbitrates staleness against the
-// agent's own transcript layout.
+// agent's own transcript layout. The read rides readSessionState — not a
+// raw unmarshal — so a record written by the old single-RunID binary folds
+// into the per-run map and a retry of that run across the upgrade still
+// resumes; a foreign worktree's or run's record decodes to no slots and
+// never resumes.
 func recordedSessionCheck(ctx context.Context, worktree string, role SessionRole, transcriptExists func(worktree, id string) bool) (id string, stale bool) {
 	if role == "" {
 		return "", false
 	}
-	path, err := sessionStatePath(worktree)
-	if err != nil {
-		return "", false
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-	var st sessionState
-	if json.Unmarshal(data, &st) != nil {
-		return "", false
-	}
-	if st.Worktree != worktree {
-		return "", false
-	}
+	st, _ := readSessionState(worktree)
 	run := st.Runs[workflowRunID(ctx)]
 	id = run.role(role)
 	if id == "" {
