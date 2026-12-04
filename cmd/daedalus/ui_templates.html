@@ -253,18 +253,23 @@ if(!window.__ddWired){
   }
  });
  /* a poll's innerHTML swap replaces the region's DOM wholesale, so a swap
-    landing on open reading state destroys it: the test excerpt's scroll
-    resets, a selection — mid-drag included — dies, and an open details
-    (the run detail's log tail and CoT box) collapses. A poll whose target
-    holds an active selection or an open details skips its swap (the next
-    content change retries); a plain click leaves a collapsed caret and a
-    closed details, which veto nothing. Otherwise the excerpt pre's scroll
-    offset is carried across the swap. The hx-trigger-ancestor match keeps
-    this scoped to the polled regions — boosted navigations and the
-    New-Task panel swap through the same events. A vetoed poll still
-    counts as polled — the ring resets and last-polled advances — so the
-    stall signal stays about the feed, not the withheld swap. */
- var ddScroll=0;
+    landing on open reading state destroys it: a selection — mid-drag
+    included — dies, and an open details (the run detail's log tail and
+    CoT box) collapses. A poll whose target holds an active selection or
+    an open details skips its swap (the next content change retries); a
+    plain click leaves a collapsed caret and a closed details, which veto
+    nothing. Otherwise every long text box (the data-ddas pres) rides the
+    swap by its toggle: enabled, the box re-bottoms — the live tail the
+    refresh's latest data promises; disabled, the reader's scroll offset
+    and the toggle's own state are carried across (the toggle resets to
+    its checked default in the fresh markup, so the pre-swap state is
+    what restores it — no persistence beyond the page, by design). The
+    hx-trigger-ancestor match keeps this scoped to the polled regions —
+    boosted navigations and the New-Task panel swap through the same
+    events. A vetoed poll still counts as polled — the ring resets and
+    last-polled advances — so the stall signal stays about the feed, not
+    the withheld swap. */
+ var ddBox={};
  document.body.addEventListener('htmx:beforeSwap',function(ev){
   var t=ev.detail.target;
   if(!ev.detail.shouldSwap||!t||!t.closest('[hx-trigger]'))return;
@@ -277,14 +282,23 @@ if(!window.__ddWired){
    ev.detail.shouldSwap=false;
    return;
   }
-  var pre=t.querySelector('pre');
-  if(pre)ddScroll=pre.scrollTop;
+  ddBox={};
+  document.querySelectorAll('pre[data-ddas]').forEach(function(p){
+   var n=p.getAttribute('data-ddas');
+   var i=p.parentElement.querySelector('input[data-ddas="'+n+'"]');
+   ddBox[n]={top:p.scrollTop,live:!i||i.checked};
+  });
  });
  document.body.addEventListener('htmx:afterSwap',function(ev){
   var t=ev.detail.target;
   if(!t||!t.closest('[hx-trigger]'))return;
-  var pre=t.querySelector('pre');
-  if(pre)pre.scrollTop=ddScroll;
+  t.querySelectorAll('pre[data-ddas]').forEach(function(p){
+   var n=p.getAttribute('data-ddas'),s=ddBox[n];
+   var i=p.parentElement.querySelector('input[data-ddas="'+n+'"]');
+   if(!i)return;
+   if(s&&!s.live)i.checked=false;
+   p.scrollTop=(!s||i.checked)?p.scrollHeight:s.top;
+  });
  });
  /* the Models tab's what-if modal: every fetch into #preview-body opens
     the dialog, so the shell is up at once and the fold fills it — and a
@@ -548,8 +562,9 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <div class="flex items-center gap-2 mb-2">
   <span class="badge {{if .TestPassed}}b-run{{else}}b-fail{{end}}">{{if .TestPassed}}suite green{{else}}suite red{{end}}</span>
   {{if .TestCommand}}<span class="mono text-xs text-slate-500">{{.TestCommand}}</span>{{end}}
+  <label class="ml-auto text-xs text-slate-500 cursor-pointer select-none shrink-0"><input type="checkbox" data-ddas="test" checked class="align-[-1px]"> live tail</label>
  </div>
- <pre class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.TestExcerpt}}</pre>
+ <pre data-ddas="test" class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.TestExcerpt}}</pre>
 </div>
 {{end}}
 
@@ -562,7 +577,8 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 <details class="card p-4 mb-4">
  <summary class="text-sm font-medium">Task log tail</summary>
- <pre class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto mt-2 text-slate-700 dark:text-slate-300">{{.LogTail}}</pre>
+ <div class="text-right mt-2"><label class="text-xs text-slate-500 cursor-pointer select-none"><input type="checkbox" data-ddas="log" checked class="align-[-1px]"> live tail</label></div>
+ <pre data-ddas="log" class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto mt-2 text-slate-700 dark:text-slate-300">{{.LogTail}}</pre>
 </details>
 
 <details class="card p-4 mb-4">
@@ -577,12 +593,14 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card p-4 text-sm text-red-600 dark:text-red-400">{{.}}</div>
 {{end}}
 
-{{define "frag_cot"}}{{/* the addressed execution's last CoT, bare. .Poll arms the box's own poll on the wrapper, or on the placeholder <p> when the execution has no CoT output yet (hx-swap outerHTML keeps the arm self-replacing). The client holds the fetches while the box is closed (the foot script's beforeRequest veto). */}}
+{{define "frag_cot"}}{{/* the addressed execution's last CoT, framed with the task-log section grammar when the log holds a round of this run: .Head is the material's own cotHeader line and .Tail the matching last-update line (the frame rides outside the scrolling box, so a live tail keeps it in view). .Poll arms the box's own poll on the wrapper, or on the placeholder <p> when the execution has no CoT output yet (hx-swap outerHTML keeps the arm self-replacing). The client holds the fetches while the box is closed (the foot script's beforeRequest veto). */}}
 {{if .Err}}
 <div class="text-sm text-red-600 dark:text-red-400">{{.Err}}</div>
 {{else if .Body}}
 <div{{if .Poll}} hx-get="/runs/{{.ID}}/{{.Run}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>
-<pre class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.Body}}</pre>
+<div class="flex items-center justify-between gap-2 mb-1"><span class="mono text-xs text-slate-500 break-all">{{.Head}}</span><label class="text-xs text-slate-500 cursor-pointer select-none shrink-0"><input type="checkbox" data-ddas="cot" checked class="align-[-1px]"> live tail</label></div>
+<pre data-ddas="cot" class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.Body}}</pre>
+{{if .Tail}}<div class="mono text-xs text-slate-500 mt-1">{{.Tail}}</div>{{end}}
 </div>
 {{else}}
 <p class="text-sm text-slate-500 mt-2"{{if .Poll}} hx-get="/runs/{{.ID}}/{{.Run}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>No CoT output from this execution yet.</p>

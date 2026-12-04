@@ -714,10 +714,15 @@ func inlineCoT(text string) string {
 // no round framing, no headers, no status lines. Shared verbatim by the
 // CLI's `log -cot` and the dash's CoT box. The state machine:
 //
-//   - round in flight for the addressed run: the round's own content only
-//     — the round-scoped relay capture keyed to the claim's activity id,
-//     else the claimed session's transcript — and EMPTY until the first
-//     token lands; the previous round's content never leaks through.
+//   - round in flight for the addressed run: the round's own content —
+//     the round-scoped relay capture keyed to the claim's activity id
+//     (whose in-flight leg the relay serves from its live tee: the
+//     ongoing call's decode stream at token grain), else the claimed
+//     session's transcript; when the round's own legs miss — no claim on
+//     record, or the prefill window before any material — the face shows
+//     the previous CoT (the ruled fallback): the run-scoped latest
+//     capture, then the newest CoT-bearing finished round from the
+//     addressed run's Temporal history.
 //   - no round in flight: the run-scoped latest relay capture, else the
 //     last round's claimed transcript, else the newest CoT-bearing
 //     finished round from the addressed run's Temporal history (the
@@ -751,10 +756,14 @@ func liveCotSectionWith(c client.Client, workflowID, runID, src string) string {
 		claim, claimed = activities.RoundAttributionFor(worktree, runID, name, stage)
 	}
 	if inFlight {
-		// The round's own sources, keyed to its claim. No persisted
-		// claim (an old run, a lost record) renders empty — never the
-		// run-scoped latest capture, which would show the previous
-		// round's content during this round's prefill.
+		// The round's own sources, keyed to its claim. The relay's
+		// capture leg carries the ongoing call's live extraction (the
+		// relay's in-flight overlay serves it off the forward's tee
+		// while the call streams); a round whose own legs miss — no
+		// persisted claim, or the prefill window before its first
+		// material — shows the previous CoT (ruled): the run-scoped
+		// latest capture, the stored record the in-flight call has not
+		// overwritten, then the newest history CoT.
 		if claimed {
 			if src != "" && claim.ActivityID != "" {
 				role := claim.Role
@@ -769,7 +778,12 @@ func liveCotSectionWith(c client.Client, workflowID, runID, src string) string {
 				return cot
 			}
 		}
-		return ""
+		if src != "" {
+			if cr, ok := fetchLatestCapture(src, task, runID); ok && cr.Response != "" {
+				return cr.Response
+			}
+		}
+		return historyCotFor(c, workflowID, runID)
 	}
 	// No round in flight: the run-scoped latest capture is the last
 	// content the API outputted for this execution; a 404 (aged out,
@@ -830,6 +844,32 @@ func roundStateFor(log, runID string) (name, stage, worktree string, inFlight, f
 		}
 	}
 	return name, stage, worktree, inFlight, found
+}
+
+// roundOrdinal is the addressed run's newest round's ordinal — the count
+// of the log's round-start headers whose run prefix matches, the number
+// the dash CoT box's cotHeader frame carries so box and log read as one
+// grammar. Zero when the log holds no round of this run.
+func roundOrdinal(log, runID string) int {
+	n := 0
+	for line := range strings.SplitSeq(log, "\n") {
+		if !strings.HasPrefix(line, "=== ") {
+			continue
+		}
+		header := strings.TrimSuffix(strings.TrimPrefix(line, "=== "), " ===")
+		_, rest, _ := strings.Cut(header, " ") // first field is the timestamp
+		event, tail, _ := strings.Cut(rest, " (run ")
+		prefix, _, _ := strings.Cut(tail, ")")
+		if prefix == "" ||
+			(!strings.HasPrefix(runID, prefix) && !strings.HasPrefix(prefix, runID)) {
+			continue
+		}
+		const started = " round started: "
+		if strings.HasPrefix(event, "jailed ") && strings.Contains(event, started) {
+			n++
+		}
+	}
+	return n
 }
 
 // claimedTranscriptCoT renders the claim-attributed transcript's CoT —

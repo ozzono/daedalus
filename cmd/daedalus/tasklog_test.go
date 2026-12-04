@@ -1591,12 +1591,14 @@ func TestTranscriptCoT(t *testing.T) {
 // round-ownership record, and the transcript dirs under a faked home, an
 // httptest relay for the two capture legs, and a fake frontend for the
 // history fallback. The face renders the execution's OWN material only —
-// the in-flight round's keyed capture or claimed transcript, the idle
-// execution's run-scoped latest capture, claimed transcript, or history —
-// bare text, content or empty: never a foreign pick, never a status line,
-// never a sibling execution's material. Every subtest fakes its own HOME —
-// the transcript dirs hang off it, and a seeded file that outlived its
-// subtest would turn a sibling's bounded window ambiguous.
+// the in-flight round's keyed capture or claimed transcript (the previous
+// CoT — the run-scoped latest capture, then history — standing in through
+// the prefill window the round's own legs miss), the idle execution's
+// run-scoped latest capture, claimed transcript, or history — bare text,
+// content or empty: never a foreign pick, never a status line, never a
+// sibling execution's material. Every subtest fakes its own HOME — the
+// transcript dirs hang off it, and a seeded file that outlived its subtest
+// would turn a sibling's bounded window ambiguous.
 func TestLiveCotSection(t *testing.T) {
 	useDaemonDir(t) // the capture face starts from a daemon-less dir
 	// The log headers carry the 8-char run prefix; the addressed run id is
@@ -1757,19 +1759,32 @@ func TestLiveCotSection(t *testing.T) {
 		}
 	})
 
-	t.Run("an in-flight round with a claim but nothing landed yet is empty", func(t *testing.T) {
+	t.Run("the prefill window shows the previous CoT, the run-scoped latest capture", func(t *testing.T) {
 		fakeAgentHome(t)
 		useTaskLogDir(t)
 		fakeSessionSources(t, noCodexRollout, noOpencodeUpdate)
 		writeTaskLogFile(t, "wf-live-prefill", startedLine("claude", "dev", "abcd1234"))
 		plantClaims(t, "/wt", claimFor("prefill", "claude", "dev", runID, "", base.Add(time.Second)))
 		// The relay serves the run-scoped latest capture — the previous
-		// round's content, exactly what mid-flight must not leak — while
-		// this round's keyed capture is absent and no transcript has
-		// landed since the claim's start: the prefill emptiness stands.
-		root, _ := startRelayStub(t, true)
-		if got := liveCotSectionWith(nil, "wf-live-prefill", runID, root); got != "" {
-			t.Errorf("liveCotSectionWith = %q, want empty until the round's first material lands", got)
+		// round's content — while this round's keyed capture is absent and
+		// no transcript has landed since the claim's start: the previous
+		// CoT stands in instead of blanking.
+		root, queries := startRelayStub(t, true)
+		if got := liveCotSectionWith(nil, "wf-live-prefill", runID, root); got != "idle provider words" {
+			t.Errorf("liveCotSectionWith = %q, want the previous CoT (the run-scoped latest capture) through the prefill window", got)
+		}
+		// The keyed lookup rode the claim's own attribution before the
+		// fallback fired, and the fallback's latest lookup is scoped to
+		// this run.
+		qs := queries()
+		if len(qs) != 2 {
+			t.Fatalf("the capture legs dialed %d times, want the keyed lookup then the latest", len(qs))
+		}
+		if q := qs[0]; q.Get("round") != "prefill" || q.Get("role") != "dev" || q.Get("run") != runID {
+			t.Errorf("keyed capture query = %v, want the claim's own attribution", q)
+		}
+		if q := qs[1]; q.Get("task") != ledgerTaskID("wf-live-prefill") || q.Get("run") != runID {
+			t.Errorf("latest query = %v, want the addressed run's task and run", q)
 		}
 	})
 

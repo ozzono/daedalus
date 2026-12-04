@@ -1280,13 +1280,21 @@ func (s *uiServer) fragRun(w http.ResponseWriter, req *http.Request) {
 }
 
 // uiCot is the run detail's last-CoT box payload — the addressed
-// execution's last CoT, content or empty. Poll arms the box's own refresh
-// on the wrapper: the face is cheap now (two HTTP GETs plus at most one
-// file read — no history walk in the common path), so an open box re-fetches
-// every 5s and the arm is self-replacing; the client holds the fetches
-// while the box is closed (the foot script's beforeRequest veto).
+// execution's last CoT, content or empty, framed with the task-log
+// section grammar (D8): Head is the material's own cotHeader line (the
+// run's round ordinal, the role and agent off the round state and its
+// ownership claim, the run prefix, the claim's start stamp) and Tail the
+// matching last-update line; both empty when the log holds no round of
+// this run — a frame would stamp nothing, and the box stays bare. Poll
+// arms the box's own refresh on the wrapper: the face is cheap now (two
+// HTTP GETs plus at most one file read — no history walk in the common
+// path), so an open box re-fetches every 5s and the arm is self-replacing;
+// the client holds the fetches while the box is closed (the foot script's
+// beforeRequest veto).
 type uiCot struct {
 	Err  string
+	Head string
+	Tail string
 	Body string
 	ID   string
 	Run  string
@@ -1295,10 +1303,14 @@ type uiCot struct {
 
 // fragCot serves the detail page's CoT box with the addressed execution's
 // last-CoT face — the shared state machine liveCotSectionWith renders,
-// content or empty, no round framing. The in-process relay root (the
-// loopback listener this process owns) feeds the capture legs; a Temporal
-// dial that fails leaves the client nil and the history fallback leg
-// skips — the capture and transcript legs still serve the face.
+// content or empty. The in-process relay root (the loopback listener this
+// process owns) feeds the capture legs; a Temporal dial that fails leaves
+// the client nil and the history fallback leg skips — the capture and
+// transcript legs still serve the face. The frame material is the same
+// round state the CLI claim legs read: roundStateFor names the log's
+// newest round of this run, RoundAttributionFor pins its agent, role, and
+// start (the log's newest round-start stamp standing in for a claim that
+// is lost or predates the field).
 func (s *uiServer) fragCot(w http.ResponseWriter, req *http.Request) {
 	id := req.PathValue("id")
 	run := req.PathValue("run")
@@ -1311,12 +1323,37 @@ func (s *uiServer) fragCot(w http.ResponseWriter, req *http.Request) {
 		c = cc
 	}
 	src := fmt.Sprintf("http://127.0.0.1:%d", s.cfg.Metrics.RelayPort)
-	s.render(w, http.StatusOK, "frag_cot", uiCot{
+	out := uiCot{
 		ID:   id,
 		Run:  run,
 		Body: liveCotSectionWith(c, id, run, src),
 		Poll: true,
-	})
+	}
+	if path, err := activities.TaskLogPath(id); err == nil {
+		if data, rerr := os.ReadFile(path); rerr == nil {
+			log := string(data)
+			if name, stage, worktree, _, found := roundStateFor(log, run); found {
+				agent, role, at := name, stage, lastRoundStart(log)
+				if claim, claimed := activities.RoundAttributionFor(worktree, run, name, stage); claimed {
+					if claim.Agent != "" {
+						agent = claim.Agent
+					}
+					if claim.Role != "" {
+						role = claim.Role
+					}
+					if !claim.Started.IsZero() {
+						at = claim.Started
+					}
+				}
+				if role == "" {
+					role = "none" // the attribution key's empty-role naming
+				}
+				out.Head = cotHeader(roundOrdinal(log, run), role, agent, run, at)
+				out.Tail = fmt.Sprintf("=== last update @ %s ===", time.Now().Format("2006-01-02 15:04:05 MST"))
+			}
+		}
+	}
+	s.render(w, http.StatusOK, "frag_cot", out)
 }
 
 func (s *uiServer) runBody(w http.ResponseWriter, req *http.Request, tpl string) {

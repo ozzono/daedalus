@@ -1396,12 +1396,16 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 }
 
 // TestUIRunCotBox pins the run detail's CoT box on the shared last-CoT
-// face: the addressed execution's own last output, bare — content or the
-// armed placeholder — with a sibling execution's history never leaking in,
-// and the box's own poll armed on every response (the face is cheap now:
-// two HTTP GETs plus at most one file read, no history walk in the common
-// path), the client holding its fetches while the box is closed (the foot
-// script's beforeRequest veto, pinned in TestUIPolledPageFaces).
+// face: the addressed execution's own last output — content or the armed
+// placeholder — with a sibling execution's history never leaking in. When
+// the task log holds a round of this run the face is framed with the
+// task-log section grammar (the round's own cotHeader line and the
+// matching last-update line riding outside the scrolling box); a log with
+// no round of this run leaves the box bare. The box's own poll is armed on
+// every response (the face is cheap now: two HTTP GETs plus at most one
+// file read, no history walk in the common path), the client holding its
+// fetches while the box is closed (the foot script's beforeRequest veto,
+// pinned in TestUIPolledPageFaces).
 func TestUIRunCotBox(t *testing.T) {
 	pollAttrs := func(id, run string) string {
 		return `hx-get="/runs/` + id + `/` + run + `/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"`
@@ -1468,7 +1472,7 @@ func TestUIRunCotBox(t *testing.T) {
 		}
 	})
 
-	t.Run("a round in flight renders its claimed transcript live", func(t *testing.T) {
+	t.Run("a round in flight renders its claimed transcript live, framed", func(t *testing.T) {
 		h := newUIHarness(t)
 		useTaskLogDir(t)
 		at := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
@@ -1493,14 +1497,24 @@ func TestUIRunCotBox(t *testing.T) {
 		for _, want := range []string{
 			`<div ` + pollAttrs("wf-live", "run-live") + `>`,
 			"live reasoning",
+			// The frame rides outside the scrolling box: the round's own
+			// cotHeader line off the log's round state and its ownership
+			// claim — the claim's start stamping the header — and the
+			// matching last-update line, plus the live-tail toggle the
+			// foot script's carry rides on.
+			"=== round 1: dev (claude) (run run-live) @ 2026-10-22 09:59:00 UTC ===",
+			`<input type="checkbox" data-ddas="cot" checked class="align-[-1px]"> live tail`,
+			"=== last update @ ",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("the live box lacks %q:\n%s", want, out)
 			}
 		}
-		for _, absent := range []string{"=== round", "in-flight round (", "round in flight ("} {
+		// The framing is the section grammar's own lines — never a
+		// fabricated status face.
+		for _, absent := range []string{"in-flight round (", "round in flight (", "No CoT output"} {
 			if strings.Contains(out, absent) {
-				t.Errorf("the live face must render bare text (%q present):\n%s", absent, out)
+				t.Errorf("the live face must not grow a fabricated frame (%q present):\n%s", absent, out)
 			}
 		}
 	})
@@ -1510,12 +1524,14 @@ func TestUIRunCotBox(t *testing.T) {
 // shells ship them: every polled region gates its poll on a visible tab,
 // the runs region re-renders the moment a filter changes, an active
 // selection vetoes the swap that would destroy it, the CoT box's own poll
-// holds its fetches while its details is closed, the excerpt's scroll
-// offset rides the swap both ways, a failed poll announces itself in the
-// header, and the every-trigger probe is what hides the countdown ring on
-// a page with nothing polling instead of leaving it clamped at zero. The
-// scripts ship inside the shells; these pins hold their decision lines so
-// a template refactor cannot silently drop them.
+// holds its fetches while its details is closed, the long text boxes ride
+// the swap by their live-tail toggle (a live box re-bottoms on the fresh
+// content, a reading box carries its scroll offset and toggle state
+// across), a failed poll announces itself in the header, and the
+// every-trigger probe is what hides the countdown ring on a page with
+// nothing polling instead of leaving it clamped at zero. The scripts ship
+// inside the shells; these pins hold their decision lines so a template
+// refactor cannot silently drop them.
 func TestUIPolledPageFaces(t *testing.T) {
 	h := newUIHarness(t)
 	started := time.Now().Add(-time.Hour)
@@ -1585,13 +1601,19 @@ func TestUIPolledPageFaces(t *testing.T) {
 		}
 	})
 
-	t.Run("the excerpt scroll rides the swap", func(t *testing.T) {
+	t.Run("the data-ddas boxes ride the swap by their live-tail toggle", func(t *testing.T) {
+		// Before the swap every pre[data-ddas] reports its scroll offset and
+		// its toggle's live state, keyed by name; after the swap a live box
+		// re-bottoms onto the fresh content, a reading box gets its offset
+		// back and its unchecked toggle carried across (the fresh markup
+		// resets the toggle to checked, so the pre-swap state restores it).
 		for _, want := range []string{
-			`if(pre)ddScroll=pre.scrollTop;`,
-			`if(pre)pre.scrollTop=ddScroll;`,
+			`ddBox[n]={top:p.scrollTop,live:!i||i.checked};`,
+			`if(s&&!s.live)i.checked=false;`,
+			`p.scrollTop=(!s||i.checked)?p.scrollHeight:s.top;`,
 		} {
 			if !strings.Contains(index, want) {
-				t.Errorf("the page shell lacks the scroll carry's %q:\n%s", want, index)
+				t.Errorf("the page shell lacks the live-tail carry's %q:\n%s", want, index)
 			}
 		}
 	})
