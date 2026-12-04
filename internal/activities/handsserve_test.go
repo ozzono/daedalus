@@ -30,9 +30,12 @@ import (
 //
 //   - stubHandsServeDaemon installs a stubbed `ai-jail` whose body is the
 //     test binary re-exec'd as the daemon (TestHandsServeHelperProcess):
-//     it binds the worktree's socket path, logs every caller frame it
-//     receives to a transport log the test pins, and plays one script per
-//     attached ride. Running it through the real spawn path pins the
+//     it binds the worktree's socket path, logs every caller frame's raw
+//     bytes to a transport log the test pins, and plays one script per
+//     start ride. A start whose request body drifts from hands's pinned
+//     protocol.Request shape — the shipped {round_id, args, stdin}
+//     regression included — draws hands's own checkReq rejection instead
+//     of a scripted ride. Running it through the real spawn path pins the
 //     daemon's jail argv, the pid record, the socket probe, and reuse.
 //   - startFakeServe is an in-process fake for the ride loop alone: no
 //     spawn, no records — dial the socket directly and run
@@ -88,7 +91,7 @@ type handsServeStep struct {
 	SleepMS int             `json:"sleep_ms,omitempty"`
 }
 
-// handsServeRound is one scripted ride: the steps to play for an attach
+// handsServeRound is one scripted ride: the steps to play for a start
 // whose round id carries the entry's leg tag. The tags matter because one
 // test can ride more than one daemon process: a failover leg whose egress
 // grants differ recycles the worktree daemon, and the recycled spawn
@@ -99,7 +102,7 @@ type handsServeRound struct {
 }
 
 // handsServeScript is one daemon-stub playbook: every process spawned
-// from it starts with the entries unconsumed, and each attach consumes
+// from it starts with the entries unconsumed, and each start consumes
 // the first unclaimed entry its round id's longest matching tag names.
 type handsServeScript struct {
 	Rounds []handsServeRound `json:"rounds"`
@@ -115,14 +118,14 @@ func round(steps ...handsServeStep) handsServeRound {
 	return handsServeRound{Steps: steps}
 }
 
-// roundTagged composes one leg-tagged entry: it plays for an attach whose
+// roundTagged composes one leg-tagged entry: it plays for a start whose
 // round id carries the tag ("−fb" failover leg, "−r" evicted-recovery
 // retry), preferred over untagged entries by the longest-suffix match.
 func roundTagged(tag string, steps ...handsServeStep) handsServeRound {
 	return handsServeRound{Tag: tag, Steps: steps}
 }
 
-// pickServeRound selects the entry an attach rides: the unconsumed entry
+// pickServeRound selects the entry a start rides: the unconsumed entry
 // whose tag is the longest suffix of the round id, earliest first.
 func pickServeRound(rounds []handsServeRound, consumed []bool, roundID string) int {
 	best := -1
@@ -170,7 +173,8 @@ func stubHandsServeDaemon(t *testing.T, script handsServeScript) string {
 
 // runHandsServeHelper is the daemon body: bind the socket path derived
 // from the cwd (the spawn sets cmd.Dir to the worktree), log every caller
-// frame, play the script of the n-th attach.
+// frame's raw bytes, play the script of the n-th start, and reject any
+// start whose request body is not hands's pinned protocol.Request shape.
 func runHandsServeHelper(t *testing.T) {
 	data, err := os.ReadFile(os.Getenv(daemonScriptEnv))
 	if err != nil {
@@ -198,11 +202,7 @@ func runHandsServeHelper(t *testing.T) {
 
 	var mu sync.Mutex
 	consumed := make([]bool, len(script.Rounds))
-	logf := func(f handsServeFrame) {
-		line, err := json.Marshal(f)
-		if err != nil {
-			return
-		}
+	logf := func(raw []byte) {
 		mu.Lock()
 		defer mu.Unlock()
 		file, err := os.OpenFile(os.Getenv(daemonTransportEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -210,7 +210,7 @@ func runHandsServeHelper(t *testing.T) {
 			return
 		}
 		defer file.Close()
-		_, _ = file.Write(append(line, '\n'))
+		_, _ = file.Write(append(raw, '\n'))
 	}
 
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -225,14 +225,29 @@ func runHandsServeHelper(t *testing.T) {
 			if err != nil {
 				return
 			}
+			logf(data)
 			var f handsServeFrame
 			if err := json.Unmarshal(data, &f); err != nil {
 				continue
 			}
-			logf(f)
-			if f.Op == "attach" {
+			if f.Op == "start" {
+				// The shape gate (the contract pin's live face): hands
+				// decodes the request as protocol.Request and checkReq
+				// rejects an unpopulated worktree before any round
+				// exists — the shipped {round_id, args, stdin} regression
+				// decodes to exactly that face. The stub replays hands's
+				// message instead of riding a script written for the
+				// wrong wire, so a client regression fails here loudly.
+				if !pinnedStartShape(data) {
+					playServeSteps(conn, ctx, []handsServeStep{serveReject("loop: request.worktree is required").step()})
+					continue
+				}
+				roundID := ""
+				if f.Request != nil {
+					roundID = f.Request.RoundID
+				}
 				mu.Lock()
-				n := pickServeRound(script.Rounds, consumed, f.RoundID)
+				n := pickServeRound(script.Rounds, consumed, roundID)
 				if n >= 0 {
 					consumed[n] = true
 				}
@@ -274,6 +289,36 @@ func playServeSteps(conn *websocket.Conn, ctx context.Context, steps []handsServ
 			time.Sleep(time.Duration(st.SleepMS) * time.Millisecond)
 		}
 	}
+}
+
+// pinnedStartShape reports whether one raw caller frame's request body is
+// hands's protocol.Request decode shape: every key it carries is one of
+// the daemon's seven decoded fields, and `worktree` — the field hands's
+// checkReq rejects an empty value of — is populated. The shipped
+// regression (a start body of {round_id, args, stdin}) fails on both
+// counts: `args` and `stdin` name no decoded field, and no worktree ever
+// arrives.
+func pinnedStartShape(rawFrame []byte) bool {
+	var frame struct {
+		Request map[string]json.RawMessage `json:"request"`
+	}
+	if err := json.Unmarshal(rawFrame, &frame); err != nil || frame.Request == nil {
+		return false
+	}
+	for k := range frame.Request {
+		switch k {
+		case "round_id", "session", "worktree", "prompt", "system", "delivery", "budget":
+		default:
+			return false
+		}
+	}
+	var worktree string
+	if raw, ok := frame.Request["worktree"]; ok {
+		if err := json.Unmarshal(raw, &worktree); err != nil || worktree == "" {
+			return false
+		}
+	}
+	return worktree != ""
 }
 
 // ---- event builders --------------------------------------------------------
@@ -318,10 +363,11 @@ func serveReject(reason string) serveEvent {
 
 // ---- transport log ---------------------------------------------------------
 
-// readServeTransport parses the daemon's transport log: every caller frame
-// it received, in order. The typed round-trip pins handsServeFrame's wire
-// shape — an omitted after_seq stays omitted (the nil pointer), -1 stays
-// -1.
+// readServeTransport parses the daemon's transport log: every caller
+// frame's raw wire bytes, in order, decoded into the typed frame — the
+// raw bytes are what the contract pin asserts key sets against, the typed
+// decode pins handsServeFrame's shape (an omitted after_seq stays omitted
+// — the nil pointer, -1 stays -1).
 func readServeTransport(t *testing.T, log string) []handsServeFrame {
 	t.Helper()
 	data, err := os.ReadFile(log)
@@ -345,6 +391,60 @@ func readServeTransport(t *testing.T, log string) []handsServeFrame {
 	return frames
 }
 
+// serveTransportRawLines parses the daemon's transport log into the raw
+// wire lines — the exact bytes the client put on the socket, untyped, so
+// the contract pin can assert key sets the typed decode would silently
+// drop.
+func serveTransportRawLines(t *testing.T, log string) []json.RawMessage {
+	t.Helper()
+	data, err := os.ReadFile(log)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		t.Fatalf("read transport log %s: %v", log, err)
+	}
+	var lines []json.RawMessage
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		lines = append(lines, json.RawMessage(line))
+	}
+	return lines
+}
+
+// assertNoArgvTransport holds every start frame in a transport log to the
+// serve wire's argv absence: the request body has no channel an argv
+// transport can resurface in — `args` (the invented shape that never
+// spoke a real daemon), `sampler` (ruling D8's dropped knobs) — so the
+// dropped knobs stay visibly off the frames.
+func assertNoArgvTransport(t *testing.T, log string) {
+	t.Helper()
+	sawStart := false
+	for _, line := range serveTransportRawLines(t, log) {
+		var frame struct {
+			Op      string                     `json:"op"`
+			Request map[string]json.RawMessage `json:"request"`
+		}
+		if err := json.Unmarshal(line, &frame); err != nil {
+			t.Fatalf("decode transport line %s: %v", line, err)
+		}
+		if frame.Op != "start" {
+			continue
+		}
+		sawStart = true
+		for _, drifted := range []string{"args", "sampler"} {
+			if _, ok := frame.Request[drifted]; ok {
+				t.Errorf("start request carries %q — the serve wire has no argv transport", drifted)
+			}
+		}
+	}
+	if !sawStart {
+		t.Fatal("transport log holds no start frame")
+	}
+}
+
 // waitForTransportFrames polls the transport log until it holds n frames —
 // the deterministic barrier for a cancel that must land mid-ride (after
 // the handshake is on the daemon's side, while the ride waits in select).
@@ -366,12 +466,12 @@ func waitForTransportFrames(t *testing.T, log string, n int) []handsServeFrame {
 
 // fakeServeDaemon serves the pinned wire shapes in-process for the ride
 // loop's tests: no spawn, no pid record — the test dials the socket and
-// rides scripted frames. Attached closes the first time a ride's attach
+// rides scripted frames. started closes the first time a ride's start
 // frame lands on the daemon side, so a test can cancel while the ride
 // waits in select.
 type fakeServeDaemon struct {
 	socket   string
-	attached chan struct{}
+	started  chan struct{}
 	once     sync.Once
 	mu       sync.Mutex
 	consumed []bool
@@ -389,7 +489,7 @@ func startFakeServe(t *testing.T, script ...[]handsServeStep) *fakeServeDaemon {
 	for _, steps := range script {
 		rounds = append(rounds, handsServeRound{Steps: steps})
 	}
-	d := &fakeServeDaemon{socket: socket, attached: make(chan struct{}), script: rounds, consumed: make([]bool, len(rounds))}
+	d := &fakeServeDaemon{socket: socket, started: make(chan struct{}), script: rounds, consumed: make([]bool, len(rounds))}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -406,10 +506,14 @@ func startFakeServe(t *testing.T, script ...[]handsServeStep) *fakeServeDaemon {
 			if err := json.Unmarshal(data, &f); err != nil {
 				continue
 			}
-			if f.Op == "attach" {
-				d.once.Do(func() { close(d.attached) })
+			if f.Op == "start" {
+				d.once.Do(func() { close(d.started) })
+				roundID := ""
+				if f.Request != nil {
+					roundID = f.Request.RoundID
+				}
 				d.mu.Lock()
-				n := pickServeRound(d.script, d.consumed, f.RoundID)
+				n := pickServeRound(d.script, d.consumed, roundID)
 				if n >= 0 {
 					d.consumed[n] = true
 				}
@@ -895,10 +999,11 @@ func TestEnsureHandsServeDaemon(t *testing.T) {
 // ---- rideHandsServeRound ---------------------------------------------------
 
 // rideScript drives one ride against the in-process fake: dial, send the
-// pinned start+attach handshake, and run rideHandsServeRound to its
-// outcome. Returns the outcome beside everything it folds: the events, the
-// body, the recorded session, the watcher's claims, and the watcher's
-// worktree (where its mirrors land).
+// pinned start frame (hands's protocol.Request shape — the client sends
+// no attach beside it), and run rideHandsServeRound to its outcome.
+// Returns the outcome beside everything it folds: the events, the body,
+// the recorded session, the watcher's claims, and the watcher's worktree
+// (where its mirrors land).
 func rideScript(t *testing.T, roundID string, script []handsServeStep) (
 	handsServeRideResult, []handsEvent, *strings.Builder, string, []string, string,
 ) {
@@ -911,18 +1016,16 @@ func rideScript(t *testing.T, roundID string, script []handsServeStep) (
 	t.Cleanup(c.close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := c.send(ctx, handsServeFrame{V: 1, Op: "start", Request: &handsServeRequest{RoundID: roundID, Args: []string{"round"}, Stdin: "the prompt"}}); err != nil {
+	watcherTree := t.TempDir()
+	if err := c.send(ctx, handsServeFrame{V: 1, Op: "start", Request: &handsServeRequest{
+		RoundID: roundID, Worktree: watcherTree, Prompt: "the prompt",
+	}}); err != nil {
 		t.Fatalf("send start: %v", err)
-	}
-	after := -1
-	if err := c.send(ctx, handsServeFrame{V: 1, Op: "attach", RoundID: roundID, AfterSeq: &after}); err != nil {
-		t.Fatalf("send attach: %v", err)
 	}
 	events := &[]handsEvent{}
 	var body strings.Builder
 	session := ""
 	var claims []string
-	watcherTree := t.TempDir()
 	watcher := &handsCotWatcher{
 		worktree: watcherTree,
 		claim:    func(id string) { claims = append(claims, id) },
@@ -990,10 +1093,6 @@ func TestRideHandsServeRoundDetached(t *testing.T) {
 	if err := c.send(ctx, handsServeFrame{V: 1, Op: "start", Request: &handsServeRequest{RoundID: "r-detach"}}); err != nil {
 		t.Fatalf("send start: %v", err)
 	}
-	after := -1
-	if err := c.send(ctx, handsServeFrame{V: 1, Op: "attach", RoundID: "r-detach", AfterSeq: &after}); err != nil {
-		t.Fatalf("send attach: %v", err)
-	}
 	events := &[]handsEvent{}
 	var body strings.Builder
 	session := ""
@@ -1003,9 +1102,9 @@ func TestRideHandsServeRoundDetached(t *testing.T) {
 		done <- rideHandsServeRound(ctx, c, "", t.TempDir(), &handsCotWatcher{worktree: t.TempDir()}, events, &body, &session)
 	}()
 	select {
-	case <-d.attached:
+	case <-d.started:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the daemon never saw the attach")
+		t.Fatal("the daemon never saw the start")
 	}
 	cancel()
 	select {
@@ -1049,12 +1148,11 @@ func TestRideHandsServeRoundLost(t *testing.T) {
 // not this ride's outcome), shutting-down is the caller-level retry, an
 // unrecognized reject fails loudly with its reason, a seq -1 frame that is
 // not a reject shape at all is ignored outright (the ride lives on to the
-// real frames), the duplicate round id is adoption (the attach's replay
-// rides the existing round to its terminal), and the "already attached"
-// refusal is the fresh round's auto-attach face — a successful start
-// attaches the starting connection itself, so the attach sent beside the
-// start is always refused with exactly the state it wanted, and the ride
-// lives past it.
+// real frames), the duplicate round id is adoption (the start's own
+// auto-attach replay rides the existing round to its terminal), and the
+// "already attached" refusal — a face the client's no-attach start should
+// never draw, but hands types it — never fails a ride: the connection is
+// already riding, exactly the state wanted, and the ride lives past it.
 func TestRideHandsServeRoundRejects(t *testing.T) {
 	t.Run("evicted keeps the abandon out of the fold", func(t *testing.T) {
 		ride, events, _, _, _, _ := rideScript(t, "r-evict", []handsServeStep{
@@ -1121,12 +1219,13 @@ func TestRideHandsServeRoundRejects(t *testing.T) {
 		}
 	})
 
-	t.Run("already attached refusal is the fresh round's auto-attach face", func(t *testing.T) {
-		// A fresh round's start attaches the starting connection itself
-		// (hands serve §5.1), so the attach sent beside the start always
-		// draws the refusal — the connection is already riding, exactly
-		// the state the attach wanted. The ride must live past it and
-		// reach the round's own terminal.
+	t.Run("already attached refusal never fails the ride", func(t *testing.T) {
+		// The client sends no attach beside the start (the start
+		// auto-attaches the starting connection, hands serve §5.1), so
+		// this face should never arrive — but hands types the second
+		// attach on one connection, and a daemon that sends it names a
+		// connection already riding, exactly the state wanted. The ride
+		// must live past it and reach the round's own terminal.
 		ride, events, _, session, _, _ := rideScript(t, "r-auto", []handsServeStep{
 			serveReject("serve: already attached to round r-auto").step(),
 			serveStarted(0, "sess-auto").step(),
@@ -1169,7 +1268,7 @@ func TestHandsRoundDetachesOnCallerCancel(t *testing.T) {
 		_, err := RunJailedAgentActivity(ctx, AgentRunInput{WorktreePath: wt, Prompt: "plan the work"})
 		done <- err
 	}()
-	waitForTransportFrames(t, transport, 2) // start + attach are on the daemon's side
+	waitForTransportFrames(t, transport, 1) // the start frame is on the daemon's side
 	cancel()
 	select {
 	case err := <-done:
@@ -1228,21 +1327,21 @@ func TestHandsRoundEvictedRecoversFresh(t *testing.T) {
 		t.Errorf("res.SessionID = %q, want the retry's session", res.SessionID)
 	}
 	frames := readServeTransport(t, transport)
-	if len(frames) != 5 {
-		t.Fatalf("transport holds %d frames, want start+attach, cancel, start+attach", len(frames))
+	if len(frames) != 3 {
+		t.Fatalf("transport holds %d frames, want start, cancel, start", len(frames))
 	}
 	base := frames[0].Request.RoundID
-	if frames[0].Op != "start" || frames[1].Op != "attach" {
-		t.Errorf("first handshake = %s/%s, want start/attach", frames[0].Op, frames[1].Op)
+	if frames[0].Op != "start" {
+		t.Errorf("first frame = %s, want the round's start", frames[0].Op)
 	}
-	if frames[2].Op != "cancel" || frames[2].RoundID != base {
-		t.Errorf("evicted branch frame = %s (round %q), want the abandoned round cancelled first", frames[2].Op, frames[2].RoundID)
+	if frames[1].Op != "cancel" || frames[1].RoundID != base {
+		t.Errorf("evicted branch frame = %s (round %q), want the abandoned round cancelled first", frames[1].Op, frames[1].RoundID)
 	}
-	if frames[3].Op != "start" || frames[3].Request == nil || frames[3].Request.RoundID != base+"-r" {
-		t.Errorf("retry start = %s (round %v), want the -r-suffixed fresh round", frames[3].Op, frames[3].Request)
+	if frames[2].Op != "start" || frames[2].Request == nil || frames[2].Request.RoundID != base+"-r" {
+		t.Errorf("retry start = %s (round %v), want the -r-suffixed fresh round", frames[2].Op, frames[2].Request)
 	}
-	if frames[4].Op != "attach" {
-		t.Errorf("retry handshake = %s, want attach", frames[4].Op)
+	if frames[2].Request.Session != "" {
+		t.Errorf("retry session = %q, want empty — the round died before its started frame, no conversation to resume", frames[2].Request.Session)
 	}
 }
 
@@ -1280,15 +1379,257 @@ func TestHandsRoundShutdownRetriesOnTheSameDaemon(t *testing.T) {
 		t.Errorf("ai-jail called %d times, want 1 — the shutdown retry re-ensures onto the still-answering daemon, it never respawns", len(calls))
 	}
 	frames := readServeTransport(t, transport)
-	if len(frames) != 4 {
-		t.Fatalf("transport holds %d frames, want two start/attach handshakes", len(frames))
+	if len(frames) != 2 {
+		t.Fatalf("transport holds %d frames, want two start frames", len(frames))
 	}
-	if frames[0].Op != "start" || frames[2].Op != "start" {
-		t.Errorf("handshakes = %s,%s,%s,%s, want start/attach/start/attach", frames[0].Op, frames[1].Op, frames[2].Op, frames[3].Op)
+	if frames[0].Op != "start" || frames[1].Op != "start" {
+		t.Errorf("frames = %s,%s, want start/start", frames[0].Op, frames[1].Op)
 	}
 	// No session was on record when the reject landed, so the retry is a
 	// fresh round under the same id, not a resume.
-	if frames[2].Request.RoundID != frames[0].Request.RoundID {
-		t.Errorf("retry round id = %q, want the same base id (nothing to resume)", frames[2].Request.RoundID)
+	if frames[1].Request.RoundID != frames[0].Request.RoundID {
+		t.Errorf("retry round id = %q, want the same base id (nothing to resume)", frames[1].Request.RoundID)
 	}
+}
+
+// ---- the start-frame contract pin -------------------------------------------
+
+// serveStartFrame returns the one start frame's raw wire line from a
+// transport log — the exact bytes the client composed, before any typed
+// decode could drop a drifted field.
+func serveStartFrame(t *testing.T, log string) json.RawMessage {
+	t.Helper()
+	var starts []json.RawMessage
+	for _, line := range serveTransportRawLines(t, log) {
+		var f struct {
+			Op string `json:"op"`
+		}
+		if err := json.Unmarshal(line, &f); err != nil {
+			t.Fatalf("decode transport line %s: %v", line, err)
+		}
+		if f.Op == "start" {
+			starts = append(starts, line)
+		}
+	}
+	if len(starts) != 1 {
+		t.Fatalf("transport holds %d start frames, want the one fresh round's", len(starts))
+	}
+	return starts[0]
+}
+
+// assertProtocolRequestPin holds one raw start frame to hands's recorded
+// wire contract: a strict decode (unknown fields refuse — the shipped
+// {round_id, args, stdin} regression's exact face), every present key one
+// of the daemon's seven decoded fields with the always-on six present,
+// worktree and prompt populated (the field whose emptiness killed every
+// serve round before the fix), and the delivery contract byte-identical
+// to hands's cliDelivery().
+func assertProtocolRequestPin(t *testing.T, start json.RawMessage, wantWorktree, wantPrompt string) handsServeFrame {
+	t.Helper()
+
+	// The strict decode: hands decodes the request as protocol.Request;
+	// any field it does not know (args, stdin, anything invented later)
+	// decodes empty daemon-side and dies in checkReq — so the pin refuses
+	// it client-side instead of shipping it.
+	dec := json.NewDecoder(bytes.NewReader(start))
+	dec.DisallowUnknownFields()
+	var f handsServeFrame
+	if err := dec.Decode(&f); err != nil {
+		t.Fatalf("strict decode of the start frame %s: %v — the request body drifted from hands's protocol.Request", start, err)
+	}
+
+	var frame struct {
+		Request json.RawMessage `json:"request"`
+	}
+	if err := json.Unmarshal(start, &frame); err != nil {
+		t.Fatalf("decode start frame %s: %v", start, err)
+	}
+	if len(frame.Request) == 0 {
+		t.Fatalf("start frame %s carries no request body", start)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(frame.Request, &keys); err != nil {
+		t.Fatalf("decode request body %s: %v", frame.Request, err)
+	}
+	for _, drifted := range []string{"args", "stdin"} {
+		if _, ok := keys[drifted]; ok {
+			t.Errorf("start request carries %q — the invented argv transport that never spoke a real hands daemon", drifted)
+		}
+	}
+	pinned := map[string]bool{
+		"round_id": true, "session": true, "worktree": true, "prompt": true,
+		"system": true, "delivery": true, "budget": true,
+	}
+	for k := range keys {
+		if !pinned[k] {
+			t.Errorf("start request key %q is outside hands's protocol.Request key set", k)
+		}
+	}
+	for k, what := range map[string]string{
+		"round_id": "the id attach/cancel address",
+		"session":  "empty means a fresh conversation",
+		"worktree": "the field whose emptiness killed every serve round",
+		"prompt":   "hands owns no task prompts",
+		"delivery": "the closing tool contract",
+		"budget":   "the opt-in token cap (zero = unlimited)",
+	} {
+		if _, ok := keys[k]; !ok {
+			t.Errorf("start request lacks %q (%s)", k, what)
+		}
+	}
+
+	if f.Request == nil {
+		t.Fatalf("start frame %s typed-decoded to no request", start)
+	}
+	var req struct {
+		RoundID  string `json:"round_id"`
+		Session  string `json:"session"`
+		Worktree string `json:"worktree"`
+		Prompt   string `json:"prompt"`
+		Delivery struct {
+			Name   string          `json:"name"`
+			Schema json.RawMessage `json:"schema"`
+		} `json:"delivery"`
+		Budget struct {
+			MaxTokens int64 `json:"max_tokens"`
+		} `json:"budget"`
+	}
+	if err := json.Unmarshal(frame.Request, &req); err != nil {
+		t.Fatalf("decode request body: %v", err)
+	}
+	if req.Worktree != wantWorktree {
+		t.Errorf("start worktree = %q, want the round's worktree %q populated", req.Worktree, wantWorktree)
+	}
+	if req.Prompt != wantPrompt {
+		t.Errorf("start prompt = %q, want the round's prompt %q populated", req.Prompt, wantPrompt)
+	}
+	if req.Delivery.Name != "deliver" {
+		t.Errorf("start delivery.name = %q, want hands's one-shot deliver tool", req.Delivery.Name)
+	}
+	var wantSchema = json.RawMessage(`{
+  "type": "object",
+  "required": ["summary"],
+  "properties": {
+    "summary": {"type": "string", "description": "What this round did and found, for the caller."},
+    "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Worktree-relative paths this round created or edited."},
+    "content": {"type": "string", "description": "The full deliverable this round produced, verbatim — the plan, the parsed output, the artifact text. Omit only when the round produced no deliverable beyond its work."}
+  }
+}`)
+	// The wire compacts RawMessage values on marshal — hands's decoder
+	// sees the compacted bytes, so the pin compares against the recorded
+	// literal compacted the same way (content-exact, whitespace-free).
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, wantSchema); err != nil {
+		t.Fatalf("compact the recorded schema: %v", err)
+	}
+	if !bytes.Equal(req.Delivery.Schema, compacted.Bytes()) {
+		t.Errorf("start delivery.schema drifted from hands's cliDelivery() bytes:\n got %s\nwant %s", req.Delivery.Schema, compacted.String())
+	}
+	if req.Budget.MaxTokens != 0 {
+		t.Errorf("start budget.max_tokens = %d, want 0 — the one-shot path set no cap", req.Budget.MaxTokens)
+	}
+	return f
+}
+
+// TestHandsServeStartFrameContract is the regression pin for the shipped
+// wire drift: daedalus's serve client once composed a start body of its
+// own invention ({round_id, args, stdin}), hands decoded the same field
+// as protocol.Request, and every serve round died on "loop:
+// request.worktree is required" before any model call. Both sides of the
+// old test boundary shared the wrong struct, so no test ever crossed a
+// real wire. This pin reads the raw bytes the client puts on the socket
+// and holds them to hands's recorded shapes (task record D6): a fresh
+// round sends the seven-field request with worktree and prompt populated,
+// a resume round carries the conversation in `session` — never in an argv
+// transport — and the stubbed daemon rejects any start whose body is not
+// the pinned shape, so the shipped composition fails loudly instead of
+// riding a script written for the wrong wire.
+func TestHandsServeStartFrameContract(t *testing.T) {
+	t.Run("a fresh round's start speaks protocol.Request", func(t *testing.T) {
+		handsNoDeliveryRoundEnv(t)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "sess-pin-fresh").step(),
+			serveDelivered(1, "delivered on the pinned shape").step(),
+		)))
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		start := serveStartFrame(t, transport)
+		f := assertProtocolRequestPin(t, start, wt, "plan the work")
+		if f.V != 1 || f.Request.RoundID != fmt.Sprintf("hands-%d", os.Getpid()) {
+			t.Errorf("start frame = v%d round %q, want a v1 frame with the synthetic process-stable id", f.V, f.Request.RoundID)
+		}
+		if f.Request.Session != "" {
+			t.Errorf("fresh start session = %q, want empty (a fresh conversation)", f.Request.Session)
+		}
+	})
+
+	t.Run("a resume round carries the conversation in session", func(t *testing.T) {
+		handsNoDeliveryRoundEnv(t)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		// The evicted branch settles the store before resuming: the
+		// staleness seam shells `hands export` for the session — a stub
+		// keeps the settle wait instant and off the real store.
+		stubBin(t, "hands", "exit 0")
+		// The evicted round's recovery is the resume mapping's ride: the
+		// abandoned round reached its started frame, so the retry resumes
+		// its conversation — in the request's session field, not in any
+		// precomposed argv.
+		transport := stubHandsServeDaemon(t, handsServeScriptOf(
+			round(
+				serveStarted(0, "sess-pin-resume").step(),
+				serveReject("no such round: evicted from the store").step(),
+			),
+			roundTagged("-r",
+				serveStarted(0, "sess-pin-resume-2").step(),
+				serveDelivered(1, "delivered on the resume").step(),
+			),
+		))
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+		}); err != nil {
+			t.Fatalf("round after eviction: %v", err)
+		}
+
+		var starts []json.RawMessage
+		for _, line := range serveTransportRawLines(t, transport) {
+			var f struct {
+				Op string `json:"op"`
+			}
+			if err := json.Unmarshal(line, &f); err != nil {
+				t.Fatalf("decode transport line %s: %v", line, err)
+			}
+			if f.Op == "start" {
+				starts = append(starts, line)
+			}
+		}
+		if len(starts) != 2 {
+			t.Fatalf("transport holds %d start frames, want the abandoned round and its resume", len(starts))
+		}
+		var ids struct {
+			Request struct {
+				RoundID string `json:"round_id"`
+			} `json:"request"`
+		}
+		if err := json.Unmarshal(starts[0], &ids); err != nil {
+			t.Fatalf("decode first start: %v", err)
+		}
+		f := assertProtocolRequestPin(t, starts[1], wt, "plan the work")
+		if f.Request.RoundID != ids.Request.RoundID+"-r" {
+			t.Errorf("resume round id = %q, want %q (the abandoned round's id suffixed -r)", f.Request.RoundID, ids.Request.RoundID+"-r")
+		}
+		if f.Request.Session != "sess-pin-resume" {
+			t.Errorf("resume session = %q, want the abandoned round's conversation sess-pin-resume", f.Request.Session)
+		}
+	})
 }

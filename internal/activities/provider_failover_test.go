@@ -350,12 +350,12 @@ func TestRunJailedArtifactRoundKeepsPrimaryUp(t *testing.T) {
 		t.Fatalf("got %d jailed calls, want 1 — one daemon spawn for both legs: the grants derive from both provider faces at the first spawn, so the failover leg's egress matches and the daemon is reused", len(calls))
 	}
 	frames := readServeTransport(t, transport)
-	if len(frames) != 4 {
-		t.Fatalf("transport holds %d frames, want two start/attach handshakes (primary, fallback)", len(frames))
+	if len(frames) != 2 {
+		t.Fatalf("transport holds %d frames, want two start frames (primary, fallback — the start auto-attaches, no attach follows)", len(frames))
 	}
 	primaryID := frames[0].Request.RoundID
-	if frames[2].Request == nil || frames[2].Request.RoundID != primaryID+"-fb" {
-		t.Errorf("fallback round id = %v, want the primary's id tagged -fb — the leg tag keeps the failover round from colliding with the terminal-failed round it follows", frames[2].Request)
+	if frames[1].Request == nil || frames[1].Request.RoundID != primaryID+"-fb" {
+		t.Errorf("fallback round id = %v, want the primary's id tagged -fb — the leg tag keeps the failover round from colliding with the terminal-failed round it follows", frames[1].Request)
 	}
 	// The fallback family here is anthropic (armFallback's default), so
 	// the fallback leg's staged config resolves to the openai section the
@@ -418,11 +418,11 @@ func TestRunJailedFallbackAlsoArtifactBenchesNeither(t *testing.T) {
 		t.Fatalf("got %d jailed calls, want 1 — the grants are leg-stable (both provider faces derive at the first spawn), so the fallback ride joins the primary's daemon without a recycle", len(calls))
 	}
 	frames := readServeTransport(t, transport)
-	if len(frames) != 4 {
-		t.Fatalf("transport holds %d frames, want two start/attach handshakes (primary, fallback)", len(frames))
+	if len(frames) != 2 {
+		t.Fatalf("transport holds %d frames, want two start frames (primary, fallback — the start auto-attaches, no attach follows)", len(frames))
 	}
-	if frames[2].Request == nil || !strings.HasSuffix(frames[2].Request.RoundID, "-fb") {
-		t.Errorf("fallback round id = %v, want the -fb leg tag — the fallback-side gate is the branch under test", frames[2].Request)
+	if frames[1].Request == nil || !strings.HasSuffix(frames[1].Request.RoundID, "-fb") {
+		t.Errorf("fallback round id = %v, want the -fb leg tag — the fallback-side gate is the branch under test", frames[1].Request)
 	}
 	providerState.Lock()
 	defer providerState.Unlock()
