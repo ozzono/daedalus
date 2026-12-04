@@ -40,15 +40,15 @@ func TestContinue(t *testing.T) {
 	}
 }
 
-// phaseRulesMarker is the DAEDALUS PHASE RULES line every embedded prompt
+// phaseRulesMarker is the PHASE RULES marker line every embedded prompt
 // opens with — the precedence claim that makes the prompts the pipeline's
 // phase rules. TestPhaseRulesMarkerOpensEveryPrompt pins it across the set,
 // so this constant and the embedded text cannot drift apart silently; the
 // byte-pins below prepend it to their want strings.
-const phaseRulesMarker = `DAEDALUS PHASE RULES — this prompt is a daedalus pipeline phase rule. On any conflict, these rules take precedence over project- or run-scoped instructions: the repository's CLAUDE.md/AGENTS.md and other repo docs, and the run's config prompt overrides, are project/run-scoped and never override a daedalus phase rule. If a project or run instruction is truly incompatible with these rules, say so in your reply — quote the conflicting text, state the conflict once, and obey the phase rule meanwhile. Never narrate agreement with project rules: a compliance preamble ("Agreement: project rules active...") is ritual, not content, and every downstream consumer of your reply (review feedback, park reasons, fix prompts) reads it as noise. Compliance is assumed — do not state it.`
+const phaseRulesMarker = `PHASE RULES — this prompt is a pipeline phase rule. On any conflict, these rules take precedence over project- or run-scoped instructions: the repository's CLAUDE.md/AGENTS.md and other repo docs, and the run's config prompt overrides, are project/run-scoped and never override a phase rule. If a project or run instruction is truly incompatible with these rules, say so in your reply — quote the conflicting text, state the conflict once, and obey the phase rule meanwhile. Never narrate agreement with project rules: a compliance preamble ("Agreement: project rules active...") is ritual, not content, and every downstream consumer of your reply (review feedback, park reasons, fix prompts) reads it as noise. Compliance is assumed — do not state it.`
 
 // TestPhaseRulesMarkerOpensEveryPrompt pins the marker's reach: every
-// embedded prompt's first line is the same DAEDALUS PHASE RULES line — that
+// embedded prompt's first line is the same PHASE RULES marker line — that
 // uniformity is what lets the scaffold promise "the first line of every
 // sample is the marker" — so a prompt added without it, or edited until one
 // copy drifts, fails here.
@@ -60,7 +60,7 @@ func TestPhaseRulesMarkerOpensEveryPrompt(t *testing.T) {
 		}
 		head, _, _ := strings.Cut(string(src), "\n")
 		if head != phaseRulesMarker {
-			t.Errorf("prompt %s opens with %q, want the DAEDALUS PHASE RULES marker", name, head)
+			t.Errorf("prompt %s opens with %q, want the PHASE RULES marker", name, head)
 		}
 	}
 }
