@@ -127,7 +127,9 @@ func runWorker(cfg config.Config, workerType string) error {
 	// this package's export sites name scrub-list members by literal
 	// value (the managed-wires export's convention); the scrub-list scan
 	// resolves them against config.AllWorkerEnvVars.
+	dashDecisionOff := false
 	if vr, ok := decisionManagedOverride(cfg); ok {
+		dashDecisionOff = vr.URL == "" || vr.Model == ""
 		if vr.URL != "" {
 			if err := os.Setenv("DAEDALUS_VERDICT_REPAIR_URL", vr.URL); err != nil {
 				return fmt.Errorf("set %s: %w", config.VerdictRepairURLEnv, err)
@@ -149,6 +151,20 @@ func runWorker(cfg config.Config, workerType string) error {
 		} else if err := os.Unsetenv(config.VerdictRepairKeyEnv); err != nil {
 			return fmt.Errorf("unset %s: %w", config.VerdictRepairKeyEnv, err)
 		}
+	}
+	// The verdict-repair layer's armed state, stated once at boot: the env
+	// above is exported here and never re-read — no hot-reload — so a
+	// config edit after this process started is invisible until restart.
+	// The line is what makes that state (and the reason it stayed off)
+	// diagnosable in the worker log instead of surfacing as an
+	// undiagnosable marker-less park. Values only — the key never rides a
+	// log line, the same scrub contract the exports above answer to.
+	if url, model := os.Getenv(config.VerdictRepairURLEnv), os.Getenv(config.VerdictRepairModelEnv); url != "" && model != "" {
+		fmt.Printf("worker boot: verdict repair armed (url %s, model %s)\n", url, model)
+	} else if dashDecisionOff {
+		fmt.Printf("worker boot: verdict repair off — overridden unset by the dash Decision API entry\n")
+	} else {
+		fmt.Printf("worker boot: verdict repair off — not configured in config\n")
 	}
 	// The jailed agent selection travels the same channel: activities read
 	// DAEDALUS_AGENT when building the ai-jail command line.

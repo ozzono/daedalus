@@ -1303,7 +1303,8 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		if got := agents.inputs[1].Role; got != activities.RolePlanner {
 			t.Errorf("re-plan Role = %v, want %v (the re-plan rides the planner stage's role and conversation)", got, activities.RolePlanner)
 		}
-		planPrompt, err := template.SlimPlan("implement the feature")
+		t.Setenv(config.BugDirEnv, "")
+		planPrompt, err := template.SlimPlan("implement the feature", "")
 		if err != nil {
 			t.Fatalf("build SlimPlan: %v", err)
 		}

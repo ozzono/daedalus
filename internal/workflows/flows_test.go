@@ -95,6 +95,9 @@ func (r *reproGateRecorder) record() {
 // through the write-scope gate to finalize, and the flow-scoped input
 // namespaces every derived name (branch, worktree path) under the flow.
 func TestInvestigateWorkflowHappyPath(t *testing.T) {
+	// The expected prompt below pins the no-bug-dir rendering; a worker host
+	// with bug_filing enabled exports DAEDALUS_BUG_DIR into this process.
+	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
 
 	var created activities.WorktreeInput
@@ -136,7 +139,7 @@ func TestInvestigateWorkflowHappyPath(t *testing.T) {
 	if len(rec.inputs) != 1 {
 		t.Fatalf("agent ran %d times, want 1 (investigate)", len(rec.inputs))
 	}
-	want, err := template.Investigate("implement the feature")
+	want, err := template.Investigate("implement the feature", "")
 	if err != nil {
 		t.Fatalf("build expected investigate prompt: %v", err)
 	}
@@ -675,6 +678,9 @@ func TestTestOnlyWorkflowRedStreakCapParks(t *testing.T) {
 // structure), both the red logs and the comments travel in the fix prompt,
 // and approval leads through the frozen-path gate to finalize.
 func TestRefactorWorkflowLoop(t *testing.T) {
+	// The expected prompt below pins the no-bug-dir rendering; a worker host
+	// with bug_filing enabled exports DAEDALUS_BUG_DIR into this process.
+	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
@@ -712,7 +718,7 @@ func TestRefactorWorkflowLoop(t *testing.T) {
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (refactor, refactor-fix)", len(rec.inputs))
 	}
-	want, err := template.Refactor("implement the feature")
+	want, err := template.Refactor("implement the feature", "")
 	if err != nil {
 		t.Fatalf("build expected refactor prompt: %v", err)
 	}
@@ -755,6 +761,9 @@ func TestRefactorWorkflowLoop(t *testing.T) {
 // repro (gate reproduced) reaches the reviewer in the repro framing, then
 // finalize without a write-scope gate (the flow has no path policy).
 func TestBugFixWorkflowReproGateLoops(t *testing.T) {
+	// The expected prompt below pins the no-bug-dir rendering; a worker host
+	// with bug_filing enabled exports DAEDALUS_BUG_DIR into this process.
+	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
@@ -786,7 +795,7 @@ func TestBugFixWorkflowReproGateLoops(t *testing.T) {
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (bug-fix, fix after the gate refusal)", len(rec.inputs))
 	}
-	want, err := template.BugFix("implement the feature")
+	want, err := template.BugFix("implement the feature", "")
 	if err != nil {
 		t.Fatalf("build expected bug-fix prompt: %v", err)
 	}
@@ -1430,7 +1439,7 @@ func TestDevOnlyWorkflowJailTaskThreaded(t *testing.T) {
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (implement, implement-fix)", len(rec.inputs))
 	}
-	wantFix, err := template.ImplementFix("duplicate grant entry", template.Jail{Touches: true})
+	wantFix, err := template.ImplementFix("duplicate grant entry", "", template.Jail{Touches: true})
 	if err != nil {
 		t.Fatalf("build expected fix prompt: %v", err)
 	}
@@ -1493,7 +1502,7 @@ func TestFeatureDevWorkflowJailTaskThreaded(t *testing.T) {
 	if len(rec.inputs) != 3 {
 		t.Fatalf("agent ran %d times, want 3 (implement, tests, implement-fix)", len(rec.inputs))
 	}
-	wantFix, err := template.ImplementFix("duplicate grant entry", template.Jail{Touches: true})
+	wantFix, err := template.ImplementFix("duplicate grant entry", "", template.Jail{Touches: true})
 	if err != nil {
 		t.Fatalf("build expected fix prompt: %v", err)
 	}

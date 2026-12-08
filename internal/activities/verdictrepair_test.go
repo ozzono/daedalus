@@ -224,6 +224,11 @@ func TestRepairReviewVerdictPromotes(t *testing.T) {
 			if out.Approved != tc.wantApproved {
 				t.Errorf("Approved = %v, want %v (confidence %v vs the 0.9 promotion threshold)", out.Approved, tc.wantApproved, tc.wantConf)
 			}
+			// A classified round carries no repair state: the field names
+			// only the rounds the repair could not classify.
+			if out.RepairState != "" {
+				t.Errorf("RepairState = %q, want empty on a classified round", out.RepairState)
+			}
 		})
 	}
 
@@ -246,10 +251,13 @@ func TestRepairReviewVerdictPromotes(t *testing.T) {
 
 // TestRepairReviewVerdictFailOpen pins the layer's contract on every
 // failure: an unconfigured, budget-starved, unreachable, erroring,
-// garbage-answering endpoint returns the result untouched — the
-// pre-repair behavior byte for byte (changes-requested, no annotation),
-// so the marker-less strike budget stays the layer's only retry policy.
-// On the systemone wire the answer is a scored choice, so garbage is any
+// garbage-answering endpoint returns the result with its routing untouched
+// — the pre-repair behavior byte for byte (changes-requested, no
+// annotation), so the marker-less strike budget stays the layer's only
+// retry policy — plus exactly one observability field: the typed
+// RepairState naming why no classification exists, "off" when the layer
+// was never armed and "failed" when it was armed but failed open. On the
+// systemone wire the answer is a scored choice, so garbage is any
 // body the answers decode cannot stomach, a missing or unknown choice
 // (the choice is exact-matched against the parser's marker set — never
 // normalized), or a confidence off the [0,1] scale.
@@ -277,8 +285,12 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 
 			out := repairReviewVerdict(context.Background(), in)
 
-			if out != in {
-				t.Errorf("result = %+v, want it untouched by the failed repair", out)
+			// Armed but failed open: the routing stays the pre-repair
+			// behavior, and the state names the failure.
+			want := in
+			want.RepairState = "failed"
+			if out != want {
+				t.Errorf("result = %+v, want it untouched by the failed repair but carrying RepairState %q", out, want.RepairState)
 			}
 			if cs.count() != 1 {
 				t.Fatalf("decision endpoint dialed %d times, want exactly one classify attempt", cs.count())
@@ -291,8 +303,11 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		t.Setenv(config.VerdictRepairModelEnv, "")
 		t.Setenv(config.VerdictRepairKeyEnv, "")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched with the layer off", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "off"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched with the layer off but carrying RepairState %q", out, want.RepairState)
 		}
 	})
 
@@ -300,8 +315,11 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		t.Setenv(config.VerdictRepairURLEnv, "http://127.0.0.1:1/v1")
 		t.Setenv(config.VerdictRepairModelEnv, "")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched with the model unset", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "off"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched with the model unset but carrying RepairState %q", out, want.RepairState)
 		}
 	})
 
@@ -311,8 +329,11 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		t.Setenv(config.VerdictRepairURLEnv, dead.URL)
 		t.Setenv(config.VerdictRepairModelEnv, "tev1:latest")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched when the endpoint is unreachable", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "failed"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched when the endpoint is unreachable but carrying RepairState %q", out, want.RepairState)
 		}
 	})
 
@@ -321,8 +342,11 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		cs.status = http.StatusInternalServerError
 		armVerdictRepair(t, cs, "")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched on a non-200", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "failed"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched on a non-200 but carrying RepairState %q", out, want.RepairState)
 		}
 	})
 
@@ -331,8 +355,30 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		cs.rawBody = "<html>gateway garbage</html>"
 		armVerdictRepair(t, cs, "")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched on an unparseable body", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "failed"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched on an unparseable body but carrying RepairState %q", out, want.RepairState)
+		}
+	})
+
+	// A budget-starved round skips the dial entirely and still names the
+	// failure — the headroom check is a fail-open outcome like any other.
+	t.Run("a budget-starved round fails open without dialing", func(t *testing.T) {
+		cs := newClassifyServer(t, "APPROVED", 1)
+		armVerdictRepair(t, cs, "")
+		ctx, cancel := context.WithTimeout(context.Background(), repairTimeout-time.Second)
+		defer cancel()
+		in := ReviewResult{NoVerdict: true, Comments: "folded"}
+		out := repairReviewVerdict(ctx, in)
+		want := in
+		want.RepairState = "failed"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched on the skipped dial but carrying RepairState %q", out, want.RepairState)
+		}
+		if n := cs.count(); n != 0 {
+			t.Errorf("decision endpoint dialed %d times, want the dial skipped entirely", n)
 		}
 	})
 }

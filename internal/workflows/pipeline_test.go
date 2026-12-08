@@ -569,7 +569,7 @@ func TestFeatureDevWorkflowHandoffRejectionFeedsFindingsToDev(t *testing.T) {
 	if len(rec.inputs) != 3 {
 		t.Fatalf("agent ran %d times, want 3 (implement, dev fix on the rejection, tests)", len(rec.inputs))
 	}
-	wantFix, err := template.ImplementFix("the handler still needs its change: return the error", template.Jail{})
+	wantFix, err := template.ImplementFix("the handler still needs its change: return the error", "", template.Jail{})
 	if err != nil {
 		t.Fatalf("build expected fix prompt: %v", err)
 	}
@@ -4635,19 +4635,23 @@ func TestFeatureDevWorkflowVerdictResetsVerdictlessStreak(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
-// TestVerdictNote pins the repair annotation's rendering at its two empty
-// edges and its one filled shape: a round with no annotation — a parseable
-// marker, or a marker-less one the repair layer never classified — renders
-// nothing, so every existing relay site is byte-identical to the
-// pre-repair behavior; an annotated round renders a daedalus-owned
-// postscript naming the most-likely verdict and confidence, appended after
-// the comments (never merged into them — the reviewer cannot plant it in
-// its own output).
+// TestVerdictNote pins the repair annotation's rendering at its edges and
+// its three filled shapes: a round with no annotation — a parseable marker,
+// a marker-less one the repair layer never classified, or any RepairState
+// the field's contract never sets — renders nothing, so every existing
+// relay site is byte-identical to the pre-repair behavior; an annotated
+// round renders a daedalus-owned postscript naming the most-likely verdict
+// and confidence, appended after the comments (never merged into them —
+// the reviewer cannot plant it in its own output); and a marker-less round
+// the repair layer never classified names why — "off" points at the
+// boot-only env and the restart it takes, "failed" at the armed layer's
+// fail-open outcome.
 func TestVerdictNote(t *testing.T) {
 	for _, v := range []activities.ReviewResult{
 		{},
 		{Approved: true},
 		{NoVerdict: true, Comments: "folded"},
+		{RepairState: "unheard-of"},
 	} {
 		if got := verdictNote(v); got != "" {
 			t.Errorf("verdictNote(%+v) = %q, want empty without an annotation", v, got)
@@ -4664,6 +4668,44 @@ func TestVerdictNote(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("verdictNote = %q, want it to contain %q", got, want)
 		}
+	}
+
+	off := verdictNote(activities.ReviewResult{NoVerdict: true, RepairState: "off"})
+	if !strings.HasPrefix(off, "\n\n---\n") {
+		t.Errorf("verdictNote(off) = %q, want a postscript introduced by a separator", off)
+	}
+	for _, want := range []string{
+		"Daedalus verdict note:",
+		"without a parseable verdict marker",
+		"was not armed in this worker",
+		"no classifier ran",
+		"only at its boot",
+		"restart the worker",
+	} {
+		if !strings.Contains(off, want) {
+			t.Errorf("verdictNote(off) = %q, want it to contain %q", off, want)
+		}
+	}
+
+	failed := verdictNote(activities.ReviewResult{NoVerdict: true, RepairState: "failed"})
+	if !strings.HasPrefix(failed, "\n\n---\n") {
+		t.Errorf("verdictNote(failed) = %q, want a postscript introduced by a separator", failed)
+	}
+	for _, want := range []string{
+		"Daedalus verdict note:",
+		"without a parseable verdict marker",
+		"was armed but produced no classification",
+	} {
+		if !strings.Contains(failed, want) {
+			t.Errorf("verdictNote(failed) = %q, want it to contain %q", failed, want)
+		}
+	}
+	// The classified shape wins over any state: a result the repair
+	// classified (LikelyVerdict set) renders the classification, never the
+	// state note — the state names only unclassified rounds.
+	both := verdictNote(activities.ReviewResult{LikelyVerdict: "APPROVED", LikelyConfidence: 0.95, RepairState: "failed"})
+	if !strings.Contains(both, "most likely APPROVED (confidence 0.95)") || strings.Contains(both, "was armed but produced no classification") {
+		t.Errorf("verdictNote(classified∧failed) = %q, want the classification note to win", both)
 	}
 }
 

@@ -110,7 +110,7 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	// prose feeds the parse round instead of parking, because the prose
 	// is exactly the deliverable the kill preserved — a plan round has
 	// nothing else to lose. Every other stage runs unarmed and parks.
-	planPrompt, err := template.SlimPlan(input.Prompt)
+	planPrompt, err := template.SlimPlan(input.Prompt, bugDir())
 	if err != nil {
 		return "", fmt.Errorf("build slim plan prompt: %w", err)
 	}
@@ -418,7 +418,7 @@ func (r *pipelineRun) slimStep(st template.SlimSubtask, index, total int, comman
 	if index == 1 && plan != "" {
 		planCtx = []string{plan}
 	}
-	prompt, err := template.SlimStep(index, total, st, planCtx...)
+	prompt, err := template.SlimStep(index, total, st, bugDir(), planCtx...)
 	if err != nil {
 		return fmt.Errorf("build slim step prompt: %w", err)
 	}
@@ -483,7 +483,7 @@ func (r *pipelineRun) slimStep(st template.SlimSubtask, index, total int, comman
 		if !verdict.Approved {
 			comments = verdict.Comments + verdictNote(verdict)
 		}
-		fixPrompt, err := template.SlimFix(st.Description, logs, comments)
+		fixPrompt, err := template.SlimFix(st.Description, logs, comments, bugDir())
 		if err != nil {
 			return fmt.Errorf("build slim fix prompt: %w", err)
 		}
