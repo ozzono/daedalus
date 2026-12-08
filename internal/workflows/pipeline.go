@@ -622,7 +622,7 @@ func skillLabel(i int, entry string) string {
 // session — the default reviewer's and each skill reviewer's fixes ride
 // the same implementing conversation.
 func (r *pipelineRun) devFixRound(comments string, touchesJail bool) error {
-	fixPrompt, err := template.ImplementFix(comments, template.Jail{Touches: touchesJail})
+	fixPrompt, err := template.ImplementFix(comments, bugDir(), template.Jail{Touches: touchesJail})
 	if err != nil {
 		return fmt.Errorf("build implement-fix prompt: %w", err)
 	}
@@ -756,7 +756,7 @@ func (r *pipelineRun) rebuildRound(finding string) (reply activities.AgentRunRes
 	}
 	r.logger.Info("Test review requested a rebuild; returning to the dev cycle",
 		"Rebuilds", r.testRebuilds, "Of", maxTestPhaseRebuilds)
-	prompt, err := template.Rebuild(finding)
+	prompt, err := template.Rebuild(finding, bugDir())
 	if err != nil {
 		return activities.AgentRunResult{}, false, fmt.Errorf("build rebuild prompt: %w", err)
 	}
@@ -837,7 +837,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	// A continued run opens on the aborted attempt's preserved work.
 	var initialPrompt string
 	if input.BaseBranch != "" {
-		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, true)
+		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, bugDir(), true)
 	} else {
 		initialPrompt, err = template.Implement(input.Prompt, bugDir(), true)
 	}
@@ -1354,7 +1354,7 @@ func testFixPrompt(result activities.TestResult, verdict activities.ReviewResult
 	if !verdict.Approved {
 		comments = verdict.Comments + verdictNote(verdict)
 	}
-	prompt, err := template.TestsFix(logs, comments)
+	prompt, err := template.TestsFix(logs, comments, bugDir())
 	if err != nil {
 		// The templates are compile-time-validated (template.Must); an
 		// execution failure is a packaging bug. Fail the workflow loudly

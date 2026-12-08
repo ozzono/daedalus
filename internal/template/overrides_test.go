@@ -255,7 +255,7 @@ func TestLoadOverridesPathForms(t *testing.T) {
 	if err := LoadOverrides("overrides", base); err != nil {
 		t.Fatalf("LoadOverrides(relative): %v", err)
 	}
-	if got, err := Rebuild("x"); err != nil || !strings.Contains(got, "RELATIVE REBUILD x") {
+	if got, err := Rebuild("x", ""); err != nil || !strings.Contains(got, "RELATIVE REBUILD x") {
 		t.Errorf("Rebuild after relative load = %q, %v; want the override", got, err)
 	}
 
@@ -320,13 +320,13 @@ func TestLoadOverridesInstalls(t *testing.T) {
 	if err != nil || !strings.Contains(got, "CUSTOM REVIEW the change") {
 		t.Errorf("Review after override = %q, %v; want the replacement (all four verdict words passed the guard)", got, err)
 	}
-	got, err = Rebuild("x")
+	got, err = Rebuild("x", "")
 	if err != nil || !strings.Contains(got, "CUSTOM DEFINE x") {
 		t.Errorf("Rebuild after override = %q, %v; want the own-name define body rendered as the root tree", got, err)
 	}
 
 	// A prompt the directory does not name stays embedded.
-	got, err = Continue("t", "fb")
+	got, err = Continue("t", "fb", "")
 	if err != nil || !strings.Contains(got, "continuing a previous attempt") {
 		t.Errorf("Continue after unrelated overrides = %q, %v; want the embedded prompt", got, err)
 	}
@@ -464,7 +464,7 @@ func TestLoadOverridesAtomicity(t *testing.T) {
 	if err := LoadOverrides(mixed, t.TempDir()); err == nil {
 		t.Fatal("LoadOverrides(mixed directory) = nil, want the implement.md rejection")
 	}
-	got, err := Rebuild("x")
+	got, err := Rebuild("x", "")
 	if err != nil || !strings.Contains(got, "REBUILD — the test phase's review") {
 		t.Errorf("Rebuild after failed load = %q, %v; want the embedded prompt", got, err)
 	}
@@ -485,7 +485,7 @@ func TestLoadOverridesAtomicity(t *testing.T) {
 	if err := LoadOverrides("", t.TempDir()); err != nil {
 		t.Fatalf("LoadOverrides(empty dir argument): %v", err)
 	}
-	got, err = Rebuild("x")
+	got, err = Rebuild("x", "")
 	if err != nil || !strings.Contains(got, "CUSTOM ONE x") {
 		t.Errorf("Rebuild after failed re-loads = %q, %v; want the previously installed set kept", got, err)
 	}

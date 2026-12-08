@@ -223,3 +223,75 @@ func seedPoolOnlyStore(t *testing.T, path string) {
 		t.Fatalf("close the seeding store: %v", err)
 	}
 }
+
+// TestRunWorkerVerdictRepairBootLine pins the boot's armed-state line: the
+// verdict-repair env is exported here and never re-read — no hot reload —
+// so the worker states its armed state once at boot, values only (the key
+// never rides the line), naming the reason an off boot stayed off: a dash
+// Decision API entry that overrides unset, or simply no config. runWorker
+// is driven to the dead relay's boot gate to observe the line.
+func TestRunWorkerVerdictRepairBootLine(t *testing.T) {
+	restoreProcessEnv(t, config.VerdictRepairURLEnv, config.VerdictRepairModelEnv, config.VerdictRepairKeyEnv)
+
+	boot := func(t *testing.T, cfg config.Config) string {
+		t.Helper()
+		cfg.Metrics.RelayPort = 1 // the dead relay: the boot gate fails after the boot line
+		var out string
+		var err error
+		out = captureStdout(t, func() {
+			err = runWorker(cfg, "")
+		})
+		if err == nil || !strings.Contains(err.Error(), "daedalus dash start") {
+			t.Fatalf("runWorker = %v, want the relay boot gate", err)
+		}
+		return out
+	}
+
+	t.Run("armed names the endpoint and model, never the key", func(t *testing.T) {
+		t.Setenv(config.VerdictRepairURLEnv, "http://repair.example/v1")
+		t.Setenv(config.VerdictRepairModelEnv, "tev1:latest")
+		t.Setenv(config.VerdictRepairKeyEnv, "SECRETKEY123456")
+		out := boot(t, config.Config{})
+		if want := "worker boot: verdict repair armed (url http://repair.example/v1, model tev1:latest)"; !strings.Contains(out, want) {
+			t.Errorf("boot output %q lacks %q — an armed boot must state its endpoint and model", out, want)
+		}
+		if strings.Contains(out, "SECRETKEY123456") {
+			t.Errorf("boot output %q leaks the key material — values only on the boot line", out)
+		}
+		if strings.Contains(out, "verdict repair off") {
+			t.Errorf("boot output %q carries an off line beside the armed one", out)
+		}
+	})
+
+	t.Run("a dash override unset by the entry names the override", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "metrics.db")
+		// The entry with no model: the row is the whole effective config,
+		// and its empty model unsets DAEDALUS_VERDICT_REPAIR_MODEL — the
+		// layer's own on-rule is url+model, so the boot reads off.
+		seedDecisionStore(t, path, "http://127.0.0.1:11434/v1", "", "")
+		// A stale shell export must not read as armed — the entry is the
+		// whole effective config, and its empty field unsets the env.
+		t.Setenv(config.VerdictRepairModelEnv, "")
+		out := boot(t, bootCfg(path))
+		if want := "worker boot: verdict repair off — overridden unset by the dash Decision API entry"; !strings.Contains(out, want) {
+			t.Errorf("boot output %q lacks %q", out, want)
+		}
+		if strings.Contains(out, "not configured in config") || strings.Contains(out, "armed") {
+			t.Errorf("boot output %q misnames an overridden-unset boot", out)
+		}
+	})
+
+	t.Run("an unconfigured boot names the config", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "metrics.db")
+		seedPoolOnlyStore(t, path)
+		t.Setenv(config.VerdictRepairURLEnv, "")
+		t.Setenv(config.VerdictRepairModelEnv, "")
+		out := boot(t, bootCfg(path))
+		if want := "worker boot: verdict repair off — not configured in config"; !strings.Contains(out, want) {
+			t.Errorf("boot output %q lacks %q", out, want)
+		}
+		if strings.Contains(out, "overridden unset") || strings.Contains(out, "armed") {
+			t.Errorf("boot output %q misnames an unconfigured boot", out)
+		}
+	})
+}

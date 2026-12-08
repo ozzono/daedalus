@@ -303,6 +303,16 @@ type ReviewResult struct {
 	LikelyVerdict string
 	// See LikelyVerdict.
 	LikelyConfidence float64
+	// RepairState names why a marker-less round carries no classification:
+	// "off" — the repair layer was not armed at this worker's boot
+	// (verdict_repair absent from the config, or overridden unset by the
+	// dash's Decision API entry), so no classifier ran; "failed" — armed,
+	// but the classify produced no classification (unreachable, timed out,
+	// malformed, or budget-starved). Empty when the round parsed a marker
+	// before the repair call, and when the repair classified (LikelyVerdict
+	// carries the outcome). Observability only — it never routes; the
+	// repair's per-outcome logging is unchanged.
+	RepairState string
 	// DiffDigest is the sha256 of the review diff this round collected,
 	// gathered exactly as stagedDiff gathers it (intent-to-add staging,
 	// `git diff HEAD`, index restored) so the workflow can compare one
@@ -579,10 +589,14 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		// The triage framing swaps the whole review prompt for the entry
 		// classification's: the verdict vocabulary is the same (the same
 		// parser consumes it), but the contract is classification, not
-		// review — no jail audit, no skill layer, no bug policy of its
-		// own. The oversized-diff handoff rides exactly as a review's.
+		// review — no jail audit, no skill layer. It still carries the
+		// bug policy (scoped to the read-only round): the seat reads the
+		// repo and test logs, so out-of-scope bugs it notices need the
+		// same outlet as every other armed seat. The oversized-diff
+		// handoff rides exactly as a review's.
 		if input.Triage {
-			return template.Triage(input.Focus, input.AgentReply, input.Baseline, input.TestLogs, diff, handoff)
+			return template.Triage(input.Focus, input.AgentReply, input.Baseline, input.TestLogs, diff,
+				os.Getenv(config.BugDirEnv), handoff)
 		}
 		// The configured out-of-scope-bug filing folder, exported at worker
 		// startup iff bug_filing is enabled; empty drops the file-filing

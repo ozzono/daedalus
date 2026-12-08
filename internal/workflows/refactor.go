@@ -31,9 +31,9 @@ func RefactorWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 
 	var initialPrompt string
 	if input.BaseBranch != "" {
-		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback)
+		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, bugDir())
 	} else {
-		initialPrompt, err = template.Refactor(input.Prompt)
+		initialPrompt, err = template.Refactor(input.Prompt, bugDir())
 	}
 	if err != nil {
 		return "", fmt.Errorf("build refactor prompt: %w", err)
@@ -67,7 +67,7 @@ func RefactorWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 			}
 			return run.finalize()
 		}
-		fixPrompt, err := template.RefactorFix(failureLogs(result), verdict.Comments+verdictNote(verdict))
+		fixPrompt, err := template.RefactorFix(failureLogs(result), verdict.Comments+verdictNote(verdict), bugDir())
 		if err != nil {
 			return "", fmt.Errorf("build refactor-fix prompt: %w", err)
 		}

@@ -36,7 +36,7 @@ func DevOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) 
 	// same Continue framing feature-dev phase 1 uses.
 	var initialPrompt string
 	if input.BaseBranch != "" {
-		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback)
+		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, bugDir())
 	} else {
 		initialPrompt, err = template.Implement(input.Prompt, bugDir())
 	}
@@ -62,7 +62,7 @@ func DevOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) 
 			return run.finalize()
 		}
 		run.logger.Info("Code review requested changes")
-		fixPrompt, err := template.ImplementFix(verdict.Comments+verdictNote(verdict), template.Jail{Touches: touchesJail})
+		fixPrompt, err := template.ImplementFix(verdict.Comments+verdictNote(verdict), bugDir(), template.Jail{Touches: touchesJail})
 		if err != nil {
 			return "", fmt.Errorf("build implement-fix prompt: %w", err)
 		}

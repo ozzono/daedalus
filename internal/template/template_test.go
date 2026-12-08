@@ -10,7 +10,7 @@ import (
 // phase-neutral — a continuation may resume the dev or the test loop, so it
 // carries no test-scoping rule of its own.
 func TestContinue(t *testing.T) {
-	got, err := Continue("finish the feature", "finding 1\nfinding 2")
+	got, err := Continue("finish the feature", "finding 1\nfinding 2", "")
 	if err != nil {
 		t.Fatalf("Continue: %v", err)
 	}
@@ -31,7 +31,7 @@ func TestContinue(t *testing.T) {
 		t.Errorf("Continue = %q, should not carry a test-scoping rule", got)
 	}
 
-	got, err = Continue("finish the feature", "")
+	got, err = Continue("finish the feature", "", "")
 	if err != nil {
 		t.Fatalf("Continue (no feedback): %v", err)
 	}
@@ -90,7 +90,7 @@ func TestImplement(t *testing.T) {
 }
 
 func TestImplementFix(t *testing.T) {
-	got, err := ImplementFix("rename foo to bar")
+	got, err := ImplementFix("rename foo to bar", "")
 	if err != nil {
 		t.Fatalf("ImplementFix: %v", err)
 	}
@@ -185,6 +185,67 @@ func TestBugDirPolicy(t *testing.T) {
 	}
 }
 
+// TestBugPolicyThreadsEveryNewlyArmedPrompt pins the bug policy's reach
+// across the prompts the bugDir threading round armed (the flow openers and
+// fix prompts outside the feature-dev loop, plus the triage classifier):
+// a configured dir renders the full policy — the file-filing instruction
+// naming the dir verbatim and the auditor-gated filing procedure — and an
+// empty dir drops the whole block. These prompts carry no project-own
+// record fallback: their policy is entirely the {{if .BugDir}} branch, so
+// an unarmed seat renders no bug-policy text at all.
+func TestBugPolicyThreadsEveryNewlyArmedPrompt(t *testing.T) {
+	const dir = "docs/known-bugs"
+	prompts := map[string]func(string) (string, error){
+		"continue":        func(d string) (string, error) { return Continue("task", "prior feedback", d) },
+		"implement_fix":   func(d string) (string, error) { return ImplementFix("the comments", d) },
+		"tests_fix":       func(d string) (string, error) { return TestsFix("--- FAIL: TestBoom", "the comments", d) },
+		"rebuild":         func(d string) (string, error) { return Rebuild("the finding", d) },
+		"triage":          func(d string) (string, error) { return Triage("task", "the reply", "", "--- FAIL: TestBoom", "M x.go", d, nil) },
+		"investigate":     func(d string) (string, error) { return Investigate("task", d) },
+		"investigate_fix": func(d string) (string, error) { return InvestigateFix("the comments", d) },
+		"refactor":        func(d string) (string, error) { return Refactor("task", d) },
+		"refactor_fix":    func(d string) (string, error) { return RefactorFix("--- FAIL: TestBoom", "the comments", d) },
+		"bugfix":          func(d string) (string, error) { return BugFix("task", d) },
+		"bugfix_fix":      func(d string) (string, error) { return BugFixFix("--- FAIL: TestBoom", "the comments", d) },
+		"slim_plan":       func(d string) (string, error) { return SlimPlan("task", d) },
+		"slim_step":       func(d string) (string, error) { return SlimStep(1, 2, SlimSubtask{ID: 1, Description: "sub"}, d) },
+		"slim_fix":        func(d string) (string, error) { return SlimFix("sub", "--- FAIL: TestBoom", "the comments", d) },
+	}
+	for name, render := range prompts {
+		on, err := render(dir)
+		if err != nil {
+			t.Fatalf("%s (on): %v", name, err)
+		}
+		for _, want := range []string{
+			// The policy opens, files under the configured dir verbatim,
+			// and hands the auditor brief the dir's path for the dedup
+			// search.
+			"Bug policy — zero tolerance:",
+			"recorded as a file under docs/known-bugs/ (create the folder if missing; trigger, impact, where it lives)",
+			"Filing is gated:",
+			"docs/known-bugs's path",
+		} {
+			if !strings.Contains(on, want) {
+				t.Errorf("%s prompt with a bug dir = %q, want it to contain %q", name, on, want)
+			}
+		}
+
+		off, err := render("")
+		if err != nil {
+			t.Fatalf("%s (off): %v", name, err)
+		}
+		for _, ban := range []string{
+			"Bug policy — zero tolerance",
+			"Filing is gated",
+			"docs/known-bugs",
+		} {
+			if strings.Contains(off, ban) {
+				t.Errorf("%s prompt with no bug dir = %q, want no bug policy without a filing folder", name, off)
+			}
+		}
+	}
+}
+
 func TestTestsFix(t *testing.T) {
 	const failed = "Tests failed with output:\n\n--- FAIL: TestBoom\n\n" +
 		"Fix the tests so they pass. Find the root cause first: if the tests assert implementation details or are otherwise wrong, fix the tests; if the code is wrong, that fix is an implementation change this test-scoped round cannot make — say so in your reply instead of forcing the test green, and the reviewer can trigger a rebuild. Never make a test pass by removing, skipping, obfuscating, or tweaking it: test changes follow code changes — a test changes only because the behavior it verifies legitimately changed, never to force a pass. Full-suite testing belongs to the pipeline's gate and the maintainer: verify only that the tests in the packages or files this round's change touched pass; failures elsewhere in the suite are not yours — report them in your reply instead of chasing them. Git writes are forbidden in this sandbox — edit files and leave the changes in the working tree; the pipeline commits approved work. Stay scoped: change only what the failure demands; anything else already differing in the worktree — sandbox or tooling artifacts such as .ai-jail — is unrelated, leave it untouched and ignore it."
@@ -205,7 +266,7 @@ func TestTestsFix(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := TestsFix(tt.testLogs, tt.comments)
+			got, err := TestsFix(tt.testLogs, tt.comments, "")
 			if err != nil {
 				t.Fatalf("TestsFix: %v", err)
 			}
@@ -231,7 +292,7 @@ func TestTestsFixMarkerDedupKeysOnTheRenderedHead(t *testing.T) {
 	if err := LoadOverrides(dir, t.TempDir()); err != nil {
 		t.Fatalf("LoadOverrides: %v", err)
 	}
-	got, err := TestsFix("--- FAIL: TestBoom", "cover the error path")
+	got, err := TestsFix("--- FAIL: TestBoom", "cover the error path", "")
 	if err != nil {
 		t.Fatalf("TestsFix: %v", err)
 	}
@@ -247,7 +308,7 @@ func TestTestsFixMarkerDedupKeysOnTheRenderedHead(t *testing.T) {
 }
 
 func TestTestsFixMarkerDedupWithEmbeddedPrompts(t *testing.T) {
-	got, err := TestsFix("--- FAIL: TestBoom", "cover the error path")
+	got, err := TestsFix("--- FAIL: TestBoom", "cover the error path", "")
 	if err != nil {
 		t.Fatalf("TestsFix: %v", err)
 	}
@@ -382,7 +443,7 @@ func TestReviewWithAgentReply(t *testing.T) {
 // payload, and the prompt fences the agent against rework — approved
 // decisions stay untouched and test files stay out of bounds.
 func TestRebuild(t *testing.T) {
-	got, err := Rebuild("handler drops the error path")
+	got, err := Rebuild("handler drops the error path", "")
 	if err != nil {
 		t.Fatalf("Rebuild: %v", err)
 	}
@@ -402,7 +463,7 @@ func TestRebuild(t *testing.T) {
 // and an impossibility escape hatch, and the fix prompt carries the review
 // comments under the same docs-only fence.
 func TestInvestigateAndFix(t *testing.T) {
-	got, err := Investigate("map the worker restart paths")
+	got, err := Investigate("map the worker restart paths", "")
 	if err != nil {
 		t.Fatalf("Investigate: %v", err)
 	}
@@ -420,7 +481,7 @@ func TestInvestigateAndFix(t *testing.T) {
 		t.Errorf("Investigate = %q, the docs scope already bars tests; no test-scoping rule expected", got)
 	}
 
-	got, err = InvestigateFix("cite the files backing each claim")
+	got, err = InvestigateFix("cite the files backing each claim", "")
 	if err != nil {
 		t.Fatalf("InvestigateFix: %v", err)
 	}
@@ -441,7 +502,7 @@ func TestInvestigateAndFix(t *testing.T) {
 // whichever of the red suite output and review comments failed the round —
 // omitted when empty.
 func TestRefactorAndFix(t *testing.T) {
-	got, err := Refactor("extract the parser")
+	got, err := Refactor("extract the parser", "")
 	if err != nil {
 		t.Fatalf("Refactor: %v", err)
 	}
@@ -478,7 +539,7 @@ func TestRefactorAndFix(t *testing.T) {
 		{name: "neither", want: []string{tail}, notWant: []string{logsHeader, commentsHeader}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := RefactorFix(tt.testLogs, tt.comments)
+			got, err := RefactorFix(tt.testLogs, tt.comments, "")
 			if err != nil {
 				t.Fatalf("RefactorFix: %v", err)
 			}
@@ -501,7 +562,7 @@ func TestRefactorAndFix(t *testing.T) {
 // gate, and the fix prompt carries the red output (or the gate's refusal)
 // and review comments, omitted when empty.
 func TestBugFixAndFix(t *testing.T) {
-	got, err := BugFix("login panics on an empty email")
+	got, err := BugFix("login panics on an empty email", "")
 	if err != nil {
 		t.Fatalf("BugFix: %v", err)
 	}
@@ -536,7 +597,7 @@ func TestBugFixAndFix(t *testing.T) {
 		{name: "neither", want: []string{tail}, notWant: []string{logsHeader, commentsHeader}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := BugFixFix(tt.testLogs, tt.comments)
+			got, err := BugFixFix(tt.testLogs, tt.comments, "")
 			if err != nil {
 				t.Fatalf("BugFixFix: %v", err)
 			}
@@ -630,7 +691,7 @@ func TestImplementJailCarveout(t *testing.T) {
 // Jail (a non-jail task threaded through the variadic) keeps the blanket
 // exclusion.
 func TestImplementFixJailCarveout(t *testing.T) {
-	got, err := ImplementFix("tighten the jail entry", Jail{Touches: true})
+	got, err := ImplementFix("tighten the jail entry", "", Jail{Touches: true})
 	if err != nil {
 		t.Fatalf("ImplementFix: %v", err)
 	}
@@ -641,7 +702,7 @@ func TestImplementFixJailCarveout(t *testing.T) {
 		t.Errorf("ImplementFix = %q, jail task must not carry the blanket exclusion wording", got)
 	}
 
-	got, err = ImplementFix("rename foo to bar", Jail{})
+	got, err = ImplementFix("rename foo to bar", "", Jail{})
 	if err != nil {
 		t.Fatalf("ImplementFix (no jail): %v", err)
 	}
@@ -903,12 +964,12 @@ func TestIsTestOnlyHandoff(t *testing.T) {
 // to be refused — nothing approves a red suite. The optional sections drop
 // out with their inputs: no baseline face, no reply, no logs, no section;
 // the diff embeds inline, swaps for the oversized-diff file handoff, or
-// becomes the NO-DIFF clause when the run has edited nothing. The review
-// prompt's bug policy has no seat here — the classifier routes, it does
-// not file.
+// becomes the NO-DIFF clause when the run has edited nothing. The bug
+// policy arms only on a configured dir (read-only-scoped: records are the
+// one write, named above the verdict line); an empty dir renders none.
 func TestTriage(t *testing.T) {
 	got, err := Triage("ship the widget", "the dev session's reply", "green",
-		"--- FAIL: TestBoom\nboom", "M adder.go\n+the line", nil)
+		"--- FAIL: TestBoom\nboom", "M adder.go\n+the line", "", nil)
 	if err != nil {
 		t.Fatalf("Triage: %v", err)
 	}
@@ -931,7 +992,7 @@ func TestTriage(t *testing.T) {
 		}
 	}
 	for _, notWant := range []string{
-		"Bug policy", // the review prompt's bug policy; the classifier routes, never files
+		"Bug policy", // unarmed (no filing folder), the classifier renders no bug policy
 		"The change carries NO DIFF",
 	} {
 		if strings.Contains(got, notWant) {
@@ -942,7 +1003,7 @@ func TestTriage(t *testing.T) {
 	// The optional sections drop out with their inputs: an unavailable
 	// baseline face (never run, skipped, or timed out), a handoff-less
 	// brief, and a verdict-less suite output each leave their section out.
-	bare, err := Triage("ship the widget", "", "", "", "M adder.go", nil)
+	bare, err := Triage("ship the widget", "", "", "", "M adder.go", "", nil)
 	if err != nil {
 		t.Fatalf("Triage (bare): %v", err)
 	}
@@ -958,7 +1019,7 @@ func TestTriage(t *testing.T) {
 
 	// The oversized-diff handoff swaps the inline diff for the file
 	// handoff, byte-faithful to the review framing's shape.
-	handoff, err := Triage("ship the widget", "", "red", "--- FAIL: TestBoom", "", &DiffHandoff{
+	handoff, err := Triage("ship the widget", "", "red", "--- FAIL: TestBoom", "", "", &DiffHandoff{
 		Path:  ".daedalus-review/diff.patch",
 		Lines: 7,
 		Stat:  "M a.go | 2 +-\n",
@@ -989,7 +1050,7 @@ func TestTriage(t *testing.T) {
 
 	// A run that has edited nothing classifies from the suite output, the
 	// brief, and the baseline face alone — the NO-DIFF clause says so.
-	noDiff, err := Triage("ship the widget", "", "", "--- FAIL: TestBoom", "", nil)
+	noDiff, err := Triage("ship the widget", "", "", "--- FAIL: TestBoom", "", "", nil)
 	if err != nil {
 		t.Fatalf("Triage (no diff): %v", err)
 	}
@@ -1050,7 +1111,7 @@ func TestReviewTestScopeAndGateWording(t *testing.T) {
 // fix prompt relays only the failure inputs it was
 // given.
 func TestSlimPrompts(t *testing.T) {
-	plan, err := SlimPlan("ship the widget")
+	plan, err := SlimPlan("ship the widget", "")
 	if err != nil {
 		t.Fatalf("SlimPlan: %v", err)
 	}
@@ -1097,7 +1158,7 @@ func TestSlimPrompts(t *testing.T) {
 	step, err := SlimStep(2, 3, SlimSubtask{
 		ID: 2, Type: "fix", TargetFiles: []string{"a.go"},
 		Description: "patch it", AcceptanceCriteria: []string{"tests pass", "lint clean"},
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("SlimStep: %v", err)
 	}
@@ -1117,7 +1178,7 @@ func TestSlimPrompts(t *testing.T) {
 	firstStep, err := SlimStep(1, 3, SlimSubtask{
 		ID: 1, Type: "implement", TargetFiles: []string{"adder.go"},
 		Description: "add it", AcceptanceCriteria: []string{"works"},
-	}, "Sub-task 1 (implement, adder.go): add the adder.")
+	}, "", "Sub-task 1 (implement, adder.go): add the adder.")
 	if err != nil {
 		t.Fatalf("SlimStep with plan: %v", err)
 	}
@@ -1134,7 +1195,7 @@ func TestSlimPrompts(t *testing.T) {
 		t.Errorf("SlimStep with plan = %q, want the inherited-conversation clause replaced by the plan context", firstStep)
 	}
 
-	fix, err := SlimFix("patch it", "FAIL logs", "shape wrong")
+	fix, err := SlimFix("patch it", "FAIL logs", "shape wrong", "")
 	if err != nil {
 		t.Fatalf("SlimFix: %v", err)
 	}
@@ -1143,7 +1204,7 @@ func TestSlimPrompts(t *testing.T) {
 			t.Errorf("SlimFix = %q, want it to contain %q", fix, want)
 		}
 	}
-	commentsOnly, err := SlimFix("patch it", "", "shape wrong")
+	commentsOnly, err := SlimFix("patch it", "", "shape wrong", "")
 	if err != nil {
 		t.Fatalf("SlimFix: %v", err)
 	}

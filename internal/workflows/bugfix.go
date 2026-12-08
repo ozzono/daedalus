@@ -31,9 +31,9 @@ func BugFixWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 
 	var initialPrompt string
 	if input.BaseBranch != "" {
-		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback)
+		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, bugDir())
 	} else {
-		initialPrompt, err = template.BugFix(input.Prompt)
+		initialPrompt, err = template.BugFix(input.Prompt, bugDir())
 	}
 	if err != nil {
 		return "", fmt.Errorf("build bug-fix prompt: %w", err)
@@ -84,7 +84,7 @@ func BugFixWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 				return run.finalize()
 			}
 		}
-		fixPrompt, err := template.BugFixFix(failureLogs(result), verdict.Comments+verdictNote(verdict))
+		fixPrompt, err := template.BugFixFix(failureLogs(result), verdict.Comments+verdictNote(verdict), bugDir())
 		if err != nil {
 			return "", fmt.Errorf("build bug-fix prompt: %w", err)
 		}

@@ -1042,7 +1042,7 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			return activities.AgentRunResult{}, fmt.Errorf("agent run cut off %d rounds in a row (stage %q): %w",
 				r.consecutiveTimeouts, stage, err)
 		}
-		followUp, ferr := template.Continue(prompt, cutoff)
+		followUp, ferr := template.Continue(prompt, cutoff, bugDir())
 		if ferr != nil {
 			return activities.AgentRunResult{}, fmt.Errorf("build timeout-continuation prompt (stage %q): %w", stage, ferr)
 		}
@@ -1378,19 +1378,30 @@ func normalizedVerdictBody(comments string) string {
 
 // verdictNote renders a review's decision-model repair annotation as a
 // labeled postscript for the consumers that relay review feedback onward —
-// fix prompts and park records. Empty when the round carries no annotation:
-// a parseable-marker round, or a marker-less one the repair layer never
-// classified (unconfigured endpoint, or any fail-open outcome). The
-// annotation travels typed on ReviewResult exactly so this rendering stays
-// a daedalus-owned note the reviewer cannot plant in its own output — the
-// block is appended after the comments, never merged into them.
+// fix prompts and park records. Three render states: a classified round
+// names the most-likely verdict with its confidence; a marker-less round
+// the repair layer never classified names why — "off" (the layer was not
+// armed in this worker: the env is exported at boot only, so a config edit
+// waits for a restart) or "failed" (armed, but the classify produced no
+// classification: unreachable, timed out, malformed, or budget-starved).
+// Empty otherwise — a parseable-marker round, or a RepairState the field's
+// contract never sets. The annotation travels typed on ReviewResult exactly
+// so this rendering stays a daedalus-owned note the reviewer cannot plant
+// in its own output — the block is appended after the comments, never
+// merged into them.
 // Workflow-code string work is deterministic, so this is replay-safe.
 func verdictNote(v activities.ReviewResult) string {
-	if v.LikelyVerdict == "" {
-		return ""
+	if v.LikelyVerdict != "" {
+		return fmt.Sprintf("\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker; the decision-model repair pass classified it as most likely %s (confidence %.2f).",
+			v.LikelyVerdict, v.LikelyConfidence)
 	}
-	return fmt.Sprintf("\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker; the decision-model repair pass classified it as most likely %s (confidence %.2f).",
-		v.LikelyVerdict, v.LikelyConfidence)
+	switch v.RepairState {
+	case "off":
+		return "\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker, and the decision-model repair layer was not armed in this worker — no classifier ran for this round. The verdict_repair config reaches the worker's environment only at its boot: check the boot log's verdict-repair armed-state line, and restart the worker to pick up a config edit."
+	case "failed":
+		return "\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker; the decision-model repair layer was armed but produced no classification (endpoint unreachable, timed out, malformed answer, or the round's remaining budget left no room for the call)."
+	}
+	return ""
 }
 
 // resolveTestCommand resolves the worktree's test-suite entrypoint,

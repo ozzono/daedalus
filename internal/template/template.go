@@ -455,36 +455,44 @@ func Implement(task, bugDir string, handoff ...bool) (string, error) {
 type continueData struct {
 	Task          string
 	PriorFeedback string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 	// Handoff arms the test-only hand-off clause — see implementData.
 	Handoff bool
 }
 
 // Continue builds the phase-1 opener for a resumed run: the new task, the
 // framing that the worktree already contains an aborted attempt's work, and
-// that attempt's last review feedback when available. The trailing handoff
-// flag arms the test-only hand-off clause; variadic so flows without the
-// marker check keep the plain call.
-func Continue(task, priorFeedback string, handoff ...bool) (string, error) {
-	return render("continue", continueData{Task: task, PriorFeedback: priorFeedback, Handoff: len(handoff) > 0 && handoff[0]})
+// that attempt's last review feedback when available. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy. The
+// trailing handoff flag arms the test-only hand-off clause; variadic so
+// flows without the marker check keep the plain call.
+func Continue(task, priorFeedback, bugDir string, handoff ...bool) (string, error) {
+	return render("continue", continueData{Task: task, PriorFeedback: priorFeedback, BugDir: bugDir, Handoff: len(handoff) > 0 && handoff[0]})
 }
 
 // implementFixData is implement_fix.md's data.
 type implementFixData struct {
 	Comments    string
 	TouchesJail bool
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 }
 
 // ImplementFix feeds code-review comments back to the implementing agent
-// inside the phase-1 (implementation ↔ code review) loop. jail.Touches,
-// when set, marks a task whose own text names .ai-jail: the fix prompt's
-// scope clause then allows acting on .ai-jail comments. It trails as
-// variadic so existing single-argument callers stay valid.
-func ImplementFix(comments string, jail ...Jail) (string, error) {
+// inside the phase-1 (implementation ↔ code review) loop. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy.
+// jail.Touches, when set, marks a task whose own text names .ai-jail: the
+// fix prompt's scope clause then allows acting on .ai-jail comments. They
+// trail as variadic so existing single-argument callers stay valid.
+func ImplementFix(comments, bugDir string, jail ...Jail) (string, error) {
 	j := Jail{}
 	if len(jail) > 0 {
 		j = jail[0]
 	}
-	return render("implement_fix", implementFixData{comments, j.Touches})
+	return render("implement_fix", implementFixData{comments, j.Touches, bugDir})
 }
 
 // testsData is tests.md's data. Task, when set, carries the run's task
@@ -541,19 +549,20 @@ func IsTestOnlyHandoff(reply string) bool {
 }
 
 // TestsFix feeds phase-2 (tests ↔ test review) failures back to the agent:
-// the failing test output, the test-review comments, or both. Empty
-// arguments are omitted.
-func TestsFix(testLogs, comments string) (string, error) {
+// the failing test output, the test-review comments, or both. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy from
+// both arms. Empty arguments are omitted.
+func TestsFix(testLogs, comments, bugDir string) (string, error) {
 	var parts []string
 	if testLogs != "" {
-		p, err := render("tests_failed", testsFailedData{testLogs})
+		p, err := render("tests_failed", testsFailedData{testLogs, bugDir})
 		if err != nil {
 			return "", err
 		}
 		parts = append(parts, p)
 	}
 	if comments != "" {
-		p, err := render("tests_review", testsReviewData{comments})
+		p, err := render("tests_review", testsReviewData{comments, bugDir})
 		if err != nil {
 			return "", err
 		}
@@ -572,10 +581,10 @@ func TestsFix(testLogs, comments string) (string, error) {
 }
 
 // testsFailedData is tests_failed.md's data.
-type testsFailedData struct{ Logs string }
+type testsFailedData struct{ Logs, BugDir string }
 
 // testsReviewData is tests_review.md's data.
-type testsReviewData struct{ Comments string }
+type testsReviewData struct{ Comments, BugDir string }
 
 // DiffHandoff routes an oversized review diff to a worktree file: the
 // prompt then carries the change digest, the per-file table of contents,
@@ -783,14 +792,15 @@ func SlimReview(focus, diff, testLogs, agentReply, bugDir string, criteria []str
 }
 
 // rebuildData is rebuild.md's data.
-type rebuildData struct{ Finding string }
+type rebuildData struct{ Finding, BugDir string }
 
 // Rebuild feeds a test-review REBUILD finding back to the implementing
 // agent: a tight, finding-only prompt — the change was already code- and
 // test-reviewed once, so the template fences the agent against reworking
-// anything the finding does not demand.
-func Rebuild(finding string) (string, error) {
-	return render("rebuild", rebuildData{finding})
+// anything the finding does not demand. bugDir is the configured
+// out-of-scope-bug filing folder; empty drops the bug policy.
+func Rebuild(finding, bugDir string) (string, error) {
+	return render("rebuild", rebuildData{finding, bugDir})
 }
 
 // triageData is triage.md's data. Handoff is the oversized-diff file
@@ -802,6 +812,9 @@ type triageData struct {
 	Task, Reply, Baseline, Logs string
 	Diff                        string
 	Handoff                     *DiffHandoff
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 }
 
 // Triage builds the test-phase entry-classification prompt: the first red
@@ -812,7 +825,10 @@ type triageData struct {
 // not-allowed (a real issue ⇒ REBUILD routes the dev rebuild), on the same
 // verdict vocabulary every review round parses (REBUILD /
 // CHANGES_REQUESTED / NEEDS_MAINTAINER — APPROVED does not exist here).
-func Triage(task, reply, baseline, logs, diff string, handoff *DiffHandoff) (string, error) {
+// bugDir is the configured out-of-scope-bug filing folder; empty drops the
+// bug policy (the classification seat still reads the repo and test logs,
+// so it carries the same out-of-scope outlet as every other seat).
+func Triage(task, reply, baseline, logs, diff, bugDir string, handoff *DiffHandoff) (string, error) {
 	return render("triage", triageData{
 		Task:     task,
 		Reply:    reply,
@@ -820,63 +836,90 @@ func Triage(task, reply, baseline, logs, diff string, handoff *DiffHandoff) (str
 		Logs:     logs,
 		Diff:     diff,
 		Handoff:  handoff,
+		BugDir:   bugDir,
 	})
 }
 
 // investigateData is investigate.md's data.
-type investigateData struct{ Task string }
+type investigateData struct {
+	Task string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // Investigate opens a docs-only investigation run: analysis and written
-// deliverables, no code changes.
-func Investigate(task string) (string, error) {
-	return render("investigate", investigateData{task})
+// deliverables, no code changes. bugDir is the configured out-of-scope-bug
+// filing folder; empty drops the bug policy.
+func Investigate(task, bugDir string) (string, error) {
+	return render("investigate", investigateData{task, bugDir})
 }
 
 // investigateFixData is investigate_fix.md's data.
-type investigateFixData struct{ Comments string }
+type investigateFixData struct {
+	Comments string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // InvestigateFix feeds docs-review comments back to the agent inside the
-// investigation loop.
-func InvestigateFix(comments string) (string, error) {
-	return render("investigate_fix", investigateFixData{comments})
+// investigation loop. bugDir is the configured out-of-scope-bug filing
+// folder; empty drops the bug policy.
+func InvestigateFix(comments, bugDir string) (string, error) {
+	return render("investigate_fix", investigateFixData{comments, bugDir})
 }
 
 // refactorData is refactor.md's data.
-type refactorData struct{ Task string }
+type refactorData struct {
+	Task string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // Refactor opens a behavior-frozen refactoring run: structure only, the
-// existing suite green and untouched.
-func Refactor(task string) (string, error) {
-	return render("refactor", refactorData{task})
+// existing suite green and untouched. bugDir is the configured
+// out-of-scope-bug filing folder; empty drops the bug policy.
+func Refactor(task, bugDir string) (string, error) {
+	return render("refactor", refactorData{task, bugDir})
 }
 
 // refactorFixData is refactor_fix.md's data.
-type refactorFixData struct{ Logs, Comments string }
+type refactorFixData struct{ Logs, Comments, BugDir string }
 
 // RefactorFix feeds a refactoring round's failure back to the agent: the
-// frozen suite's red output, the review comments, or both. Empty arguments
-// are omitted.
-func RefactorFix(testLogs, comments string) (string, error) {
-	return render("refactor_fix", refactorFixData{testLogs, comments})
+// frozen suite's red output, the review comments, or both. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy.
+// Empty arguments are omitted.
+func RefactorFix(testLogs, comments, bugDir string) (string, error) {
+	return render("refactor_fix", refactorFixData{testLogs, comments, bugDir})
 }
 
 // bugfixData is bugfix.md's data.
-type bugfixData struct{ Task string }
+type bugfixData struct {
+	Task string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // BugFix opens a test-first bug-fix run: the repro test and the minimal fix
-// in one deliverable.
-func BugFix(task string) (string, error) {
-	return render("bugfix", bugfixData{task})
+// in one deliverable. bugDir is the configured out-of-scope-bug filing
+// folder; empty drops the bug policy.
+func BugFix(task, bugDir string) (string, error) {
+	return render("bugfix", bugfixData{task, bugDir})
 }
 
 // bugfixFixData is bugfix_fix.md's data.
-type bugfixFixData struct{ Logs, Comments string }
+type bugfixFixData struct{ Logs, Comments, BugDir string }
 
 // BugFixFix feeds a bug-fix round's failure back to the agent: the suite's
 // red output (or the repro-first gate's refusal), the review comments, or
-// both. Empty arguments are omitted.
-func BugFixFix(testLogs, comments string) (string, error) {
-	return render("bugfix_fix", bugfixFixData{testLogs, comments})
+// both. bugDir is the configured out-of-scope-bug filing folder; empty
+// drops the bug policy. Empty arguments are omitted.
+func BugFixFix(testLogs, comments, bugDir string) (string, error) {
+	return render("bugfix_fix", bugfixFixData{testLogs, comments, bugDir})
 }
 
 // SlimSubtask is one atomized unit of the slim flow's plan — the JSON
@@ -893,14 +936,20 @@ type SlimSubtask struct {
 }
 
 // slimPlanData is slim_plan.md's data.
-type slimPlanData struct{ Task string }
+type slimPlanData struct {
+	Task string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // SlimPlan builds the slim flow's planner opener: the task, deconstructed
 // in prose into a strictly ordered queue of atomic sub-tasks. Pure
 // generation — no JSON contract; transcription into the machine queue is
-// the parse round's job (SlimParse).
-func SlimPlan(task string) (string, error) {
-	return render("slim_plan", slimPlanData{task})
+// the parse round's job (SlimParse). bugDir is the configured
+// out-of-scope-bug filing folder; empty drops the bug policy.
+func SlimPlan(task, bugDir string) (string, error) {
+	return render("slim_plan", slimPlanData{task, bugDir})
 }
 
 // slimParseData is slim_parse.md's data.
@@ -935,15 +984,19 @@ type slimStepData struct {
 	// as context (the plan lives in the planner conversation now; the
 	// worker conversation opens on this round and inherits it from here).
 	Plan string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 }
 
 // SlimStep builds the slim worker prompt for one sub-task (1-based index
-// of total): implement only this sub-task. The optional plan argument is
-// the approved prose plan, carried by the first sub-task's prompt — the
-// one that opens the coding model's conversation, which every chained
-// round after it inherits.
-func SlimStep(index, total int, st SlimSubtask, plan ...string) (string, error) {
-	data := slimStepData{Index: index, Total: total, Subtask: st}
+// of total): implement only this sub-task. bugDir is the configured
+// out-of-scope-bug filing folder; empty drops the bug policy. The optional
+// trailing plan argument is the approved prose plan, carried by the first
+// sub-task's prompt — the one that opens the coding model's conversation,
+// which every chained round after it inherits.
+func SlimStep(index, total int, st SlimSubtask, bugDir string, plan ...string) (string, error) {
+	data := slimStepData{Index: index, Total: total, Subtask: st, BugDir: bugDir}
 	if len(plan) > 0 {
 		data.Plan = plan[0]
 	}
@@ -953,11 +1006,15 @@ func SlimStep(index, total int, st SlimSubtask, plan ...string) (string, error) 
 // slimFixData is slim_fix.md's data.
 type slimFixData struct {
 	Description, Logs, Comments string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 }
 
 // SlimFix feeds a slim sub-task round's failure back to the worker: the
-// suite's red output, the reviewer's comments, or both. Empty arguments
-// are omitted.
-func SlimFix(description, testLogs, comments string) (string, error) {
-	return render("slim_fix", slimFixData{description, testLogs, comments})
+// suite's red output, the reviewer's comments, or both. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy.
+// Empty arguments are omitted.
+func SlimFix(description, testLogs, comments, bugDir string) (string, error) {
+	return render("slim_fix", slimFixData{description, testLogs, comments, bugDir})
 }

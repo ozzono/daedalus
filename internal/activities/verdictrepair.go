@@ -46,13 +46,18 @@ func repairReviewVerdict(ctx context.Context, result ReviewResult) ReviewResult 
 	if !repairConfigured() {
 		// The layer is off (verdict_repair unset): marker-less rounds keep
 		// the pre-repair behavior, silently — an off toggle is not a
-		// failure worth a log line on every marker-less round.
+		// failure worth a log line on every marker-less round. The state
+		// still travels typed on the result, so the park note can name the
+		// real cause — a repair layer that never ran — instead of leaving
+		// the reader to blame a classifier that was never invoked.
+		result.RepairState = "off"
 		return result
 	}
 	verdict, confidence, ok := classifyReviewVerdict(ctx, result.Comments)
 	if !ok {
 		logger.Warn("Verdict repair could not classify the marker-less review; keeping it as changes-requested",
 			"Verdict", "", "Confidence", 0.0, "Repaired", false)
+		result.RepairState = "failed"
 		return result
 	}
 	result.LikelyVerdict = verdict

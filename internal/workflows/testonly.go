@@ -46,7 +46,7 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 	// preserved work.
 	var initialPrompt string
 	if input.BaseBranch != "" {
-		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback)
+		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, bugDir())
 	} else {
 		initialPrompt, err = template.TestsForTask(input.Prompt, bugDir())
 	}
