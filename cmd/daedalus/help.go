@@ -18,6 +18,8 @@ WORKFLOW COMMANDS
               flags: none
   list        Display past and current sessions on the task queue
               flags: none
+  status      At-a-glance activity: active runs (queued count broken out) and live workers, or idle
+              flags: -v
   log         Show a session's captured task log (~/.local/state/daedalus/<workflow-id>.log)
               flags: --status -cot -cot-n
   wipe        Erase a session's disk work entirely (worktree, branches, logs)
@@ -44,7 +46,7 @@ GLOBAL FLAGS
   -c, --config <path>   Path to config file (./config.yaml, ./.daedalus/config.yaml, or ~/.config/daedalus/config.yaml);
                         rejected by log and the record-driven daemon commands (worker status, worker restart <worker>|all,
                         dash status, dash stop, dash list)
-  -v, --version         Print version and exit
+  -v, --version         Print version and exit (after "status": verbose detail)
   -h, --help            Show this help message
 
 EXAMPLES
@@ -386,6 +388,49 @@ larger max to list more.
 
 EXAMPLE
   $ daedalus list 25
+`,
+	"status": `daedalus status — is daedalus doing anything right now?
+
+USAGE
+  daedalus [-c config.yaml] status [-v|--verbose]
+
+One command, a few lines, no side effects, scoped to the resolved config's
+task queue (the queue ` + "`daedalus list`" + ` reports): how many runs are
+active — running now, plus queued at their dependency gate (those using or
+about to use tokens) — with the queued count broken out, and how many
+workers are live on this host. No active runs and no live worker: a single
+"idle" line. Parked, failed, and otherwise closed runs are not active and
+never block it. Plain status is read-only — "daedalus worker status" is
+the roster with the stuck-work recapture side effect.
+
+FLAGS
+  -v, --verbose   The overall picture: the task queue and config path, the
+                  live worker count with per-worker name/state rows, the
+                  active runs by id with their status stamps (queued ones
+                  marked), sleeping runs (starved at the quota heartbeat,
+                  waiting on a slot) as their own listing, and the managed-
+                  key face — live key counts per wire, read from the host
+                  relay's count-only /status (no unlock, no key material;
+                  "no managed keys" when none; the relay being down
+                  degrades that block alone, never the command).
+
+EXAMPLES
+  $ daedalus status
+  runs: 3 active (1 queued)
+  workers: 2 live
+
+  $ daedalus status -v
+  queue: daedalus  config: /home/me/deploy/config.yaml
+  workers: 2 live
+    deploy: running (pid 4124)
+    second: not running
+  runs: 3 active (1 queued)
+    daedalus-42: running
+    daedalus-43: pending (queued)
+    daedalus-44: running
+  sleeping: 1
+    daedalus-41: starved
+  keys: 3 live (anthropic: 3) — relay: 2 workers connected
 `,
 	"log": `daedalus log — show a session's captured task log.
 

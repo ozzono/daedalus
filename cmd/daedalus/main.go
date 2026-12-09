@@ -158,6 +158,20 @@ func main() {
 		if err := listPipelines(cfg, max); err != nil {
 			fail("list", err)
 		}
+	case "status":
+		// daedalus status [-v] — the at-a-glance liveness read for this
+		// config's task queue: active runs (running + queued, with the
+		// queued count broken out) and live workers, or one idle line.
+		// Observational: unlike `worker status`, no recapture side
+		// effect. -v/--verbose adds the detailed faces (context line,
+		// per-worker rows, runs by id, sleeping runs, the keys block).
+		if len(args) != 1 {
+			usageFail("status takes no arguments")
+		}
+		cfg := loadConfig(configPath.configPath)
+		if err := runStatus(cfg, configPath.configPath, configPath.verbose); err != nil {
+			fail("status", err)
+		}
 	case "worker":
 		// daedalus worker [start|stop|status|restart|foreground|wakeup] —
 		// default start runs the worker as a detached daemon. `restart`
