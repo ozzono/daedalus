@@ -15,6 +15,7 @@ the help text are kept in agreement.
 | `guide` | `<workflow-id> "<message>"` | — | Send operator instructions to a running pipeline |
 | `attach` | `<workflow-id>` | — | Reconnect to an in-flight or completed pipeline |
 | `list` | `[max]` | — | Display past and current sessions on the task queue (newest first; `max` defaults to 10) |
+| `status` | — | `-v` | At-a-glance activity on this task queue: active runs (running + queued at the dependency gate, queued count broken out) and live workers, or a single `idle` line when neither — read-only (`worker status` is the roster with the stuck-work recapture). `-v` adds the overall picture: task queue and config path, the runs by id with their stamps, sleeping runs (starved/waiting), per-worker name/state rows, and live managed-key counts from the host relay |
 | `log` | `<workflow-id>` | `--status -cot -cot-n` | Show a session's captured task log (raw, status brief, or chain-of-thought — raw and `--status` read the task log file by name alone, no config and no Temporal; `-cot` dials Temporal at the resolved config's host) |
 | `wipe` | `<workflow-id>` | `--yes` | Stop the run if it is still executing, then erase everything daedalus put on disk for it (worktree, branches, session record, task log) |
 | `worker start` | — | `-c -t` | Run the worker daemon detached (the default worker action) |
@@ -66,6 +67,7 @@ Flag reference:
 | `--yes` | `wipe` | Skip the interactive confirmation (scripted use) |
 | `--json` / `--table` | `worker report`, `metrics list` | JSON vs table output (table is the default; `--table` is accepted for explicitness) |
 | `--worker <name>` / `--page <n>` | `metrics list` | Filter the ledger page to one worker / pick the page (50 entries per page, newest first) |
+| `-v, --verbose` | `status` | The detailed face: task queue and config path, active runs by id with their status stamps (queued marked), the sleeping (`starved`/`waiting`) runs, per-worker name/state rows, and live managed-key counts per wire from the host relay's count-only `/status`. Rejected on every other command — a bare `-v` before any command word stays the version flag |
 
 Command notes the table compresses:
 

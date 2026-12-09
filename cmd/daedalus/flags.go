@@ -121,6 +121,11 @@ type flags struct {
 	// re-parses it from its spawn argv (metricsStart's childFlags), and
 	// record-driven dash actions and every other subcommand reject it.
 	rotateKeys bool
+	// verbose, set via -v/--verbose on `status`, renders the detailed
+	// face: the context line, per-worker rows, the runs by id, the
+	// sleeping runs, and the keys block. Position-0 -v stays the version
+	// flag (see the parse rule below).
+	verbose bool
 }
 
 // flagSpec is one command-line flag: its semantic name (value-taking flags
@@ -172,6 +177,8 @@ var flagTable = map[string]flagSpec{
 	"-cot-n":           {name: "cot-n", value: true},
 	"--cot-n":          {name: "cot-n", value: true},
 	"--rotate-keys":    {name: "rotate-keys"},
+	"-v":               {name: "verbose"},
+	"--verbose":        {name: "verbose"},
 }
 
 // parseFlags extracts -c/--config and -w/--workflow (which may appear
@@ -228,6 +235,16 @@ func parseFlags(args []string) (f flags, rest []string, err error) {
 parse:
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		// A `-v` ahead of every positional word is the version flag, not
+		// verbose: the version short-circuit matches args[0] (main.go's
+		// dispatch), so it must reach the dispatch as a positional word —
+		// `daedalus -v` keeps printing the version, and `daedalus -c x -v`
+		// does too. After a command word, -v re-scopes to verbose through
+		// the table like any boolean flag.
+		if a == "-v" && len(rest) == 0 {
+			rest = append(rest, a)
+			continue
+		}
 		// "--" ends flag parsing: everything after it is positional, so a
 		// prompt that happens to start with -c or --workflow= survives.
 		if a == "--" {
@@ -290,6 +307,8 @@ parse:
 			f.cot = true
 		case "rotate-keys":
 			f.rotateKeys = true
+		case "verbose":
+			f.verbose = true
 		}
 	}
 	// -p/--prefix only means anything on a fresh `run`; reject it elsewhere —
@@ -419,6 +438,13 @@ parse:
 	// it.
 	if f.status && !isTaskLog(rest) {
 		return f, nil, errors.New("--status only applies to daedalus log <workflow-id>")
+	}
+	// -v/--verbose is `status`'s detail switch; anywhere else it would be
+	// an option the subcommand ignores — reject it. A `-v` ahead of every
+	// positional word never reaches here (the parse loop leaves it as the
+	// version flag for the dispatch's args[0] short-circuit).
+	if f.verbose && (len(rest) == 0 || rest[0] != "status") {
+		return f, nil, errors.New("verbose only applies to daedalus status")
 	}
 	// -cot is `log`'s other mode switch — the chain-of-thought view, read
 	// from Temporal history; anywhere else it would be an option the
