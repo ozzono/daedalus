@@ -498,8 +498,10 @@ func ImplementFix(comments, bugDir string, jail ...Jail) (string, error) {
 // testsData is tests.md's data. Task, when set, carries the run's task
 // text — the hand-off framings (a confirmed test-only hand-off, the
 // test-only flow) have no implementation diff for the tester to infer the
-// task from.
-type testsData struct{ Task, BugDir string }
+// task from. ChangeTask, when set, carries the same text in the
+// change-serving framing (TestsForChange): the suite serves an
+// implementation change whose task text may itself rule out test changes.
+type testsData struct{ Task, ChangeTask, BugDir string }
 
 // Tests opens phase 2: the agent writes or improves the test suite covering
 // the change. bugDir is the configured out-of-scope-bug filing folder; empty
@@ -512,6 +514,12 @@ func Tests(bugDir string) (string, error) {
 // text (see testsData.Task).
 func TestsForTask(task, bugDir string) (string, error) {
 	return render("tests", testsData{Task: task, BugDir: bugDir})
+}
+
+// TestsForChange is Tests' change-serving framing: the opener carries the
+// run's task text as what the suite serves (see testsData.ChangeTask).
+func TestsForChange(task, bugDir string) (string, error) {
+	return render("tests", testsData{ChangeTask: task, BugDir: bugDir})
 }
 
 // TestOnlyHandoff is the machine marker a dev session ends its reply with

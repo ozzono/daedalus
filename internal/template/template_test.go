@@ -124,6 +124,41 @@ func TestTests(t *testing.T) {
 	}
 }
 
+// TestTestsForChange pins the change-serving framing (TestsForChange): the
+// task text rides in as what the suite serves, with the task-ruling
+// obedience paragraph in its place — never the hand-off framing's clause
+// (no implementation change to infer the task from), which only
+// TestsForTask carries. The two framings stay distinct: a change-serving
+// round has an implementation diff to read the task against, a hand-off
+// round does not.
+func TestTestsForChange(t *testing.T) {
+	const task = "make the parser reject empty input; no test changes for the parser itself"
+	got, err := TestsForChange(task, "")
+	if err != nil {
+		t.Fatalf("TestsForChange: %v", err)
+	}
+	if !strings.Contains(got, "The task this suite serves:\n\n"+task) {
+		t.Errorf("TestsForChange = %q, want the task text under the change-serving opener", got)
+	}
+	if !strings.Contains(got, "Where this task explicitly rules out test changes for the work, obey it") {
+		t.Errorf("TestsForChange = %q, want the task-ruling obedience paragraph", got)
+	}
+	if strings.Contains(got, "there is no implementation change to infer it from") {
+		t.Errorf("TestsForChange = %q, want no hand-off framing clause — this round has an implementation diff", got)
+	}
+
+	taskFramed, err := TestsForTask(task, "")
+	if err != nil {
+		t.Fatalf("TestsForTask: %v", err)
+	}
+	if !strings.Contains(taskFramed, "there is no implementation change to infer it from") {
+		t.Errorf("TestsForTask = %q, want the hand-off framing clause", taskFramed)
+	}
+	if strings.Contains(taskFramed, "Where this task explicitly rules out test changes for the work, obey it") {
+		t.Errorf("TestsForTask = %q, want no change-serving obedience paragraph in the hand-off framing", taskFramed)
+	}
+}
+
 // TestBugDirPolicy pins the bug_filing branch every round prompt carries:
 // an empty bug dir drops the file-filing instruction entirely (no
 // backlog/bugs default leaks into the prompt), a configured dir renders
@@ -332,7 +367,7 @@ func TestReview(t *testing.T) {
 		"You are a maximally rigorous reviewer. Review the implementation in this repository and let nothing pass.\n\n" +
 		"Verdict contract — your output protocol, before anything else in this prompt. Your response ENDS with exactly one bare verdict word as the final line: APPROVED, CHANGES_REQUESTED, or NEEDS_MAINTAINER (REBUILD exists in test reviews only, below). The verdict word is the ending — no closing note, no summary, nothing after it. Counter-examples, both observed failure shapes: a verdict wrapped in a markdown heading — `### **CHANGES_REQUESTED**:` — is not a verdict line, whatever the word; a `**Note**` (or any other) closing paragraph appended after the verdict line un-ends the response the same way. The correct shape has every review comment above the final line and the bare word — no markdown, no bold, no punctuation, nothing else on that line — as the very last thing you emit. When your harness exposes a `deliver` tool, the verdict travels through it: `content` carries every comment above and ends with the bare verdict word as its final line, `summary` names the verdict and the headline findings, `files_changed` stays empty — the delivered content, not the chat narration, is what the pipeline parses. Without a deliver tool, your reply itself ends with the bare verdict word.\n\n" +
 		"The full diff of the change under review:\n\nM foo.go\n\n" +
-		"\nCompleteness contract — before judging how the change is built, enumerate what it must deliver: the change requests the task text in the focus above names, each one checked against the diff and the reply. Every change request is delivered by the diff or explicitly declared skipped in the reply; one that is neither is CHANGES_REQUESTED, naming it — absence leaves no diff lines, so silence is never delivery. A declared skip naming a genuine blocker (contradictory requirements, something outside this worktree's reach) is NEEDS_MAINTAINER, exactly as the verdict contract below provides. The laziness rules decide how the work is done, never whether it is.\n\n" +
+		"\nCompleteness contract — before judging how the change is built, enumerate what it must deliver: the change requests the task text in the focus above names, each one checked against the diff and the reply. Every change request is delivered by the diff or explicitly declared skipped in the reply; one that is neither is CHANGES_REQUESTED, naming it — absence leaves no diff lines, so silence is never delivery. A declared skip naming a genuine blocker (contradictory requirements, something outside this worktree's reach) is NEEDS_MAINTAINER, exactly as the verdict contract below provides. The laziness rules decide how the work is done, never whether it is. This diff is run-cumulative and the test-phase rounds are a separate agent: a test file's state in the diff is not blanket authorship by the implementing agent of the whole change, so scope findings cite the task text in the focus — never a blanket \"the implementing agent wrote all of this\" attribution.\n\n" +
 		"Review with zero tolerance: read every changed line plus the surrounding code it touches, and verify every claim against the actual code — never trust comments, names, or the author's intent. " +
 		"Hunt for: incorrect edge cases (empty, nil, zero, off-by-one, overflow); error paths and cleanup skipped on failure branches; docs or names that contradict behavior; mishandled cancellation, timeouts, and concurrency; " +
 		"trust-boundary breaches (path traversal, injection, secrets leaking into logs, argv, or history); " +
@@ -645,6 +680,12 @@ func TestReviewRepro(t *testing.T) {
 	if strings.Contains(got, "The test agent's latest reply") {
 		t.Error("ReviewRepro must not carry the tester-relay section when no reply is given")
 	}
+	// The diff's own test is the deliverable here, so the run-cumulative
+	// scope-attribution clause (a plain review's test-phase disclaimer)
+	// stays out: there is no separate test phase to attribute to.
+	if strings.Contains(got, "run-cumulative") {
+		t.Error("ReviewRepro must not carry the run-cumulative scope-attribution clause")
+	}
 }
 
 // TestTaskTouchesJail pins the submit-time derivation: a coarse substring
@@ -801,6 +842,15 @@ func TestSlimReview(t *testing.T) {
 	}
 	if strings.Contains(plain, "atomized sub-task") || strings.Contains(plain, "acceptance criteria:") {
 		t.Errorf("Review = %q, want no sub-task framing without acceptance criteria", plain)
+	}
+	// The acceptance-criteria framing swaps the run-cumulative scope
+	// clause for its own escape clause: scope findings key on the
+	// sub-task's criteria, never the blanket authorship attribution.
+	if !strings.Contains(got, "The acceptance criteria's escape") {
+		t.Errorf("SlimReview = %q, want the acceptance criteria's escape clause", got)
+	}
+	if strings.Contains(got, "run-cumulative") {
+		t.Error("SlimReview must not carry the run-cumulative scope-attribution clause")
 	}
 }
 
@@ -1096,6 +1146,16 @@ func TestReviewTestScopeAndGateWording(t *testing.T) {
 	}
 	if strings.Contains(noLogs, "full-suite output above") {
 		t.Errorf("Review = %q, gate clause must not point at an absent output", noLogs)
+	}
+	// The task-ruling escape: a task that rules out test changes for its
+	// work makes a missing covering test a noted ruling, not a finding —
+	// and the inter-phase reversion warning tells the reviewer to weigh
+	// test files as they stand now, not as the tester's reply claims them.
+	if !strings.Contains(noLogs, "When the task text in the focus explicitly rules out test changes for this work, a missing covering test is not a finding either") {
+		t.Errorf("Review = %q, want the task-ruling escape in the test-review scope clause", noLogs)
+	}
+	if !strings.Contains(noLogs, "The implementation cycle between your looks may also have edited or reverted test files") {
+		t.Errorf("Review = %q, want the inter-phase reversion warning", noLogs)
 	}
 }
 

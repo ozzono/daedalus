@@ -364,8 +364,8 @@ func TestTestOnlyWorkflowSuiteLoop(t *testing.T) {
 		t.Errorf("second test review logs = %q, want this round's coverage with the delta", rev.inputs[1].TestLogs)
 	}
 	for i, ri := range rev.inputs {
-		if ri.Focus != "the test suite" || !ri.TestsInScope || ri.ReproInScope || ri.AgentReply != "stub agent output" {
-			t.Errorf("test review %d input = %+v, want the suite focus, tests in scope, and the tester's relay", i, ri)
+		if ri.Focus != "the test suite. The task:\n\nimplement the feature" || !ri.TestsInScope || ri.ReproInScope || ri.AgentReply != "stub agent output" {
+			t.Errorf("test review %d input = %+v, want the suite focus with the task text, tests in scope, and the tester's relay", i, ri)
 		}
 		if got := ri.Role; got != activities.RoleTestReview {
 			t.Errorf("test review %d Role = %q, want %q", i, got, activities.RoleTestReview)

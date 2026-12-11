@@ -455,7 +455,7 @@ func TestFeatureDevWorkflowHappyPath(t *testing.T) {
 	if rec.inputs[0].Prompt != want {
 		t.Errorf("implement prompt = %q, want %q", rec.inputs[0].Prompt, want)
 	}
-	want, err = template.Tests("")
+	want, err = template.TestsForChange("implement the feature", "")
 	if err != nil {
 		t.Fatalf("build expected test-phase prompt: %v", err)
 	}
@@ -468,8 +468,8 @@ func TestFeatureDevWorkflowHappyPath(t *testing.T) {
 	if rev.inputs[0].Focus != "the implementation. The task:\n\nimplement the feature" || rev.inputs[0].TestLogs != "ok" || rev.inputs[0].AgentReply != "stub agent output" {
 		t.Errorf("code review input = %+v, want focus on the implementation with the task text, the dev relay, and the gate's validating suite logs", rev.inputs[0])
 	}
-	if rev.inputs[1].Focus != "the test suite" || rev.inputs[1].TestLogs != "ok" {
-		t.Errorf("test review input = %+v, want focus on the test suite with test logs", rev.inputs[1])
+	if rev.inputs[1].Focus != "the test suite. The task:\n\nimplement the feature" || rev.inputs[1].TestLogs != "ok" {
+		t.Errorf("test review input = %+v, want the suite focus carrying the task text with test logs", rev.inputs[1])
 	}
 	if cleanupCount != 1 {
 		t.Errorf("cleanup ran %d times, want 1", cleanupCount)
@@ -517,8 +517,8 @@ func TestFeatureDevWorkflowHandoffClaimReview(t *testing.T) {
 	if !strings.Contains(rev.inputs[0].Focus, "implement the feature") {
 		t.Errorf("claim review focus = %q, want the task text the claim is about", rev.inputs[0].Focus)
 	}
-	if got := rev.inputs[1].Focus; got != "the test suite" {
-		t.Errorf("second review focus = %q, want the test suite (a confirmed hand-off advances to phase 2)", got)
+	if got := rev.inputs[1].Focus; got != "the test suite. The task:\n\nimplement the feature" {
+		t.Errorf("second review focus = %q, want the suite focus with the task text (a confirmed hand-off advances to phase 2)", got)
 	}
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (implement + tests)", len(rec.inputs))
@@ -537,8 +537,9 @@ func TestFeatureDevWorkflowHandoffClaimReview(t *testing.T) {
 // rejected-hand-off path: the confirmation round's findings ride the
 // ordinary dev fix round — the edit that produces puts a real diff under
 // the code review loop — instead of the loop opening a default review on
-// the still-empty diff, and the phase-2 opener is the diff-framed tests
-// prompt (there is no confirmed claim to frame the task from).
+// the still-empty diff, and the phase-2 opener is the change-framed tests
+// prompt (the rejection produced an implementation diff, so the task rides
+// as what the suite serves rather than in the hand-off framing).
 func TestFeatureDevWorkflowHandoffRejectionFeedsFindingsToDev(t *testing.T) {
 	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
@@ -576,12 +577,12 @@ func TestFeatureDevWorkflowHandoffRejectionFeedsFindingsToDev(t *testing.T) {
 	if rec.inputs[1].Prompt != wantFix {
 		t.Errorf("fix prompt = %q, want the rejection findings fed to the dev session", rec.inputs[1].Prompt)
 	}
-	want, err := template.Tests("")
+	want, err := template.TestsForChange("implement the feature", "")
 	if err != nil {
 		t.Fatalf("build expected tests prompt: %v", err)
 	}
 	if rec.inputs[2].Prompt != want {
-		t.Errorf("test-phase prompt = %q, want the diff-framed opener after a rejected hand-off", rec.inputs[2].Prompt)
+		t.Errorf("test-phase prompt = %q, want the change-framed opener after a rejected hand-off (an implementation diff exists, so the task rides as what the suite serves)", rec.inputs[2].Prompt)
 	}
 	if len(rev.inputs) != 3 {
 		t.Fatalf("reviewer ran %d times, want 3 (claim rejection, code review of the fix, test review)", len(rev.inputs))
@@ -636,7 +637,7 @@ func TestFeatureDevWorkflowBugDirPrompt(t *testing.T) {
 	if rec.inputs[0].Prompt != want {
 		t.Errorf("implement prompt = %q, want the bug-dir variant", rec.inputs[0].Prompt)
 	}
-	want, err = template.Tests("docs/known-bugs")
+	want, err = template.TestsForChange("implement the feature", "docs/known-bugs")
 	if err != nil {
 		t.Fatalf("build expected tests prompt: %v", err)
 	}

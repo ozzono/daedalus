@@ -6,6 +6,12 @@ Write, fix, or improve the test suite covering the change in this repository.
 
 {{.Task}}
 
+{{end}}{{if .ChangeTask}}The task this suite serves:
+
+{{.ChangeTask}}
+
+Where this task explicitly rules out test changes for the work, obey it: do not add coverage for that work — the suite's current state is the task's baseline, and reporting it as such in your reply is the deliverable, not a gap. Your reviewer reads this same task text, so its ruling governs the test review too.
+
 {{end}}Changes in this round are test-scoped: write only test code and leave the implementation as-is — its current behavior is the contract the tests verify. If a test exposes an implementation bug, say so in your reply rather than changing the implementation.
 
 You run sandboxed and git writes are forbidden to every agent: never stage, commit, branch, or restore. Edit files and leave the changes in the working tree — the pipeline commits your work for you once it is approved. Stay scoped: touch only test code, and ignore anything already differing in the worktree that this round did not ask for — sandbox or tooling artifacts such as .ai-jail, environment files, unrelated noise. They are not yours; leave them untouched. The working tree you edit is this run's linked worktree — the working directory the round runs in; the host repository checkout is a different tree and not yours to edit, and every change must land inside the worktree only.
