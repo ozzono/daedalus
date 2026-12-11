@@ -899,7 +899,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	if handoff {
 		testsPrompt, err = template.TestsForTask(input.Prompt, bugDir())
 	} else {
-		testsPrompt, err = template.Tests(bugDir())
+		testsPrompt, err = template.TestsForChange(input.Prompt, bugDir())
 	}
 	if err != nil {
 		return "", fmt.Errorf("build tests prompt: %w", err)
@@ -930,7 +930,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 			session = &run.skillTestReviewSessions[skillIdx]
 			entry = run.input.ReviewSkillList[skillIdx]
 		}
-		return run.review(reviewOpts{focus: "the test suite", testLogs: result.Logs, testsInScope: true, agentReply: testerReply.Text, role: activities.RoleTestReview, session: session, skill: entry})
+		return run.review(reviewOpts{focus: run.taskFocus("the test suite"), testLogs: result.Logs, testsInScope: true, agentReply: testerReply.Text, role: activities.RoleTestReview, session: session, skill: entry})
 	}
 
 	// testFixRound feeds a failed round back to the tester: the red suite

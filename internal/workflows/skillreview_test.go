@@ -95,9 +95,9 @@ func TestFeatureDevWorkflowSkillReviewsChain(t *testing.T) {
 		}
 	}
 	for i := 4; i < 7; i++ {
-		if rev.inputs[i].Focus != "the test suite" || !rev.inputs[i].TestsInScope ||
+		if rev.inputs[i].Focus != "the test suite. The task:\n\nimplement the feature" || !rev.inputs[i].TestsInScope ||
 			rev.inputs[i].Role != activities.RoleTestReview {
-			t.Errorf("review %d = %+v, want a test-suite review on the test-review role", i, rev.inputs[i])
+			t.Errorf("review %d = %+v, want a test-suite review with the task text on the test-review role", i, rev.inputs[i])
 		}
 	}
 	// Each skill's conversation is its own: /style's second code round

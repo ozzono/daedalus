@@ -91,7 +91,7 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 			}
 			// Green suite: existing review path verbatim.
 			// coverageLogs accumulate on every suite run, red included.
-			verdict, err := run.review(reviewOpts{focus: "the test suite", testLogs: logs, testsInScope: true, agentReply: testerReply.Text, role: activities.RoleTestReview, session: &run.testReviewSession})
+			verdict, err := run.review(reviewOpts{focus: run.taskFocus("the test suite"), testLogs: logs, testsInScope: true, agentReply: testerReply.Text, role: activities.RoleTestReview, session: &run.testReviewSession})
 			if err != nil {
 				return "", fmt.Errorf("test review: %w", err)
 			}
