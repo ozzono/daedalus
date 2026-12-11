@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"slices"
@@ -110,6 +112,45 @@ type systemoneAnswer struct {
 // question — the same name on the request and the answers lookup.
 const verdictQuestionKey = "verdict"
 
+// decisionRequestURL joins the endpoint base with the request path: the
+// DAEDALUS_VERDICT_REPAIR_PATH var, when present, is the literal suffix —
+// an empty value dials the bare endpoint verbatim (the Cloudflare Workers
+// AI run-route face) — while absent leaves the legacy /systemone append
+// standing. LookupEnv, not Getenv: only presence can carry the empty case.
+func decisionRequestURL(endpoint string) string {
+	base := strings.TrimSuffix(endpoint, "/")
+	if path, ok := os.LookupEnv(config.VerdictRepairPathEnv); ok {
+		return base + path
+	}
+	return base + "/systemone"
+}
+
+// decodeDecisionAnswers reads a classify response body in either wire face
+// — the legacy top-level answers map, or the Cloudflare Workers AI
+// envelope, which wraps the same answers inside a result object — and
+// returns the answers map from whichever face carried it. The top-level
+// face wins when both appear; a body carrying neither (undecodable, or an
+// envelope without answers) fails, and every caller treats that as its own
+// fail-open.
+func decodeDecisionAnswers(r io.Reader) (map[string]systemoneAnswer, error) {
+	var wire struct {
+		Answers map[string]systemoneAnswer `json:"answers"`
+		Result  struct {
+			Answers map[string]systemoneAnswer `json:"answers"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(r).Decode(&wire); err != nil {
+		return nil, err
+	}
+	if wire.Answers != nil {
+		return wire.Answers, nil
+	}
+	if wire.Result.Answers != nil {
+		return wire.Result.Answers, nil
+	}
+	return nil, fmt.Errorf("no answers field in either the top-level or the result-envelope face")
+}
+
 // verdictDescriptions anchor each marker's semantics in the decision
 // question's criteria. Keyed by marker and iterated under verdictMarkers,
 // so the choice set cannot drift from the set the verdict parser
@@ -124,17 +165,18 @@ var verdictDescriptions = map[string]string{
 }
 
 // classifyReviewVerdict dials the decision endpoint with one classify-only
-// request — the decision model's native systemone contract
-// (POST <url>/systemone; the OpenAI-compat chat paths reject
-// decision-capable models, so no chat-completions fallback exists): state
-// carries the marker-less review as data, and the named "verdict" choice
-// question offers the four markers as criteria, making the answer the
-// pointer head's scored choice rather than generated text. A plain typed
-// HTTP client in the activity path: no tools, no session, no jail, no
-// streaming. It returns the most-likely marker, the classifier's
-// confidence in it, and ok — false on any unconfigured, budget-starved,
-// unreachable, timed-out, or unparseable outcome (the caller's fail-open).
-// Never retried.
+// request — the decision model's native systemone contract (POST <url>
+// plus the request path resolved from the staged DAEDALUS_VERDICT_REPAIR_PATH
+// suffix, the default /systemone when the var is absent; the OpenAI-compat
+// chat paths reject decision-capable models, so no chat-completions
+// fallback exists): state carries the marker-less review as data, and the
+// named "verdict" choice question offers the four markers as criteria,
+// making the answer the pointer head's scored choice rather than generated
+// text. A plain typed HTTP client in the activity path: no tools, no
+// session, no jail, no streaming. It returns the most-likely marker, the
+// classifier's confidence in it, and ok — false on any unconfigured,
+// budget-starved, unreachable, timed-out, or unparseable outcome (the
+// caller's fail-open). Never retried.
 func classifyReviewVerdict(ctx context.Context, review string) (verdict string, confidence float64, ok bool) {
 	endpoint, model := os.Getenv(config.VerdictRepairURLEnv), os.Getenv(config.VerdictRepairModelEnv)
 	if endpoint == "" || model == "" {
@@ -168,7 +210,7 @@ func classifyReviewVerdict(ctx context.Context, review string) (verdict string, 
 	callCtx, cancel := context.WithTimeout(ctx, repairTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost,
-		strings.TrimSuffix(endpoint, "/")+"/systemone", bytes.NewReader(reqBody))
+		decisionRequestURL(endpoint), bytes.NewReader(reqBody))
 	if err != nil {
 		return "", 0, false
 	}
@@ -184,13 +226,11 @@ func classifyReviewVerdict(ctx context.Context, review string) (verdict string, 
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, false
 	}
-	var completion struct {
-		Answers map[string]systemoneAnswer `json:"answers"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&completion); err != nil {
+	answers, err := decodeDecisionAnswers(resp.Body)
+	if err != nil {
 		return "", 0, false
 	}
-	answer, answered := completion.Answers[verdictQuestionKey]
+	answer, answered := answers[verdictQuestionKey]
 	if !answered || !slices.Contains(verdictMarkers, answer.Choice) {
 		return "", 0, false
 	}
@@ -238,8 +278,10 @@ const decisionProbeState = "probe — one live check of the decision endpoint"
 // API form's probe verdict (D10). Status carries the HTTP status when a
 // response arrived; Err names any refusal, transport failure, or
 // malformed answer; Live is true exactly when a decision-capable
-// classification came back. Nothing is persisted and no environment is
-// read — the caller supplies the endpoint triple.
+// classification came back. Nothing is persisted and the endpoint triple
+// is caller-supplied — only the request path resolves environmentally,
+// from the staged DAEDALUS_VERDICT_REPAIR_PATH var under the same
+// presence rule the repair call rides (absent → the /systemone default).
 type DecisionProbe struct {
 	Live   bool
 	Status int
@@ -248,10 +290,11 @@ type DecisionProbe struct {
 
 // ProbeDecisionEndpoint dials the decision endpoint once with the
 // smallest classify request — the same systemone contract the repair
-// call rides (POST <url>/systemone), the fixed probe state, and the
-// verdict question — and reports whether a decision-capable answer came
-// back. The dash's probe button's one call (D10), verification before
-// save: a plain typed client, no retry, nothing stored.
+// call rides (POST <url> plus the same resolved request path), the
+// fixed probe state, and the verdict question — and reports whether a
+// decision-capable answer came back. The dash's probe button's one call
+// (D10), verification before save: a plain typed client, no retry,
+// nothing stored.
 func ProbeDecisionEndpoint(ctx context.Context, endpoint, model, key string) DecisionProbe {
 	out := DecisionProbe{}
 	if endpoint == "" || model == "" {
@@ -275,7 +318,7 @@ func ProbeDecisionEndpoint(ctx context.Context, endpoint, model, key string) Dec
 	callCtx, cancel := context.WithTimeout(ctx, decisionProbeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost,
-		strings.TrimSuffix(endpoint, "/")+"/systemone", bytes.NewReader(reqBody))
+		decisionRequestURL(endpoint), bytes.NewReader(reqBody))
 	if err != nil {
 		out.Err = err.Error()
 		return out
@@ -295,14 +338,12 @@ func ProbeDecisionEndpoint(ctx context.Context, endpoint, model, key string) Dec
 		out.Err = "the endpoint refused the classify request"
 		return out
 	}
-	var completion struct {
-		Answers map[string]systemoneAnswer `json:"answers"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&completion); err != nil {
+	answers, err := decodeDecisionAnswers(resp.Body)
+	if err != nil {
 		out.Err = "answer unreadable: " + err.Error()
 		return out
 	}
-	answer, answered := completion.Answers[verdictQuestionKey]
+	answer, answered := answers[verdictQuestionKey]
 	if !answered || !slices.Contains(verdictMarkers, answer.Choice) {
 		out.Err = "the answer is not a decision-capable verdict classification"
 		return out
