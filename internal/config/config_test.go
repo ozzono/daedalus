@@ -1163,7 +1163,7 @@ func agentEnvValue(t *testing.T, env []string, name string) string {
 // the default ceiling (the jailed agent always gets an explicit ceiling).
 func TestAgentEnvOpenAITimeout(t *testing.T) {
 	for name, doc := range map[string]string{
-		"timeout set": "provider:\n  type: anthropic\n  timeout_ms: 60000\n",
+		"timeout set":   "provider:\n  type: anthropic\n  timeout_ms: 60000\n",
 		"timeout unset": "provider:\n  type: anthropic\n  key: sk\n",
 	} {
 		cfg, err := Load(writeConfig(t, doc))
@@ -1620,8 +1620,12 @@ func TestLoadDuplicateKeys(t *testing.T) {
 // generator and the repair layer is its recovery mechanism. Whatever loads
 // reaches the review activity only through the env channel: AgentEnv
 // exports each value only when set (the key is optional, a local relay
-// needs none), and the daemon-spawn scrub list carries all three names so a
-// stale export can never outlive its config.
+// needs none), and the daemon-spawn scrub list carries the whole family so
+// a stale export can never outlive its config. The path key is the one
+// presence-carried member: a pointer keeps unset (no export, the client's
+// /systemone default) distinct from explicitly empty (the Cloudflare face —
+// the var must stage present and empty, which the add helper's empty-skip
+// cannot carry).
 func TestLoadVerdictRepair(t *testing.T) {
 	t.Run("slim mode requires url and model", func(t *testing.T) {
 		_, err := Load(writeConfig(t, "slim:\n  enabled: true\n"))
@@ -1687,11 +1691,97 @@ func TestLoadVerdictRepair(t *testing.T) {
 		}
 	})
 
-	t.Run("ProviderEnvVars scrubs all three from the daemon spawn", func(t *testing.T) {
+	t.Run("path stages by presence, not value", func(t *testing.T) {
+		base := "verdict_repair:\n  url: http://127.0.0.1:11434/v1\n  model: qwen2.5-coder:3b\n"
+		// nil (unset) exports nothing: the client keeps its /systemone
+		// default, byte-identical to the pre-path behavior for every
+		// existing config.
+		cfg, err := Load(writeConfig(t, base))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.VerdictRepair.Path != nil {
+			t.Fatalf("VerdictRepair.Path = %v, want nil when the key is absent", cfg.VerdictRepair.Path)
+		}
+		for _, kv := range cfg.AgentEnv() {
+			if strings.HasPrefix(kv, VerdictRepairPathEnv+"=") {
+				t.Errorf("AgentEnv() = %v, want no %s export for an unset path", cfg.AgentEnv(), VerdictRepairPathEnv)
+			}
+		}
+		// Explicitly empty — the Cloudflare face — must stage the var
+		// present and empty: presence is the signal, and the add helper's
+		// empty-skip must not swallow the value.
+		cfg, err = Load(writeConfig(t, base+"  path: \"\"\n"))
+		if err != nil {
+			t.Fatalf("Load(empty path): %v", err)
+		}
+		if cfg.VerdictRepair.Path == nil || *cfg.VerdictRepair.Path != "" {
+			t.Fatalf("VerdictRepair.Path = %v, want a non-nil pointer to \"\"", cfg.VerdictRepair.Path)
+		}
+		if !slices.Contains(cfg.AgentEnv(), VerdictRepairPathEnv+"=") {
+			t.Errorf("AgentEnv() = %v, want %q staged present-empty", cfg.AgentEnv(), VerdictRepairPathEnv+"=")
+		}
+		// A set suffix stages verbatim.
+		cfg, err = Load(writeConfig(t, base+"  path: /x\n"))
+		if err != nil {
+			t.Fatalf("Load(/x path): %v", err)
+		}
+		if cfg.VerdictRepair.Path == nil || *cfg.VerdictRepair.Path != "/x" {
+			t.Fatalf("VerdictRepair.Path = %v, want a pointer to \"/x\"", cfg.VerdictRepair.Path)
+		}
+		if !slices.Contains(cfg.AgentEnv(), VerdictRepairPathEnv+"=/x") {
+			t.Errorf("AgentEnv() = %v, want %q staged", cfg.AgentEnv(), VerdictRepairPathEnv+"=/x")
+		}
+	})
+
+	t.Run("RenderYAML prints path only when set", func(t *testing.T) {
+		base := "verdict_repair:\n  url: http://127.0.0.1:11434/v1\n  model: qwen2.5-coder:3b\n"
+		raw, err := LoadRaw(writeConfig(t, base))
+		if err != nil {
+			t.Fatalf("LoadRaw: %v", err)
+		}
+		out, err := raw.RenderYAML()
+		if err != nil {
+			t.Fatalf("RenderYAML: %v", err)
+		}
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "path:") {
+				t.Errorf("RenderYAML printed %q — an unset path renders absent (the omitempty face)", line)
+			}
+		}
+		// The explicitly-empty path is set: it prints as the empty scalar,
+		// and the round-trip must not turn the Cloudflare face back into
+		// the default suffix — `daedalus config` output reloads to the same
+		// present-empty staging.
+		raw, err = LoadRaw(writeConfig(t, base+"  path: \"\"\n"))
+		if err != nil {
+			t.Fatalf("LoadRaw(empty path): %v", err)
+		}
+		out, err = raw.RenderYAML()
+		if err != nil {
+			t.Fatalf("RenderYAML(empty path): %v", err)
+		}
+		if !strings.Contains(out, "path: \"\"") {
+			t.Errorf("RenderYAML =\n%s\nwant the explicit empty path printed", out)
+		}
+		reloaded, err := Load(writeConfig(t, out))
+		if err != nil {
+			t.Fatalf("Load(render output): %v\n%s", err, out)
+		}
+		if reloaded.VerdictRepair.Path == nil || *reloaded.VerdictRepair.Path != "" {
+			t.Fatalf("reloaded VerdictRepair.Path = %v, want the non-nil empty pointer through the render round-trip", reloaded.VerdictRepair.Path)
+		}
+		if !slices.Contains(reloaded.AgentEnv(), VerdictRepairPathEnv+"=") {
+			t.Errorf("AgentEnv() = %v, want the present-empty export through the render round-trip", reloaded.AgentEnv())
+		}
+	})
+
+	t.Run("ProviderEnvVars scrubs the whole family from the daemon spawn", func(t *testing.T) {
 		for _, name := range []string{
 			VerdictRepairURLEnv,
 			VerdictRepairModelEnv,
 			VerdictRepairKeyEnv,
+			VerdictRepairPathEnv,
 		} {
 			if !slices.Contains(ProviderEnvVars(), name) {
 				t.Errorf("ProviderEnvVars() = %v, want %q listed", ProviderEnvVars(), name)
@@ -2575,31 +2665,37 @@ func TestWorkerEnvVarsExactMembership(t *testing.T) {
 // (the add/addFloat key helpers and the strconv formatters they call),
 // any direct assignment to or append onto the env slice fails, and the
 // two helper closures are the only skipped subtrees — their internal
-// env appends are the sanctioned mechanism itself. A third helper, a
-// direct append, or a new call shape therefore breaks this test loudly
+// env appends are the sanctioned mechanism itself. The one exception is
+// the verdict-repair path var's presence-based append: its empty value
+// must export (presence is the signal — the Cloudflare face), the one
+// key family the add closure's empty-skip cannot carry, so the scan
+// resolves its key operand through the same constant table and scrub
+// check as an add() site. A third helper, any other direct append, or a
+// new call shape therefore breaks this test loudly
 // and forces an intentional pin update instead of riding silently. Key
 // sites are counted against wantSites exactly: a renamed closure, a
 // helper extraction, or any silent under-count fails.
 func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 	agentEnvConsts := map[string]string{
-		"ContextTokensEnv":        ContextTokensEnv,
-		"MaxOutputTokensEnv":      MaxOutputTokensEnv,
-		"TopPEnv":                 TopPEnv,
-		"TemperatureEnv":          TemperatureEnv,
-		"PresencePenaltyEnv":      PresencePenaltyEnv,
-		"TopKEnv":                 TopKEnv,
-		"MinPEnv":                 MinPEnv,
-		"RepetitionPenaltyEnv":    RepetitionPenaltyEnv,
-		"ProviderReviewerURLEnv":  ProviderReviewerURLEnv,
-		"ProviderReviewerKeyEnv":  ProviderReviewerKeyEnv,
+		"ContextTokensEnv":         ContextTokensEnv,
+		"MaxOutputTokensEnv":       MaxOutputTokensEnv,
+		"TopPEnv":                  TopPEnv,
+		"TemperatureEnv":           TemperatureEnv,
+		"PresencePenaltyEnv":       PresencePenaltyEnv,
+		"TopKEnv":                  TopKEnv,
+		"MinPEnv":                  MinPEnv,
+		"RepetitionPenaltyEnv":     RepetitionPenaltyEnv,
+		"ProviderReviewerURLEnv":   ProviderReviewerURLEnv,
+		"ProviderReviewerKeyEnv":   ProviderReviewerKeyEnv,
 		"ProviderReviewerModelEnv": ProviderReviewerModelEnv,
-		"SlimFinalReviewEnv":      SlimFinalReviewEnv,
-		"VerdictRepairURLEnv":     VerdictRepairURLEnv,
-		"VerdictRepairModelEnv":   VerdictRepairModelEnv,
-		"VerdictRepairKeyEnv":     VerdictRepairKeyEnv,
+		"SlimFinalReviewEnv":       SlimFinalReviewEnv,
+		"VerdictRepairURLEnv":      VerdictRepairURLEnv,
+		"VerdictRepairModelEnv":    VerdictRepairModelEnv,
+		"VerdictRepairKeyEnv":      VerdictRepairKeyEnv,
+		"VerdictRepairPathEnv":     VerdictRepairPathEnv,
 	}
 	const (
-		wantSites  = 29
+		wantSites  = 30
 		envVarName = "env"
 	)
 	// This scan and TestRunWorkerExportsAreScrubbed (cmd/daedalus) are
@@ -2630,9 +2726,6 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 				if !ok {
 					continue
 				}
-				if id.Name == envVarName {
-					t.Fatalf("AgentEnv: direct assignment to the %s slice — new families must go through the add/addFloat closures or update this pin", envVarName)
-				}
 				// the sanctioned helper closures: record and skip their
 				// bodies (their internal env appends are the mechanism
 				// itself, not additional export families)
@@ -2642,6 +2735,59 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 						return false
 					}
 				}
+				if id.Name != envVarName {
+					continue
+				}
+				// The one sanctioned direct export: the verdict-repair path
+				// var's presence-based append — env = append(env,
+				// <PathEnv>+"="+<value>). Its empty value must export
+				// (presence is the signal), the one key family the add
+				// closure's empty-skip cannot carry. The key operand rides
+				// the same constant resolution and scrub check as an add()
+				// site below; any other direct assignment stays fatal.
+				if call, ok := node.Rhs[0].(*ast.CallExpr); ok && len(node.Lhs) == 1 && len(node.Rhs) == 1 {
+					if fn, isFn := call.Fun.(*ast.Ident); isFn && fn.Name == "append" && len(call.Args) > 1 {
+						if arg0, isArg := call.Args[0].(*ast.Ident); isArg && arg0.Name == envVarName {
+							key := ast.Expr(call.Args[1])
+							for {
+								bin, isBin := key.(*ast.BinaryExpr)
+								if !isBin {
+									break
+								}
+								key = bin.X
+							}
+							switch key := key.(type) {
+							case *ast.Ident:
+								resolved, known := agentEnvConsts[key.Name]
+								if !known {
+									t.Fatalf("AgentEnv appends %s — an env constant the scan does not resolve; extend agentEnvConsts (and ProviderEnvVars, if new)", key.Name)
+								}
+								if !slices.Contains(ProviderEnvVars(), resolved) {
+									t.Errorf("AgentEnv appends %s, want it listed in ProviderEnvVars() so runWorker's export loop stays inside the scrub set", resolved)
+								}
+							case *ast.BasicLit:
+								if key.Kind != token.STRING {
+									t.Fatalf("AgentEnv: appended key is a %s literal, not a string — resolve by hand", key.Kind)
+								}
+								lit, err := strconv.Unquote(key.Value)
+								if err != nil {
+									t.Fatalf("AgentEnv: string literal %s does not unquote: %v", key.Value, err)
+								}
+								if !slices.Contains(ProviderEnvVars(), lit) {
+									t.Errorf("AgentEnv appends %s, want it listed in ProviderEnvVars() so runWorker's export loop stays inside the scrub set", lit)
+								}
+							default:
+								t.Fatalf("AgentEnv: appended key is an expression the scan does not resolve — extend the scan or the scrub list")
+							}
+							sites++
+							// The sanctioned shape carries its append inside
+							// itself: skip the subtree so the inner append
+							// call never trips the bare-append fatal below.
+							return false
+						}
+					}
+				}
+				t.Fatalf("AgentEnv: direct assignment to the %s slice — new families must go through the add/addFloat closures, the sanctioned presence-based append, or update this pin", envVarName)
 			}
 		case *ast.CallExpr:
 			switch fn := node.Fun.(type) {
@@ -3760,11 +3906,11 @@ func TestLoadProviderPrecedence(t *testing.T) {
 		}
 		_, open := cfg.ProviderChannels()
 		want := OpenAIConfig{
-			URL:        "https://oa.example/v1",
-			Key:        "sk-oa",
-			Model:      "gpt-x",
-			TimeoutMS:  900000,
-			TopP:       0.9,
+			URL:         "https://oa.example/v1",
+			Key:         "sk-oa",
+			Model:       "gpt-x",
+			TimeoutMS:   900000,
+			TopP:        0.9,
 			Temperature: 0.2,
 		}
 		if open != want {
@@ -3864,11 +4010,11 @@ func TestProviderChannels(t *testing.T) {
 		}
 		anth, open := cfg.ProviderChannels()
 		wantOpen := OpenAIConfig{
-			URL:        "https://oa.example/v1",
-			Key:        "k",
-			Model:      "gpt-x",
-			TimeoutMS:  60000,
-			TopP:       0.9,
+			URL:       "https://oa.example/v1",
+			Key:       "k",
+			Model:     "gpt-x",
+			TimeoutMS: 60000,
+			TopP:      0.9,
 		}
 		if open != wantOpen {
 			t.Errorf("openai channel = %+v, want the provider section's projection %+v", open, wantOpen)

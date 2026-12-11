@@ -9,11 +9,14 @@ import (
 
 // TestProbeDecisionEndpoint pins the dash Decision API form's Probe
 // button's one call (D10): the smallest classify request on the same
-// systemone contract the repair call rides — POST <url>/systemone, the
-// entered model, the fixed probe state (never review content), the named
-// verdict question — answered live exactly when a decision-capable
-// classification comes back. Nothing persists and no environment is read;
-// the entered endpoint triple is the whole probe.
+// systemone contract the repair call rides — POST <url> plus the request
+// path the repair call resolves (the DAEDALUS_VERDICT_REPAIR_PATH presence
+// rule; absent here, so the legacy /systemone append stands), the entered
+// model, the fixed probe state (never review content), the named verdict
+// question — answered live exactly when a decision-capable classification
+// comes back, in either wire face (the legacy top-level answers map or the
+// Cloudflare result envelope). Nothing persists; the entered endpoint
+// triple is the rest of the probe.
 func TestProbeDecisionEndpoint(t *testing.T) {
 	t.Run("a decision-capable answer is live", func(t *testing.T) {
 		cs := newClassifyServer(t, "APPROVED", 0.9)
@@ -67,6 +70,33 @@ func TestProbeDecisionEndpoint(t *testing.T) {
 		p := ProbeDecisionEndpoint(context.Background(), cs.srv.URL, "tev1:latest", "")
 		if p.Live || p.Err == "" {
 			t.Errorf("probe = %+v, want the unknown choice refused", p)
+		}
+	})
+
+	t.Run("the Cloudflare envelope face is live", func(t *testing.T) {
+		cs := newClassifyServer(t, "", 0)
+		cs.rawBody = `{"result":{"model":"clef-flash","answers":{"verdict":{"type":"choice","choice":"APPROVED","probabilities":{"APPROVED":0.6364,"CHANGES_REQUESTED":0.0811,"NEEDS_MAINTAINER":0.1396,"REBUILD":0.1429},"confidence":0.2687}},"usage":{"input_tokens":222,"output_tokens":0}},"success":true,"errors":[],"messages":[]}`
+		p := ProbeDecisionEndpoint(context.Background(), cs.srv.URL, "clef-flash", "cf-token")
+		if !p.Live || p.Status != http.StatusOK || p.Err != "" {
+			t.Fatalf("probe = %+v, want the enveloped classification live at 200", p)
+		}
+	})
+
+	t.Run("a body with neither face is not decision-capable", func(t *testing.T) {
+		cs := newClassifyServer(t, "", 0)
+		cs.rawBody = `{"result":{"usage":{"input_tokens":222,"output_tokens":0}},"success":true,"errors":[],"messages":[]}`
+		p := ProbeDecisionEndpoint(context.Background(), cs.srv.URL, "clef-flash", "")
+		if p.Live || p.Err == "" {
+			t.Errorf("probe = %+v, want the face-less body refused", p)
+		}
+	})
+
+	t.Run("an out-of-range envelope confidence is not decision-capable", func(t *testing.T) {
+		cs := newClassifyServer(t, "", 0)
+		cs.rawBody = `{"result":{"answers":{"verdict":{"type":"choice","choice":"APPROVED","confidence":90}}},"success":true}`
+		p := ProbeDecisionEndpoint(context.Background(), cs.srv.URL, "clef-flash", "")
+		if p.Live || p.Err == "" {
+			t.Errorf("probe = %+v, want the rescaled confidence refused", p)
 		}
 	})
 

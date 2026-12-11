@@ -300,11 +300,19 @@ const (
 	// marker-less reviewer output into one of the four verdict markers.
 	// Exported only when set — absent means the repair layer is off and
 	// marker-less rounds keep the pre-repair behavior. The key is optional
-	// (a local relay needs none); all three are scrubbed from the daemon
+	// (a local relay needs none); all are scrubbed from the daemon
 	// spawn (ProviderEnvVars) like every other provider-derived value.
 	VerdictRepairURLEnv   = "DAEDALUS_VERDICT_REPAIR_URL"
 	VerdictRepairModelEnv = "DAEDALUS_VERDICT_REPAIR_MODEL"
 	VerdictRepairKeyEnv   = "DAEDALUS_VERDICT_REPAIR_KEY"
+	// VerdictRepairPathEnv carries the verdict_repair section's request
+	// path suffix to the same decision client: present (even empty) it is
+	// the literal suffix appended to the url — empty dials the bare url,
+	// the Cloudflare Workers AI run-route face — while absent leaves the
+	// client's default /systemone append standing. Exported whenever the
+	// config's path key is set, empty value included, because presence is
+	// the signal; scrubbed with its three siblings.
+	VerdictRepairPathEnv = "DAEDALUS_VERDICT_REPAIR_PATH"
 	// MetricsRelayAnthropicEnv and MetricsRelayOpenAIEnv carry the staged
 	// base URLs of the metrics relay (internal/metricsrelay) for each
 	// provider wire: the relay's loopback address plus the worker-scoped
@@ -517,11 +525,19 @@ type RoleOverrideConfig struct {
 // classify-only endpoint: when a reviewer round's output carries no
 // parseable verdict marker, the review activity asks this model to read the
 // review and name the most likely verdict among the four markers. url is
-// the /v1 base of a decision-model endpoint speaking the systemone
-// contract (POST <url>/systemone — the OpenAI-compat chat paths reject
+// the decision-model endpoint's base: the client appends the request path
+// /systemone (the systemone contract — the OpenAI-compat chat paths reject
 // decision-capable models, so a chat-completions URL cannot serve here);
 // with Ollama serving tev1 that is http://localhost:11434/v1 and model
-// tev1:latest. key is optional (a local relay needs none). Absent (the
+// tev1:latest. path overrides the suffix: set, <url><path> is dialed
+// verbatim — an explicitly-empty path dials the bare url, the Cloudflare
+// Workers AI run-route face
+// (https://api.cloudflare.com/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef),
+// which serves the same systemone contract with no suffix; route and body
+// model must name the matched pair (Cloudflare refuses a mismatch with
+// HTTP 422), an operator duty. The pointer keeps unset (default suffix)
+// distinct from explicitly empty (verbatim). key is optional (a local
+// relay needs none). Absent (the
 // default) the repair layer is off: marker-less rounds keep the pre-repair
 // behavior. Under slim mode the section is required (url and model), since
 // slim's small models are the marker-less-exit generator and this layer is
@@ -530,6 +546,11 @@ type VerdictRepairConfig struct {
 	URL   string `yaml:"url"`
 	Model string `yaml:"model"`
 	Key   string `yaml:"key"`
+	// Path overrides the client's request-path suffix: nil (unset) keeps
+	// the default <url>/systemone append; set, the value is the literal
+	// suffix — an empty string dials the bare url. The pointer carries the
+	// unset-vs-explicitly-empty distinction a plain string cannot.
+	Path *string `yaml:"path,omitempty"`
 }
 
 // ThinkingDisabled reports an explicit thinking: false — the only setting
@@ -2336,6 +2357,13 @@ func (c Config) AgentEnv() []string {
 	add(VerdictRepairURLEnv, c.VerdictRepair.URL)
 	add(VerdictRepairModelEnv, c.VerdictRepair.Model)
 	add(VerdictRepairKeyEnv, c.VerdictRepair.Key)
+	// The path var rides on presence, not value: an explicitly-empty path
+	// — the Cloudflare face — must reach the client as a present-empty
+	// var, so the add helper's empty-skip cannot carry it. Nil exports
+	// nothing and the client keeps its /systemone default.
+	if c.VerdictRepair.Path != nil {
+		env = append(env, VerdictRepairPathEnv+"="+*c.VerdictRepair.Path)
+	}
 	return env
 }
 
@@ -2437,6 +2465,7 @@ func ProviderEnvVars() []string {
 		VerdictRepairURLEnv,
 		VerdictRepairModelEnv,
 		VerdictRepairKeyEnv,
+		VerdictRepairPathEnv,
 		ToolRelayURLEnv,
 		MetricsRelayAnthropicEnv,
 		MetricsRelayOpenAIEnv,
@@ -2517,6 +2546,7 @@ var roundEnvWorkerSideVars = map[string]bool{
 	VerdictRepairURLEnv:                 true,
 	VerdictRepairModelEnv:               true,
 	VerdictRepairKeyEnv:                 true,
+	VerdictRepairPathEnv:                true,
 	MetricsRelayAnthropicEnv:            true,
 	MetricsRelayOpenAIEnv:               true,
 	MetricsRelayTokenEnv:                true,
