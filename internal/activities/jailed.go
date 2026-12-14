@@ -1464,6 +1464,50 @@ func jailEgressHosts(env []string, agent string, captureEndpoint string) (hosts 
 	return hosts, privateHosts, ports, nil
 }
 
+// plainHTTPEgressWarns returns the preflight warnings (Q1→B: warn, never
+// refuse) for the round's staged provider base URLs — ANTHROPIC_BASE_URL,
+// OPENAI_BASE_URL, OPENAI_API_BASE in the final staging env — whose
+// scheme is plain http on a non-loopback host the egress derivation
+// granted through the filtered proxy's allow-host channel. ai-jail's
+// filtered proxy is CONNECT-only: an https dial rides CONNECT fine, while
+// a plain-http request to an allowed host is answered 405 by the proxy
+// itself — the issue-405 wall that killed every round before its first
+// model call. A loopback host never warns (loopback targets stage as
+// --forward-port TCP bridges whose method shape does not matter), and
+// membership in hosts/privateHosts already excludes loopback — those
+// targets classify into the forward-port channel, never the host grants.
+// One line per distinct URL value, so the OPENAI_BASE_URL/OPENAI_API_BASE
+// pair a stage keeps in lockstep warns once; the list is empty when
+// nothing offends. Never fatal, never refused here — egress enforcement
+// stays single-sourced in ai-jail; the caller logs the lines at staging
+// time, so each round's staging flow carries its own warning.
+func plainHTTPEgressWarns(env []string, hosts, privateHosts []string) []string {
+	granted := make(map[string]bool, len(hosts)+len(privateHosts))
+	for _, h := range hosts {
+		granted[h] = true
+	}
+	for _, h := range privateHosts {
+		granted[h] = true
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, name := range []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE"} {
+		raw := envLookup(env, name)
+		if raw == "" || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "http" || !granted[u.Hostname()] {
+			continue
+		}
+		out = append(out, fmt.Sprintf(
+			"jailed egress warning: %s stages a plain-http provider URL (%s) on allow-host egress — the ai-jail filtered proxy is CONNECT-only and answers a plain-http dial to an allowed host with 405; stage an https:// URL or a loopback (--forward-port) target instead",
+			name, raw))
+	}
+	return out
+}
+
 // anthropicCredentialStaged reports whether the round env carries an
 // anthropic credential or model var — the staged shapes that dial the
 // anthropic public base when no custom URL rides with them.
@@ -1611,6 +1655,14 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	hosts, privateHosts, ports, egressErr := jailEgressHosts(env, selected, captureEndpoint)
 	if egressErr != nil {
 		return jailResult{}, egressErr
+	}
+	// Q1→B's staging warn: a plain-http provider URL granted through the
+	// filtered proxy is a round doomed by its own egress (the proxy answers
+	// plain-http dials 405 before any provider code runs) — warned once per
+	// offending URL at staging time, never fatal, so the operator sees the
+	// wall before the round dies on it.
+	for _, w := range plainHTTPEgressWarns(env, hosts, privateHosts) {
+		activityLogger(ctx).Warn(w)
 	}
 	lim := agentLimiter()
 	hbDone := make(chan struct{})

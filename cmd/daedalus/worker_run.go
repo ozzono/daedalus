@@ -45,6 +45,27 @@ func wantsPipelineWorker(workerType string) bool { return workerType != workerTy
 // every type except dev-only.
 func wantsTestWorker(workerType string) bool { return workerType != workerTypeDev }
 
+// probeVerdictRepairBoot is the boot-time verdict_repair probe (Q3→A):
+// when the layer is armed (url and model staged, the repairConfigured
+// rule), it dials the configured endpoint once with the existing
+// ProbeDecisionEndpoint face and logs a warning on a non-live result —
+// naming what failed, key never on the line — and the boot proceeds
+// regardless; an unconfigured layer dials nothing. ponytail: the outcome
+// rides the warning log line only — worker status carries live slot
+// state, and a boot-once probe fact would need a new permanent field
+// there to surface, which the ruling declines; the worst-case cost is the
+// probe's own 15s budget on a hung endpoint.
+func probeVerdictRepairBoot() {
+	url, model := os.Getenv(config.VerdictRepairURLEnv), os.Getenv(config.VerdictRepairModelEnv)
+	if url == "" || model == "" {
+		return
+	}
+	if probe := activities.ProbeDecisionEndpoint(context.Background(), url, model, os.Getenv(config.VerdictRepairKeyEnv)); !probe.Live {
+		fmt.Printf("worker boot: WARNING — the verdict repair endpoint probe failed (url %s, model %s, status %d): %s — the repair layer stays fail-open and marker-less rounds keep the pre-repair behavior\n",
+			url, model, probe.Status, probe.Err)
+	}
+}
+
 // runWorker registers and runs the pollers the daemon's run type selects
 // (workerType: dev, test, or empty for both) and blocks running them. Any
 // prompt overrides were resolved and validated by the caller (the one
@@ -166,6 +187,11 @@ func runWorker(cfg config.Config, workerType string) error {
 	} else {
 		fmt.Printf("worker boot: verdict repair off — not configured in config\n")
 	}
+	// Q3→A: the armed layer's endpoint is probed once, here at boot and
+	// nowhere else — no per-round staging gate (the repair contract is
+	// fail-open, so a dead endpoint degrades rounds to the pre-repair
+	// behavior instead of dooming them).
+	probeVerdictRepairBoot()
 	// The jailed agent selection travels the same channel: activities read
 	// DAEDALUS_AGENT when building the ai-jail command line.
 	if err := os.Setenv("DAEDALUS_AGENT", cfg.Agent); err != nil {

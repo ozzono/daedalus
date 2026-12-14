@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -692,6 +693,53 @@ func TestMetricsRegisterBootRetry(t *testing.T) {
 		}
 		if strings.Contains(out, "retrying boot registration") {
 			t.Errorf("boot output %q must not announce a retry it never makes", out)
+		}
+	})
+
+	// The unreachable-relay belt (the 405 issue's boot fix): a relay that
+	// is down or restarting when its worker boots no longer kills the boot
+	// on the first refused dial — the boot retries a bounded handful of
+	// tries before failing. A 5xx is the live-daemon-unable-to-serve face
+	// of that class, so the stub answers 503 until it "comes back up".
+	t.Run("the boot retries an unreachable relay to success", func(t *testing.T) {
+		attempts := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts++
+			if attempts <= 2 {
+				http.Error(w, "metricsrelay: restart in progress", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+		captureStdout(t, func() {
+			if err := metricsRegisterBootRetry(config.Config{WorkerID: "w1"}, srv.URL, "worker-minted-tok"); err != nil {
+				t.Errorf("metricsRegisterBootRetry: %v", err)
+			}
+		})
+		if attempts != 3 {
+			t.Errorf("boot made %d attempts, want the two unavailable relays retried then the success", attempts)
+		}
+	})
+
+	t.Run("a relay that never answers fails naming the url and the attempts", func(t *testing.T) {
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		dead.Close() // every dial to the abandoned port refuses from here on
+		var err error
+		captureStdout(t, func() {
+			err = metricsRegisterBootRetry(config.Config{WorkerID: "w1"}, dead.URL, "worker-minted-tok")
+		})
+		if err == nil {
+			t.Fatal("metricsRegisterBootRetry against a dead relay: nil, want the boot failure")
+		}
+		if want := fmt.Sprintf("stayed unreachable across %d boot registration attempts", metricsBootRelayAttempts); !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must name the attempts made (%q)", err, want)
+		}
+		if !strings.Contains(err.Error(), dead.URL) {
+			t.Errorf("error %q must name the relay URL", err)
+		}
+		if !errors.Is(err, errRelayUnavailable) {
+			t.Errorf("error %v must carry the retryable class", err)
 		}
 	})
 }

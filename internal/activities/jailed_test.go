@@ -3745,3 +3745,86 @@ func TestCodexRoundIntegrationClassification(t *testing.T) {
 		}
 	})
 }
+
+// TestPlainHTTPEgressWarns pins the Q1→B staging warn: a plain-http
+// provider base URL granted through the filtered proxy's allow-host
+// channel is the 405 wall's own staging shape — the CONNECT-only proxy
+// answers a plain-http dial to an allowed host 405 before any provider
+// code runs — so staging warns (never refuses; egress enforcement stays
+// single-sourced in ai-jail) naming the scheme, the host, and the
+// limitation. A loopback target stages as a --forward-port TCP bridge,
+// method-agnostic, and never warns; nor does an https URL, a host the
+// derivation never granted, or a URL value already warned (the
+// OPENAI_BASE_URL/OPENAI_API_BASE pair a stage keeps in lockstep warns
+// once).
+func TestPlainHTTPEgressWarns(t *testing.T) {
+	// The composed face — grants derived from the env exactly as the
+	// staging call site does (jailEgressHosts then plainHTTPEgressWarns).
+	t.Run("a plain-http url on a granted host warns once", func(t *testing.T) {
+		env := []string{"OPENAI_BASE_URL=http://maestro.example:8090/v1", "OPENAI_API_KEY=sk", "OPENAI_MODEL=qwen4"}
+		hosts, private, ports, err := jailEgressHosts(env, "codex", "")
+		if err != nil {
+			t.Fatalf("jailEgressHosts: %v", err)
+		}
+		if !slices.Equal(hosts, []string{"maestro.example"}) || len(private) != 0 || len(ports) != 0 {
+			t.Fatalf("jailEgressHosts = (%v, %v, %v), want the host grant the warn rides", hosts, private, ports)
+		}
+		warns := plainHTTPEgressWarns(env, hosts, private)
+		if len(warns) != 1 {
+			t.Fatalf("plainHTTPEgressWarns = %v, want exactly one line", warns)
+		}
+		for _, want := range []string{"OPENAI_BASE_URL", "http://maestro.example:8090/v1", "405", "CONNECT-only"} {
+			if !strings.Contains(warns[0], want) {
+				t.Errorf("warning %q lacks %q — the line must name the var, the URL, and the proxy's method wall", warns[0], want)
+			}
+		}
+	})
+
+	t.Run("a loopback target never warns", func(t *testing.T) {
+		env := []string{"OPENAI_BASE_URL=http://127.0.0.1:7778/v1", "OPENAI_API_KEY=sk"}
+		hosts, private, ports, err := jailEgressHosts(env, "codex", "")
+		if err != nil {
+			t.Fatalf("jailEgressHosts: %v", err)
+		}
+		if len(hosts) != 0 || len(private) != 0 || !slices.Equal(ports, []int{7778}) {
+			t.Fatalf("jailEgressHosts = (%v, %v, %v), want the forward-port channel alone", hosts, private, ports)
+		}
+		if warns := plainHTTPEgressWarns(env, hosts, private); len(warns) != 0 {
+			t.Errorf("plainHTTPEgressWarns = %v, want none — the TCP bridge is method-agnostic", warns)
+		}
+	})
+
+	t.Run("an anthropic url warns naming its var", func(t *testing.T) {
+		env := []string{"ANTHROPIC_BASE_URL=http://relay.example/v1", "ANTHROPIC_API_KEY=sk"}
+		hosts, private, _, err := jailEgressHosts(env, "claude", "")
+		if err != nil {
+			t.Fatalf("jailEgressHosts: %v", err)
+		}
+		warns := plainHTTPEgressWarns(env, hosts, private)
+		if len(warns) != 1 || !strings.Contains(warns[0], "ANTHROPIC_BASE_URL") || !strings.Contains(warns[0], "http://relay.example/v1") {
+			t.Errorf("plainHTTPEgressWarns = %v, want one line naming ANTHROPIC_BASE_URL and the URL", warns)
+		}
+	})
+
+	// The direct face — the warn's own gates, no derivation involved.
+	t.Run("the warn gates", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			env   []string
+			hosts []string
+			want  int
+		}{
+			{"an https url never warns", []string{"OPENAI_BASE_URL=https://selfhost.example/v1"}, []string{"selfhost.example"}, 0},
+			{"a host the derivation never granted stays silent", []string{"OPENAI_BASE_URL=http://other.example/v1"}, []string{"api.openai.com"}, 0},
+			{"no staged provider url warns nothing", []string{"OPENAI_API_KEY=sk"}, []string{"api.openai.com"}, 0},
+			{"the lockstep base/api-base pair warns once", []string{"OPENAI_BASE_URL=http://same.example/v1", "OPENAI_API_BASE=http://same.example/v1"}, []string{"same.example"}, 1},
+			{"distinct url values warn each", []string{"OPENAI_BASE_URL=http://one.example/v1", "OPENAI_API_BASE=http://two.example/v1"}, []string{"one.example", "two.example"}, 2},
+		}
+		for _, tc := range cases {
+			warns := plainHTTPEgressWarns(tc.env, tc.hosts, nil)
+			if len(warns) != tc.want {
+				t.Errorf("%s: plainHTTPEgressWarns = %v, want %d lines", tc.name, warns, tc.want)
+			}
+		}
+	})
+}

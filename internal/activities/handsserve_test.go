@@ -1633,3 +1633,67 @@ func TestHandsServeStartFrameContract(t *testing.T) {
 		}
 	})
 }
+
+// TestHandsRoundFailureNamesDialTarget pins the Q2→A minimal failure
+// surface at the round boundary: the failed-event wrap appends the round's
+// staged dial target — the post-staging provider base URL's scheme+host
+// plus the model — so a 405-shaped egress death reads as "who was being
+// dialed" without opening any capture. The staged env is the issue's own
+// wall shape: a plain-http self-host URL on the openai wire, the shape
+// whose first model call the CONNECT-only proxy answers 405. The failed
+// event's class and reason carry no retriable, watchdog, or auth signature
+// (405 is in no reroute vocabulary), so the plain wrap is the path taken.
+func TestHandsRoundFailureNamesDialTarget(t *testing.T) {
+	scrubBugFilingEnv(t)
+	fakeHome(t)
+	t.Setenv("DAEDALUS_AGENT", "hands")
+	t.Setenv("OPENAI_BASE_URL", "http://maestro.example:8090/v1")
+	t.Setenv("OPENAI_API_KEY", "sk-local")
+	t.Setenv("OPENAI_MODEL", "qwen4")
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	stubHandsServeDaemon(t, handsServeScriptOf(round(
+		serveStarted(0, "sess-dial-1").step(),
+		serveFailed(1, "egress", "the egress proxy answered 405 to a plain-http dial").step(),
+	)))
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: wt,
+		Prompt:       "plan the work",
+	})
+	if err == nil {
+		t.Fatal("failed-event round: nil error, want the failure wrap")
+	}
+	if !strings.Contains(err.Error(), "ended on a failed event") {
+		t.Errorf("error %q lost the failed-event wrap", err)
+	}
+	if want := "; dial http://maestro.example:8090 model qwen4"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q must carry the staged dial target %q — the reason names who was being dialed", err, want)
+	}
+}
+
+// TestStagedDialTarget pins the dial-target renderer's resolution rules:
+// the openai family wins whenever any openai export rides (the legacy
+// OPENAI_API_BASE spelling included), the anthropic family serves only
+// when no openai export does, a URL that parses names scheme+host, an
+// unparseable URL degrades to the model-only shape, and nothing staged
+// yields "" — nothing was staged to name.
+func TestStagedDialTarget(t *testing.T) {
+	cases := []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{"base url and model", []string{"OPENAI_BASE_URL=https://selfhost.example/v1", "OPENAI_MODEL=glm"}, "; dial https://selfhost.example model glm"},
+		{"the legacy api-base spelling serves", []string{"OPENAI_API_BASE=http://legacy.example:8090/v1", "OPENAI_MODEL=qwen4"}, "; dial http://legacy.example:8090 model qwen4"},
+		{"the anthropic family serves without openai exports", []string{"ANTHROPIC_BASE_URL=http://relay.example/v1", "ANTHROPIC_MODEL=claude-x"}, "; dial http://relay.example model claude-x"},
+		{"an unparseable url degrades to the model-only shape", []string{"OPENAI_API_BASE=not-a-url", "OPENAI_MODEL=m"}, "; dial model m"},
+		{"model alone still names the model", []string{"OPENAI_MODEL=m"}, "; dial model m"},
+		{"nothing staged yields nothing", nil, ""},
+	}
+	for _, tc := range cases {
+		if got := stagedDialTarget(tc.env); got != tc.want {
+			t.Errorf("%s: stagedDialTarget = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
