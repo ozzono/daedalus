@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -777,6 +778,40 @@ func waitHandsStoreSettled(ctx context.Context, worktreePath, sessionID string) 
 	}
 }
 
+// stagedDialTarget renders a failed round's staged dial target (Q2→A: the
+// minimal failure surface) — the post-staging provider base URL's scheme
+// and host plus the model, e.g. "; dial http://maestro.local:8090 model
+// qwen4" — sourced from the same round env the staging built, so the
+// round-failed reason carries who was being dialed without opening any
+// capture. The family resolution mirrors stageHandsProvider: any openai
+// export selects the openai wire, the anthropic family serves otherwise.
+// No staged URL (a public-default posture) and no model yields "" —
+// nothing was staged to name — and an unparseable URL degrades to the
+// model-only shape rather than guessing a host. The leading "; " is the
+// join the failure wrap embeds.
+func stagedDialTarget(env []string) string {
+	base := envLookup(env, "OPENAI_BASE_URL")
+	if base == "" {
+		base = envLookup(env, "OPENAI_API_BASE")
+	}
+	model := envLookup(env, "OPENAI_MODEL")
+	if base == "" && model == "" {
+		base = envLookup(env, "ANTHROPIC_BASE_URL")
+		model = envLookup(env, "ANTHROPIC_MODEL")
+	}
+	if base == "" && model == "" {
+		return ""
+	}
+	out := "; dial"
+	if u, err := url.Parse(base); err == nil && u.Host != "" {
+		out += " " + u.Scheme + "://" + u.Host
+	}
+	if model != "" {
+		out += " model " + model
+	}
+	return out
+}
+
 // runHandsServeRound is the hands branch of the jailed-round path: ensure
 // the worktree daemon, stage the round's provider config (the daemon's
 // child rounds read it through the rw mount at their own launch, so
@@ -917,8 +952,14 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 				if apiErr != "" {
 					return res, apiReportError(apiErrKind, "hands", apiErr)
 				}
-				return res, fmt.Errorf("hands round %s ended on a failed event: %s",
-					currentID, failureTail(res.Stdout))
+				// Q2→A's minimal failure surface: the failed-event reason
+				// names the staged dial target (scheme+host plus model), so
+				// a 405-shaped egress death reads as "who was being dialed"
+				// without opening any capture. The typed siblings above
+				// (stuck, no-delivery, the api-error report) keep their wire
+				// class and pinned text untouched.
+				return res, fmt.Errorf("hands round %s ended on a failed event: %s%s",
+					currentID, failureTail(res.Stdout), stagedDialTarget(env))
 			}
 			return res, nil
 		case handsRideDetached:

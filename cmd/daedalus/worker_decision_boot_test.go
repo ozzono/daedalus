@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -292,6 +294,87 @@ func TestRunWorkerVerdictRepairBootLine(t *testing.T) {
 		}
 		if strings.Contains(out, "overridden unset") || strings.Contains(out, "armed") {
 			t.Errorf("boot output %q misnames an unconfigured boot", out)
+		}
+	})
+}
+
+// TestProbeVerdictRepairBoot pins the boot-time verdict_repair probe
+// (Q3→A): an armed layer (url and model staged — the repairConfigured
+// rule) dials its endpoint once through ProbeDecisionEndpoint and warns
+// on a non-live answer, the boot proceeding regardless — the repair
+// contract is fail-open, so a dead endpoint degrades rounds instead of
+// dooming them. An unconfigured layer dials nothing and prints no
+// warning. The key rides the Authorization header, never the line.
+func TestProbeVerdictRepairBoot(t *testing.T) {
+	restoreProcessEnv(t, config.VerdictRepairURLEnv, config.VerdictRepairModelEnv, config.VerdictRepairKeyEnv, config.VerdictRepairPathEnv)
+	// The request path's presence rule must resolve to the legacy
+	// /systemone append: absent means appended, present means literal.
+	os.Unsetenv(config.VerdictRepairPathEnv)
+
+	// probeStub answers the decision path with the given status and body
+	// and counts every request, so the unconfigured case can assert the
+	// probe never dialed. The staged env points at the returned URL.
+	probeStub := func(t *testing.T, status int, body string) (srvURL string, requests *int, lastPath *string) {
+		t.Helper()
+		var n int
+		var path string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n++
+			path = r.URL.Path
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL, &n, &path
+	}
+
+	t.Run("an unconfigured layer probes nothing and stays silent", func(t *testing.T) {
+		_, requests, _ := probeStub(t, http.StatusBadRequest, "never dialed")
+		t.Setenv(config.VerdictRepairURLEnv, "")
+		t.Setenv(config.VerdictRepairModelEnv, "")
+		out := captureStdout(t, func() {
+			probeVerdictRepairBoot()
+		})
+		if strings.Contains(out, "WARNING") {
+			t.Errorf("an unconfigured layer printed %q — the off layer is not a failure worth a line", out)
+		}
+		if *requests != 0 {
+			t.Errorf("the stub saw %d requests, want the unconfigured layer to dial nothing", *requests)
+		}
+	})
+
+	t.Run("a 400 warns and the boot continues", func(t *testing.T) {
+		srvURL, requests, lastPath := probeStub(t, http.StatusBadRequest, "no classify here")
+		t.Setenv(config.VerdictRepairURLEnv, srvURL)
+		t.Setenv(config.VerdictRepairModelEnv, "tev1:latest")
+		out := captureStdout(t, func() {
+			probeVerdictRepairBoot()
+		})
+		if *requests != 1 {
+			t.Errorf("the stub saw %d requests, want the boot's single probe", *requests)
+		}
+		if *lastPath != "/systemone" {
+			t.Errorf("probe path = %q, want the decision path the repair call rides", *lastPath)
+		}
+		for _, want := range []string{"WARNING", "probe failed", srvURL, "tev1:latest", "status 400"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("boot output %q lacks %q — the warning names what failed, the key never on the line", out, want)
+			}
+		}
+	})
+
+	t.Run("a live answer stays silent", func(t *testing.T) {
+		srvURL, requests, _ := probeStub(t, http.StatusOK, `{"answers":{"verdict":{"type":"choice","choice":"APPROVED","confidence":0.9}}}`)
+		t.Setenv(config.VerdictRepairURLEnv, srvURL)
+		t.Setenv(config.VerdictRepairModelEnv, "tev1:latest")
+		out := captureStdout(t, func() {
+			probeVerdictRepairBoot()
+		})
+		if *requests != 1 {
+			t.Errorf("the stub saw %d requests, want the boot's single probe on the decision path", *requests)
+		}
+		if strings.Contains(out, "WARNING") {
+			t.Errorf("a live endpoint printed %q — a live probe warns nothing", out)
 		}
 	})
 }

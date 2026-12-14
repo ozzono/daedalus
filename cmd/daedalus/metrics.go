@@ -959,7 +959,10 @@ func metricsRegister(cfg config.Config, root, token string) error {
 	}
 	resp, err := metricsHTTP.Post(root+"/register", "application/json", bytes.NewReader(data))
 	if err != nil {
-		return err
+		// The transport face of a relay that is down or restarting — the
+		// daemon answered nothing. Wrapped with errRelayUnavailable so the
+		// boot retry belt can tell it from a live relay's refusals.
+		return fmt.Errorf("post to the metrics relay at %s: %w: %w", root, errRelayUnavailable, err)
 	}
 	defer resp.Body.Close()
 	// A daemon older than the token handshake mints server-side and echoes
@@ -979,6 +982,13 @@ func metricsRegister(cfg config.Config, root, token string) error {
 		// its next tick).
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("registration refused (%s): %s — a worker restarted inside the registration TTL hits this; wait for the old registration to lapse (up to a minute) and restart, or clear it now with `daedalus dash restart`: %w", resp.Status, strings.TrimSpace(string(b)), errRegistrationConflict)
+	}
+	if resp.StatusCode >= http.StatusInternalServerError {
+		// A 5xx is the relay answering while unable to serve — a daemon
+		// mid-restart — so it rides the retryable class beside the
+		// transport failures (see errRelayUnavailable).
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("registration refused (%s): %s: %w", resp.Status, strings.TrimSpace(string(b)), errRelayUnavailable)
 	}
 	if resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -1030,6 +1040,26 @@ func metricsDeregister(root, worker, token string) error {
 // or a live squatter, indistinguishable client-side.
 var errRegistrationConflict = errors.New("registration conflict")
 
+// errRelayUnavailable marks a registration attempt the relay could not
+// answer at all — a transport failure (the daemon is down or restarting)
+// or a 5xx refusal from a daemon mid-restart. The boot retry belt treats
+// it as the retryable class; every other refusal (a live relay answering
+// 4xx or the server-minted-token face) is permanent and returns at once.
+var errRelayUnavailable = errors.New("relay unavailable")
+
+// metricsBootRelayAttempts and metricsBootRelayBackoff bound the boot
+// registration's unreachable-relay retry: a relay that is briefly down or
+// restarting when its worker boots used to fail the boot on the first
+// refused dial. Five attempts one second apart — a handful of tries over
+// seconds, the cheap patience a loopback dial affords — absorb a relay
+// coming back up beside its worker, and past the budget the boot fails
+// naming the relay URL and the attempts made. ponytail: fixed spacing, no
+// exponential curve — five loopback POSTs need a bound, not a schedule.
+const (
+	metricsBootRelayAttempts = 5
+	metricsBootRelayBackoff  = 1 * time.Second
+)
+
 // metricsRegistrationRetryWait bounds the boot registration's conflict
 // retry: restarting inside the registration TTL used to exit the worker
 // while the dead process's entry lingered (up to the TTL past its last
@@ -1043,12 +1073,43 @@ const metricsRegistrationRetryWait = metricsRegistrationTTL + 2*metricsHeartbeat
 
 // metricsRegisterBootRetry wraps metricsRegister for the boot call only —
 // the heartbeat call site must not use it (a conflict there is logged and
-// left to the next tick). On a conflict it retries on a fixed two-second
-// tick until the budget lapses; the remedy text prints once, so the boot
-// log carries the reason without spamming the wait.
-// ponytail: fixed tick, no backoff — the attempts are cheap loopback POSTs
-// and the budget is the bound that matters.
+// left to the next tick). Two bounded belts on one call: a relay that is
+// unreachable or restarting at worker start (errRelayUnavailable — a
+// refused dial or a 5xx) is retried metricsBootRelayAttempts times
+// metricsBootRelayBackoff apart, and a live relay's name conflict retries
+// on the conflict budget (metricsRegistrationRetryWait) as before — the
+// conflict retry passes through the unreachable belt unchanged whenever
+// the relay dies mid-wait, picking the belt back up on the next outer
+// attempt. Any other refusal (a live relay's 4xx, the server-minted-token
+// face) is permanent and returns at once. When the unreachable belt
+// lapses, the error names the relay URL and the attempts made; the
+// remedy text for a conflict prints once, so the boot log carries the
+// reason without spamming the wait.
+// ponytail: fixed tick, no backoff curve — the attempts are cheap loopback
+// POSTs and the budgets are the bounds that matter.
 func metricsRegisterBootRetry(cfg config.Config, root, token string) error {
+	var err error
+	for attempt := 1; ; attempt++ {
+		err = metricsRegisterConflictRetry(cfg, root, token)
+		if err == nil || !errors.Is(err, errRelayUnavailable) || attempt >= metricsBootRelayAttempts {
+			break
+		}
+		time.Sleep(metricsBootRelayBackoff)
+	}
+	if errors.Is(err, errRelayUnavailable) {
+		return fmt.Errorf("the metrics relay at %s stayed unreachable across %d boot registration attempts: %w",
+			root, metricsBootRelayAttempts, err)
+	}
+	return err
+}
+
+// metricsRegisterConflictRetry is the boot registration's inner belt: on
+// a registration conflict it retries on a fixed two-second tick until the
+// conflict budget lapses. Every other outcome — success included —
+// returns to the caller as-is, so the outer unreachable belt sees the
+// errRelayUnavailable face and the boot caller sees every permanent
+// refusal unmasked.
+func metricsRegisterConflictRetry(cfg config.Config, root, token string) error {
 	deadline := time.Now().Add(metricsRegistrationRetryWait)
 	retrying := false
 	for {
