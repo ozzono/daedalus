@@ -290,7 +290,10 @@ if(!window.__ddWired){
   });
  });
  document.body.addEventListener('htmx:afterSwap',function(ev){
-  var t=ev.detail.target;
+  /* an outerHTML swap detaches the detail target (htmx replaces it wholesale
+     and fires afterSwap on the inserted elements), so a detached region
+     resolves from the firing element instead — the fresh content itself */
+  var t=ev.detail.target&&ev.detail.target.isConnected?ev.detail.target:ev.target.closest('[hx-trigger]');
   if(!t||!t.closest('[hx-trigger]'))return;
   t.querySelectorAll('pre[data-ddas]').forEach(function(p){
    var n=p.getAttribute('data-ddas'),s=ddBox[n];
