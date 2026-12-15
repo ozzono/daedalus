@@ -1607,7 +1607,12 @@ func TestUIPolledPageFaces(t *testing.T) {
 		// re-bottoms onto the fresh content, a reading box gets its offset
 		// back and its unchecked toggle carried across (the fresh markup
 		// resets the toggle to checked, so the pre-swap state restores it).
+		// The carry must land on the fresh in-DOM content: an outerHTML swap
+		// (the CoT box's poll) detaches ev.detail.target, so a detached
+		// region resolves from the firing element instead — pin the
+		// resolution itself, not just the per-box lines it feeds.
 		for _, want := range []string{
+			`var t=ev.detail.target&&ev.detail.target.isConnected?ev.detail.target:ev.target.closest('[hx-trigger]');`,
 			`ddBox[n]={top:p.scrollTop,live:!i||i.checked};`,
 			`if(s&&!s.live)i.checked=false;`,
 			`p.scrollTop=(!s||i.checked)?p.scrollHeight:s.top;`,
