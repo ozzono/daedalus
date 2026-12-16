@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/ozzono/daedalus/internal/activities"
+	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/template"
 )
 
@@ -28,9 +31,15 @@ const maxSlimStepRounds = 8
 // share, so every verdict, cap, park, and the finalize contract are
 // inherited unchanged:
 //
-//  1. Planner: a plan round on the run's dev conversation and a parse
-//     round in a fresh session of its own. The pure-generation plan round
-//     writes the plan in prose — no format pressure, so the planning
+//  1. Planner: a plan round in the planner stage's own conversation —
+//     the RolePlanner session, staged on the configured slim.planner
+//     model (plannerEnv; unset, the serving provider serves it) — and a
+//     parse round in a fresh session of its own. The coding model's
+//     conversation opens later, at the first slim-step: the approved
+//     plan reaches it only as prompt text riding that first round — the
+//     planner stages its own model and its own session, and the coding
+//     model does no planner work. The pure-generation plan round writes
+//     the plan in prose — no format pressure, so the planning
 //     model spends its budget on the plan rather than on the wire shape —
 //     and the parse round transcribes that plan into a strictly ordered
 //     queue of sub-tasks, each at most 1–2 target files, each verifiable
@@ -45,7 +54,7 @@ const maxSlimStepRounds = 8
 //     conversation, so the model sees and corrects its previous reply);
 //     an unparseable second reply parks the run. A parse round killed on
 //     the deliver contract gets one automatic transcription pass by the
-//     parsing AI (slim.parser_model — the tool-parse salvage) before that
+//     parsing AI (slim.parser — the tool-parse salvage) before that
 //     park: a recovered queue continues the pipeline, stamped
 //     ParseSalvaged in the run memo; a not-recovered kill parks exactly
 //     as the unarmed path would have.
@@ -88,9 +97,11 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 		return "", run.park("slim requires a discoverable native test suite — every sub-task round is gated on its output, and this repository has none")
 	}
 
-	// Phase 1 — planner. The round opens the run's dev conversation, so
-	// the plan itself is the first block of the worker's progressive
-	// context. Pure generation: the plan is prose, and the wire format is
+	// Phase 1 — planner. The round opens the planner stage's own
+	// conversation (RolePlanner, staged on the slim.planner chain — see
+	// plannerEnv), never the coding model's: the plan reaches the coding
+	// rounds as prompt text on the first slim-step, not as shared session
+	// state. Pure generation: the plan is prose, and the wire format is
 	// nobody's job in this round — the delivery IS the final prose
 	// message (template.SlimPlan asks for no tool call), so a hands round
 	// that never calls the forced delivery tool holds the whole plan as
@@ -99,13 +110,25 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	// prose feeds the parse round instead of parking, because the prose
 	// is exactly the deliverable the kill preserved — a plan round has
 	// nothing else to lose. Every other stage runs unarmed and parks.
-	planPrompt, err := template.SlimPlan(input.Prompt)
+	planPrompt, err := template.SlimPlan(input.Prompt, bugDir())
 	if err != nil {
 		return "", fmt.Errorf("build slim plan prompt: %w", err)
 	}
+	// The slim planner's pinned hands contract: --skip-tool-check rides
+	// exactly this round's argv, never any other stage's — the flag is
+	// cleared before the round's result is examined, so the re-ask, the
+	// parse, every slim-step, and every fix round launch with their
+	// existing argv. The planner model itself stages by role
+	// (plannerEnv on RolePlanner), not by this flag. The CLI gate lives
+	// at the activity (the resolved agent is known there, DAEDALUS_AGENT
+	// included), so a worker-default hands deployment reaches its
+	// contract without a -cli override, and every other CLI drops the
+	// flag instead of failing on it.
+	run.input.ExtraArgs = []string{"--skip-tool-check"}
 	var salvaged string
 	run.noDeliverySalvage = &salvaged
-	planReply, err := run.runAgent(planPrompt, "slim-plan", activities.RoleDev, &run.devSession)
+	planReply, err := run.runAgent(planPrompt, "slim-plan", activities.RolePlanner, &run.plannerSession)
+	run.input.ExtraArgs = nil
 	run.noDeliverySalvage = nil
 	planText := ""
 	if err != nil {
@@ -123,6 +146,62 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 		workflow.UpsertMemo(run.ctx, map[string]interface{}{"PlanProseSalvaged": true})
 	} else {
 		planText = planReply.Text
+	}
+
+	// Phase 1b — plan review. The plan and reviewer iterate until
+	// approval; only the approved plan proceeds to parsing: one
+	// changes-requested round returns the reviewer's comments to the
+	// planner (a re-plan in the same planner conversation, so it revises
+	// its own draft), and a second non-converging round parks — the parse
+	// seat must never transcribe an unapproved plan. The whole phase is
+	// gated by its version marker (it changes which activities the
+	// workflow issues — see slimPlanReviewChangeID) and skipped on the
+	// slim.disable_plan_review opt-out (PipelineInput.DisablePlanReview):
+	// the draft plan goes straight to parsing, and the skip is stamped in
+	// the run memo where a green run can answer "who judged this plan?".
+	if slimPlanReviewEnabled(ctx) && (input.DisablePlanReview == nil || !*input.DisablePlanReview) {
+		verdict, err := run.planReview(planText)
+		if err != nil {
+			return "", fmt.Errorf("plan review: %w", err)
+		}
+		if verdict.NeedsMaintainer {
+			return "", run.park(fmt.Sprintf("plan review halted the run (verdict NEEDS_MAINTAINER) — the task cannot be completed as stated: %s", verdict.Comments))
+		}
+		if !verdict.Approved {
+			// CHANGES_REQUESTED: the reviewer's verdict token rides verbatim
+			// beside its comments — the planner reads the same word the
+			// machine parsed, never only the prose — and the comments return
+			// to the planner with the original plan prompt (task included),
+			// resumed in the plan conversation so the planner revises its
+			// own draft — and the revised plan is re-reviewed once. A
+			// second non-approval parks: two drafts without an approval is
+			// the not-converging shape a maintainer arbitrates, not a loop
+			// to keep spending rounds on.
+			replanPrompt := planPrompt + "\n\nThe plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:\n\n" + verdict.Comments
+			replanReply, err := run.runAgent(replanPrompt, "slim-plan-reask", activities.RolePlanner, &run.plannerSession)
+			if err != nil {
+				return "", fmt.Errorf("plan re-ask round: %w", err)
+			}
+			planText = replanReply.Text
+			verdict, err = run.planReview(planText)
+			if err != nil {
+				return "", fmt.Errorf("plan re-review: %w", err)
+			}
+			if verdict.NeedsMaintainer {
+				return "", run.park(fmt.Sprintf("plan review halted the run (verdict NEEDS_MAINTAINER) — the task cannot be completed as stated: %s", verdict.Comments))
+			}
+			if !verdict.Approved {
+				return "", run.park(fmt.Sprintf("plan review could not converge after re-planning (verdict CHANGES_REQUESTED again) — the task cannot be completed as stated: %s", verdict.Comments))
+			}
+		}
+	} else if slimPlanReviewEnabled(ctx) {
+		// Marker-carrying opt-out runs only. A pre-marker replay lands in
+		// this branch too — its history recorded neither the phase nor the
+		// upsert, and a memo upsert is a recorded history event — so the
+		// re-check keeps the stamp off replays that must not issue it.
+		// GetVersion is memoized per execution, so the re-check is free.
+		run.logger.Info("Plan review skipped (disable_plan_review); the draft plan proceeds straight to parsing")
+		workflow.UpsertMemo(run.ctx, map[string]interface{}{"PlanReviewSkipped": true})
 	}
 
 	// Phase 1b — parse. The parse round is pure transcription — the plan
@@ -184,13 +263,18 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 		run.slimScopeGate = slimScopeGateEnabled(ctx)
 		var perr error
 		subtasks, repaired, perr = parseSlimPlan(parseReply.Text, repairOK, run.slimScopeGate)
+		if perr == nil && slimQueueValidationEnabled(ctx) {
+			perr = validateSlimQueue(subtasks)
+		}
 		if perr != nil {
 			// One strict re-ask, resumed in the parse round's own
 			// conversation: the model sees its previous reply and corrects it
 			// (never a re-run of the planner — the plan is not the thing that
 			// failed). The re-ask text is an overridable template; the parse
 			// prompt rides above it so the contract stays adjacent to the
-			// correction.
+			// correction. The structural queue validation (validateSlimQueue)
+			// routes its rejections through the same re-ask, its error text
+			// describing exactly what the transcription must fix.
 			run.logger.Warn("Parse round reply was not a parseable subtask queue; re-asking", "Error", perr)
 			reask, err := template.SlimParseReask(perr.Error())
 			if err != nil {
@@ -200,7 +284,10 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("parse retry round: %w", err)
 			}
-			if subtasks, repaired, perr = parseSlimPlan(parseReply.Text, repairOK, run.slimScopeGate); perr != nil {
+			if subtasks, repaired, perr = parseSlimPlan(parseReply.Text, repairOK, run.slimScopeGate); perr == nil && slimQueueValidationEnabled(ctx) {
+				perr = validateSlimQueue(subtasks)
+			}
+			if perr != nil {
 				return "", run.park(fmt.Sprintf("parse round could not produce a parseable subtask queue: %v", perr))
 			}
 		}
@@ -215,9 +302,12 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	}
 	run.logger.Info("Plan atomized", "Subtasks", len(subtasks))
 
-	// Phase 2 — one atomic loop per sub-task, in the plan's order.
+	// Phase 2 — one atomic loop per sub-task, in the plan's order. The
+	// approved plan rides along: the coding model's conversation opens on
+	// the first slim-step with the plan in its prompt (planner context
+	// without planner session state).
 	for i, st := range subtasks {
-		if err := run.slimStep(st, i+1, len(subtasks), command); err != nil {
+		if err := run.slimStep(st, i+1, len(subtasks), command, planText); err != nil {
 			return "", err
 		}
 	}
@@ -256,24 +346,37 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 // stranded prose rides template.SlimParse's transcription contract (the
 // same prompt the parse round carried, expected payload shape included) to
 // the parsing AI as ONE activity call, and the reply is validated by
-// exactly parseSlimPlan. ok=false on anything that machinery rejects, and
-// on an unconfigured, unreachable, or timed-out parsing seat (the
-// activity is fail-open by contract) — the parse AI may only recover a
-// doomed round, never wedge the run; the caller parks exactly as the
-// unarmed path would have. Never retried: the schedule carries the
-// workflow's single-attempt retry policy and this helper invokes it once —
-// one automatic call per run, no retry loop, no second seat. Dev, review,
-// and every other stage's no-delivery handling is untouched (no
-// generalized auto-parse).
+// exactly parseSlimPlan plus the structural queue validation the direct
+// path applies (validateSlimQueue, gated identically). ok=false on
+// anything that machinery rejects, and on an unconfigured, unreachable, or
+// timed-out parsing seat (the activity is fail-open by contract) — the
+// parse AI may only recover a doomed round, never wedge the run; the
+// caller parks exactly as the unarmed path would have. Never retried: the
+// schedule carries the workflow's single-attempt retry policy and this
+// helper invokes it once — one automatic call per run, no retry loop, no
+// second seat. The call schedules on its own ceiling — the configured
+// parse salvage timeout, not the shared 15-minute activity context this
+// helper's caller runs on, whose window would truncate the configured
+// request budget (the exact park this knob exists to prevent; see
+// PipelineInput.SlimParseSalvageTimeout). Dev, review, and every other
+// stage's no-delivery handling is untouched (no generalized auto-parse).
 func (r *pipelineRun) salvageSlimParse(captured string, repair, targets bool) ([]template.SlimSubtask, bool, bool) {
 	prompt, err := template.SlimParse(captured)
 	if err != nil {
 		r.logger.Warn("Slim parse salvage could not build the transcription prompt", "Error", err)
 		return nil, false, false
 	}
+	salvageTimeout := r.input.SlimParseSalvageTimeout
+	if salvageTimeout <= 0 {
+		salvageTimeout = config.DefaultSlimParseSalvageTimeout
+	}
+	salvageCtx := workflow.WithActivityOptions(r.ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: salvageTimeout,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
 	var out activities.SlimParseSalvageOutput
-	if err := workflow.ExecuteActivity(r.ctx, activities.SlimParseSalvageActivity,
-		activities.SlimParseSalvageInput{Prompt: prompt}).Get(r.ctx, &out); err != nil {
+	if err := workflow.ExecuteActivity(salvageCtx, activities.SlimParseSalvageActivity,
+		activities.SlimParseSalvageInput{Prompt: prompt, Timeout: salvageTimeout}).Get(r.ctx, &out); err != nil {
 		r.logger.Warn("Slim parse salvage: parsing-AI call failed", "Error", err)
 		return nil, false, false
 	}
@@ -285,22 +388,37 @@ func (r *pipelineRun) salvageSlimParse(captured string, repair, targets bool) ([
 		r.logger.Warn("Slim parse salvage: parsing-AI reply is not a parseable subtask queue", "Error", perr)
 		return nil, false, false
 	}
+	if slimQueueValidationEnabled(r.ctx) {
+		if perr := validateSlimQueue(subtasks); perr != nil {
+			r.logger.Warn("Slim parse salvage: transcribed queue fails the structural validation", "Error", perr)
+			return nil, false, false
+		}
+	}
 	return subtasks, repaired, true
 }
 
 // slimStep runs one sub-task's atomic loop: an implement round in the
 // chained dev conversation, then fix rounds until the suite is green AND
 // a fresh reviewer approves against the sub-task's acceptance criteria.
-// index/total are 1-based, for the prompts and the log. The last
-// sub-task's reviews are the run's terminal review — its worktree diff
+// index/total are 1-based, for the prompts and the log. plan is the
+// approved prose plan; it rides exactly the first sub-task's prompt — the
+// coding model's conversation opens there (the planner stage runs its own
+// session now), and every later round in the chain inherits the plan from
+// that first prompt.
+// The last sub-task's reviews are the run's terminal review — its
+// worktree diff
 // carries every earlier sub-task's accepted work, so it alone sees the
 // cumulative diff of the whole plan — and they resolve as RoleFinalReview:
-// the final_reviewer provider group when configured, falling back to the
-// reviewer chain (see activities.reviewerEnv). Every earlier sub-task's
-// reviews resolve as the plain reviewer.
-func (r *pipelineRun) slimStep(st template.SlimSubtask, index, total int, command string) error {
+// the provider.reviewer chain when slim.final_review is on (see
+// activities.reviewerEnv), else the serving provider directly. Every
+// earlier sub-task's reviews resolve as the plain reviewer.
+func (r *pipelineRun) slimStep(st template.SlimSubtask, index, total int, command, plan string) error {
 	r.logger.Info("Slim subtask starting", "ID", st.ID, "Index", index, "Of", total, "Description", st.Description)
-	prompt, err := template.SlimStep(index, total, st)
+	var planCtx []string
+	if index == 1 && plan != "" {
+		planCtx = []string{plan}
+	}
+	prompt, err := template.SlimStep(index, total, st, bugDir(), planCtx...)
 	if err != nil {
 		return fmt.Errorf("build slim step prompt: %w", err)
 	}
@@ -365,7 +483,7 @@ func (r *pipelineRun) slimStep(st template.SlimSubtask, index, total int, comman
 		if !verdict.Approved {
 			comments = verdict.Comments + verdictNote(verdict)
 		}
-		fixPrompt, err := template.SlimFix(st.Description, logs, comments)
+		fixPrompt, err := template.SlimFix(st.Description, logs, comments, bugDir())
 		if err != nil {
 			return fmt.Errorf("build slim fix prompt: %w", err)
 		}
@@ -448,6 +566,103 @@ const slimParseSalvageChangeID = "slim-parse-salvage"
 
 func slimParseSalvageEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, slimParseSalvageChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// slimPlanReviewChangeID gates the slim flow's plan-review phase behind
+// its own version marker, for the same replay reason as
+// slimParseRepairChangeID: the phase changes which commands the workflow
+// issues — reviewer rounds and a re-plan round appear between the plan
+// round and the parse round, where pre-marker history recorded none — so
+// a run whose history was recorded before the marker and replayed by an
+// upgraded worker would issue commands that history does not hold and
+// wedge at the next worker upgrade. Pre-marker replays send the draft
+// plan straight to parsing, exactly as the code that recorded them did.
+// The memo stamp (PlanReviewSkipped) needs no marker of its own — but it
+// must not ride the off branch blindly: the opt-out branch re-checks this
+// gate, so only marker-carrying opt-out runs issue the upsert. A memo
+// upsert is a recorded history event, and a pre-marker replay (which
+// lands in the same off branch without carrying the marker) would wedge
+// issuing one its history does not hold.
+const slimPlanReviewChangeID = "slim-plan-review"
+
+func slimPlanReviewEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, slimPlanReviewChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// slimQueueValidationChangeID gates the parse queue's structural
+// validation (validateSlimQueue) behind its own version marker, for the
+// same replay reason as slimParseRepairChangeID: the validation routes a
+// reply pre-marker history accepted — a queue with gapped, duplicated, or
+// reordered ids, or unsafe target paths — into the parse round's re-ask,
+// changing which commands the workflow issues. Pre-marker replays accept
+// the queue exactly as the code that recorded them did.
+const slimQueueValidationChangeID = "slim-queue-validation"
+
+func slimQueueValidationEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, slimQueueValidationChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// planReview runs one plan-review round over the draft plan. The focus is
+// the reviewer prompt's only copy of what was asked — the run's task plus
+// the plan under judgment (the taskFocus shape) — and the planReview flag
+// frames the round as a plan review: the empty diff is the phase order's
+// design, the prompt's plan-verification contract replaces the NO-DIFF
+// one, and the phase rule (judge the plan, write no code) rides in the
+// prompt. The round keys its standing verdict under its own reviewer
+// (reviewerKey.plan) so it never shares verdict state with the sub-task
+// reviews this flow runs later, and freshReviews keeps every round a
+// brand-new reviewer conversation.
+func (r *pipelineRun) planReview(plan string) (activities.ReviewResult, error) {
+	var session string // freshReviews: never read, never written
+	return r.review(reviewOpts{
+		focus:      fmt.Sprintf("the plan for this run. The task:\n\n%s\n\nThe plan:\n\n%s", r.input.Prompt, plan),
+		role:       activities.RoleDevReview,
+		session:    &session,
+		planReview: true,
+	})
+}
+
+// slimPlanPlaceholderPath is slim_parse.md's own example path. A
+// transcription that echoes the placeholder instead of the plan's real
+// files would aim every slim-step at a file that does not exist; the
+// queue validation rejects it outright.
+const slimPlanPlaceholderPath = "path/from/repo/root"
+
+// validateSlimQueue is the parse queue's structural validation, against
+// the approved plan's own transcription contract (slim_parse.md). The ids
+// must be 1-based, sequential, and in execution order — the plan's
+// sections are numbered from 1 and the parse round is barred from adding,
+// dropping, merging, splitting, or reordering sub-tasks, so an id-gapped,
+// duplicated, or reordered queue is provably not a faithful transcription
+// of the approved plan — and every target file must name a safe
+// repo-relative path: non-empty, never absolute, never climbing out of
+// the repository through a ".." element, and never the prompt's own
+// placeholder. Deterministic JSON-and-string work over the parsed queue —
+// safe to call from workflow code. Gated by slimQueueValidationEnabled
+// (see slimQueueValidationChangeID).
+func validateSlimQueue(subtasks []template.SlimSubtask) error {
+	for i, st := range subtasks {
+		if st.ID != i+1 {
+			return fmt.Errorf("subtask %d carries id %d — ids must be 1-based, sequential, and in execution order, transcribed from the plan's numbered sections", i+1, st.ID)
+		}
+		for _, p := range st.TargetFiles {
+			if p == "" {
+				return fmt.Errorf("subtask %d (id %d) carries an empty target file", i+1, st.ID)
+			}
+			if filepath.IsAbs(p) {
+				return fmt.Errorf("subtask %d (id %d) target file %q is an absolute path — target files are repo-relative paths", i+1, st.ID, p)
+			}
+			for _, seg := range strings.Split(p, "/") {
+				if seg == ".." {
+					return fmt.Errorf("subtask %d (id %d) target file %q climbs out of the repository — target files stay under the repo root", i+1, st.ID, p)
+				}
+			}
+			if p == slimPlanPlaceholderPath {
+				return fmt.Errorf("subtask %d (id %d) target file is the prompt's own placeholder %q, not a file named by the plan", i+1, st.ID, slimPlanPlaceholderPath)
+			}
+		}
+	}
+	return nil
 }
 
 // parseSlimPlan extracts the parse round's subtask queue from its reply.

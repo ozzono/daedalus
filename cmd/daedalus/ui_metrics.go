@@ -271,7 +271,11 @@ type metricsUsageRow struct {
 	// Src stamps the row's capture era: "" is the relay's own
 	// observation, "otel" an export-batch fold — the template renders the
 	// otel- key prefix and D1's em-dash set from it.
-	Src                     string
+	Src string
+	// Consumer stamps the consumer era the row's calls rode (D20): ""
+	// is the unmanaged shape, "worker" a managed pool worker's, "seat" a
+	// seat's — the usage tables' consumer column renders it.
+	Consumer                string
 	Calls                   int64
 	In, Out                 int64
 	CacheRead, CacheWrite   int64
@@ -300,12 +304,16 @@ func latencyDur(d time.Duration) string {
 }
 
 // rowKey is foldUsage's grouping key: the fold's own key plus the entry's
-// capture era. A relay row and an otel row of the same model stay separate
-// rows — pre-otel relay history sits beside otel-folded rows, and
-// D1's em-dash set applies per row — never summed into one.
+// capture and consumer eras. A relay row and an otel row of the same model
+// stay separate rows — pre-otel relay history sits beside otel-folded rows,
+// and D1's em-dash set applies per row — never summed into one. The
+// consumer dimension splits the same way (D20): a worker's unmanaged-era
+// rows and its managed-era rows fold apart, and a seat's rows fold apart
+// from every worker's, so the consumer column is never a mixed bucket.
 type rowKey struct {
-	key  string
-	otel bool
+	key      string
+	otel     bool
+	consumer string
 }
 
 // foldUsage reduces the ascending ledger into one row per key: the token
@@ -322,7 +330,7 @@ func foldUsage(entries []metricsrelay.Entry, now time.Time, prices map[string]mo
 	durs := map[rowKey][]int64{}
 	runs := map[rowKey]map[string]bool{}
 	for _, e := range entries {
-		k := rowKey{keyOf(e), e.Source != ""}
+		k := rowKey{keyOf(e), e.Source != "", e.ConsumerType}
 		if k.key == "" {
 			// An unattributed otel row (a batch folded before the worker
 			// attribute was staged, or staged without one) would pool
@@ -334,7 +342,7 @@ func foldUsage(entries []metricsrelay.Entry, now time.Time, prices map[string]mo
 		}
 		r := byKey[k]
 		if r == nil {
-			r = &metricsUsageRow{Key: k.key, Src: e.Source}
+			r = &metricsUsageRow{Key: k.key, Src: e.Source, Consumer: k.consumer}
 			byKey[k] = r
 		}
 		r.Calls++
@@ -401,9 +409,13 @@ func foldUsage(entries []metricsrelay.Entry, now time.Time, prices map[string]mo
 		if rows[i].Key != rows[j].Key {
 			return rows[i].Key < rows[j].Key
 		}
-		// Same key, same calls: the relay row before its otel twin, so
-		// the order is stable across renders despite the map walk.
-		return rows[i].Src < rows[j].Src
+		// Same key, same calls: the relay row before its otel twin, then
+		// the consumer eras name-ascending, so the order is stable across
+		// renders despite the map walk.
+		if rows[i].Src != rows[j].Src {
+			return rows[i].Src < rows[j].Src
+		}
+		return rows[i].Consumer < rows[j].Consumer
 	})
 	return rows
 }
@@ -631,6 +643,7 @@ type relayTotals struct {
 
 type relayWorkerTotals struct {
 	Worker         string
+	Consumer       string
 	Calls, In, Out int64
 	Errors         int64
 	Last           string
@@ -666,12 +679,13 @@ func foldRelayTotals(entries []metricsrelay.Entry, now time.Time) relayTotals {
 	}
 	for _, r := range foldUsage(entries, now, nil, usageWorkerKey) {
 		st.Worker = append(st.Worker, relayWorkerTotals{
-			Worker: r.Key,
-			Calls:  r.Calls,
-			In:     r.In,
-			Out:    r.Out,
-			Errors: r.Calls - r.OK2xx,
-			Last:   r.Last,
+			Worker:   r.Key,
+			Consumer: r.Consumer,
+			Calls:    r.Calls,
+			In:       r.In,
+			Out:      r.Out,
+			Errors:   r.Calls - r.OK2xx,
+			Last:     r.Last,
 		})
 	}
 	if len(entries) > 0 {
@@ -870,35 +884,40 @@ type uiDerivedTiles struct {
 // worker, the two loop averages, the per-round input drift, and the
 // per-round wall-clock span. The worker tile reads the relay face on
 // both sides — its numerator sums relay entries and its denominator
-// counts the worker fold's relay rows only, the otel-attributed rows
-// excluded — so a worker's otel batch deltas (minute-deltas, not request
-// records) never dilute the per-worker figure. TokensPerRun stays
-// all-source: both its numerator and its distinct-task denominator count
-// otel rounds once, so the populations agree.
+// counts the worker fold's distinct relay workers, the otel-attributed
+// rows excluded — so a worker's otel batch deltas (minute-deltas, not
+// request records) never dilute the per-worker figure. Seat traffic
+// (D20) stays out of both sides the same way: seats are parallel to
+// worker bands, never merged into one, and their per-seat figures live
+// in the Seats section. TokensPerRun stays all-source: both its
+// numerator and its distinct-task denominator count otel rounds once,
+// so the populations agree.
 func buildTiles(entries []metricsrelay.Entry, workers []metricsUsageRow) uiDerivedTiles {
 	t := uiDerivedTiles{TokensPerRun: "—", TokensPerWorker: "—", DevLoop: "—", TestLoop: "—", Drift: "—", RoundSpan: "—"}
 	var total, relayTotal int64
-	relayWorkers := 0
+	relayWorkers := map[string]bool{}
 	runs := map[string]bool{}
 	for _, e := range entries {
 		in := inputTokensTotal(e)
 		total += in + e.OutputTokens
 		if e.Source == "" {
-			relayTotal += in + e.OutputTokens
+			if e.ConsumerType != metricsrelay.ConsumerSeat {
+				relayTotal += in + e.OutputTokens
+			}
 		}
 		if e.Task != "" {
 			runs[e.Task] = true
 		}
 	}
 	for _, r := range workers {
-		if r.Src == "" {
-			relayWorkers++
+		if r.Src == "" && r.Consumer != metricsrelay.ConsumerSeat {
+			relayWorkers[r.Key] = true
 		}
 	}
 	if n := len(runs); n > 0 {
 		t.TokensPerRun = fmtTokens(total / int64(n))
 	}
-	if n := relayWorkers; n > 0 {
+	if n := len(relayWorkers); n > 0 {
 		t.TokensPerWorker = fmtTokens(relayTotal / int64(n))
 	}
 	loops := foldLoops(entries)
@@ -1133,6 +1152,24 @@ func roundLedgerCosts(entries []metricsrelay.Entry, prices map[string]modelPrice
 		}
 	}
 	return costs
+}
+
+// roundLedgerAliases folds one run's ledger entries into the serving pool
+// entry per round — the run-detail usage table's alias column (D18), the
+// "why did this round use key X" answer. Keyed by the relay's Round (the
+// scheduled activity id, same key roundLedgerCosts prices by); the
+// ascending walk's last stamp wins, so a round the pool redirected
+// mid-flight names the key that served it last. Aliased relay rows only —
+// a round with no managed attribution leaves its cell the dash.
+func roundLedgerAliases(entries []metricsrelay.Entry, task string) map[string]string {
+	aliases := map[string]string{}
+	for _, e := range entries {
+		if e.Task != task || e.Alias == "" {
+			continue
+		}
+		aliases[e.Round] = e.Alias
+	}
+	return aliases
 }
 
 // roundCostCell renders the usage table's Cost cell for one round: the

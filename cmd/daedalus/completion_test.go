@@ -166,10 +166,11 @@ func TestCompleteFlags(t *testing.T) {
 		// -c already used: neither spelling is offered again, every other
 		// long spelling is.
 		{[]string{"wipe", "wf-1", "-c", "cfg.yaml", "--"}, longNoConfig},
-		// The new dependency flag completes like any value-taking flag: by
-		// prefix. Its VALUE position offers live workflow ids now — the
-		// id-source pins live in completion_ids_test.go.
-		{[]string{"run", "--dep"}, []string{"--depends"}},
+		// The dependency flags complete like any value-taking flag: by
+		// prefix. --dep-force's VALUE position offers nothing — it is a
+		// boolean — and the id-source pins for --depends live in
+		// completion_ids_test.go.
+		{[]string{"run", "--dep"}, []string{"--dep-force", "--depends"}},
 		// -dep already used: neither spelling is offered again.
 		{[]string{"run", "-dep", "wf-1", "-"}, withoutNames(allFlags, "depends")},
 		// The word after a value-taking flag is being completed as that

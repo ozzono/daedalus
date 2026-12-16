@@ -50,6 +50,12 @@ type WorktreeInput struct {
 	// file (the jail drops an empty untracked one into every worktree, so
 	// non-empty content is agent-authored).
 	TaskTouchesJail bool
+	// WorkflowID is the run's own Temporal execution id, set by the
+	// workflow from workflow.GetInfo — the aborted-work snapshot commit
+	// names it so `git log` on an aborted/ branch identifies the run that
+	// made it. Empty on legacy replayed inputs and direct test calls,
+	// which fall back to the id-less message.
+	WorkflowID string
 }
 
 // WorktreeOutput reports the location of a created worktree.
@@ -253,6 +259,14 @@ func runGit(ctx context.Context, args ...string) (string, error) {
 // agent round are swept, so they cannot churn the tree the steps below
 // snapshot and delete.
 func cleanWorktree(ctx context.Context, input WorktreeInput, worktreePath string, logger log.Logger) error {
+	// The worktree serve daemon first: SIGTERM gives hands's own
+	// cooperative shutdown a chance (its child rounds end durably and the
+	// store heals on the next resume), SIGKILL to the group is the
+	// escalation. Before the straggler sweep and the preserve, so the
+	// round cannot edit under the snapshot and the sweep finds no daemon.
+	if stopped, err := StopHandsServeDaemon(worktreePath); err != nil {
+		logger.Warn("Hands serve daemon stop failed", "Worktree", worktreePath, "Stopped", stopped, "Error", err)
+	}
 	killWorktreeStragglers(logger, worktreePath)
 	step := func(name string, fn func() error) error {
 		start := time.Now()
@@ -433,9 +447,13 @@ func preserveAbortedWork(ctx context.Context, input WorktreeInput, worktreePath 
 			return fmt.Errorf("preserve aborted work (stage): %w", err)
 		}
 	}
+	commitMsg := "daedalus: run closed without approval"
+	if input.WorkflowID != "" {
+		commitMsg = fmt.Sprintf("daedalus: workflow %s closed without approval", input.WorkflowID)
+	}
 	if out, err := runGit(ctx, append(commitAuthorArgs(input.Authorship),
 		"-C", worktreePath, "commit",
-		"-m", "daedalus: run closed without approval, work preserved for continue")...); err != nil {
+		"-m", commitMsg)...); err != nil {
 		// A clean tree reports "nothing to commit" — nothing to lose. Any
 		// other failure means the work was not saved; abort before any
 		// deletion step can run.
@@ -589,9 +607,10 @@ func CreateWorktreeActivity(ctx context.Context, input WorktreeInput) (WorktreeO
 // FinalizeWorktreeActivity commits the approved work and renames the run's
 // branch from the in-flight feat/ prefix to the run's preserved prefix
 // (branch_prefix / --prefix), so the deliverable survives cleanup. The
-// workflow returns the preserved branch name to the caller. A run whose
-// approved change produced no diff fails here — an approval of nothing is
-// an anomaly, not a deliverable.
+// workflow returns the preserved branch name to the caller. An approved
+// round that changed nothing is a valid outcome, not a failure: a clean
+// tree (nothing staged, no jail content) skips the commit and rename,
+// returning the in-flight branch name unchanged.
 func FinalizeWorktreeActivity(ctx context.Context, input WorktreeInput) (string, error) {
 	worktreePath, err := input.worktreePath()
 	if err != nil {
@@ -605,12 +624,25 @@ func FinalizeWorktreeActivity(ctx context.Context, input WorktreeInput) (string,
 	// Force-stage it only when it carries content — the jail's own
 	// untouched drop is an empty file, and committing that uninvited would
 	// ship sandbox litter for a task that never edited the spec.
+	var jailStaged bool
 	if input.TaskTouchesJail {
 		if spec, serr := os.Stat(filepath.Join(worktreePath, ".ai-jail")); serr == nil && spec.Size() > 0 {
 			if _, err := runGit(ctx, "-C", worktreePath, "add", "-f", "--", ".ai-jail"); err != nil {
 				return "", fmt.Errorf("stage .ai-jail: %w", err)
 			}
+			jailStaged = true
 		}
+	}
+	// A clean tree is a completed round, not a broken one: the reviewer
+	// approved a no-op diff, and committing it would have git exit 1
+	// ("nothing to commit"). Skip the commit and rename, returning the
+	// in-flight branch name so the run completes green.
+	status, err := runGit(ctx, "-C", worktreePath, "status", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("check for staged work: %w", err)
+	}
+	if strings.TrimSpace(status) == "" && !jailStaged {
+		return input.BranchName, nil
 	}
 	msg := fmt.Sprintf("daedalus: issue %s", input.IssueID)
 	if _, err := runGit(ctx, append(commitAuthorArgs(input.Authorship),

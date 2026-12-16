@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -82,34 +83,29 @@ func plainTailState(log string) string {
 	return fmt.Sprintf("round in flight (stage=%s): run still going — this dump is not final", stage)
 }
 
-// runTaskLogCot implements `daedalus log <workflow-id> -cot`: print the
-// run's chain-of-thought logs instead of the task
-// log — one complete section per jailed round (implementation and review),
-// never truncated. Each section opens with a `=====` divider and stamps
-// the round's finish time in its header — the completion event's, or the
-// terminal event's for a round that died — so consecutive rounds read as
-// separate blocks. cotN tails the finished sections (completed or dead)
-// to the last N rounds (-1 means every round); a live in-flight section,
-// when one exists, always follows — it is the newest material there is.
-// Rounds with a native thinking channel (claude, pi)
-// show their captured Thinking — implementing and reviewer rounds alike;
-// openai-wire rounds whose reasoning arrived inline show the
-// <think>-fenced part; rounds with no CoT at all say so rather than
-// rendering an empty section. Every section header carries the run-id
-// attribution (the task-log blocks' 8-char-prefix convention), so a
-// continued session's identically-headed retry sections attribute to the
-// execution that produced them. The Temporal address comes from
-// the resolved config when one is found — an unloadable one fails like
-// every other client command — else the default, so the command works
-// wherever the Temporal service is reachable. When a round is in flight
-// right now, the live face follows the finished ones — a contentful live
-// section rendered from the agent's host-side transcript, or the one-line
-// in-flight status when the round's CoT is not followable yet (see
-// liveCotSectionWith). One line follows the newest material: a divider
-// then the task log's last-write stamp — when the last output arrived
-// worker-side, no state clause and no verdict (see lastLogArrival); the
-// plain `log` mode keeps its full footer (see logTail).
-func runTaskLogCot(workflowID string, cotN int) {
+// runTaskLogCot implements `daedalus log <wf>[/<run-id>] -cot`: print the
+// addressed execution's chain of thought instead of the task log. The
+// argument is one execution, addressed exactly: a bare workflow id
+// resolves the latest execution's run id (the empty-run-id describe the
+// run detail page uses); `<wf>/<run-id>` pins the execution, a full run
+// id passing through and a proper prefix resolving against the id's
+// executions. With -cot-n <N> the view prints the last N finished
+// sections (completed or dead) of that one execution, headers kept,
+// oldest first — the only way to see more than one. Without it, the
+// last-CoT face: the last CoT the API outputted for the addressed
+// execution, bare text, no header and no footer — an execution that
+// produced nothing prints nothing (exit 0). The Temporal address comes
+// from the resolved config when one is found — an unloadable one fails
+// like every other client command — else the default, so the command
+// works wherever the Temporal service is reachable.
+func runTaskLogCot(arg string, cotN int) {
+	workflowID, runPart, _ := strings.Cut(arg, "/")
+	if strings.ContainsAny(workflowID, "'\\") {
+		exitf("log -cot wants a plain workflow id, got %q", workflowID)
+	}
+	if runPart != "" && !validRunAddress(runPart) {
+		exitf("log -cot wants <workflow-id> or <workflow-id>/<run-id>, got run part %q", runPart)
+	}
 	host := config.DefaultTemporalHost
 	if path, err := resolveConfigPath(defaultConfigPath); err == nil {
 		host = loadConfig(path).Temporal.Host
@@ -119,60 +115,104 @@ func runTaskLogCot(workflowID string, cotN int) {
 		exitf("%v", err)
 	}
 	defer c.Close()
-
-	// A restarted or continued session keeps its workflow id across
-	// temporal run ids — the task log's round blocks span all of them — so
-	// the CoT view walks every execution of the id, oldest first, not just
-	// the latest run that an empty run id reads.
-	runs := listWorkflowRuns(c, workflowID)
-	if len(runs) == 0 {
-		// Visibility saw no executions (a very fresh run, or a visibility
-		// backend lagging behind): fall back to the latest run's history.
-		runs = []string{""}
-	}
-	// The live daemon is the dump's primary source (the relay capture's
+	runID := resolveCotRun(c, workflowID, runPart)
+	// The live daemon is the face's primary source (the relay capture's
 	// content, the otel ledger's usage stamps); an unreachable one
-	// degrades the whole dump to the Temporal walk, unstamped, never an
+	// degrades the view to the transcript and Temporal legs, never an
 	// error.
 	src := ""
 	if root, ok := metricsRelayEndpoint(); ok {
 		src = root
 	}
-	sections, err := cotSectionsWith(c, workflowID, runs, src)
+	if cotN >= 0 {
+		// -cot-n: the addressed execution's finished sections only —
+		// whole-section tailed to the last N, headers kept, oldest
+		// first; no live face and no footer.
+		sections, err := cotSectionsWith(c, workflowID, []string{runID}, src)
+		if err != nil {
+			exitf("%v", err)
+		}
+		if len(sections) == 0 {
+			exitf("no jailed agent rounds in %s's Temporal history — the run has not started any rounds yet, or predates structured round capture", workflowID)
+		}
+		shown := sections
+		if len(sections) > cotN {
+			shown = sections[len(sections)-cotN:]
+		}
+		for _, s := range shown {
+			fmt.Print("=====================================\n")
+			fmt.Print(s)
+			fmt.Print("\n")
+		}
+		return
+	}
+	// The last-CoT face: content or empty, nothing else.
+	if face := liveCotSectionWith(c, workflowID, runID, src); face != "" {
+		fmt.Println(strings.TrimRight(face, "\n"))
+	}
+}
+
+// validRunAddress reports whether s is a plain UUID prefix — the only run
+// spelling the -cot addressing accepts (hex digits and dashes, at most a
+// full id's 36 characters).
+func validRunAddress(s string) bool {
+	if s == "" || len(s) > 36 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveCotRun turns the -cot argument into the addressed execution's
+// run id: a bare workflow id resolves the latest execution (the
+// empty-run-id describe the run detail page uses), a full run id passes
+// through, and a proper prefix resolves against the id's executions —
+// exactly one match; an ambiguous or unknown prefix fails the invocation.
+func resolveCotRun(c client.Client, workflowID, runPart string) string {
+	if runPart == "" {
+		resp, err := c.DescribeWorkflowExecution(context.Background(), workflowID, "")
+		if err != nil {
+			exitf("resolve %s: %v", workflowID, err)
+		}
+		runID := resp.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+		if runID == "" {
+			exitf("no execution of %s found", workflowID)
+		}
+		return runID
+	}
+	if len(runPart) == 36 {
+		return runPart // a full run id addresses Temporal directly
+	}
+	resp, err := c.ListWorkflow(context.Background(), &workflowservice.ListWorkflowExecutionsRequest{
+		Namespace: "default",
+		// ponytail: first page only — the 100 most recent executions of
+		// the id; a session restarted past that is beyond the view's
+		// scope (listWorkflowRuns' own bound).
+		PageSize: 100,
+		Query:    fmt.Sprintf("WorkflowId = '%s'", workflowID),
+	})
 	if err != nil {
-		exitf("%v", err)
+		exitf("resolve %s/%s: %v", workflowID, runPart, err)
 	}
-	// cotN tails the finished sections (completed or dead) to the last N;
-	// whole sections only — the no-truncation rule is per section, never
-	// per byte.
-	shown := sections
-	if cotN >= 0 && len(sections) > cotN {
-		shown = sections[len(sections)-cotN:]
+	var matches []string
+	for _, e := range resp.GetExecutions() {
+		if id := e.GetExecution().GetRunId(); strings.HasPrefix(id, runPart) {
+			matches = append(matches, id)
+		}
 	}
-	for _, s := range shown {
-		fmt.Print("=====================================\n")
-		fmt.Print(s)
-		fmt.Print("\n")
+	switch len(matches) {
+	case 1:
+		return matches[0]
+	case 0:
+		exitf("no execution of %s has a run id matching %q", workflowID, runPart)
+	default:
+		exitf("run id prefix %q matches %d executions of %s — use more characters", runPart, len(matches), workflowID)
 	}
-	// The in-flight section replaces, never accompanies, the no-rounds
-	// message: a round running with zero finished rounds is exactly the
-	// case the live view exists for. It rides outside the tail: the round
-	// it renders is newer than every finished one.
-	live := liveCotSectionWith(workflowID, c)
-	if live != "" {
-		fmt.Print("=====================================\n")
-		fmt.Print(live)
-	}
-	if len(sections) == 0 && live == "" {
-		exitf("no jailed agent rounds in %s's Temporal history — the run has not started any rounds yet, or predates structured round capture", workflowID)
-	}
-	// The tail is one freshness line, nothing more: a divider then the
-	// task log's mtime — when the last output material arrived. No state
-	// clause and no final/not-final verdict: the sections' own headers
-	// carry their completion stamps, and the plain `log` mode's footer
-	// owns the verdict.
-	fmt.Print("=====================================\n")
-	fmt.Print(lastLogArrival(workflowID) + "\n")
+	return ""
 }
 
 // cotSectionsWith walks each run's history like the usage report does: pair
@@ -182,8 +222,8 @@ func runTaskLogCot(workflowID string, cotN int) {
 // cancellation, or timeout (the dead ones render their degraded section;
 // see the terminal branch below) — oldest first. Each section is its header line then its
 // body — the round's CoT, or the no-CoT note — without the ===== divider;
-// the printers add their own. Shared by the CLI's -cot dump and the run
-// detail's last-round box.
+// the printers add their own. Rendered by the CLI's `-cot-n` view: the
+// addressed execution's finished sections, headers kept.
 //
 // src names the live metrics daemon's relay root and turns on the source
 // precedence: a keyed round's relay capture (content, stamped relay), else
@@ -215,7 +255,7 @@ func cotSectionsWith(c client.Client, workflowID string, runs []string, src stri
 		}
 		return cotHeader(n, string(sr.role), sr.agent, runID, at) + "\n" +
 			face + "\n" +
-			cotRoundBody(src, &live, otel, ledgerTaskID(workflowID), roleName, sr.activityID, "")
+			cotRoundBody(src, &live, otel, ledgerTaskID(workflowID), roleName, sr.activityID, runID, "")
 	}
 	var sections []string
 	for _, runID := range runs {
@@ -302,42 +342,8 @@ func cotSectionsWith(c client.Client, workflowID string, runs []string, src stri
 			if len(ps) == 0 {
 				continue
 			}
-			var cot string
-			switch sr.typ {
-			case "RunJailedAgentActivity", "RunJailedClaudeActivity":
-				var r activities.AgentRunResult
-				if dc.FromPayload(ps[0], &r) != nil {
-					continue
-				}
-				cot = r.Thinking
-				if cot == "" {
-					cot = inlineCoT(r.Text)
-				}
-				if cot == "" {
-					// json-mode claude stdout carries only the terminal
-					// result event, so Thinking is structurally empty for
-					// every json-mode claude round; the host-side
-					// transcript holds the round's full assistant stream,
-					// and the round's own SessionID pins the file
-					// (claudeTranscriptCoT). Empty when that transcript is
-					// absent — a round that ran on another host, or a
-					// pruned ~/.claude — and the no-CoT note stands.
-					cot = claudeTranscriptCoT(sr.worktree, r.SessionID)
-				}
-			case "RunJailedReviewerActivity":
-				var r activities.ReviewResult
-				if dc.FromPayload(ps[0], &r) != nil {
-					continue
-				}
-				// Native thinking first (the activity captures it since the
-				// reviewer-thinking fix), the inline fenced CoT second —
-				// rounds whose history predates the Thinking field, and
-				// plain-text reviewers, still surface what they have.
-				cot = r.Thinking
-				if cot == "" {
-					cot = inlineCoT(r.Comments)
-				}
-			default:
+			cot, decoded := roundResultCoT(sr.typ, ps, dc, sr.worktree)
+			if !decoded {
 				continue
 			}
 			var b strings.Builder
@@ -347,11 +353,62 @@ func cotSectionsWith(c client.Client, workflowID string, runs []string, src stri
 			if roleName == "" {
 				roleName = "none"
 			}
-			b.WriteString(cotRoundBody(src, &live, otel, ledgerTaskID(workflowID), roleName, sr.activityID, cot))
+			b.WriteString(cotRoundBody(src, &live, otel, ledgerTaskID(workflowID), roleName, sr.activityID, runID, cot))
 			sections = append(sections, b.String())
 		}
 	}
 	return sections, nil
+}
+
+// roundResultCoT decodes one finished round's result payload into its CoT
+// — the native thinking, the inline <think>-fenced CoT, or (json-mode
+// claude) the host-side transcript — the extraction every section body
+// renders. decoded is false for a payload that does not decode or an
+// activity type the view does not render; a valid round with no CoT
+// decodes true with an empty cot (the section renders its no-CoT note).
+// ps[0] must exist — every caller has passed the len check.
+func roundResultCoT(typ string, ps []*commonpb.Payload, dc converter.DataConverter, worktree string) (cot string, decoded bool) {
+	if len(ps) == 0 {
+		return "", false
+	}
+	switch typ {
+	case "RunJailedAgentActivity", "RunJailedClaudeActivity":
+		var r activities.AgentRunResult
+		if dc.FromPayload(ps[0], &r) != nil {
+			return "", false
+		}
+		cot = r.Thinking
+		if cot == "" {
+			cot = inlineCoT(r.Text)
+		}
+		if cot == "" {
+			// json-mode claude stdout carries only the terminal
+			// result event, so Thinking is structurally empty for
+			// every json-mode claude round; the host-side
+			// transcript holds the round's full assistant stream,
+			// and the round's own SessionID pins the file
+			// (claudeTranscriptCoT). Empty when that transcript is
+			// absent — a round that ran on another host, or a
+			// pruned ~/.claude — and the no-CoT note stands.
+			cot = claudeTranscriptCoT(worktree, r.SessionID)
+		}
+		return cot, true
+	case "RunJailedReviewerActivity":
+		var r activities.ReviewResult
+		if dc.FromPayload(ps[0], &r) != nil {
+			return "", false
+		}
+		// Native thinking first (the activity captures it since the
+		// reviewer-thinking fix), the inline fenced CoT second —
+		// rounds whose history predates the Thinking field, and
+		// plain-text reviewers, still surface what they have.
+		cot = r.Thinking
+		if cot == "" {
+			cot = inlineCoT(r.Comments)
+		}
+		return cot, true
+	}
+	return "", false
 }
 
 // cotHeader renders a section's header line: the round ordinal, the role,
@@ -446,9 +503,10 @@ func cotOtelUsage(root string) (map[string]otelUsage, bool) {
 // answered-but-not-served status, which degrades this round to the next
 // source rather than failing the dump; up is false only when the daemon
 // is unreachable, which flips the whole dump's liveness off.
-func fetchCotCapture(root, task, role, round string) (cr metricsrelay.CapturedRound, found, up bool) {
+func fetchCotCapture(root, task, role, round, run string) (cr metricsrelay.CapturedRound, found, up bool) {
 	resp, err := metricsHTTP.Get(root + "/capture?task=" + url.QueryEscape(task) +
-		"&role=" + url.QueryEscape(role) + "&round=" + url.QueryEscape(round))
+		"&role=" + url.QueryEscape(role) + "&round=" + url.QueryEscape(round) +
+		"&run=" + url.QueryEscape(run))
 	if err != nil {
 		return cr, false, false
 	}
@@ -471,7 +529,7 @@ func fetchCotCapture(root, task, role, round string) (cr metricsrelay.CapturedRo
 // !*live, or a daemon that died mid-dump, which flips *live off — is the
 // pre-capture body byte-for-byte, so a daemon-less dump renders exactly
 // today's walk.
-func cotRoundBody(src string, live *bool, otel map[string]otelUsage, task, role, round, temporal string) string {
+func cotRoundBody(src string, live *bool, otel map[string]otelUsage, task, role, round, run, temporal string) string {
 	unstamped := func() string {
 		if temporal == "" {
 			return "no CoT captured for this round\n"
@@ -481,7 +539,7 @@ func cotRoundBody(src string, live *bool, otel map[string]otelUsage, task, role,
 	if !*live {
 		return unstamped()
 	}
-	cr, found, up := fetchCotCapture(src, task, role, round)
+	cr, found, up := fetchCotCapture(src, task, role, round, run)
 	if !up {
 		*live = false
 		return unstamped()
@@ -514,37 +572,6 @@ func cotRoundBody(src string, live *bool, otel map[string]otelUsage, task, role,
 		return "source: temporal\nno CoT captured for this round\n"
 	}
 	return "source: temporal\n" + temporal + "\n"
-}
-
-// lastRoundExit parses the newest "jailed … round exited" header timestamp
-// from a task log — the runs-feed Last-CoT column's anchor, the moment a
-// round's log material last landed. Zero when the log carries no exited
-// round (nothing started, or a round in flight with no completed one).
-func lastRoundExit(log string) time.Time {
-	var newest time.Time
-	for line := range strings.SplitSeq(log, "\n") {
-		header, ok := strings.CutPrefix(line, "=== ")
-		if !ok {
-			continue
-		}
-		header, ok = strings.CutSuffix(header, " ===")
-		if !ok {
-			continue
-		}
-		stamp, rest, ok := strings.Cut(header, " ")
-		if !ok {
-			continue
-		}
-		event, _, _ := strings.Cut(rest, " (run ")
-		if !strings.HasPrefix(event, "jailed ") || !strings.Contains(event, " round exited ") {
-			continue
-		}
-		t, err := time.Parse(time.RFC3339, stamp)
-		if err == nil && t.After(newest) {
-			newest = t
-		}
-	}
-	return newest
 }
 
 // lastRoundStart parses the newest "jailed … round started" header
@@ -682,104 +709,299 @@ func inlineCoT(text string) string {
 	return strings.TrimSpace(rest)
 }
 
-// liveCotSectionWith renders the round in flight as a live section for the
-// -cot view: the agent's reasoning and assistant text, read from its
-// host-side transcript as the agent writes it. The section's inputs are
-// file-derived — the task log for the round state, the transcript for the
-// content — though -cot itself only reaches it while Temporal answers,
-// since the command walks history first. Returns ""
-// when no round is in flight: between rounds the newest transcript is the
-// just-finished round's, and rendering it live would duplicate that
-// round's completed section and mislabel it.
+// liveCotSectionWith renders the addressed execution's last-CoT face: the
+// last CoT the API outputted for this one execution — content or empty,
+// no round framing, no headers, no status lines. Shared verbatim by the
+// CLI's `log -cot` and the dash's CoT box. The state machine:
 //
-// A round whose CoT the live view cannot follow yet — codex's unread
-// rollout, a harness keeping no transcript the view reads (aider,
-// opencode, hands), or a claude/pi transcript with no assistant output in
-// it yet — renders as ONE status line, never a placeholder block: the
-// block's only content was the no-transcript note, plumbing reading as
-// garbage under a CoT-only contract. The line keeps the one signal the
-// block carried — the finished capture above is stale because a round is
-// mid-flight — anchored on the round's start stamp, which the task-log
-// scan already in hand parses (lastRoundStart); no new temporal calls.
+//   - round in flight for the addressed run: the round's own content —
+//     the round-scoped relay capture keyed to the claim's activity id
+//     (whose in-flight leg the relay serves from its live tee: the
+//     ongoing call's decode stream at token grain), else the claimed
+//     session's transcript; when the round's own legs miss — no claim on
+//     record, or the prefill window before any material — the face shows
+//     the previous CoT (the ruled fallback): the run-scoped latest
+//     capture, then the newest CoT-bearing finished round from the
+//     addressed run's Temporal history.
+//   - no round in flight: the run-scoped latest relay capture, else the
+//     last round's claimed transcript, else the newest CoT-bearing
+//     finished round from the addressed run's Temporal history (the
+//     daemon-down / aged-out fallback).
+//   - the execution produced nothing: "".
 //
-// The contentful section's header carries its own freshness stamp, so a
-// mid-round dump no longer reads as stale: `last write` is the
-// transcript's mtime — the liveness signal, what the agent last produced
-// — and `activity` the run's LastActivityAt search attribute off the live
-// describe, the same decode the runs table uses. A claude/pi round now
-// advances the attribute mid-round itself (cot-progress stamps on
-// transcript writes, at most one poll interval behind last write), so
-// both labels move with the round; they keep their halves apart as
-// transcript-write vs workflow-attribute. A describe failure, an old run
-// that never backfilled the attribute, or a nil client degrades the
-// activity half to "unknown", never a fabricated stamp and never a
-// failed dump.
-func liveCotSectionWith(workflowID string, c client.Client) string {
-	path, err := activities.TaskLogPath(workflowID)
-	if err != nil {
+// runID may be a full run id or a prefix — every file and capture leg
+// matches prefixes (the task-log headers carry the 8-char form, the
+// relay's run param and the ownership claims prefix-match); only the
+// history fallback walks Temporal, and a nil client skips it. src names
+// the relay root ("" — no relay — skips the capture legs). An empty runID
+// answers "": a CoT face is one addressed execution, never task-keyed.
+func liveCotSectionWith(c client.Client, workflowID, runID, src string) string {
+	if runID == "" {
 		return ""
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "" // no log, no round in flight
-	}
-	log := string(data)
-	name, stage, worktree, running := lastRoundState(log)
-	if !running {
-		return ""
-	}
-	if stage == "" {
-		stage = "unknown"
-	}
-	// The one-line in-flight status: the contentless face every
-	// no-CoT-yet round renders, agent-agnostic — it claims nothing about
-	// transcripts, which is what lets codex (rollout unread) and the
-	// no-host-transcript harnesses share it.
-	status := func() string {
-		since := "unknown start"
-		if start := lastRoundStart(log); !start.IsZero() {
-			since = start.UTC().Format(time.RFC3339)
+	task := ledgerTaskID(workflowID)
+	// The task log is per workflow id — shared by sibling executions of
+	// the id — so the round state is scoped by the run prefixes its
+	// headers carry, never by the file's newest block alone.
+	log := ""
+	if path, err := activities.TaskLogPath(workflowID); err == nil {
+		if data, rerr := os.ReadFile(path); rerr == nil {
+			log = string(data)
 		}
-		return fmt.Sprintf("round in flight (stage=%s) since %s — CoT appears here when the round completes\n", stage, since)
 	}
-	if name != "claude" && name != "pi" {
-		return status()
+	name, stage, worktree, inFlight, found := roundStateFor(log, runID)
+	var claim activities.RoundAttribution
+	var claimed bool
+	if found {
+		claim, claimed = activities.RoundAttributionFor(worktree, runID, name, stage)
 	}
-	tpath, _, tmod, ok, err := newestTranscript(worktree)
-	if err != nil || !ok {
-		return status()
-	}
-	var b strings.Builder
-	activity := "unknown"
-	if c != nil {
-		if resp, derr := c.DescribeWorkflowExecution(context.Background(), workflowID, ""); derr == nil {
-			// Same decode the runs table uses, off the same empty-run-id
-			// latest-execution describe.
-			if vis := decodeRunVisibility(resp.GetWorkflowExecutionInfo().GetSearchAttributes(), converter.GetDefaultDataConverter()); !vis.LastAt.IsZero() {
-				activity = vis.LastAt.UTC().Format(time.RFC3339)
+	if inFlight {
+		// The round's own sources, keyed to its claim. The relay's
+		// capture leg carries the ongoing call's live extraction (the
+		// relay's in-flight overlay serves it off the forward's tee
+		// while the call streams); a round whose own legs miss — no
+		// persisted claim, or the prefill window before its first
+		// material — shows the previous CoT (ruled): the run-scoped
+		// latest capture, the stored record the in-flight call has not
+		// overwritten, then the newest history CoT.
+		if claimed {
+			if src != "" && claim.ActivityID != "" {
+				role := claim.Role
+				if role == "" {
+					role = "none" // the attribution key's empty-role naming
+				}
+				if cr, ok, _ := fetchCotCapture(src, task, role, claim.ActivityID, claim.RunID); ok && cr.Response != "" {
+					return cr.Response
+				}
+			}
+			if cot := claimedTranscriptCoT(claim, worktree, name); cot != "" {
+				return cot
 			}
 		}
+		if src != "" {
+			if cr, ok := fetchLatestCapture(src, task, runID); ok && cr.Response != "" {
+				return cr.Response
+			}
+		}
+		return historyCotFor(c, workflowID, runID)
 	}
-	fmt.Fprintf(&b, "=== in-flight round (stage=%s, live, last write %s|activity %s) ===\n",
-		stage, tmod.UTC().Format(time.RFC3339), activity)
-	// ponytail: the transcript is picked by newest-wins freshness alone —
-	// the newest source is the live writer's except in the window before
-	// the in-flight round creates its own transcript, where the
-	// just-finished round's file (or another agent's just-finished
-	// session) can briefly read as live. Per-round session attribution
-	// is a maintainer decision, out of scope here.
+	// No round in flight: the run-scoped latest capture is the last
+	// content the API outputted for this execution; a 404 (aged out,
+	// relay off), an unreachable relay, or a text-less record (a pure
+	// tool-call turn) falls through to the older legs.
+	if src != "" {
+		if cr, ok := fetchLatestCapture(src, task, runID); ok && cr.Response != "" {
+			return cr.Response
+		}
+	}
+	if found {
+		if cot := claimedTranscriptCoT(claim, worktree, name); cot != "" {
+			return cot
+		}
+	}
+	return historyCotFor(c, workflowID, runID)
+}
+
+// roundStateFor parses the addressed run's newest round state out of the
+// shared per-workflow task log: the newest "round started" header whose
+// run prefix matches runID, cleared by a later "round exited" header of
+// the same prefix — a sibling execution's rounds neither advance nor stop
+// this face. runID may be a prefix itself (the headers carry the 8-char
+// form); found is false when the log holds no round of this run at all.
+func roundStateFor(log, runID string) (name, stage, worktree string, inFlight, found bool) {
+	if runID == "" {
+		return "", "", "", false, false
+	}
+	for line := range strings.SplitSeq(log, "\n") {
+		if !strings.HasPrefix(line, "=== ") {
+			continue
+		}
+		header := strings.TrimSuffix(strings.TrimPrefix(line, "=== "), " ===")
+		_, rest, _ := strings.Cut(header, " ") // first field is the timestamp
+		event, tail, _ := strings.Cut(rest, " (run ")
+		prefix, _, _ := strings.Cut(tail, ")")
+		if prefix == "" ||
+			(!strings.HasPrefix(runID, prefix) && !strings.HasPrefix(prefix, runID)) {
+			continue
+		}
+		const started = " round started: "
+		if !strings.HasPrefix(event, "jailed ") {
+			continue
+		}
+		if i := strings.Index(event, started); i >= 0 {
+			name = strings.TrimSpace(event[len("jailed "):i])
+			st, fields, _ := strings.Cut(event[i+len(started):], " ")
+			stage = strings.TrimPrefix(st, "stage=")
+			worktree = strings.TrimPrefix(fields, "worktree=")
+			if j := strings.LastIndex(worktree, " pgid="); j >= 0 {
+				worktree = worktree[:j]
+			}
+			inFlight, found = true, true
+			continue
+		}
+		if strings.Contains(event, " round exited ") {
+			inFlight = false
+		}
+	}
+	return name, stage, worktree, inFlight, found
+}
+
+// roundOrdinal is the addressed run's newest round's ordinal — the count
+// of the log's round-start headers whose run prefix matches, the number
+// the dash CoT box's cotHeader frame carries so box and log read as one
+// grammar. Zero when the log holds no round of this run.
+func roundOrdinal(log, runID string) int {
+	n := 0
+	for line := range strings.SplitSeq(log, "\n") {
+		if !strings.HasPrefix(line, "=== ") {
+			continue
+		}
+		header := strings.TrimSuffix(strings.TrimPrefix(line, "=== "), " ===")
+		_, rest, _ := strings.Cut(header, " ") // first field is the timestamp
+		event, tail, _ := strings.Cut(rest, " (run ")
+		prefix, _, _ := strings.Cut(tail, ")")
+		if prefix == "" ||
+			(!strings.HasPrefix(runID, prefix) && !strings.HasPrefix(prefix, runID)) {
+			continue
+		}
+		const started = " round started: "
+		if strings.HasPrefix(event, "jailed ") && strings.Contains(event, started) {
+			n++
+		}
+	}
+	return n
+}
+
+// claimedTranscriptCoT renders the claim-attributed transcript's CoT —
+// the claimed session's file, else the single transcript written since
+// the round claimed its start (the bounded window) — for the agents
+// whose transcripts the view reads (claude, pi, and hands's mirrored
+// stream file; the window never returns hands — its stream is claimed,
+// not scanned). "" when nothing
+// attributed carries assistant output yet: the caller's empty face
+// stands, never a foreign session's content.
+func claimedTranscriptCoT(claim activities.RoundAttribution, worktree, name string) string {
+	if worktree == "" {
+		return ""
+	}
+	var tpath, tagent string
+	if claim.SessionID != "" {
+		if p, _, ok := activities.SessionTranscriptFor(name, worktree, claim.SessionID); ok {
+			tpath = p
+		}
+	} else if p, a, _, ok := activities.WindowTranscriptFor(claim, worktree); ok {
+		tpath, tagent = p, a
+	}
+	if tagent != "" {
+		name = tagent
+	}
+	if tpath == "" || (name != "claude" && name != "pi" && name != "hands") {
+		return ""
+	}
 	cot, found := transcriptCoT(tpath, name)
 	if !found {
-		return status()
+		return ""
 	}
-	b.WriteString(cot)
-	return b.String() + "\n"
+	return cot
+}
+
+// fetchLatestCapture fetches the run-scoped newest capture — GET
+// /capture/latest with the task and the run (prefix-matched at the relay)
+// — the idle face's first leg. ok is false for an unreachable relay, a
+// non-200 answer (404 — no capture under that key — included), and an
+// undecodable body: the caller falls through to its older legs, never
+// fails.
+func fetchLatestCapture(root, task, run string) (cr metricsrelay.CapturedRound, ok bool) {
+	resp, err := metricsHTTP.Get(root + "/capture/latest?task=" + url.QueryEscape(task) +
+		"&run=" + url.QueryEscape(run))
+	if err != nil {
+		return cr, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return cr, false
+	}
+	if json.NewDecoder(resp.Body).Decode(&cr) != nil {
+		return cr, false
+	}
+	return cr, true
+}
+
+// historyCotFor returns the newest CoT-bearing finished round's CoT from
+// the addressed run's Temporal history — the daemon-down / aged-out
+// fallback, the capture legs' third source. Only completed rounds decode
+// a result payload; a dead round's streamed capture is the latest-capture
+// leg's to serve. A nil client returns "" and a failed walk returns what
+// was decoded before it — a partial history renders the older round,
+// never an error.
+func historyCotFor(c client.Client, workflowID, runID string) string {
+	if c == nil {
+		return ""
+	}
+	dc := converter.GetDefaultDataConverter()
+	type sched struct {
+		typ      string
+		worktree string
+	}
+	scheduled := map[int64]sched{}
+	var cot string
+	iter := c.GetWorkflowHistory(context.Background(), workflowID, runID,
+		false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for iter.HasNext() {
+		ev, err := iter.Next()
+		if err != nil {
+			return cot
+		}
+		if s := ev.GetActivityTaskScheduledEventAttributes(); s != nil {
+			typ := s.GetActivityType().GetName()
+			if !agentActivityTypes[typ] {
+				continue
+			}
+			sc := sched{typ: typ}
+			if ps := s.GetInput().GetPayloads(); len(ps) > 0 {
+				// Same shape-vs-type dispatch as the result decode below:
+				// each activity type carries its own input struct. The
+				// legacy spelling joins the agent arm for histories
+				// recorded before the activity's rename
+				// (agentActivityTypes note).
+				if typ == "RunJailedAgentActivity" || typ == "RunJailedClaudeActivity" {
+					var in activities.AgentRunInput
+					if dc.FromPayload(ps[0], &in) == nil {
+						sc.worktree = in.WorktreePath
+					}
+				} else {
+					var in activities.ReviewInput
+					if dc.FromPayload(ps[0], &in) == nil {
+						sc.worktree = in.WorktreePath
+					}
+				}
+			}
+			scheduled[ev.GetEventId()] = sc
+			continue
+		}
+		a := ev.GetActivityTaskCompletedEventAttributes()
+		if a == nil {
+			continue
+		}
+		sc := scheduled[a.GetScheduledEventId()]
+		ps := a.GetResult().GetPayloads()
+		if len(ps) == 0 {
+			continue
+		}
+		if got, decoded := roundResultCoT(sc.typ, ps, dc, sc.worktree); decoded && got != "" {
+			cot = got
+		}
+	}
+	return cot
 }
 
 // transcriptCoT renders the live chain of thought from one transcript
 // file: the assistant's thinking and text blocks, interleaved in
 // transcript order, never truncated — the same material a completed
-// round's captured Thinking carries, plus the visible answer. Tool calls
+// round's captured Thinking carries, plus the visible answer. hands's
+// mirrored stream file (HandsSessionsDir) is plain prose and returns
+// verbatim as the single piece — no thinking channel, no per-line
+// schema. Tool calls
 // and results are omitted (the CoT-only focus the completed sections
 // already have). Unparsable lines are skipped — a trailing partial line is
 // an entry the live writer is still mid-way through, the same tolerance
@@ -789,6 +1011,12 @@ func transcriptCoT(path, agent string) (cot string, found bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", false
+	}
+	if agent == "hands" {
+		if strings.TrimSpace(string(data)) == "" {
+			return "", false
+		}
+		return string(data), true
 	}
 	var pieces []string
 	for line := range strings.SplitSeq(string(data), "\n") {
@@ -849,7 +1077,17 @@ func transcriptCoT(path, agent string) (cot string, found bool) {
 // log alone: which agent round is running right now, when its transcript
 // was last touched, and a one-line digest of the transcript's latest entry
 // — the "looks stuck" check, computed from files so it works while the
-// worker or Temporal are down.
+// worker or Temporal are down. The freshness line follows the same
+// attribution the live CoT face holds: the round in flight's OWN session —
+// the claimed session's transcript when one correlated, the single
+// transcript written since the round claimed its start only for a claim no
+// session has correlated into yet. A known id that misses prints
+// no-transcripts-yet, never the window: past a known id a fresh window hit
+// could only be another session's, and the faces must not disagree. The
+// newest-wins scan this brief once read is gone: another run's session in
+// the same directories must neither date nor digest this round, so a round
+// with no persisted claim, no correlated session, and no unambiguous
+// window prints unknown rather than a foreign stamp.
 func taskStatusBrief(log string) {
 	agent, worktree := runningRound(log)
 	fmt.Printf("current agent: %s\n", agent)
@@ -863,16 +1101,34 @@ func taskStatusBrief(log string) {
 		}
 		return
 	}
-	path, agent, mtime, ok, err := newestTranscript(worktree)
-	if err != nil {
+	name, stage, _, _ := lastRoundState(log)
+	var path string
+	var mtime time.Time
+	attributed, seeded := false, false
+	if claim, claimed := activities.RoundAttributionFor(worktree, lastRoundRun(log), name, stage); claimed {
+		if claim.SessionID != "" {
+			seeded = true
+			path, mtime, attributed = activities.SessionTranscriptFor(name, worktree, claim.SessionID)
+		} else {
+			// The window is for uncorrelated claims only. Once the round's
+			// own session id is known, a miss means the transcript has not
+			// landed (or was pruned) — windowing past a known id could only
+			// return a foreign fresh pick and would disagree with the live
+			// -cot face, which holds the same line.
+			path, _, mtime, attributed = activities.WindowTranscriptFor(claim, worktree)
+		}
+	}
+	if !attributed {
+		if seeded {
+			// The round owns a session whose transcript has not landed yet
+			// (or was pruned) — a state worth naming, not an unknown.
+			fmt.Println("last update: no transcripts yet")
+			return
+		}
 		fmt.Println("last update: unknown")
 		return
 	}
-	if !ok {
-		fmt.Println("last update: no transcripts yet")
-		return
-	}
-	if agent == "opencode" {
+	if path == "" {
 		// opencode keeps no transcript files: freshness is its session
 		// database's updated stamp, and the brief has no body to digest.
 		fmt.Printf("last update: %s\n", mtime.UTC().Format(time.RFC3339))
@@ -917,6 +1173,28 @@ func runningRound(log string) (agent, worktree string) {
 		stage = "unknown"
 	}
 	return stage, worktree
+}
+
+// lastRoundRun returns the run-id prefix the newest round-start header
+// carries — the key the live faces match the round's persisted ownership
+// claim with (activities.RoundAttributionFor), so a concurrent run's claim
+// in the same worktree can never be mistaken for this run's round. ""
+// when the log carries no started round.
+func lastRoundRun(log string) string {
+	var run string
+	for line := range strings.SplitSeq(log, "\n") {
+		if !strings.HasPrefix(line, "=== ") {
+			continue
+		}
+		header := strings.TrimSuffix(strings.TrimPrefix(line, "=== "), " ===")
+		_, rest, _ := strings.Cut(header, " ") // first field is the timestamp
+		event, tail, _ := strings.Cut(rest, " (run ")
+		if !strings.HasPrefix(event, "jailed ") || !strings.Contains(event, " round started: ") {
+			continue
+		}
+		run, _, _ = strings.Cut(tail, ")")
+	}
+	return run
 }
 
 // lastRoundState is runningRound's walk over the task log, keeping more of
@@ -989,6 +1267,13 @@ func roundStarts(log string) int {
 // body to digest. ok is false when no source holds a transcript. err —
 // returned alone, without a path — means claude's dir could not even be
 // located, which --status degrades to its "last update: unknown" line.
+//
+// ponytail: no production caller remains — the --status and live -cot
+// faces moved to round-attributed lookups (activities.RoundAttributionFor
+// with SessionTranscriptFor / WindowTranscriptFor), because a newest-wins
+// pick across these directories cannot tell this run's transcript from
+// another session's in a shared worktree. The scan stays as the pinned
+// baseline the attributed lookups supersede.
 func newestTranscript(worktree string) (path, agent string, mtime time.Time, ok bool, err error) {
 	cdir, err := claudeProjectsDir(worktree)
 	if err != nil {

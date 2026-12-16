@@ -148,7 +148,10 @@ func restoreProcessEnv(t *testing.T, names ...string) {
 // branches clear what a process that kept the inherit semantics (worker
 // foreground) carried in. The slim tool relay's
 // DAEDALUS_TOOL_RELAY_URL obeys the same tri-state rule and additionally
-// needs slim.parser_model plus the openai section, and the slim parse
+// needs an openai-channel upstream (the provider section's url when its
+// type is openai, else the legacy openai section's); slim.parser_model
+// only arms the relay's lift job on top of the always-on request-side
+// hygiene, and the slim parse
 // seat's DAEDALUS_SLIM_PARSER_MODEL follows the set-or-unset rule alone:
 // a configured slim.parser_model exports it (the parse-salvage activity's
 // dial), an unconfigured one clears it. runWorker is driven to
@@ -189,8 +192,8 @@ func TestRunWorkerSlimEnvExports(t *testing.T) {
 		t.Errorf("%s = %q after a config without parser_model, want the stale export cleared — a stale shell export must not arm the parse salvage a config says nothing about", config.SlimParserModelEnv, got)
 	}
 
-	// The on-config exports all three — but slim alone never starts the
-	// relay: without a parser model (and an openai upstream) the staged
+	// The on-config exports all three — but this config names no
+	// openai-channel upstream, so the relay never starts and the staged
 	// URL stays unset, the pre-relay behavior.
 	off := false
 	if err := runWorker(config.Config{Slim: config.SlimConfig{Enabled: true}, Thinking: &off, Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
@@ -211,8 +214,8 @@ func TestRunWorkerSlimEnvExports(t *testing.T) {
 	// own 127.0.0.1 port plus the upstream's path prefix, so pi's request
 	// paths land on the relay exactly as they would land on the upstream.
 	if err := runWorker(config.Config{
-		Slim:     config.SlimConfig{Enabled: true, ParserModel: "qwen2.5-coder:3b-parser"},
-		OpenAI:   config.OpenAIConfig{URL: "http://127.0.0.1:11434/v1"},
+		Slim:     config.SlimConfig{Enabled: true, Parser: config.SlimParserConfig{Model: "qwen2.5-coder:3b-parser"}},
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "http://127.0.0.1:11434/v1"},
 		Thinking: &off,
 		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
 	}, ""); err == nil {
@@ -251,105 +254,237 @@ func TestRunWorkerSlimEnvExports(t *testing.T) {
 }
 
 // TestRunWorkerReviewerSplitEnvExports pins the reviewer-split env channel
-// at worker startup: a reviewer.model export travels as
-// DAEDALUS_REVIEWER_MODEL (exported only when set — scrubbed from the
-// daemon spawn via config.ProviderEnvVars, and unset symmetrically on the
-// foreground path, where no spawn scrub runs, so a stale shell export
-// cannot retarget a config that says nothing), and the two
-// wire-level thinking knobs export as DAEDALUS_OPENAI_THINKING=off /
-// DAEDALUS_REVIEWER_THINKING=off — only an explicit disable_thinking: true
-// sends a signal (never-send-a-default), and like the toggle family they
-// mirror (DAEDALUS_SLIM/THINKING/STREAM) they unset symmetrically. The
-// openai-side value reads the projected openai channel (ProviderChannels),
-// so a provider-typed section's knob governs exactly like the legacy
-// openai section's. runWorker is driven to its first failure (an empty
-// task queue fails worktree preflight before any Temporal dial) purely to
-// observe the exports.
+// at worker startup: a provider.reviewer.model export travels as
+// DAEDALUS_PROVIDER_REVIEWER_MODEL (exported only when set), and the
+// provider section's disable_thinking arms DAEDALUS_OPENAI_THINKING=off —
+// only an explicit disable_thinking: true sends a signal. runWorker is
+// driven to its first failure (an empty task queue fails worktree preflight
+// before any Temporal dial) purely to observe the exports.
 func TestRunWorkerReviewerSplitEnvExports(t *testing.T) {
-	restoreProcessEnv(t, config.ReviewerModelEnv, config.OpenAIThinkingEnv, config.ReviewerThinkingEnv,
+	restoreProcessEnv(t, config.ProviderReviewerModelEnv, config.OpenAIThinkingEnv,
 		"DAEDALUS_AGENT", "DAEDALUS_MAX_CONCURRENT_AGENT_RUNS", "DAEDALUS_MAX_CONCURRENT_TESTS", "DAEDALUS_WORKER_NAME")
 
-	// Stale exports must not outlive a config that says nothing — the
-	// set-or-unset symmetry, the reviewer model included.
-	t.Setenv(config.OpenAIThinkingEnv, "off")
-	t.Setenv(config.ReviewerThinkingEnv, "off")
-	t.Setenv(config.ReviewerModelEnv, "stale-review-model")
+	// A reviewer model rides its own var; a provider disable_thinking arms
+	// the openai-side thinking knob; the two never merge.
+	os.Unsetenv(config.ProviderReviewerModelEnv)
+	os.Unsetenv(config.OpenAIThinkingEnv)
+	if err := runWorker(config.Config{
+		Provider: &config.ProviderConfig{
+			Type:            config.FallbackTypeOpenAI,
+			Reviewer:        config.ProviderReviewerConfig{Model: "qwen3-review"},
+			DisableThinking: true,
+		},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.ProviderReviewerModelEnv); got != "qwen3-review" {
+		t.Errorf("%s = %q after a provider.reviewer.model config, want qwen3-review", config.ProviderReviewerModelEnv, got)
+	}
+	if got := os.Getenv(config.OpenAIThinkingEnv); got != "off" {
+		t.Errorf("%s = %q after a provider disable_thinking config, want off", config.OpenAIThinkingEnv, got)
+	}
+
+	// A provider section without a reviewer export leaves the reviewer var
+	// unset, while the thinking knob still arms on its own.
+	os.Unsetenv(config.ProviderReviewerModelEnv)
+	os.Unsetenv(config.OpenAIThinkingEnv)
+	if err := runWorker(config.Config{
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, DisableThinking: true},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.ProviderReviewerModelEnv); got != "" {
+		t.Errorf("%s = %q with no reviewer model, want unset", config.ProviderReviewerModelEnv, got)
+	}
+	if got := os.Getenv(config.OpenAIThinkingEnv); got != "off" {
+		t.Errorf("%s = %q after a provider disable_thinking config, want off", config.OpenAIThinkingEnv, got)
+	}
+
+	// An unconfigured config exports neither var.
+	os.Unsetenv(config.ProviderReviewerModelEnv)
+	os.Unsetenv(config.OpenAIThinkingEnv)
 	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 	}
+	if got := os.Getenv(config.ProviderReviewerModelEnv); got != "" {
+		t.Errorf("%s = %q after an unconfigured config, want unset", config.ProviderReviewerModelEnv, got)
+	}
 	if got := os.Getenv(config.OpenAIThinkingEnv); got != "" {
-		t.Errorf("%s = %q after an unconfigured config, want the stale export cleared", config.OpenAIThinkingEnv, got)
+		t.Errorf("%s = %q after an unconfigured config, want unset", config.OpenAIThinkingEnv, got)
 	}
-	if got := os.Getenv(config.ReviewerThinkingEnv); got != "" {
-		t.Errorf("%s = %q after an unconfigured config, want the stale export cleared", config.ReviewerThinkingEnv, got)
-	}
-	if got := os.Getenv(config.ReviewerModelEnv); got != "" {
-		t.Errorf("%s = %q after an unconfigured config, want the stale export cleared", config.ReviewerModelEnv, got)
-	}
+}
 
-	// The set branches: a reviewer model rides its own var, each knob arms
-	// only its own role's signal, and the two never merge.
+// TestRunWorkerSlimPlannerEnvExports pins the slim planner stage's env
+// channel at worker startup: a configured slim.planner (url/key/model)
+// exports all three DAEDALUS_SLIM_PLANNER_* vars — plannerEnv's round-time
+// resolution reads them, so absent exports mean the planner stage serves
+// on the coding model, the collapse an unset export must not fake its way
+// out of — and a config that says nothing clears them symmetrically, so a
+// stale shell export cannot arm a planner a config does not configure.
+// runWorker is driven to its first failure (an empty task queue fails
+// worktree preflight before any Temporal dial) purely to observe the
+// exports.
+func TestRunWorkerSlimPlannerEnvExports(t *testing.T) {
+	restoreProcessEnv(t, config.SlimPlannerURLEnv, config.SlimPlannerKeyEnv, config.SlimPlannerModelEnv,
+		"DAEDALUS_AGENT", "DAEDALUS_MAX_CONCURRENT_AGENT_RUNS", "DAEDALUS_MAX_CONCURRENT_TESTS", "DAEDALUS_WORKER_NAME")
+
+	// A configured slim.planner exports the whole group.
+	os.Unsetenv(config.SlimPlannerURLEnv)
+	os.Unsetenv(config.SlimPlannerKeyEnv)
+	os.Unsetenv(config.SlimPlannerModelEnv)
 	if err := runWorker(config.Config{
-		Reviewer: config.RoleOverrideConfig{Model: "qwen3-review", DisableThinking: true},
-		OpenAI:   config.OpenAIConfig{DisableThinking: true},
-		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+		Slim: config.SlimConfig{Enabled: true, Planner: config.SlimPlannerConfig{
+			URL: "https://planner.example", Key: "sk-planner", Model: "glm-planner",
+		}},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
 	}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 	}
-	if got := os.Getenv(config.ReviewerModelEnv); got != "qwen3-review" {
-		t.Errorf("%s = %q after a reviewer.model config, want qwen3-review", config.ReviewerModelEnv, got)
+	if got := os.Getenv(config.SlimPlannerURLEnv); got != "https://planner.example" {
+		t.Errorf("%s = %q after a slim.planner.url config, want https://planner.example", config.SlimPlannerURLEnv, got)
 	}
-	if got := os.Getenv(config.OpenAIThinkingEnv); got != "off" {
-		t.Errorf("%s = %q after an openai disable_thinking config, want off", config.OpenAIThinkingEnv, got)
+	if got := os.Getenv(config.SlimPlannerKeyEnv); got != "sk-planner" {
+		t.Errorf("%s = %q after a slim.planner.key config, want sk-planner", config.SlimPlannerKeyEnv, got)
 	}
-	if got := os.Getenv(config.ReviewerThinkingEnv); got != "off" {
-		t.Errorf("%s = %q after a reviewer disable_thinking config, want off", config.ReviewerThinkingEnv, got)
-	}
-
-	// A provider-typed openai section governs the openai-side knob through
-	// the projected channel; the reviewer side stays silent on its own.
-	if err := runWorker(config.Config{
-		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "http://127.0.0.1:11434/v1", DisableThinking: true},
-		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
-	}, ""); err == nil {
-		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
-	}
-	if got := os.Getenv(config.OpenAIThinkingEnv); got != "off" {
-		t.Errorf("%s = %q after a provider-typed disable_thinking config, want off (the projected channel governs)", config.OpenAIThinkingEnv, got)
-	}
-	if got := os.Getenv(config.ReviewerThinkingEnv); got != "" {
-		t.Errorf("%s = %q with no reviewer disable_thinking, want it unset", config.ReviewerThinkingEnv, got)
+	if got := os.Getenv(config.SlimPlannerModelEnv); got != "glm-planner" {
+		t.Errorf("%s = %q after a slim.planner.model config, want glm-planner", config.SlimPlannerModelEnv, got)
 	}
 
-	// The reviewer knob alone arms only the reviewer signal.
-	if err := runWorker(config.Config{Reviewer: config.RoleOverrideConfig{DisableThinking: true}, Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+	// A config that says nothing clears all three — including stale shell
+	// exports an unset group must not inherit (the collapse shape).
+	t.Setenv(config.SlimPlannerURLEnv, "https://stale.example")
+	t.Setenv(config.SlimPlannerKeyEnv, "sk-stale")
+	t.Setenv(config.SlimPlannerModelEnv, "stale-planner")
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 	}
-	if got := os.Getenv(config.ReviewerThinkingEnv); got != "off" {
-		t.Errorf("%s = %q after a reviewer-only disable_thinking config, want off", config.ReviewerThinkingEnv, got)
+	for _, name := range []string{config.SlimPlannerURLEnv, config.SlimPlannerKeyEnv, config.SlimPlannerModelEnv} {
+		if got := os.Getenv(name); got != "" {
+			t.Errorf("%s = %q after a config without slim.planner, want the stale export cleared — a stale shell export must not stage a planner the config never configured", name, got)
+		}
 	}
-	if got := os.Getenv(config.OpenAIThinkingEnv); got != "" {
-		t.Errorf("%s = %q with no openai disable_thinking, want it unset", config.OpenAIThinkingEnv, got)
+}
+
+// TestRunWorkerManagedBootShadowsReviewerEndpoint pins the Q6 boot face:
+// on a managed deployment the dash pool owns reviewer routing, so a config
+// that also sets provider.reviewer.url/key boots with those exports
+// omitted — the alert names the shadowed config and the fallback rule, and
+// the stale shell exports of the two vars are cleared over. A model-only
+// reviewer override keeps its export and stays silent (a model-only
+// override keeps the relay path), and an unmanaged boot keeps every
+// reviewer export exactly as AgentEnv staged it. runWorker is driven to
+// its first failure (an empty task queue fails worktree preflight) purely
+// to observe the exports.
+func TestRunWorkerManagedBootShadowsReviewerEndpoint(t *testing.T) {
+	restoreProcessEnv(t, config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv,
+		config.ProviderReviewerModelEnv, config.ManagedWiresEnv,
+		config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv,
+		config.MetricsOtelEndpointEnv, "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY",
+		"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://a.example")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-a")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent) // the registration is accepted; nothing is read back
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	managed := config.Config{
+		WorkerID: "w-managed",
+		Provider: &config.ProviderConfig{
+			Type:       config.FallbackTypeAnthropic,
+			ManagedKey: "pool",
+			Reviewer: config.ProviderReviewerConfig{
+				URL:   "https://reviewer.example",
+				Key:   "sk-reviewer",
+				Model: "qwen3-review",
+			},
+		},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(true), RelayPort: port},
+	}
+
+	// The shadowed boot: the alert prints and both endpoint exports are
+	// gone — the model export rides (it keeps the relay path usable).
+	out := captureStdout(t, func() {
+		if err := runWorker(managed, ""); err == nil {
+			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+		}
+	})
+	if !strings.Contains(out, "ALERT") || !strings.Contains(out, "provider.reviewer.url/key") ||
+		!strings.Contains(out, "dev-class keys serve review rounds") {
+		t.Errorf("boot output %q, want the alert naming the shadowed config and the fallback rule", out)
+	}
+	for _, name := range []string{config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv} {
+		if got := os.Getenv(name); got != "" {
+			t.Errorf("%s = %q after a managed boot, want the shadowed export omitted", name, got)
+		}
+	}
+	if got := os.Getenv(config.ProviderReviewerModelEnv); got != "qwen3-review" {
+		t.Errorf("%s = %q after a managed boot, want the model export riding", config.ProviderReviewerModelEnv, got)
+	}
+
+	// A model-only reviewer override is no shadow: silent, and the export
+	// stands.
+	os.Unsetenv(config.ProviderReviewerModelEnv)
+	modelOnly := managed
+	modelOnly.Provider = &config.ProviderConfig{
+		Type:       config.FallbackTypeAnthropic,
+		ManagedKey: "pool",
+		Reviewer:   config.ProviderReviewerConfig{Model: "qwen3-review"},
+	}
+	out = captureStdout(t, func() {
+		if err := runWorker(modelOnly, ""); err == nil {
+			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+		}
+	})
+	if strings.Contains(out, "ALERT") {
+		t.Errorf("model-only boot output %q, want no alert", out)
+	}
+	if got := os.Getenv(config.ProviderReviewerModelEnv); got != "qwen3-review" {
+		t.Errorf("%s = %q, want the model-only override exported", config.ProviderReviewerModelEnv, got)
+	}
+
+	// An unmanaged config owns its reviewer endpoint: no alert, and the
+	// url/key exports stand as AgentEnv staged them.
+	os.Unsetenv(config.ProviderReviewerModelEnv)
+	unmanaged := managed
+	unmanaged.Provider = &config.ProviderConfig{
+		Type:     config.FallbackTypeAnthropic,
+		Reviewer: config.ProviderReviewerConfig{URL: "https://reviewer.example", Key: "sk-reviewer"},
+	}
+	out = captureStdout(t, func() {
+		if err := runWorker(unmanaged, ""); err == nil {
+			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+		}
+	})
+	if strings.Contains(out, "ALERT") {
+		t.Errorf("unmanaged boot output %q, want no alert", out)
+	}
+	for _, name := range []string{config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv} {
+		if got := os.Getenv(name); got == "" {
+			t.Errorf("%s unset after an unmanaged boot, want AgentEnv's export standing", name)
+		}
 	}
 }
 
 // TestRunWorkerRoleOverrideEnvExports pins the per-role provider override
-// channel at worker startup (runWorker's dynamic os.Setenv loop over
+// TestRunWorkerRoleOverrideEnvExports pins the Dev role-override env channel
+// at worker startup (runWorker's dynamic os.Setenv loop over
 // config.RoleOverrideEnv, the site TestRunWorkerExportsAreScrubbed
-// re-anchored to cover beside the AgentEnv loop): every field set travels
-// as its own var (dev and final_reviewer url/key/model/context_tokens and
-// the off-only thinking knobs, the reviewer section's context window), a
-// subset config exports only its set fields, and the whole family unsets
-// symmetrically — a stale shell export of any var must not outlive a
-// config that says nothing, or it would retarget a role's rounds behind
-// the config's back. runWorker is driven to its first failure (an empty
-// task queue fails worktree preflight before any Temporal dial) purely to
-// observe the exports.
+// re-anchored to cover beside the AgentEnv loop): every configured Dev field
+// travels as its own var, a subset config exports only its set fields, and
+// the whole family unsets symmetrically — a stale shell export of any var
+// must not outlive a config that says nothing, or it would retarget dev
+// rounds behind the config's back. runWorker is driven to its first failure
+// (an empty task queue fails worktree preflight before any Temporal dial)
+// purely to observe the exports.
 func TestRunWorkerRoleOverrideEnvExports(t *testing.T) {
 	restoreProcessEnv(t, config.RoleOverrideEnvVars()...)
 
-	// Stale exports of the whole family must not outlive a config that
-	// says nothing — the set-or-unset symmetry the fallback chain rides on.
+	// Stale exports of the Dev family must not outlive a config that says
+	// nothing — the set-or-unset symmetry.
 	for _, name := range config.RoleOverrideEnvVars() {
 		t.Setenv(name, "stale")
 	}
@@ -362,35 +497,45 @@ func TestRunWorkerRoleOverrideEnvExports(t *testing.T) {
 		}
 	}
 
-	// The set branches: every configured field rides its own var, and the
-	// thinking knobs export only the off value.
+	// The set branches: every configured Dev field rides its own var, and the
+	// thinking knob exports only the off value.
 	if err := runWorker(config.Config{
-		Dev:           config.RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true},
-		Reviewer:      config.RoleOverrideConfig{ContextTokens: 65536},
-		FinalReviewer: config.RoleOverrideConfig{URL: "https://final.example", Model: "qwen3-final"},
-		Metrics:       config.MetricsConfig{Enabled: boolPtr(false)},
+		Dev:     config.RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
 	}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 	}
 	for name, wantVal := range map[string]string{
-		config.DevURLEnv:                "https://dev.example",
-		config.DevKeyEnv:                "sk-dev",
-		config.DevModelEnv:              "qwen3-dev",
-		config.DevContextTokensEnv:      "131072",
-		config.DevThinkingEnv:           "off",
-		config.ReviewerContextTokensEnv: "65536",
-		config.FinalReviewerURLEnv:      "https://final.example",
-		config.FinalReviewerModelEnv:    "qwen3-final",
+		config.DevURLEnv:           "https://dev.example",
+		config.DevKeyEnv:           "sk-dev",
+		config.DevModelEnv:         "qwen3-dev",
+		config.DevContextTokensEnv: "131072",
+		config.DevThinkingEnv:      "off",
 	} {
 		if got := os.Getenv(name); got != wantVal {
 			t.Errorf("%s = %q, want %q", name, got, wantVal)
 		}
 	}
-	// Unset final_reviewer fields export nothing — the fallback chain's
-	// absent-means-fall-back contract, not an empty-string signal.
-	for _, name := range []string{config.FinalReviewerKeyEnv, config.FinalReviewerContextTokensEnv, config.FinalReviewerThinkingEnv} {
+
+	// A model-only Dev config exports exactly one field; the unset
+	// dimensions stay off (no empty-string signal).
+	os.Unsetenv(config.DevURLEnv)
+	os.Unsetenv(config.DevKeyEnv)
+	os.Unsetenv(config.DevContextTokensEnv)
+	os.Unsetenv(config.DevThinkingEnv)
+	os.Unsetenv(config.DevModelEnv)
+	if err := runWorker(config.Config{
+		Dev:     config.RoleOverrideConfig{Model: "qwen3-dev"},
+		Metrics: config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.DevModelEnv); got != "qwen3-dev" {
+		t.Errorf("%s = %q, want qwen3-dev", config.DevModelEnv, got)
+	}
+	for _, name := range []string{config.DevURLEnv, config.DevKeyEnv, config.DevContextTokensEnv, config.DevThinkingEnv} {
 		if got := os.Getenv(name); got != "" {
-			t.Errorf("%s = %q with the field unset, want it unset (absent means fall back)", name, got)
+			t.Errorf("%s = %q with the field unset, want unset", name, got)
 		}
 	}
 }
@@ -409,7 +554,7 @@ func TestRunWorkerRelayProviderUpstream(t *testing.T) {
 	// Metrics is opted out explicitly: the default is on, and these pins
 	// are about the relay staging, not the metrics boot gate.
 	if err := runWorker(config.Config{
-		Slim:     config.SlimConfig{Enabled: true, ParserModel: "qwen2.5-coder:3b-parser"},
+		Slim:     config.SlimConfig{Enabled: true, Parser: config.SlimParserConfig{Model: "qwen2.5-coder:3b-parser"}},
 		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "http://127.0.0.1:11434/v1", Key: "k"},
 		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
 	}, ""); err == nil {
@@ -426,7 +571,7 @@ func TestRunWorkerRelayProviderUpstream(t *testing.T) {
 	// An anthropic-typed provider: no openai-channel upstream, the relay
 	// stays off and the staged URL unset — the pre-relay behavior.
 	if err := runWorker(config.Config{
-		Slim:     config.SlimConfig{Enabled: true, ParserModel: "qwen2.5-coder:3b-parser"},
+		Slim:     config.SlimConfig{Enabled: true, Parser: config.SlimParserConfig{Model: "qwen2.5-coder:3b-parser"}},
 		Provider: &config.ProviderConfig{Type: config.FallbackTypeAnthropic, URL: "http://127.0.0.1:8082", Key: "k"},
 		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
 	}, ""); err == nil {
@@ -436,11 +581,53 @@ func TestRunWorkerRelayProviderUpstream(t *testing.T) {
 		t.Errorf("%s = %q after an anthropic-typed provider, want it unset (relay off)", config.ToolRelayURLEnv, got)
 	}
 
-	// The cross-wire mix: the legacy openai section still arms the relay.
+	// The cross-wire mix is gone: there is no legacy openai section, so an
+	// openai-typed provider without a url resolves no openai upstream and
+	// the relay stays off.
 	if err := runWorker(config.Config{
-		Slim:     config.SlimConfig{Enabled: true, ParserModel: "qwen2.5-coder:3b-parser"},
-		Provider: &config.ProviderConfig{Type: config.FallbackTypeAnthropic, URL: "http://127.0.0.1:8082", Key: "k"},
-		OpenAI:   config.OpenAIConfig{URL: "http://127.0.0.1:11434/v1"},
+		Slim:     config.SlimConfig{Enabled: true, Parser: config.SlimParserConfig{Model: "qwen2.5-coder:3b-parser"}},
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, Key: "k"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.ToolRelayURLEnv); got != "" {
+		t.Errorf("%s = %q after an openai provider without a url, want it unset (relay off)", config.ToolRelayURLEnv, got)
+	}
+}
+
+// TestRunWorkerRelayArmsOnOpenaiChannelAlone pins the default-on hygiene
+// staging: the relay starts on a bare openai channel — the legacy openai
+// section's url, or an openai-typed provider section's — with no
+// slim.parser_model and no max_requests_per_minute, because its
+// request-side hygiene (the oversized tool-result cap and the
+// empty-assistant sanitize) is default-on for every round it serves, and
+// marker-filling a reasoning-only empty assistant turn is the only
+// client-side lever against a strict provider's message validation.
+// Without an openai-channel upstream the staged URL stays unset, the
+// pre-relay behavior.
+func TestRunWorkerRelayArmsOnOpenaiChannelAlone(t *testing.T) {
+	restoreProcessEnv(t, "DAEDALUS_SLIM", config.ToolRelayURLEnv,
+		"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "OPENAI_MODEL", "API_TIMEOUT_MS")
+
+	// The legacy openai section alone: the relay arms on its url.
+	if err := runWorker(config.Config{
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "http://127.0.0.1:11434/v1"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	staged, err := url.Parse(os.Getenv(config.ToolRelayURLEnv))
+	if err != nil {
+		t.Fatalf("parse staged %s: %v", config.ToolRelayURLEnv, err)
+	}
+	if staged.Scheme != "http" || staged.Hostname() != "127.0.0.1" || staged.Path != "/v1" {
+		t.Errorf("staged relay URL %q, want the loopback relay keeping the openai url's /v1 prefix", staged)
+	}
+
+	// An openai-typed provider section alone arms it the same way.
+	if err := runWorker(config.Config{
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "http://127.0.0.1:11434/v1", Key: "k"},
 		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
 	}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
@@ -449,8 +636,8 @@ func TestRunWorkerRelayProviderUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse staged %s: %v", config.ToolRelayURLEnv, err)
 	}
-	if staged.Path != "/v1" {
-		t.Errorf("staged relay URL %q, want the legacy openai upstream's /v1 prefix", staged)
+	if staged.Scheme != "http" || staged.Hostname() != "127.0.0.1" || staged.Path != "/v1" {
+		t.Errorf("staged relay URL %q, want the loopback relay keeping the provider url's /v1 prefix", staged)
 	}
 }
 
@@ -694,6 +881,120 @@ func TestRunWorkerMirrorEnvExports(t *testing.T) {
 	}
 }
 
+// TestRunWorkerAIMemoryEnvExports pins the jailed ai-memory option's env
+// channel: DAEDALUS_AI_MEMORY_STATE carries the resolved host state dir
+// (ai_memory.state_dir, or the ~/.ai-memory default) only when the section
+// is enabled — absent means the option is off and the jailed-round builder
+// mounts nothing, and a stale shell export is cleared by a config that
+// says off (the mirrors' load-bearing-absence shape, symmetric unset
+// included). A disabled section with a state_dir configured stays absent,
+// a broken state_dir fails startup at resolve before preflight, and the
+// env name is in the scrub list so a daemon spawn clears it too
+// (TestWorkerEnvVarsExactMembership pins the list side).
+func TestRunWorkerAIMemoryEnvExports(t *testing.T) {
+	// runWorker touches both load-bearing-absence exports (the ai-memory
+	// state dir and the codex MCP-forward set — every runWorker call here
+	// re-runs its symmetric set/unset), so both are restored at cleanup.
+	restoreProcessEnv(t, config.AIMemoryStateEnv, config.CodexMCPPortsEnv)
+
+	// A stale export must not outlive a config that says off.
+	t.Setenv(config.AIMemoryStateEnv, "stale/store")
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.AIMemoryStateEnv); got != "" {
+		t.Errorf("%s = %q after an off config, want the stale export cleared", config.AIMemoryStateEnv, got)
+	}
+
+	// Enabled exports the resolved dir — the explicit one verbatim, the
+	// empty one as the ~/.ai-memory default under the worker's home.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, c := range []struct {
+		cfg  config.Config
+		want string
+	}{
+		{config.Config{AIMemory: config.AIMemoryConfig{Enabled: true}, Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, filepath.Join(home, ".ai-memory")},
+		{config.Config{AIMemory: config.AIMemoryConfig{Enabled: true, StateDir: "/srv/ai-memory"}, Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, "/srv/ai-memory"},
+	} {
+		if err := runWorker(c.cfg, ""); err == nil {
+			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+		}
+		if got := os.Getenv(config.AIMemoryStateEnv); got != c.want {
+			t.Errorf("%s = %q after an enabled config, want %q", config.AIMemoryStateEnv, got, c.want)
+		}
+	}
+
+	// A state_dir configured while the section is disabled: absent, even
+	// though the value itself would resolve.
+	if err := runWorker(config.Config{
+		AIMemory: config.AIMemoryConfig{StateDir: "/srv/ai-memory"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.AIMemoryStateEnv); got != "" {
+		t.Errorf("%s = %q with the section disabled, want it absent", config.AIMemoryStateEnv, got)
+	}
+
+	// A state_dir that cannot resolve fails startup at resolve, before
+	// preflight — the error names the config key, distinguishing it from
+	// the empty-queue preflight failure every case above rides on.
+	_, relErr := config.ResolveMirror("ai_memory state_dir", "rel/store")
+	if err := runWorker(config.Config{
+		AIMemory: config.AIMemoryConfig{Enabled: true, StateDir: "rel/store"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(false)},
+	}, ""); err == nil || err.Error() != "resolve ai_memory.state_dir: "+relErr.Error() {
+		t.Errorf("runWorker (relative ai_memory.state_dir) error = %v, want the resolver's rejection wrapped under resolve ai_memory.state_dir", err)
+	}
+	if got := os.Getenv(config.AIMemoryStateEnv); got != "" {
+		t.Errorf("%s = %q after a failed resolve, want it absent", config.AIMemoryStateEnv, got)
+	}
+}
+
+// TestRunWorkerCodexMCPPortsEnvExports pins the jailed codex rounds'
+// MCP-forward env channel: DAEDALUS_CODEX_MCP_PORTS carries the
+// comma-joined ports activities.CodexMCPPorts derives from the codex
+// config at worker start only when the derivation names any — absent
+// means no forwards and the jailed-round builder mounts none, and a stale
+// shell export is cleared by a config that derives nothing (the ai-memory
+// state dir's load-bearing-absence shape, symmetric unset included). The
+// scrub-list side is pinned by TestWorkerEnvVarsExactMembership and
+// TestRunWorkerExportsAreScrubbed; the derivation itself — including an
+// unreadable codex config's failure — is pinned by TestCodexMCPPorts.
+func TestRunWorkerCodexMCPPortsEnvExports(t *testing.T) {
+	// runWorker touches both load-bearing-absence exports (the ai-memory
+	// state dir and this one — every runWorker call re-runs both symmetric
+	// set/unsets), so both are restored at cleanup.
+	restoreProcessEnv(t, config.AIMemoryStateEnv, config.CodexMCPPortsEnv)
+
+	// A stale export must not outlive a config that derives nothing — a
+	// CODEX_HOME with no config.toml (an absent [mcp_servers.*] entry is
+	// the same empty derivation) clears it.
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv(config.CodexMCPPortsEnv, "45999")
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.CodexMCPPortsEnv); got != "" {
+		t.Errorf("%s = %q after a config deriving no ports, want the stale export cleared", config.CodexMCPPortsEnv, got)
+	}
+
+	// A declaring config exports exactly the derivation, comma-joined in
+	// file order.
+	cfg := "[mcp_servers.a]\nurl = \"http://127.0.0.1:45921/mcp\"\n[mcp_servers.b]\nurl = \"http://localhost:45922/sse\"\n"
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(cfg), 0o644); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.CodexMCPPortsEnv); got != "45921,45922" {
+		t.Errorf("%s = %q after a declaring config, want the derivation comma-joined (45921,45922)", config.CodexMCPPortsEnv, got)
+	}
+}
+
 // TestRunWorkerExportsAreScrubbed pins the add-direction reconciliation
 // between the worker daemon's env exports and the test-suite scrub
 // lists: every env name the non-test sources of this package set must
@@ -743,9 +1044,13 @@ func TestRunWorkerExportsAreScrubbed(t *testing.T) {
 		"MetricsOtelEndpointEnv":   config.MetricsOtelEndpointEnv,
 		"ToolRelayURLEnv":          config.ToolRelayURLEnv,
 		"SlimParserModelEnv":       config.SlimParserModelEnv,
+		"SlimParserURLEnv":         config.SlimParserURLEnv,
+		"SlimParserKeyEnv":         config.SlimParserKeyEnv,
 		"BugDirEnv":                config.BugDirEnv,
 		"BugMirrorEnv":             config.BugMirrorEnv,
 		"TestOutputMirrorEnv":      config.TestOutputMirrorEnv,
+		"AIMemoryStateEnv":         config.AIMemoryStateEnv,
+		"CodexMCPPortsEnv":         config.CodexMCPPortsEnv,
 	}
 	const dynamicFunc = "runWorker"
 	scrubbed := config.AllWorkerEnvVars()

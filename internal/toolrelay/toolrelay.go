@@ -4,19 +4,23 @@
 // text fallback), while qwen2.5-coder-class models emit them as fenced
 // JSON in the message content with tool_calls null — so served rounds
 // complete with zero file changes. The relay sits between the jailed pi
-// round and the openai section's upstream: a tool-bearing
+	// round and the provider's upstream: a tool-bearing
 // POST .../chat/completions is buffered and inspected; every other
 // request is streamed through verbatim. When the upstream's answer is a
-// single fenced-or-bare JSON object naming one of the request's own tools
-// with an object arguments value, the parser model (slim.parser_model,
-// ollama structured output, 60s bound) normalizes the arguments against
+	// single fenced-or-bare JSON object naming one of the request's own tools
+	// with an object arguments value, the parser model (slim.parser,
+	// ollama structured output, 60s bound) normalizes the arguments against
 // the tool's schema and pi receives a synthetic single-delta tool_calls
 // stream. Everything else replays the upstream bytes untouched, and every
 // lift failure degrades to that passthrough — fail-open, no new workflow
 // failure path. Request-side, the relay likewise caps what the model
 // sees: a forwarded completions request has every oversized role:"tool"
 // message elided to head + tail + marker, so one unbounded tool result
-// cannot stuff the served model's context window into degenerate replies.
+// cannot stuff the served model's context window into degenerate replies,
+// and every empty assistant message (no usable content, no tool_calls)
+// is marker-filled, so a reasoning-only turn cannot kill the next request
+// at a strict provider's message validation while leaving message count
+// and indices stable.
 // The relay is stateless: no metrics store, no persistence;
 // one structured log line per inspected response (tool name only, never
 // argument bodies). When started with a positive per-minute cap the relay
@@ -105,11 +109,18 @@ func (l *rateLimiter) wait(ctx context.Context) error {
 // serves until Close or process exit.
 type Relay struct {
 	upstream *url.URL
-	// parserModel is slim.parser_model — the model asked to normalize
+	// parserURL is slim.parser.url — the endpoint the parser call dials.
+	// Empty falls back to the upstream (the openai channel's url).
+	parserURL string
+	// parserKey is slim.parser.key — the bearer key the parser call sends.
+	// Empty means the forwarded request's own key is cloned.
+	parserKey string
+	// parserModel is slim.parser.model — the model asked to normalize
 	// lifted arguments, resolved against the same upstream pi dials. Empty
 	// disables the lift entirely: the relay is then a pure forwarder (the
-	// rate-cap case) and a text-encoded tool call passes through as
-	// content, never reaching a parser call with no model to ask.
+	// rate-cap and request-hygiene case) and a text-encoded tool call
+	// passes through as content, never reaching a parser call with no
+	// model to ask.
 	parserModel string
 	// rate, when non-nil, paces every upstream-bound completions request —
 	// the forwarded leg and the parser call alike, both spending the same
@@ -121,12 +132,16 @@ type Relay struct {
 	listener  net.Listener
 }
 
-// Start parses the upstream URL (the openai section's url — scheme and
+// Start parses the upstream URL (the openai channel's upstream — scheme and
 // host are what the relay forwards to; the path prefix is preserved
 // end-to-end, see URL) and serves the relay on a fresh 127.0.0.1 port.
-// maxPerMinute, when positive, paces upstream-bound completions requests
-// through a sliding one-minute window; zero means unthrottled.
-func Start(upstreamURL, parserModel string, maxPerMinute int) (*Relay, error) {
+// parserURL and parserKey are slim.parser's url/key: parserURL empty falls
+// back to the upstream; parserKey empty means the parser call clones the
+// forwarded request's key. parserModel is slim.parser.model — empty
+// disables the lift entirely. maxPerMinute, when positive, paces
+// upstream-bound completions requests through a sliding one-minute window;
+// zero means unthrottled.
+func Start(upstreamURL, parserURL, parserKey, parserModel string, maxPerMinute int) (*Relay, error) {
 	u, err := url.Parse(upstreamURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse upstream url: %w", err)
@@ -140,6 +155,8 @@ func Start(upstreamURL, parserModel string, maxPerMinute int) (*Relay, error) {
 	}
 	r := &Relay{
 		upstream:    u,
+		parserURL:   parserURL,
+		parserKey:   parserKey,
 		parserModel: parserModel,
 		transport:   http.DefaultTransport,
 		listener:    ln,
@@ -200,17 +217,25 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		// Request-side hygiene before forwarding: capToolResults elides
 		// every oversized tool result in the messages, so one unbounded
 		// command's output cannot stuff the served model's context window
-		// into degenerate replies. Stateless per request — pi's local
-		// transcript keeps the full blob as the round's source of truth,
-		// and a session already carrying a bloated result heals on its
-		// next request.
+		// into degenerate replies, and sanitizeEmptyAssistant repairs every
+		// empty assistant message, so a reasoning-only turn cannot fail the
+		// next request at a strict provider. Stateless per request — pi's
+		// local transcript keeps the full blob as the round's source of
+		// truth, and a session already carrying a bloated result or an
+		// empty turn heals on its next request.
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
 			http.Error(w, "toolrelay: read request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		orig := body
 		if capped := capToolResults(body); capped != nil {
 			body = capped
+		}
+		if repaired := sanitizeEmptyAssistant(body); repaired != nil {
+			body = repaired
+		}
+		if !bytes.Equal(body, orig) {
 			// The forwarded Content-Length must describe the rewritten
 			// body: the transport writes the header from the
 			// ContentLength field (the stale header-map entry is
@@ -222,7 +247,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		req.Body = io.NopCloser(bytes.NewReader(body))
 		// Without a parser model the lift path has nothing to call, so the
 		// relay stays a pure forwarder: the request is buffered only for
-		// the cap walk above, the response streams through untouched.
+		// the request-side transforms above, the response streams through
+		// untouched.
 		if r.parserModel == "" {
 			r.proxy.ServeHTTP(w, req)
 			return
@@ -281,29 +307,37 @@ func capToolResults(body []byte) []byte {
 		}
 		replaced[i] = rebuilt
 	}
+	return replaceMessages(body, wire.Messages, replaced)
+}
+
+// replaceMessages reassembles a chat-completions request body around the
+// replaced message indexes; every other message and every other top-level
+// field rides as raw JSON, byte-exact. nil when nothing was replaced —
+// the no-rewrite signal both request-side transforms return, so an
+// already-valid body is forwarded byte-identical — or when an encode step
+// fails (each is unreachable over raw values parsed above).
+func replaceMessages(body []byte, messages []json.RawMessage, replaced map[int]json.RawMessage) []byte {
 	if len(replaced) == 0 {
 		return nil
 	}
-	// Reassemble the body around the replaced messages; every other
-	// top-level field rides as raw JSON, byte-exact.
-	msgs := make([]json.RawMessage, len(wire.Messages))
-	for i, raw := range wire.Messages {
+	msgs := make([]json.RawMessage, len(messages))
+	for i, raw := range messages {
 		msgs[i] = raw
 		if r, ok := replaced[i]; ok {
 			msgs[i] = r
 		}
 	}
 	mraw, err := json.Marshal(msgs)
-	if err != nil { // unreachable: slice of valid raw values
+	if err != nil {
 		return nil
 	}
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal(body, &top); err != nil { // unreachable: body parsed above
+	if err := json.Unmarshal(body, &top); err != nil {
 		return nil
 	}
 	top["messages"] = mraw
 	out, err := json.Marshal(top)
-	if err != nil { // unreachable: map of valid raw values
+	if err != nil {
 		return nil
 	}
 	return out
@@ -326,6 +360,70 @@ func elideToolResult(text string) string {
 	head, tail := text[:headAt], text[tailAt:]
 	elided := utf8.RuneCountInString(text) - utf8.RuneCountInString(head) - utf8.RuneCountInString(tail)
 	return head + fmt.Sprintf("[output truncated: %d of %d chars elided — re-run with head/tail/grep if needed]", elided, utf8.RuneCountInString(text)) + tail
+}
+
+// emptyAssistantMarker is the content an empty assistant message is
+// repaired to. Marker-fill, not drop: the message count and indices stay
+// stable (the provider rejection that motivated the repair names an
+// index), and the established head+tail+marker elision style is followed.
+const emptyAssistantMarker = "(empty assistant turn)"
+
+// sanitizeEmptyAssistant walks the messages of an OpenAI chat-completions
+// request body and returns the body with every assistant message that
+// carries neither usable content (empty string, whitespace-only, absent,
+// or null) nor tool_calls rebuilt with emptyAssistantMarker as its
+// content — or nil when nothing needed repairing or the body is not
+// parseable JSON, so the sanitize is hygiene and never a new failure
+// path. A reasoning-only turn can complete with empty content and no
+// tool_calls; served back on the next request, a strict provider rejects
+// the whole call ("must have non-empty content or tool calls") and the
+// round dies on a clean API rejection mid-tool-loop. Every other message
+// — every user/system/tool turn and every assistant turn with content or
+// tool_calls — passes through byte-identical: only repaired messages are
+// re-encoded. ponytail: content in parts-array form is left untouched —
+// the repair targets the string-content wire shape the served rounds
+// speak.
+func sanitizeEmptyAssistant(body []byte) []byte {
+	var wire struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return nil
+	}
+	replaced := make(map[int]json.RawMessage)
+	for i, raw := range wire.Messages {
+		var msg struct {
+			Role      string          `json:"role"`
+			Content   *string         `json:"content"`
+			ToolCalls json.RawMessage `json:"tool_calls"`
+		}
+		if err := json.Unmarshal(raw, &msg); err != nil || msg.Role != "assistant" {
+			continue
+		}
+		if msg.Content != nil && strings.TrimSpace(*msg.Content) != "" {
+			continue
+		}
+		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" {
+			continue
+		}
+		// Rebuild just this message from its own raw fields so everything
+		// else it carries survives untouched.
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil { // unreachable: raw parsed above
+			continue
+		}
+		content, err := json.Marshal(emptyAssistantMarker)
+		if err != nil { // unreachable: string marshal
+			continue
+		}
+		obj["content"] = content
+		rebuilt, err := json.Marshal(obj)
+		if err != nil { // unreachable: map of valid raw values
+			continue
+		}
+		replaced[i] = rebuilt
+	}
+	return replaceMessages(body, wire.Messages, replaced)
 }
 
 // chatRequest is the slice of the OpenAI chat-completions request the lift
@@ -587,17 +685,28 @@ func (r *Relay) parserCall(req *http.Request, completionsPath string, tool toolS
 			return nil, err
 		}
 	}
+	// The parser dials the resolved parser endpoint: slim.parser.url when
+	// set, else the upstream (the openai channel's url).
+	parserHost := r.upstream
+	if r.parserURL != "" {
+		if pu, err := url.Parse(r.parserURL); err == nil && pu.Scheme != "" && pu.Host != "" {
+			parserHost = pu
+		}
+	}
 	up, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		r.upstream.Scheme+"://"+r.upstream.Host+completionsPath, bytes.NewReader(reqBody))
+		parserHost.Scheme+"://"+parserHost.Host+completionsPath, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
-	// The parser dial is authenticated exactly like the forwarded leg:
-	// the request's own headers carry the key pi sent (a keyed upstream
-	// would 401 the parser call and silently disable every lift), and
-	// Accept-Encoding is pinned to identity for the same
-	// any-transport-invariant reason as roundTrip.
+	// The parser dial is authenticated with slim.parser.key when set — it
+	// overrides the cloned forwarded request's key — else the forwarded
+	// request's own key is cloned (a keyed upstream would 401 the parser
+	// call and silently disable every lift). Accept-Encoding is pinned to
+	// identity for the same any-transport-invariant reason as roundTrip.
 	up.Header = req.Header.Clone()
+	if r.parserKey != "" {
+		up.Header.Set("Authorization", "Bearer "+r.parserKey)
+	}
 	up.Header.Set("Content-Type", "application/json")
 	up.Header.Set("Accept-Encoding", "identity")
 	resp, err := r.transport.RoundTrip(up)

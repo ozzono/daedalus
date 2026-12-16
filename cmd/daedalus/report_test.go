@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/ozzono/daedalus/internal/activities"
+	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/workflows"
 )
 
@@ -662,6 +663,62 @@ func TestCollectWorkerRows(t *testing.T) {
 	})
 }
 
+// TestStageModelsOf pins the STAGE MODELS resolution — the round-time
+// role staging's own fallback chain, rendered: the coding rounds dial
+// dev.model falling back to the serving provider's model (a nil provider
+// or an empty model renders "(serving provider)"); the slim planner and
+// parser rows render their configured models or the same fallback (the
+// planner fallback is exactly the planner/coder collapse the report
+// exists to expose); the reviewer row appears only with a configured
+// reviewer model; and the planner/parser rows appear only on a slim
+// config, matching the stages it runs.
+func TestStageModelsOf(t *testing.T) {
+	t.Run("a fully staged slim config names every stage", func(t *testing.T) {
+		cfg := config.Config{
+			Dev:      config.RoleOverrideConfig{Model: "qwen3-coder"},
+			Provider: &config.ProviderConfig{Model: "glm-serving", Reviewer: config.ProviderReviewerConfig{Model: "glm-review"}},
+			Slim: config.SlimConfig{Enabled: true,
+				Planner: config.SlimPlannerConfig{Model: "glm-planner"},
+				Parser:  config.SlimParserConfig{Model: "qwen-parser"}},
+		}
+		got := stageModelsOf(cfg)
+		want := map[string]string{
+			"coder":    "qwen3-coder",
+			"reviewer": "glm-review",
+			"planner":  "glm-planner",
+			"parser":   "qwen-parser",
+		}
+		for stage, model := range want {
+			if got[stage] != model {
+				t.Errorf("stage %s = %q, want %q", stage, got[stage], model)
+			}
+		}
+		if len(got) != len(want) {
+			t.Errorf("stage rows = %v, want exactly %v", got, want)
+		}
+	})
+
+	t.Run("the coder falls back to the serving model", func(t *testing.T) {
+		got := stageModelsOf(config.Config{Provider: &config.ProviderConfig{Model: "glm-serving"}})
+		if got["coder"] != "glm-serving" {
+			t.Errorf("coder = %q, want the serving provider's model", got["coder"])
+		}
+		if len(got) != 1 {
+			t.Errorf("stage rows = %v, want only the coder row (non-slim config: no planner/parser; reviewer unset: no reviewer row)", got)
+		}
+	})
+
+	t.Run("nothing configured renders the serving fallback", func(t *testing.T) {
+		got := stageModelsOf(config.Config{Slim: config.SlimConfig{Enabled: true}})
+		if got["coder"] != servingModelFallback || got["planner"] != servingModelFallback || got["parser"] != servingModelFallback {
+			t.Errorf("stage rows = %v, want coder/planner/parser all on %q", got, servingModelFallback)
+		}
+		if _, ok := got["reviewer"]; ok {
+			t.Errorf("stage rows = %v, want no reviewer row without a configured reviewer model", got)
+		}
+	})
+}
+
 // TestPrintReportTable pins the table render: every section appears with the
 // workers, the live runs' verdicts, and the usage rows, whatever the
 // aggregation holds.
@@ -678,6 +735,10 @@ func TestPrintReportTable(t *testing.T) {
 		Days:     map[string]usageTotals{"2026-09-19": {Rounds: 2, CostUSD: 1.5, Duration: 90 * time.Second}},
 		ByWorker: map[string]usageTotals{"w1": {Rounds: 2, CostUSD: 1.5}},
 		Total:    usageTotals{Rounds: 2, CostUSD: 1.5, Duration: 90 * time.Second},
+		StageModels: map[string]string{
+			"coder":   servingModelFallback,
+			"planner": "glm-planner",
+		},
 	}
 	out := captureStdout(t, func() { printReportTable(rep) })
 	for _, want := range []string{
@@ -688,6 +749,7 @@ func TestPrintReportTable(t *testing.T) {
 		"BY SESSION", "BY DAY", "BY WORKER", "TOTAL",
 		"wf-1", "2026-09-19", "w1", "all",
 		"daedalus, q7",
+		"STAGE MODELS", "coder", servingModelFallback, "planner", "glm-planner",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("table output %q should contain %q", out, want)

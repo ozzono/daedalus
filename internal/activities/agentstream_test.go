@@ -1,8 +1,11 @@
 package activities
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -39,6 +42,37 @@ func TestCanonicalJSONIdentity(t *testing.T) {
 			gotEqual := canonicalJSON(json.RawMessage(c.a)) == canonicalJSON(json.RawMessage(c.b))
 			if gotEqual != c.wantEqual {
 				t.Errorf("canonicalJSON(%s) == canonicalJSON(%s) = %v, want %v", c.a, c.b, gotEqual, c.wantEqual)
+			}
+		})
+	}
+}
+
+// TestGenerationArtifactReason pins the artifact-family match: the
+// underscore token and its spaced prose decide, case-insensitively, and
+// free text around them never does — a near-miss stem, reordered prose, or
+// an unrelated reason stays out of the family and its round rides the
+// exhaustion face (the bounded mis-bucket the match accepts, never silent
+// wrong work).
+func TestGenerationArtifactReason(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		want   bool
+	}{
+		{"the underscore token", "incomplete_tool_call: the tool call arrived truncated", true},
+		{"the spaced prose", "the serving wire refused the incomplete tool call mid-stream", true},
+		{"case-insensitive underscore", "Incomplete_Tool_Call while streaming the turn", true},
+		{"case-insensitive prose", "an incomplete tool call was refused by the wire", true},
+		{"embedded in a longer reason", "provider said: incomplete_tool_call (turn 3)", true},
+		{"near-miss stem stays out", "incomplete_tool: the turn arrived truncated", false},
+		{"reordered prose stays out", "tool call incomplete: retry the turn", false},
+		{"a status code is not an artifact", "429 rate limited", false},
+		{"the empty reason", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := generationArtifactReason(c.reason); got != c.want {
+				t.Errorf("generationArtifactReason(%q) = %v, want %v", c.reason, got, c.want)
 			}
 		})
 	}
@@ -149,6 +183,81 @@ func TestPiToolLoopWatcherPartialLines(t *testing.T) {
 	}
 }
 
+// TestHandsCotWatcherMirrorsAndClaims pins the mirror the freshness faces
+// serve hands from: the started event names the conversation — correlated
+// into the round's ownership claim through the jailed wiring's
+// recordClaimSession, the mid-flight attribution the leg exists for — and
+// prose-bearing events overwrite <HandsSessionsDir>/<session>.txt
+// last-wins, while blank prose and prose-less kinds (usage) write nothing,
+// prose before a started event has nowhere to land, and a line split
+// across writes folds once its line completes. The one session file is
+// the dir's only content.
+func TestHandsCotWatcherMirrorsAndClaims(t *testing.T) {
+	fakeHome(t) // the claim record hangs off the home
+	wt := t.TempDir()
+
+	inActivityEnv(t, func(ctx context.Context) error {
+		// The jailed wiring: the round claims before spawn, the watcher
+		// correlates the started event's session into that claim.
+		claimRound(ctx, wt, "hands", RoleDev, "")
+		w := &handsCotWatcher{
+			worktree: wt,
+			claim:    func(id string) { recordClaimSession(ctx, wt, id) },
+		}
+		write := func(p string) error {
+			n, err := w.Write([]byte(p))
+			if err != nil || n != len(p) {
+				return fmt.Errorf("Write(%q) = (%d, %v), want (%d, nil)", p, n, err, len(p))
+			}
+			return nil
+		}
+		// Prose with no session yet, then the started line arriving split
+		// across writes; a prose-less usage event and a blank text event
+		// ride between the prose turns.
+		if err := write(`{"kind":"text","payload":{"text":"premature"}}` + "\n"); err != nil {
+			return err
+		}
+		if err := write(`{"round_id":"r-1","seq":0,"kind":"started","pay`); err != nil {
+			return err
+		}
+		if err := write(`load":{"session":"sess-watch"}}` + "\n" +
+			`{"kind":"usage","payload":{"input_tokens":10}}` + "\n" +
+			`{"kind":"text","payload":{"text":"  "}}` + "\n" +
+			`{"kind":"text","payload":{"text":"first words"}}` + "\n"); err != nil {
+			return err
+		}
+		if err := write(`{"kind":"delivered","payload":{"payload":{"summary":"final words","files_changed":["a.go"]}}}` + "\n"); err != nil {
+			return err
+		}
+
+		// The literal layout, not a helper: the mirror must land in the
+		// scratch store's sessions dir — the dir the staged config's git
+		// exclusion covers and a wiped worktree takes with it. A mirror
+		// written anywhere else strands the faces' hands leg.
+		want := filepath.Join(wt, handsScratchDir, "sessions", "sess-watch.txt")
+		data, err := os.ReadFile(want)
+		if err != nil {
+			return fmt.Errorf("read the mirror %s: %v", want, err)
+		}
+		if got := string(data); got != "final words" {
+			return fmt.Errorf("mirror = %q, want the last prose last-wins", got)
+		}
+		entries, err := os.ReadDir(HandsSessionsDir(wt))
+		if err != nil {
+			return fmt.Errorf("list the mirror dir: %v", err)
+		}
+		if len(entries) != 1 {
+			return fmt.Errorf("mirror dir holds %d files, want the one session's alone (prose before a session, blank prose, and usage wrote nothing)", len(entries))
+		}
+
+		claim, ok := RoundAttributionFor(wt, "", "hands", "")
+		if !ok || claim.SessionID != "sess-watch" {
+			return fmt.Errorf("claim = %+v (ok %v), want the hands claim correlated to sess-watch", claim, ok)
+		}
+		return nil
+	})
+}
+
 // TestHandsStuckClassify pins handsStuck's classification table: only the
 // failed event's class field decides — "stuck" lands with its reason in the
 // composite, which is never empty on a match (a missing reason must not
@@ -190,17 +299,22 @@ func TestHandsStuckClassify(t *testing.T) {
 }
 
 // TestHandsNoDeliveryClassify pins handsNoDelivery's classification table:
-// only the failed event's class field decides — "no-delivery" (the deliver
-// contract's watchdog kill) lands with its reason in the composite, which is
-// never empty on a match, every other class stays untracked (stuck belongs
-// to handsStuck, retriable to agentAPIError, the rest to the generic path),
-// and last-wins is total past any later event. The faces are mutually
-// exclusive in a real stream (one terminal failed event, one class per
-// event), so the sibling parsers must stay deaf to each other's class —
-// pinned from both directions on the same streams.
+// only the failed event's class field decides — both faces of the deliver
+// contract's watchdog family, "no-delivery" (every turn completed but none
+// ended in the forced delivery tool call) and "delivery-invalid" (the
+// delivery came but violated the deliver contract's schema), land with
+// their reasons in the composite, which names the matched class verbatim
+// and is never empty on a match; every other class stays untracked (stuck
+// belongs to handsStuck, retriable to agentAPIError, the rest to the
+// generic path), and last-wins is total past any later event and across
+// the family's faces. The faces are mutually exclusive in a real stream
+// (one terminal failed event, one class per event), so the sibling parsers
+// must stay deaf to each other's class — pinned from both directions on
+// the same streams.
 func TestHandsNoDeliveryClassify(t *testing.T) {
 	stuckStream := `{"kind":"failed","payload":{"class":"stuck","reason":"no wire events for 14m0s"}}`
 	noDeliveryStream := `{"kind":"failed","payload":{"class":"no-delivery","reason":"2 strikes with no delivery tool call"}}`
+	deliveryInvalidStream := `{"kind":"failed","payload":{"class":"delivery-invalid","reason":"the delivery violates the schema again: payload.files_changed is not a array"}}`
 	cases := []struct {
 		name   string
 		stdout string
@@ -217,6 +331,13 @@ func TestHandsNoDeliveryClassify(t *testing.T) {
 			`{"kind":"started","payload":{"session":"s-9"}}` + "\n" +
 			`{"kind":"delivered","payload":{"payload":{"summary":"done"}}}`,
 			"class no-delivery: first"},
+		{"delivery-invalid kill with reason", deliveryInvalidStream,
+			"class delivery-invalid: the delivery violates the schema again: payload.files_changed is not a array"},
+		{"delivery-invalid without a reason is never empty", `{"kind":"failed","payload":{"class":"delivery-invalid"}}`,
+			"class delivery-invalid: "},
+		{"last family win spans both faces", `{"kind":"failed","payload":{"class":"no-delivery","reason":"first"}}` + "\n" +
+			`{"kind":"failed","payload":{"class":"delivery-invalid","reason":"second"}}`,
+			"class delivery-invalid: second"},
 		{"stuck belongs to the stuck face", stuckStream, ""},
 		{"retriable belongs to the api-error face", `{"kind":"failed","payload":{"class":"retriable","reason":"connection refused"}}`, ""},
 		{"other classes stay generic", `{"kind":"failed","payload":{"class":"terminal","reason":"unusable response"}}`, ""},
@@ -232,24 +353,33 @@ func TestHandsNoDeliveryClassify(t *testing.T) {
 		})
 	}
 	// Mutual exclusivity, both directions: a stuck class never mints the
-	// no-delivery face and a no-delivery class never mints the stuck face.
+	// no-delivery face, and neither family class — no-delivery or
+	// delivery-invalid — ever mints the stuck face.
 	if got := handsStuck(noDeliveryStream); got != "" {
 		t.Errorf("handsStuck(no-delivery stream) = %q, want empty", got)
 	}
 	if got := handsNoDelivery(stuckStream); got != "" {
 		t.Errorf("handsNoDelivery(stuck stream) = %q, want empty", got)
 	}
+	if got := handsStuck(deliveryInvalidStream); got != "" {
+		t.Errorf("handsStuck(delivery-invalid stream) = %q, want empty", got)
+	}
 }
 
-// TestHandsTextEvents pins the salvage capture: the text of a hands round's
-// last non-empty text event — the prose a deliver-contract kill strands in
-// the stream. The payload decodes through the probe-settled live shape
-// (the prose flat on the payload) and the deeper drift fallbacks (the body
-// under a nested payload key, then a bare JSON string); a total shape
-// drift degrades to "" rather than a wrong plan, non-text events and
-// malformed lines are ignored, and last-non-empty-wins is never a
+// TestHandsTextEvents pins the salvage capture: the text of a hands
+// round's last substantive output — the prose a deliver-contract kill
+// strands in the stream. The candidates are the text events' prose (the
+// probe-settled live shape, the prose flat on the payload) and the refused
+// deliver tool calls' passthrough content (payload.call.args.content — a
+// delivery-invalid kill's authoritative deliverable rides the delivery the
+// contract rejected, decoded content-only past schema-invalid siblings),
+// and the last candidate non-blank after trimming wins, never a
 // concatenation — the watchdog strikes regenerate byte-identical prose, so
-// joining them would hand the consumer a duplicated plan.
+// joining them would hand the consumer a duplicated plan, and blank-only
+// events never win. The deeper text drift fallbacks (the body under a
+// nested payload key, then a bare JSON string) stay pinned; a total shape
+// drift degrades to "" rather than a wrong plan, non-candidate events and
+// malformed lines are ignored.
 func TestHandsTextEvents(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -271,6 +401,35 @@ func TestHandsTextEvents(t *testing.T) {
 			"new"},
 		{"nested object payload shape", `{"kind":"text","payload":{"payload":{"text":"the plan"}}}`, "the plan"},
 		{"bare string payload shape", `{"kind":"text","payload":{"payload":"the plan"}}`, "the plan"},
+		// The delivery-invalid kill's capture: the refused deliver tool
+		// call's args.content — the live 2026-11-30 shape, whose args
+		// carry the schema-invalid sibling (files_changed a string where
+		// the contract wants an array — the field that triggered the
+		// class) the content-only decode must survive.
+		{"live delivery-invalid kill: refused deliver content wins over a blank text event",
+			`{"kind":"tool_call","payload":{"call":{"id":"call_04012700","name":"deliver","args":{"summary":"Plan review complete","files_changed":"","content":"# Plan Review\n\nthe adder overflows on large inputs\n\nCHANGES_REQUESTED"}}}}` + "\n" +
+				`{"kind":"text","payload":{"text":"\n\n"}}`,
+			"# Plan Review\n\nthe adder overflows on large inputs\n\nCHANGES_REQUESTED"},
+		{"deliver content is the last word over an earlier text event",
+			`{"kind":"text","payload":{"text":"narration"}}` + "\n" +
+				`{"kind":"tool_call","payload":{"call":{"name":"deliver","args":{"content":"the refused review"}}}}`,
+			"the refused review"},
+		{"a substantive text event after the deliver call wins over it",
+			`{"kind":"tool_call","payload":{"call":{"name":"deliver","args":{"content":"the refused review"}}}}` + "\n" +
+				`{"kind":"text","payload":{"text":"the real last word"}}`,
+			"the real last word"},
+		{"non-deliver tool calls ignored",
+			`{"kind":"tool_call","payload":{"call":{"name":"bash","args":{"command":"echo","content":"forge"}}}}` + "\n" +
+				`{"kind":"text","payload":{"text":"the plan"}}`,
+			"the plan"},
+		{"a deliver call without content never wins",
+			`{"kind":"text","payload":{"text":"the plan"}}` + "\n" +
+				`{"kind":"tool_call","payload":{"call":{"name":"deliver","args":{"summary":"s"}}}}`,
+			"the plan"},
+		{"malformed tool_call payload ignored",
+			`{"kind":"tool_call","payload":{"result":"ok"}}` + "\n" +
+				`{"kind":"text","payload":{"text":"the plan"}}`,
+			"the plan"},
 		{"last text wins, never concatenated", `{"kind":"text","payload":{"payload":{"text":"first strike"}}}` + "\n" +
 			`{"kind":"text","payload":{"payload":{"text":"first strike"}}}`,
 			"first strike"},

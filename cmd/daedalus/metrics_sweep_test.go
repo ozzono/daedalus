@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -220,8 +221,10 @@ func TestMetricsRestartAbsorbsOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cfg := config.Config{}
+	cfg.Metrics.StoragePath = filepath.Join(dir, "metrics.db")
 	out := captureStdout(t, func() {
-		if err := metricsRestart(config.Config{}, ""); err != nil {
+		if err := metricsRestart(cfg, "", false, false); err != nil {
 			t.Errorf("metricsRestart: %v", err)
 		}
 	})

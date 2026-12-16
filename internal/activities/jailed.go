@@ -9,24 +9,29 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"testing"
 	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/ozzono/daedalus/internal/config"
+	"github.com/ozzono/daedalus/internal/metricsrelay"
 	"github.com/ozzono/daedalus/internal/shrink"
 )
 
@@ -49,7 +54,13 @@ type jailResult struct {
 // tool call, which is only safe inside the jail. A removed agent
 // (recorded on an in-flight workflow the binary predates) errors — never
 // a silent fallback that would run the round on a different CLI and drop
-// its recorded session.
+// its recorded session. The returned triple is the CLI's fixed contract:
+// every caller re-derives it (agentResumeArgs composes resumes from it,
+// the jailed-round builder re-derives the headless set), so per-round
+// argv extras never ride through here — they travel as an explicit
+// extraArgs parameter on runJailedRoundFolders, appended behind the
+// headless set for the one CLI whose contract pins them (hands — see
+// runJailedRoundFolders).
 func jailedAgentCLI(agent string) (selected string, headless, output []string, err error) {
 	if agent == "" {
 		agent = os.Getenv("DAEDALUS_AGENT")
@@ -61,14 +72,11 @@ func jailedAgentCLI(agent string) (selected string, headless, output []string, e
 		// opencode reads the prompt from piped stdin; --auto approves
 		// everything not explicitly denied. Plain text
 		// mode, so Thinking stays empty; capturing it means parsing
-		// opencode's --format json event stream. --standalone keeps the
-		// round off opencode's shared background server (its 2.x default):
-		// that server cannot persist across a one-shot jail, and the client
-		// hangs at "Starting background server..." (ai-jail 2.2.1's release
-		// note, issue 137) — the flag runs a private server for this
-		// invocation instead (verified present on the host opencode
-		// 2.0.25's run subcommand).
-		return "opencode", []string{"run", "--auto", "--standalone"}, nil, nil
+		// opencode's --format json event stream. The run subcommand supports
+		// --auto and -m; --standalone is not supported in OpenCode 1.19.5
+		// (verified on the worker host) and would cause the process to exit
+		// before agent work begins.
+		return "opencode", []string{"run", "--auto"}, nil, nil
 	case "pi":
 		// -p is pi's print mode: one prompt (piped stdin is merged into it,
 		// matching the transport below), response printed, exit. pi has no
@@ -83,14 +91,16 @@ func jailedAgentCLI(agent string) (selected string, headless, output []string, e
 		// worker already exports — except the openai section, whose env
 		// vars pi only half-reads (key yes, base URL no): those rounds are
 		// bridged through the host's ~/.pi/agent/models.json per round
-		// instead (stagePiProvider in runJailedRound). Probing
-		// ai-jail with a fake pi verified that the pi preset bridges ~/.pi
-		// into the jail read-write, so pi's host auth.json really does
-		// take priority over these env vars for the same provider (pi's
-		// documented resolution order) — a stale host /login wins, so
-		// keep auth.json clean or aligned. The same mount is what makes
-		// the session tracking below work: the host sees
-		// ~/.pi/agent/sessions.
+		// instead (stagePiProvider in runJailedRound). The host ~/.pi tree
+		// reaches the jail through the explicit read-write mount
+		// (piJailMounts, wired in runJailedRoundFolders): ai-jail 3.x
+		// defaults agent-state mounting off, so the pi preset's ~/.pi
+		// bridge (probe-verified on 2.x with a fake pi) no longer happens.
+		// With that mount, pi's host auth.json really does take priority
+		// over these env vars for the same provider (pi's documented
+		// resolution order) — a stale host /login wins, so keep auth.json
+		// clean or aligned. The same mount is what makes the session
+		// tracking below work: the host sees ~/.pi/agent/sessions.
 		return "pi", []string{"-p"}, []string{"--mode", "json"}, nil
 	case "codex":
 		// codex exec is the headless entry: it reads the prompt from piped
@@ -278,24 +288,267 @@ func aiderJailMounts() ([]string, error) {
 // the same verification class as those blocks. Probe on the first live
 // host, alongside them.
 func codexJailMounts() ([]string, error) {
-	dir := os.Getenv("CODEX_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("resolve codex state dir: %w", err)
-		}
-		dir = filepath.Join(home, ".codex")
-	}
-	// Same invariant FolderMounts and the bug-mirror block enforce for
-	// their --rw-map specs: a colon in the path splits the spec at the
-	// wrong boundary.
-	if strings.ContainsRune(dir, ':') {
-		return nil, fmt.Errorf("codex state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", dir, ":")
+	dir, err := codexStateDir()
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("prepare codex state dir %s: %w", dir, err)
 	}
 	return []string{"--rw-map", dir + ":" + dir}, nil
+}
+
+// codexStateDir resolves the codex state dir the jail must bridge for auth
+// and session tracking: CODEX_HOME when the operator set it, ~/.codex
+// otherwise. Shared by the mount (codexJailMounts) and the MCP-port
+// derivation (codexMCPPorts), so the config the ports are read from is the
+// config the jail actually mounts. The colon cap is the --rw-map
+// invariant FolderMounts and the bug-mirror block enforce for their mount
+// specs: a colon in the path splits the spec at the wrong boundary.
+func codexStateDir() (string, error) {
+	dir := os.Getenv("CODEX_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve codex state dir: %w", err)
+		}
+		dir = filepath.Join(home, ".codex")
+	}
+	if strings.ContainsRune(dir, ':') {
+		return "", fmt.Errorf("codex state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", dir, ":")
+	}
+	return dir, nil
+}
+
+// piJailMounts resolves the state trees a jailed pi round needs mapped
+// into the jail and returns them as ai-jail arguments: ~/.pi first, the
+// managed pi-node runtime root second. ai-jail's pi preset used to bridge
+// ~/.pi read-write, but 3.x defaults agent-state mounting off
+// (--agent-state/--no-agent-state, help text "fresh known-harness
+// profiles: off until approved"), so the bridge never happens and the
+// unmounted round dies before pi's own code runs — see the pi branch in
+// runJailedRoundFolders for the failure evidence. The whole ~/.pi tree
+// mounts read-write at its host path — the launcher needs agent/install/,
+// the staged provider needs agent/models.json (stagePiProvider), the
+// settings merge needs agent/settings.json, and the session tracking needs
+// agent/sessions (piSessionsDir) — four uses of one state tree pi owns,
+// not four speculative slices, and pi resolves it all from $HOME/.pi, so
+// the jail must see the dir exactly where the host has it. No MkdirAll,
+// unlike codexJailMounts: the dir is pi's own install tree, not
+// daedalus-created state, and a missing dir is an uninstalled pi that
+// cannot run regardless — stat it so the round fails loudly before launch
+// with the path named. The second mount is the node interpreter tree pi's
+// JS entry needs: the launcher chain ends in a `#!/usr/bin/env node`
+// script, and the jail passes the worker PATH through, so coreutils env
+// finds the node entry, execs it, and Landlock denies the exec — reported
+// as `env: 'node': No such file or directory`, exit 127, the not-found
+// mimicry that cost the 01a21f28 forensics round (~130ms in, initial
+// round 1). ~/.pi maps fine (the two sh wrappers run) but carries no
+// interpreter, so the runtime root mounts too, at its exact host path:
+// the in-jail PATH entry (`…/pi-node/current/bin`) and the `current`
+// symlink both resolve against it. Resolution follows the aider precedent
+// (aiderJailMounts): LookPath node in the worker env, EvalSymlinks to the
+// real binary, then walk up from its parent dir to the first ancestor
+// holding a `current` symlink — the managed pi-node root (e.g.
+// ~/.local/share/pi-node/current → v0.87.1). Only that managed layout is
+// supported (what this host uses); anything else fails the round before
+// launch with the offending path named rather than launch into a jail
+// known to be missing the interpreter. `--rw-map`, not `--ro-map`, for
+// both mounts: ro-map's exec semantics are unprobed on ai-jail 3.4.0 and
+// ~/.pi is already read-write, so one proven primitive everywhere guards
+// more than it risks. Errors chain ErrAgentIntegration: a
+// mount-resolution failure is a broken local integration, never provider
+// exhaustion. The colon caps are the --rw-map invariant codexStateDir
+// enforces. ponytail: assembled but never probed against a real ai-jail
+// 3.4.0 — this sandbox has no binary; that the extra --rw-map nests inside
+// the --worktree mount and composes with the bug-mirror/folder-grant maps
+// is the same verification class as the codex block's. Probe on the first
+// live host, alongside them.
+func piJailMounts() ([]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve pi state dir: %w", ErrAgentIntegration, err)
+	}
+	dir := filepath.Join(home, ".pi")
+	if strings.ContainsRune(dir, ':') {
+		return nil, fmt.Errorf("%w: pi state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", ErrAgentIntegration, dir, ":")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		return nil, fmt.Errorf("%w: pi state dir %s unavailable: %w", ErrAgentIntegration, dir, err)
+	}
+	args := []string{"--rw-map", dir + ":" + dir}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve node runtime for pi on PATH: %w", ErrAgentIntegration, err)
+	}
+	real, err := filepath.EvalSymlinks(node)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve node binary %s: %w", ErrAgentIntegration, node, err)
+	}
+	root := filepath.Dir(real)
+	for {
+		parent := filepath.Dir(root)
+		if parent == root {
+			return nil, fmt.Errorf("%w: node binary %s sits under no managed pi-node root (no `current` symlink ancestor) — unsupported install layout", ErrAgentIntegration, real)
+		}
+		root = parent
+		if fi, statErr := os.Lstat(filepath.Join(root, "current")); statErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			break
+		}
+	}
+	if strings.ContainsRune(root, ':') {
+		return nil, fmt.Errorf("%w: node runtime root %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", ErrAgentIntegration, root, ":")
+	}
+	return append(args, "--rw-map", root+":"+root), nil
+}
+
+// codexMCPPorts derives the host loopback ports the mounted codex config
+// declares for its MCP servers — the explicit, config-derived half of the
+// jail's MCP policy (the 2026-11-15 failed run: the host config's
+// [mcp_servers.ai-memory] pointed at a loopback URL the jail argv never
+// forwarded, and every MCP call died to the sandbox's closed loopback).
+// A jailed codex round keeps its own configured MCP servers reachable, but
+// only through the ports its own config names — never a hardcoded or
+// ambient port, and never one derived from anywhere but that file. The
+// derivation runs once per worker process, not per round: runWorker calls
+// it through CodexMCPPorts at worker start and exports the result as
+// config.CodexMCPPortsEnv, and the jailed-round builder reads only that
+// env var (codexMCPPortsFromEnv). The config file is mounted read-write
+// into every jailed codex round (codexJailMounts, for auth and session
+// tracking), so a fresh read per launch would let one compromised round
+// arm its own host-loopback forwards for every later round — durably, the
+// file outliving the run — by writing a single [mcp_servers.*] url line
+// into it; resolved at worker start, the set is worker state no round can
+// mutate. Only
+// 127.0.0.1/localhost URLs yield a port — --forward-port exposes only the
+// host's 127.0.0.1 (the same classification jailEgressHosts applies to the
+// staged provider URLs); a loopback URL on any other address (127.0.0.2,
+// ::1) has no bridgeable grant and is skipped, and a non-loopback MCP URL
+// needs no forward at all. stdio MCP servers (a command, no url) yield
+// nothing. A config naming no MCP server — a fresh host's absent
+// config.toml included — yields no ports and no error: the policy is
+// "forward what the mounted config declares", not "require one". An
+// unreadable config fails the worker-start resolution (runWorker aborts
+// before launching any round): codex itself would run without its
+// servers silently, and a silent half-policy is the exact gap this exists
+// to close. ponytail: the parse is the line-shaped subset of TOML codex's
+// documented [mcp_servers.<name>] / url = "…" form needs (a table-header
+// tracker plus the url line), not a whole-TOML parser; a config spelling
+// its servers some other way yields no ports, and the round reports the
+// transport failure through the integration face rather than a parse
+// guess.
+func codexMCPPorts() ([]int, error) {
+	dir, err := codexStateDir()
+	if err != nil {
+		return nil, err
+	}
+	cfgPath := filepath.Join(dir, "config.toml")
+	data, err := os.ReadFile(cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read codex config %s: %w", cfgPath, err)
+	}
+	var ports []int
+	inMCP := false
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inMCP = strings.HasPrefix(line, "[mcp_servers.")
+			continue
+		}
+		if !inMCP {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(key) != "url" {
+			continue
+		}
+		raw := strings.TrimSpace(val)
+		// A trailing comment after the closing quote is legal TOML and
+		// common in hand-edited configs — cut everything past the closing
+		// quote before the strip below, or the value would not end in its
+		// quote and the port would be silently lost. A # inside the value
+		// (a URL fragment) stays: it precedes the closing quote. An
+		// unterminated or unquoted value has no closing quote to cut past
+		// and fails the strip below, as before.
+		if q := strings.IndexAny(raw, "\"'"); q >= 0 {
+			if end := strings.IndexByte(raw[q+1:], raw[q]); end >= 0 {
+				raw = raw[:q+end+2]
+			}
+		}
+		if len(raw) >= 2 && (raw[0] == '"' && raw[len(raw)-1] == '"' || raw[0] == '\'' && raw[len(raw)-1] == '\'') {
+			raw = raw[1 : len(raw)-1]
+		}
+		u, perr := url.Parse(raw)
+		if perr != nil {
+			continue
+		}
+		host := u.Hostname()
+		if host != "localhost" && host != "127.0.0.1" {
+			continue
+		}
+		port := u.Port()
+		if port == "" {
+			switch u.Scheme {
+			case "http":
+				port = "80"
+			case "https":
+				port = "443"
+			default:
+				continue
+			}
+		}
+		n, nerr := strconv.Atoi(port)
+		if nerr != nil || n <= 0 {
+			continue
+		}
+		if !slices.Contains(ports, n) {
+			ports = append(ports, n)
+		}
+	}
+	return ports, nil
+}
+
+// CodexMCPPorts is the worker-start entry point for the jailed codex
+// rounds' MCP-forward derivation (codexMCPPorts): runWorker resolves the
+// set once per worker process through it and exports the result as
+// config.CodexMCPPortsEnv, and jailed rounds forward exactly that
+// env-carried set. See codexMCPPorts for why the derivation must run here
+// and not in the jailed-round builder.
+func CodexMCPPorts() ([]int, error) {
+	return codexMCPPorts()
+}
+
+// codexMCPPortsFromEnv reads the worker-exported MCP-forward set
+// (config.CodexMCPPortsEnv — the comma-separated ports runWorker derived
+// from the codex config at worker start) for the jailed-round builder.
+// Unset means the worker derived no ports: no forwards and no error — the
+// same load-bearing absence as the other worker exports, whose symmetric
+// unset and the daemon-spawn scrub (config.AllWorkerEnvVars) keep a stale
+// shell export from arming forwards the config-derived resolution did not
+// name. A malformed value fails the round: the only legitimate writer is
+// the worker's own export, so garbage names a bug or tampering, and the
+// silent half-policy (rounds launching without the servers their config
+// names) is the exact gap the forwarding exists to close.
+func codexMCPPortsFromEnv() ([]int, error) {
+	raw := os.Getenv(config.CodexMCPPortsEnv)
+	if raw == "" {
+		return nil, nil
+	}
+	var ports []int
+	for part := range strings.SplitSeq(raw, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("parse %s=%s: %q is not a port", config.CodexMCPPortsEnv, raw, part)
+		}
+		ports = append(ports, n)
+	}
+	return ports, nil
 }
 
 // opencodeJailMounts resolves the opencode state dir a jailed opencode
@@ -336,6 +589,77 @@ func opencodeJailMounts() ([]string, error) {
 		return nil, fmt.Errorf("prepare opencode state dir %s: %w", dir, err)
 	}
 	return []string{"--rw-map", dir + ":" + dir}, nil
+}
+
+// aiMemoryJailMounts resolves the jailed ai-memory option's mounts (config
+// ai_memory, exported as the resolved state dir — config.AIMemoryStateEnv)
+// and returns them as ai-jail arguments. This is the command interface and
+// the only supported ai-memory transport for a jailed round — never the
+// MCP HTTP server the host's codex config may also name, and no port is
+// forwarded for it (the only MCP ports a round forwards are the ones its
+// own codex config declares — the worker-start codexMCPPorts derivation,
+// exported as config.CodexMCPPortsEnv). The command resolves like
+// every jailed tool: LookPath on the host, symlinks resolved, and — the
+// layout the 2026-11-15 run's evidence shows this host uses — a Homebrew
+// Cellar install recognized by its /Cellar/ marker, with the whole brew
+// prefix mapped read-only because the launcher in <prefix>/bin is a symlink
+// into Cellar and the Cellar tool may need the prefix's own interpreters;
+// one read-only program mount is the least-knowledge shape that lets the
+// installed command run whatever its internal layout. Source and
+// destination are identical on purpose: the command's embedded paths must
+// resolve where the host has them (the aider pattern). Any other layout
+// fails the round with the offending path named rather than launch a round
+// known to be missing the command, and an armed option that resolves
+// nothing fails the same way — an operator who armed the option wants the
+// command, never a silently memory-less round. The state dir is prepared
+// before spawn (an empty store dir is what the command's first run would
+// create anyway, and the armed option wants the mount to have a real
+// target — the codexJailMounts posture). ponytail: assembled but never
+// probed against a real ai-jail or a live ai-memory — this sandbox has
+// neither, and this task's rounds must not invoke ai-memory by any
+// transport; the Cellar rule and the state-dir default (~/.ai-memory,
+// overridable by ai_memory.state_dir) are probe-owed on the first live
+// host.
+func aiMemoryJailMounts(stateDir string) ([]string, error) {
+	bin, err := exec.LookPath("ai-memory")
+	if err != nil {
+		return nil, fmt.Errorf("resolve ai-memory on PATH: %w", err)
+	}
+	real, err := filepath.EvalSymlinks(bin)
+	if err != nil {
+		return nil, fmt.Errorf("resolve ai-memory launcher %s: %w", bin, err)
+	}
+	prefix, ok := cellarPrefix(real)
+	if !ok {
+		return nil, fmt.Errorf("ai-memory install %s does not match the supported Homebrew Cellar layout (<prefix>/Cellar/<name>/…)", real)
+	}
+	if strings.ContainsRune(prefix, ':') {
+		return nil, fmt.Errorf("ai-memory prefix %s must not contain %q — it composes into the jail's --map <source>:<dest> mount spec", prefix, ":")
+	}
+	// Same invariant FolderMounts, codexStateDir, and the bug-mirror block
+	// enforce for their mount specs: a colon in the path splits the spec at
+	// the wrong boundary. (The config load rejects a colon in
+	// ai_memory.state_dir; this is the same defense in depth at the
+	// consumer.)
+	if strings.ContainsRune(stateDir, ':') {
+		return nil, fmt.Errorf("ai-memory state dir %s must not contain %q — it composes into the jail's --rw-map <source>:<dest> mount spec", stateDir, ":")
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return nil, fmt.Errorf("prepare ai-memory state dir %s: %w", stateDir, err)
+	}
+	return []string{"--map", prefix + ":" + prefix, "--rw-map", stateDir + ":" + stateDir}, nil
+}
+
+// cellarPrefix reports the Homebrew prefix a resolved Cellar install sits
+// under — the path up to its /Cellar/ component. ok is false for any
+// non-Cellar layout.
+func cellarPrefix(real string) (string, bool) {
+	marker := string(filepath.Separator) + "Cellar" + string(filepath.Separator)
+	i := strings.Index(real, marker)
+	if i <= 0 {
+		return "", false
+	}
+	return real[:i], true
 }
 
 // agentResumeFlag returns the flag that resumes a previous conversation on
@@ -503,22 +827,62 @@ var cotProgressClient client.Client
 // cot-progress signal, ahead of activity registration.
 func SetCotProgressClient(c client.Client) { cotProgressClient = c }
 
-// cotProgressLoop advances the run workflow's LastActivityAt as this round's
-// transcript advances: every cotProgressInterval it stats the worktree's
-// newest claude/pi/codex transcript mtime and, when it moved past the
-// baseline, signals the workflow with the RFC3339 mtime as payload — one
-// signal per advance, so bursts between two ticks land as a single stamp.
-// Baseline-first: the first read never signals, so a previous round's stale
-// transcript cannot pull the attribute backward below the round-start stamp.
-// A failed send is logged and the loop carries on — a lost progress stamp
-// degrades column freshness, never the round — and outside a real activity
-// context the workflow identity lookup recovers the SDK panic into a no-op
-// send. Like heartbeatLoop, the loop exits when done closes or ctx ends.
+// ErrAgentUnattributed marks a jailed round refused by the attribution
+// preflight: the agent keeps host-side session state the freshness faces
+// read, and that state could not be snapshotted at staging — no session id
+// can be guaranteed for the round and its transcript window would be
+// unbounded, so per the round-attribution invariant it is rejected before
+// launch instead of running unattributed. The read failure is not
+// self-healing within the round (the same read backs every retry), so the
+// error surfaces as-is rather than buying a fresh-session retry.
+var ErrAgentUnattributed = errors.New("round attribution preflight failed")
+
+// roundTranscriptMtime resolves the running round's own transcript stamp:
+// the claimed session's transcript when one correlated (the session id is
+// the attribution invariant), else the single transcript written since the
+// round claimed its start — the bounded window. No claim, no correlated
+// session, and no unambiguous window all report not-ok: the loop then
+// advances only on the run-keyed capture, and another session's writes in
+// the shared directories advance nothing.
+func roundTranscriptMtime(ctx context.Context, worktree string) (time.Time, bool) {
+	claim, ok := roundAttributionByID(ctx, worktree)
+	if !ok {
+		return time.Time{}, false
+	}
+	if claim.SessionID != "" {
+		_, at, ok := SessionTranscriptFor(claim.Agent, worktree, claim.SessionID)
+		return at, ok
+	}
+	_, _, at, ok := WindowTranscriptFor(claim, worktree)
+	return at, ok
+}
+
+// cotProgressLoop advances the run workflow's LastActivityAt as this
+// round's activity advances: every cotProgressInterval it reads the run's
+// newest relay capture stamp — the round's own provider writes, keyed to
+// this run's task, so a concurrent run can advance nothing here — and the
+// round's OWN transcript stamp: the claimed session's file, else the single
+// transcript written since the round claimed its start. The newest-wins
+// transcript scan this loop once fell back to is gone: a different session
+// in the same worktree must never advance this run's timestamp, and only
+// attributed writes may. When the value moved past the baseline the
+// workflow is signaled with the RFC3339 stamp as payload — one signal per
+// advance, so bursts between two ticks land as a single stamp.
+// Baseline-first: the first read never signals, so a previous round's
+// stale capture or transcript cannot pull the attribute backward below the
+// round-start stamp. A failed send is logged and the loop carries on — a
+// lost progress stamp degrades column freshness, never the round — and
+// outside a real activity context the workflow identity lookup recovers
+// the SDK panic into a no-op send. Like heartbeatLoop, the loop exits when
+// done closes or ctx ends.
 func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{}) {
 	logger := activityLogger(ctx)
 	ticker := time.NewTicker(cotProgressInterval)
 	defer ticker.Stop()
-	baseline, _ := NewestTranscriptMtime(worktree)
+	baseline, _ := latestCaptureAt(ctx)
+	if at, ok := roundTranscriptMtime(ctx, worktree); ok && at.After(baseline) {
+		baseline = at
+	}
 	for {
 		select {
 		case <-done:
@@ -526,7 +890,10 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			mt, ok := NewestTranscriptMtime(worktree)
+			mt, ok := latestCaptureAt(ctx)
+			if at, tok := roundTranscriptMtime(ctx, worktree); tok && (!ok || at.After(mt)) {
+				mt, ok = at, true
+			}
 			if !ok || !mt.After(baseline) {
 				continue
 			}
@@ -543,6 +910,63 @@ func cotProgressLoop(ctx context.Context, worktree string, done <-chan struct{})
 			}
 		}
 	}
+}
+
+// latestCaptureAt reads the run's newest relay capture stamp: GET
+// /capture/latest for the run's task key (the scrubbed workflow id — the
+// same attribution the round's synthetic key stages, which the relay
+// files captures under) narrowed to this run's run id, so a concurrent
+// same-id execution's capture can advance nothing here. ok is false when
+// the run carries no identity, the worker staged no relay root (metrics
+// off), the relay is unreachable or answers anything but a record — every
+// one of those degrades the caller to the transcript mtime, never an
+// error. The root reads off the worker's own environ, the boot export the
+// round staging reads back (RelayPoolLivenessActivity's shape); the
+// request rides the loop's ctx, so an ended round cannot leave a dial
+// behind.
+func latestCaptureAt(ctx context.Context) (time.Time, bool) {
+	workflowID, runID := taskLogIdentity(ctx)
+	if workflowID == "" {
+		return time.Time{}, false
+	}
+	var root string
+	for _, r := range []string{
+		envLookup(os.Environ(), config.MetricsRelayAnthropicEnv),
+		envLookup(os.Environ(), config.MetricsRelayOpenAIEnv),
+	} {
+		if r != "" {
+			root = r
+			break
+		}
+	}
+	if root == "" {
+		return time.Time{}, false
+	}
+	u, err := url.Parse(root)
+	if err != nil || u.Host == "" {
+		return time.Time{}, false
+	}
+	u.Path = "/capture/latest"
+	u.RawQuery = "task=" + url.QueryEscape(attributionScrub.Replace(workflowID)) +
+		"&run=" + url.QueryEscape(runID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return time.Time{}, false
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return time.Time{}, false
+	}
+	var cr metricsrelay.CapturedRound
+	if json.NewDecoder(resp.Body).Decode(&cr) != nil || cr.At.IsZero() {
+		return time.Time{}, false
+	}
+	return cr.At, true
 }
 
 // foldersMountRoot is the worktree-relative folder each granted host folder
@@ -620,10 +1044,13 @@ func FolderMounts(worktreePath string, folders []string) ([]FolderMount, error) 
 // the note is what makes brief-mandated bookkeeping (a shared done-index,
 // retiring the brief itself) executable inside the jail. The agent's working
 // directory is the worktree root, so the worktree-relative mountpoint is the
-// addressable path.
+// addressable path. The note also fences the grant's role: the mounts are
+// for the brief-mandated bookkeeping alone — project source belongs at the
+// worktree-root target_files paths, and anything else written through these
+// mounts never reaches the branch.
 func folderMountNote(mounts []FolderMount) string {
 	var b strings.Builder
-	b.WriteString("\n\nGRANTED HOST FOLDERS — read-write mounts inside this sandbox; edits through these paths land directly on the host and never appear in this worktree's git tree:\n")
+	b.WriteString("\n\nGRANTED HOST FOLDERS — read-write mounts inside this sandbox; edits through these paths land directly on the host and never appear in this worktree's git tree. These mounts exist only for the brief-mandated bookkeeping the task names (a shared done-index, retiring the brief itself); project source belongs at the worktree-root target_files paths — anything else placed through these mounts never reaches the branch, and work delivered there is work not delivered:\n")
 	for _, m := range mounts {
 		fmt.Fprintf(&b, "- %s — host %s\n",
 			filepath.Join(foldersMountRoot, filepath.Base(m.Source)), m.Source)
@@ -651,38 +1078,56 @@ func folderMountNote(mounts []FolderMount) string {
 // runJailed are untracked — one-shot rounds like test-command discovery
 // never chain conversations; chained rounds go through runJailedKind.
 func runJailed(ctx context.Context, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedKind(ctx, "", agent, worktreePath, prompt, agentArgs...)
+	return runJailedKind(ctx, "", agent, worktreePath, prompt, "", agentArgs...)
 }
 
 // runJailedKind is runJailed for a round that belongs to a chained
 // conversation: role names it (RoleDev/RoleTest/RoleDevReview/
-// RoleTestReview/RoleFinalReview), and the round's conversation id is
+// RoleTestReview/RoleFinalReview/RoleTriage), and the round's conversation id is
 // recorded for retry resume as soon as the CLI creates its session state
 // (see agentsession.go; claude, pi, opencode, and codex keep session state
-// daedalus can address).
+// daedalus can address). resumeSession threads a wire-level session resume
+// for hands serve rounds (see runJailedKindFolders); "" keeps it fresh.
 // An empty role — discovery, and every direct caller that does not chain —
 // skips the tracking.
-func runJailedKind(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedKindFolders(ctx, role, agent, worktreePath, prompt, nil, agentArgs...)
+func runJailedKind(ctx context.Context, role SessionRole, agent, worktreePath, prompt, resumeSession string, agentArgs ...string) (jailResult, error) {
+	return runJailedKindFolders(ctx, role, agent, worktreePath, prompt, nil, nil, resumeSession, agentArgs...)
 }
 
 // runJailedKindFolders is runJailedKind with the run's granted host folders
 // (AgentRunInput.Folders); nil for every caller but the implementing agent —
 // reviewer rounds carry no grants by design. (Split from runJailedKind so
 // that function's and runJailedRound's existing signatures — and the tests
-// pinning them — stay untouched.)
-func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, folders []string, agentArgs ...string) (jailResult, error) {
+// pinning them — stay untouched.) extraArgs are the round's per-round argv
+// flags (AgentRunInput.ExtraArgs; see runJailedRoundFolders); nil for every
+// caller but the implementing agent's slim-plan round. resumeSession
+// threads a wire-level session resume for hands serve rounds
+// (runHandsServeRound sends it in the request's session field — the argv
+// channel agentResumeArgs composed carries nothing there); every other CLI
+// ignores it, and "" keeps the round fresh.
+func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, resumeSession string, agentArgs ...string) (jailResult, error) {
 	env, side := selectProvider()
 	if env == nil {
 		return jailResult{}, fmt.Errorf("%w: primary and fallback providers are both in dry holds", ErrAPIExhausted)
 	}
-	res, err := runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, folders, agentArgs...)
+	res, err := runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, folders, extraArgs, "", resumeSession, agentArgs...)
 	if err == nil || !errors.Is(err, ErrAPIExhausted) {
 		return res, err
 	}
 	logger := activityLogger(ctx)
-	until := markProviderDry(side, err.Error())
-	logger.Info("provider api exhausted", "side", side, "dryUntil", until.Format(time.RFC3339))
+	// The generation-artifact face joins the exhaustion family only so the
+	// failover below runs — its own kind says the provider is not dry (the
+	// model's turn came back broken, not the wire), and holding it here
+	// would make the kind's own short re-run (workflow artifactBackoff)
+	// find every provider benched and park through the hourly crawl under a
+	// false exhaustion label, with the capped short retries never spent.
+	// Only real exhaustion holds a provider.
+	if kind, _ := apiErrorKind(err); kind != APIGenerationArtifact {
+		until := markProviderDry(side, err.Error())
+		logger.Info("provider api exhausted", "side", side, "dryUntil", until.Format(time.RFC3339))
+	} else {
+		logger.Info("provider api generation artifact; provider stays up", "side", side)
+	}
 	if other, otherSide := otherProviderEnv(side); other != nil {
 		// Only spend the retry when the activity budget can fit another
 		// full round: a fallback round truncated at the deadline would die
@@ -692,7 +1137,7 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 			return res, err
 		}
 		logger.Info("failing round over to fallback provider", "side", otherSide)
-		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, agentArgs...)
+		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, extraArgs, "-fb", resumeSession, agentArgs...)
 		if err2 == nil {
 			return res2, nil
 		}
@@ -704,8 +1149,12 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 			// matters downstream is that the primary is dry.
 			return res, err
 		}
-		until2 := markProviderDry(otherSide, err2.Error())
-		logger.Info("fallback provider api exhausted too", "side", otherSide, "dryUntil", until2.Format(time.RFC3339))
+		if kind2, _ := apiErrorKind(err2); kind2 != APIGenerationArtifact {
+			until2 := markProviderDry(otherSide, err2.Error())
+			logger.Info("fallback provider api exhausted too", "side", otherSide, "dryUntil", until2.Format(time.RFC3339))
+		} else {
+			logger.Info("fallback provider api generation artifact; provider stays up", "side", otherSide)
+		}
 		return res2, err2
 	}
 	return res, err
@@ -739,8 +1188,8 @@ var ErrPromptOverWindow = errors.New("initial prompt exceeds the staged context 
 // chars/4 estimator class the served models' own prompt sizing uses — so
 // the gate cannot under-count against the arithmetic that governs the wire
 // budget. Gated on a configured window: the round env's ContextTokensEnv
-// (read after the role overrides, so reviewer/dev sections' own windows
-// are honored — the exact value every provider staging consumes); no
+// (read after the role overrides and the served-window clamp, so it is
+// the exact value every provider staging consumes); no
 // staged window, no arithmetic to refuse on, gate off. Refusal, not trim:
 // a round prompt is workflow-composed phase instructions — trimming it
 // would corrupt the phase — and dieting task text is the submit half of
@@ -979,6 +1428,18 @@ func jailEgressHosts(env []string, agent string, captureEndpoint string) (hosts 
 	// construction, and for codex it rides argv overrides the env never
 	// carries — so the explicit value, not an env lookup, is the source.
 	_ = grant(captureEndpoint, "metrics capture endpoint", false)
+	// The slim tool relay's staged loopback URL, same classification: pi
+	// and opencode staging resolve the staged base URL through it
+	// (ToolRelayURLEnv) after this derivation's env lookups — metrics
+	// staging may have rewritten the env's base URL to the capture relay
+	// first, so the staged dial targets a listener no env URL names. The
+	// worker resolved the value from its own start-time listener and
+	// scrubs it from the daemon spawn, so the env is the trust boundary;
+	// absent means no relay runs and the round dials the upstream
+	// directly (the pre-relay posture). Best-effort like the capture
+	// endpoint: a malformed value skips rather than failing rounds that
+	// may not stage the relay at all (claude, codex).
+	_ = grant(envLookup(env, config.ToolRelayURLEnv), "slim tool relay", false)
 	// Best-effort: the go module proxy's every CSV entry that parses to a
 	// usable URL (a mid-round fallthrough from the head to a later mirror
 	// must not die on egress; direct/off and other non-URL segments skip)
@@ -1001,6 +1462,50 @@ func jailEgressHosts(env []string, agent string, captureEndpoint string) (hosts 
 		_ = grant(proxy, "HTTPS_PROXY", false)
 	}
 	return hosts, privateHosts, ports, nil
+}
+
+// plainHTTPEgressWarns returns the preflight warnings (Q1→B: warn, never
+// refuse) for the round's staged provider base URLs — ANTHROPIC_BASE_URL,
+// OPENAI_BASE_URL, OPENAI_API_BASE in the final staging env — whose
+// scheme is plain http on a non-loopback host the egress derivation
+// granted through the filtered proxy's allow-host channel. ai-jail's
+// filtered proxy is CONNECT-only: an https dial rides CONNECT fine, while
+// a plain-http request to an allowed host is answered 405 by the proxy
+// itself — the issue-405 wall that killed every round before its first
+// model call. A loopback host never warns (loopback targets stage as
+// --forward-port TCP bridges whose method shape does not matter), and
+// membership in hosts/privateHosts already excludes loopback — those
+// targets classify into the forward-port channel, never the host grants.
+// One line per distinct URL value, so the OPENAI_BASE_URL/OPENAI_API_BASE
+// pair a stage keeps in lockstep warns once; the list is empty when
+// nothing offends. Never fatal, never refused here — egress enforcement
+// stays single-sourced in ai-jail; the caller logs the lines at staging
+// time, so each round's staging flow carries its own warning.
+func plainHTTPEgressWarns(env []string, hosts, privateHosts []string) []string {
+	granted := make(map[string]bool, len(hosts)+len(privateHosts))
+	for _, h := range hosts {
+		granted[h] = true
+	}
+	for _, h := range privateHosts {
+		granted[h] = true
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, name := range []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE"} {
+		raw := envLookup(env, name)
+		if raw == "" || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "http" || !granted[u.Hostname()] {
+			continue
+		}
+		out = append(out, fmt.Sprintf(
+			"jailed egress warning: %s stages a plain-http provider URL (%s) on allow-host egress — the ai-jail filtered proxy is CONNECT-only and answers a plain-http dial to an allowed host with 405; stage an https:// URL or a loopback (--forward-port) target instead",
+			name, raw))
+	}
+	return out
 }
 
 // anthropicCredentialStaged reports whether the round env carries an
@@ -1047,25 +1552,52 @@ func roundEnvCarries(env []string, name string) bool {
 // transcript dir before spawn and records any transcript the round's
 // session creates — the file on disk, not anything the round printed — so
 // the conversation id is on record for retry resume within seconds of the
-// session starting, before any ceiling can land.
+// session starting, before any ceiling can land. It carries no
+// resumeSession parameter — every caller-resumed round goes through
+// runJailedKindFolders, whose resumeSession threads the serve wire's
+// session field; this wrapper stays on the fresh-round face its pinned
+// variadic signature serves.
 func runJailedRound(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, agentArgs ...string) (jailResult, error) {
-	return runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, nil, agentArgs...)
+	return runJailedRoundFolders(ctx, env, role, agent, worktreePath, prompt, nil, nil, "", "", agentArgs...)
 }
 
 // runJailedRoundFolders is runJailedRound with the run's granted host
 // folders (AgentRunInput.Folders); nil mounts nothing (see
-// runJailedKindFolders for the split).
-func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, agentArgs ...string) (jailResult, error) {
+// runJailedKindFolders for the split). extraArgs are per-round argv flags
+// appended behind the headless set when the resolved CLI is hands — the
+// slim planner's pinned `--skip-tool-check` contract is the one consumer —
+// and dropped for every other CLI, whose argv carries no such flags (see
+// AgentRunInput.ExtraArgs). nil keeps the argv byte-identical.
+// resumeSession threads a wire-level session resume for hands serve rounds
+// (runHandsServeRound sends it in the request's session field — the argv
+// channel agentResumeArgs composed carries nothing there); every other CLI
+// ignores it, and "" keeps the round fresh.
+func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, agent, worktreePath, prompt string, folders []string, extraArgs []string, roundTag, resumeSession string, agentArgs ...string) (jailResult, error) {
 	// Reviewer rounds dial the config's own reviewer chain when one is
 	// configured (see reviewerEnv); dev rounds dial the dev section's (see
-	// devEnv); every other role keeps the serving provider's environment
-	// untouched. Both applied before anything reads the round env — pi's
-	// provider staging included.
+	// devEnv); planner rounds dial the slim.planner chain (see plannerEnv);
+	// every other role keeps the serving provider's environment untouched.
+	// All applied before anything reads the round env — pi's provider
+	// staging included.
 	env = reviewerEnv(env, role)
 	env = devEnv(env, role)
+	env = plannerEnv(env, role)
 	// The wire-level thinking knob resolves per role into the round env
 	// (see wireThinkingEnv), before any staging reads it.
 	env = wireThinkingEnv(env, role)
+	// The context window is final here — role overrides have landed — so
+	// clamp it to the serving model's advertised max_model_len before any
+	// staging or the window preflight reads it (see
+	// clampWindowToServedModel): a round must never stage a window the
+	// assigned model will reject. Test binaries skip the clamp: its probe
+	// dials the round env's endpoint, and a test env's endpoint
+	// (jailedPiRoundEnv's https://pi.example among them) cannot answer, so
+	// the bounded dial would stretch the launch path past the timing the
+	// jailed-round pins choreograph. The clamp itself stays pinned by the
+	// direct calls in modelwindow_test.go.
+	if !testing.Testing() {
+		env = clampWindowToServedModel(ctx, env)
+	}
 	// The CLI resolve is hoisted above the metrics staging: the staging
 	// selector dispatches on the resolved binary (claude/codex stage the
 	// agent-native OTLP path when metrics is on and the binary is new
@@ -1096,10 +1628,12 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// pi-served implementing rounds carry a small-model edit-discipline
 	// guardrail (self-hosted models otherwise retry failing edits without
 	// re-reading; wa-termo 2026-09-29). Gated to pi and the edit-carrying
-	// roles — reviewer rounds do not edit — so every flagship prompt stays
-	// byte-identical. Appended per invocation, so a provider-failover retry
-	// (which re-enters with the original prompt) is not double-prefixed.
-	if selected == "pi" && !reviewRole(role) {
+	// roles — reviewer rounds do not edit, and the slim planner stage is
+	// pure generation (its deliverable is the plan prose) — so every
+	// flagship prompt stays byte-identical. Appended per invocation, so a
+	// provider-failover retry (which re-enters with the original prompt)
+	// is not double-prefixed.
+	if selected == "pi" && role != RolePlanner && !reviewRole(role) {
 		prompt += piEditGuardrail
 	}
 	// Round-start window preflight (see windowPreflight): the prompt is
@@ -1121,6 +1655,14 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	hosts, privateHosts, ports, egressErr := jailEgressHosts(env, selected, captureEndpoint)
 	if egressErr != nil {
 		return jailResult{}, egressErr
+	}
+	// Q1→B's staging warn: a plain-http provider URL granted through the
+	// filtered proxy is a round doomed by its own egress (the proxy answers
+	// plain-http dials 405 before any provider code runs) — warned once per
+	// offending URL at staging time, never fatal, so the operator sees the
+	// wall before the round dies on it.
+	for _, w := range plainHTTPEgressWarns(env, hosts, privateHosts) {
+		activityLogger(ctx).Warn(w)
 	}
 	lim := agentLimiter()
 	hbDone := make(chan struct{})
@@ -1146,6 +1688,16 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	case <-ctx.Done():
 		agentWaiters.Add(-1)
 		return jailResult{}, fmt.Errorf("agent slot: %w", ctx.Err())
+	}
+	// hands rounds divert here, off the process path: the round runs on a
+	// per-worktree hands serve daemon (D1, detach-default) — the activity
+	// ensures the daemon, sends start, attaches, and rides event frames to
+	// the terminal, so a worker restart detaches instead of killing (see
+	// runHandsServeRound). Everything below composes and waits on a round
+	// process, which hands no longer has; the daemon's own jail carries
+	// the grants (handsServeGrants).
+	if selected == "hands" {
+		return runHandsServeRound(ctx, env, role, worktreePath, prompt, folders, extraArgs, agentArgs, roundTag, resumeSession, captureEndpoint)
 	}
 	// --no-save-config keeps ai-jail 2.x from persisting the composed grants
 	// into a .ai-jail spec: daedalus supplies every grant on this argv each
@@ -1254,6 +1806,55 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			return jailResult{}, err
 		}
 		args = append(args, mounts...)
+		// The mounted codex config's own MCP servers (ai-memory on this
+		// host) ride loopback URLs the sandbox cannot reach — ai-jail
+		// denies loopback egress, and jailEgressHosts derives grants only
+		// from the staged provider/proxy/metrics URLs. Forward exactly the
+		// loopback ports the worker resolved at start (codexMCPPortsFromEnv
+		// — runWorker read the config once through CodexMCPPorts and
+		// exported the set as DAEDALUS_CODEX_MCP_PORTS), never a hardcoded
+		// or ambient one: the MCP transport stays codex's own configured
+		// dependency, and a failure of it classifies as the integration
+		// face (ErrAgentIntegration below), never as provider exhaustion.
+		// The indirection is the trust boundary: the config file is mounted
+		// read-write (codexJailMounts), so a fresh read here would let one
+		// compromised round arm its own host-loopback forwards for every
+		// later round — durably, the file outliving the run — by writing a
+		// single [mcp_servers.*] url line into it; the env travels worker →
+		// round and never back, so the set a round launches with is fixed
+		// by the worker's start-time resolution. Absent means no forwards,
+		// and a malformed value fails the round — never a silent
+		// half-policy. Already-forwarded ports (a staged URL on the same
+		// listener) are skipped — one grant per port.
+		mcpPorts, err := codexMCPPortsFromEnv()
+		if err != nil {
+			return jailResult{}, err
+		}
+		for _, p := range mcpPorts {
+			if !slices.Contains(ports, p) {
+				args = append(args, "--forward-port", strconv.Itoa(p))
+			}
+		}
+	}
+	// pi's preset bridge is gone by default: ai-jail 3.x defaults
+	// agent-state mounting off (--agent-state/--no-agent-state, help text
+	// "fresh known-harness profiles: off until approved"), so the launcher
+	// dies at execve — inside the jail it cannot read the path below, and
+	// pi's own code never runs (arete-litestream-secret 2026-11-26, runs
+	// 01a21987/01a21ac0 on ai-jail 3.4.0: "cannot open
+	// /home/hugo/.local/bin/../../.pi/agent/install/current-version: No
+	// such file", both rounds failed ~60ms in). Map the whole ~/.pi tree
+	// in read-write before launch (piJailMounts — the per-agent mount
+	// workaround every other jailed agent already carries; pi was the last
+	// one trusting the preset). A resolution failure carries
+	// ErrAgentIntegration: a broken local integration, never provider
+	// exhaustion.
+	if selected == "pi" {
+		mounts, err := piJailMounts()
+		if err != nil {
+			return jailResult{}, err
+		}
+		args = append(args, mounts...)
 	}
 	// Same for opencode: its session database (and auth.json) lives under
 	// the data home (opencodeJailMounts), and an operator-set
@@ -1267,18 +1868,18 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		}
 		args = append(args, mounts...)
 	}
-	// Same for hands: ai-jail's agent-state dirs bridge ~/.claude and ~/.pi,
-	// not ~/.config/hands — and the provider config the child reads must be
-	// the staged per-worktree one, never an ambient host config. The scratch
-	// dir (stageHandsProvider writes into it below) mounts read-write onto
-	// the real path, so the child reads the staged provider and its session
-	// store lands back in the scratch — per-worktree resume state that
-	// survives a worker restart and stays out of git (see handsJailMounts).
-	// hands carries the generic vouched-env riders like every agent; unlike
-	// every other agent no builder --env beyond them exists — its whole
-	// provider bridge is the staged file.
-	if selected == "hands" {
-		mounts, err := handsJailMounts(worktreePath)
+	// The jailed ai-memory option (config ai_memory, exported as the
+	// resolved state dir): mounted for every agent when armed — memory is
+	// an agent-agnostic capability of the shared launcher, not an agent
+	// branch, and this block is the one place every supported CLI's jail
+	// argv passes through. aiMemoryJailMounts maps the installed
+	// ai-memory command and its state dir; the command interface is the
+	// only supported transport (never the MCP HTTP server, never a
+	// forwarded port for it), and a resolution failure fails the round
+	// before launch with the path named, never a silently memory-less
+	// round. Off, the env var is absent and the args stay byte-identical.
+	if stateDir := os.Getenv(config.AIMemoryStateEnv); stateDir != "" {
+		mounts, err := aiMemoryJailMounts(stateDir)
 		if err != nil {
 			return jailResult{}, err
 		}
@@ -1306,19 +1907,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			env = setEnvVar(env, "OPENCODE_CONFIG", cfgPath)
 			args = append(args, "--env", "OPENCODE_CONFIG")
 			opencodeModelArgs = modelArgs
-		}
-	}
-	// hands reads no provider env var at all — no flag, no env channel
-	// (probe-verified against the installed binary): its whole provider
-	// bridge is the staged config file, which handsJailMounts maps in above.
-	// Staged from the round env as the failover/metrics steps at the top of
-	// this function resolved it (a relay-on round stages the relay's URL —
-	// pure staging, no relay change). A half-specified section fails the
-	// round here, before launch (the stagePiProvider posture). No argv
-	// contribution — the file is the whole bridge.
-	if selected == "hands" {
-		if err := stageHandsProvider(env, worktreePath); err != nil {
-			return jailResult{}, err
 		}
 	}
 	// The bug-file mirror (bug_filing.mirror), mounted read-write into the
@@ -1406,7 +1994,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// 2026-09-26), so a pi round served by the openai section needs the
 	// section bridged into pi's own provider config: stagePiProvider stages
 	// a round-unique entry into the host's ~/.pi/agent/models.json
-	// (rw-mounted by the jail's pi preset) and returns the --model flag
+	// (rw-mounted via piJailMounts) and returns the --model flag
 	// selecting it, so a concurrent round — another worker on this host, or
 	// another run in this worker — stages and reads its own entry, never
 	// this one's (the 2026-10-10 wa-termo/bb-eloparse cross-read). The
@@ -1498,22 +2086,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		}
 	}
 	args = append(args, headless...)
-	// The slim sampler knobs stage as repeatable `--sampler k=v` flags on
-	// the fresh `hands round` shape — the subcommand the flags belong to
-	// (ruling D1's transport) — rendered by slimSamplerFlags from the
-	// resolved set the worker installed: the slim defaults under the
-	// config's own per-knob overrides, armed by slim.enabled alone. A
-	// non-slim worker installs nothing and the argv stays byte-identical,
-	// as it does for every non-hands agent. A resumed round is the
-	// precomposed `hands resume` argv (agentResumeArgs), whose flag surface
-	// is not the receiver this contract was verified against — the flags
-	// skip it, so a resumed round keeps the serving defaults where the
-	// fresh shape overrides them. ponytail: `hands resume`'s --sampler
-	// tolerance is unpinned; extend the staging to resumed rounds once that
-	// surface is verified, not before.
-	if selected == "hands" && len(agentArgs) == 0 {
-		args = append(args, slimSamplerFlags()...)
-	}
 	// codex reads no provider env var natively, so an openai-served codex
 	// round is bridged per invocation: stageCodexProvider returns the -c
 	// overrides selecting the staged provider and -m the model, layered
@@ -1622,39 +2194,60 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// the new one (claude: its transcript dir; pi: its per-worktree session
 	// dir; codex: its rollout tree, arbitrated per worktree by the
 	// recorded cwd; opencode: its session database, listed by shelling out
-	// — aider creates nothing the watcher would find, so the claude
-	// snapshot stays harmless for it). If the source cannot be read,
-	// tracking stays off for the round (known stays nil) rather than risk
-	// recording an old session. The capture itself is the session state on
-	// disk — not anything the round printed: pi's json output carries
-	// the session id from its first line, but nothing a jailed round
-	// prints may decide anything (see the ErrAgentKilled wrap note below).
+	// — aider creates nothing the watcher would find, and hands's id rides
+	// its own stdout stream, so neither has a face to snapshot). The
+	// snapshot is taken for every round now, chained or one-shot: the
+	// round's ownership claim (claimRound) needs the same session-face
+	// scan the resume tracking needs, and the one-shot's empty role only
+	// keeps the per-role resume record out (the record funcs gate on the
+	// role), never the claim.
+	//
+	// The attribution preflight: a transcript-writing agent whose session
+	// face cannot be read cannot guarantee its round a session id — and
+	// with no bounded transcript window either, the freshness faces could
+	// only ever misattribute — so the round is refused before launch
+	// (ErrAgentUnattributed). opencode is exempt by construction: it keeps
+	// no stat-able transcript at all, so there is no source a failed list
+	// could leave unattributed — its faces degrade to the status line (or
+	// the run-keyed capture) instead.
 	var known map[string]bool
 	idsFn, recordFn, watchFn := transcriptIDs, recordNewTranscript, watchTranscripts
-	// hands has no transcript face for the watchers: its session id rides
-	// its own stdout stream (the started event), recorded straight from the
-	// captured output after the wait below — no snapshot, no watcher.
-	if role != "" && selected != "hands" {
-		switch selected {
-		case "pi":
-			idsFn, recordFn, watchFn = piTranscriptIDs, recordNewPiTranscript, watchPiTranscripts
-		case "opencode":
-			idsFn, recordFn, watchFn = opencodeTranscriptIDs, recordNewOpencodeTranscript, watchOpencodeTranscripts
-		case "codex":
-			idsFn, recordFn, watchFn = codexTranscriptIDs, recordNewCodexTranscript, watchCodexTranscripts
+	switch selected {
+	case "pi":
+		idsFn, recordFn, watchFn = piTranscriptIDs, recordNewPiTranscript, watchPiTranscripts
+	case "opencode":
+		idsFn, recordFn, watchFn = opencodeTranscriptIDs, recordNewOpencodeTranscript, watchOpencodeTranscripts
+	case "codex":
+		idsFn, recordFn, watchFn = codexTranscriptIDs, recordNewCodexTranscript, watchCodexTranscripts
+	case "hands", "aider":
+		idsFn, recordFn, watchFn = nil, nil, nil
+	}
+	if idsFn != nil {
+		ids, ok := idsFn(worktreePath)
+		if !ok && selected != "opencode" {
+			return jailResult{}, fmt.Errorf("%w: %s round refused before launch: %s keeps session state this worktree's freshness faces read, and it could not be snapshotted — no session id can be guaranteed and the transcript window would be unbounded; fix the agent state dir's readability or pick another agent",
+				ErrAgentUnattributed, selected, selected)
 		}
-		if ids, ok := idsFn(worktreePath); ok {
+		if ok {
 			known = ids
 		}
 	}
+	// The ownership claim rides the snapshot: the round's unique id, run,
+	// agent, role, and launch instant, persisted before spawn so every
+	// freshness face can attribute the round's transcript (see
+	// RoundAttribution). The capture itself is the session state on disk —
+	// not anything the round printed: pi's json output carries the session
+	// id from its first line, but nothing a jailed round prints may decide
+	// anything (see the ErrAgentKilled wrap note below).
+	claimRound(ctx, worktreePath, selected, role, "")
 	var stdout, stderr bytes.Buffer
 	// pi rounds tee their stream through the loop watcher: the buffer keeps
 	// its collection role, and the watcher reads the same bytes as they
 	// flow — pi's json stream carries every tool call — killing the round
 	// once toolLoopThreshold consecutive calls are identical (the
 	// degenerate livelock: every call succeeds, so nothing but the budget
-	// would ever end it; see ErrAgentLoop). Other agents have no structured
-	// tool-call face here and run unwrapped.
+	// would ever end it; see ErrAgentLoop). Other agents have no
+	// structured stream face here and run unwrapped.
 	var loopWatch *piToolLoopWatcher
 	if selected == "pi" {
 		loopWatch = &piToolLoopWatcher{kill: func() { killGroup(cmd) }}
@@ -1697,16 +2290,6 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		recordFn(ctx, known, worktreePath, role)
 	}
 	res := jailResult{Stdout: stdout.String(), Stderr: stderr.String()}
-	// hands's session id is recorded from the round's own stream before any
-	// classification return: the started event is minted before the first
-	// model turn, so even a round killed at its first provider failure
-	// leaves a resumable session behind — exactly the death a fix-round
-	// resume recovers from.
-	if selected == "hands" && role != "" {
-		if id, ok := handsSessionID(res.Stdout); ok {
-			recordSession(ctx, worktreePath, role, id)
-		}
-	}
 	// Task-log round-exit block: the full output, captured before
 	// classification — killed and exhausted rounds included,
 	// whose output the callers otherwise discard.
@@ -1726,21 +2309,12 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// worktree survives until the rescue decision: only the cleanup that
 	// runs after the workflow ends touches it. A signaled death below
 	// still outranks this report, exactly as it outranks the text markers.
-	apiErr := agentAPIError(selected, res.Stdout)
-	// hands's stuck class is a face of its own, parsed beside the api-error
-	// report but never folded into it: the routing ruling (park to the
-	// preserved branch, no re-run, no failover) needs the face unmixed, so
-	// it must not inherit ErrAPIExhausted's failover-and-heartbeat rescue —
-	// the workflow parks on the bare sentinel instead. hands's protocol is
-	// the only one carrying a class field, so only its stream is scanned —
-	// another agent's stdout can never mint this face by printing the event
-	// shape.
-	stuck := ""
-	noDelivery := ""
-	if selected == "hands" {
-		stuck = handsStuck(res.Stdout)
-		noDelivery = handsNoDelivery(res.Stdout)
-	}
+	// The report carries its taxonomy kind: the exhaustion face keeps the
+	// rescue above untouched, the generation-artifact face keeps the same
+	// in-activity failover — minus the dry-hold, which its kind is exempt
+	// from (the provider is not dry; runJailedKindFolders) — and hands the
+	// workflow a short-timer re-run instead of the hourly crawl.
+	apiErr, apiErrKind := agentAPIError(selected, res.Stdout)
 	if err != nil && !isWaitDelay(err) {
 		// The loop watcher's own kill lands here as a signal death (it
 		// SIGKILLs the group from the stream), so this check outranks the
@@ -1764,63 +2338,31 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			// the workflow-side classification.
 			return res, fmt.Errorf("%w: %w", ErrAgentKilled, err)
 		}
-		if stuck != "" {
-			// Checked here — under the signal death, over the api-error
-			// report — for the same reasons as everything above it: the
-			// wait-status-derived death outranks any stream report, and
-			// the two classes cannot coexist (one terminal failed event
-			// per stream, one class per event). The wrap names the class
-			// and the harness's reason (handsStuck's composite is never
-			// empty on a match, so an event without a reason still lands
-			// here, not on the generic path), and deliberately carries no
-			// other output — classification rides the structured event,
-			// never text the round printed.
-			return res, fmt.Errorf("%w: %s round died on a stuck kill: %s",
-				ErrAgentStuck, selected, stuck)
-		}
-		if noDelivery != "" {
-			// Checked symmetric with the stuck kill, and for the same
-			// reasons: the wait-status-derived death outranks the stream
-			// report, and the classes cannot coexist (one terminal failed
-			// event per stream, one class per event). The wrap names the
-			// class and the harness's reason (handsNoDelivery's composite
-			// is never empty on a match) and — like the stuck wrap —
-			// carries no raw round output: classification rides the
-			// structured event. It wraps no ErrAPIExhausted: the provider
-			// was healthy by definition here (every turn completed with
-			// tokens flowing — hands killed the round on its deliver
-			// contract, not the wire), so the exhaustion rescue would only
-			// re-run the kill whose byte-identical regeneration is the
-			// proven failure mode. The stranded prose does ride, as the
-			// salvage envelope (NoDeliveryCapturedText), so the slim
-			// planner seat can hand the killed round's plan text to the
-			// parse round instead of losing it; the envelope is omitted
-			// when the capture is empty or already carries a marker — a
-			// capture that could collide with the envelope degrades to
-			// unsalvageable, never to a mis-sliced plan.
-			noDelErr := fmt.Errorf("%w: %s round died on a no-delivery kill: %s",
-				ErrAgentNoDelivery, selected, noDelivery)
-			if captured := handsTextEvents(res.Stdout); captured != "" &&
-				!strings.Contains(captured, noDeliveryCaptureBegin) &&
-				!strings.Contains(captured, noDeliveryCaptureEnd) {
-				noDelErr = fmt.Errorf("%w\n%s\n%s\n%s", noDelErr,
-					noDeliveryCaptureBegin, captured, noDeliveryCaptureEnd)
-			}
-			return res, noDelErr
-		}
 		if apiErr != "" {
-			return res, fmt.Errorf("%w: %s round died on an api error: %s", ErrAPIExhausted, selected, apiErr)
+			return res, apiReportError(apiErrKind, selected, apiErr)
 		}
 		out := res.Stdout + res.Stderr
-		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
-			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, out)
+		// A round that died on its local integration ends on the
+		// integration's own face — the same final-line rule the clean-exit
+		// classification below holds — so the failure carries the
+		// integration kind instead of falling into the exhaustion text
+		// scan: an MCP transport or hook death is not a provider event, and
+		// the structured reports above never speak for one. Mid-output
+		// integration noise beside a provider death stays exhaustion, the
+		// recorded provider shape (the final line names the provider, not
+		// the integration).
+		if last := finalOutputLine(out); last != "" && matchesAny(last, integrationFailureMarkers) {
+			return res, apiIntegrationError(selected, out)
 		}
-		return res, fmt.Errorf("ai-jail agent run: %w: %s", err, out)
+		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
+			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, redactSecrets(failureTail(out)))
+		}
+		return res, fmt.Errorf("ai-jail agent run: %w: %s", err, redactSecrets(failureTail(out)))
 	}
 	// A clean exit can still carry a structured api_error report (pi folds
 	// provider failures and exits 0) — same rescue routing as above.
 	if apiErr != "" {
-		return res, fmt.Errorf("%w: %s round died on an api error: %s", ErrAPIExhausted, selected, apiErr)
+		return res, apiReportError(apiErrKind, selected, apiErr)
 	}
 	// Exit-0 plain-text faces (aider, opencode, codex): their API failures
 	// surface only as litellm/connection error text in otherwise-successful
@@ -1830,15 +2372,32 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// this check's. The structured faces never reach this branch
 	// (agentAPIError handled them above), which is what keeps the
 	// forgeable match off claude and pi.
-	// ponytail: this match IS forgeable — chat text an agent printed can
-	// park a healthy run in the heartbeat; accepted because the markers
-	// are litellm-internal shapes an agent has no honest reason to print,
-	// and the cost is bounded (failover, heartbeat, park), never silent
-	// wrong work.
+	// The match reads the final non-empty output line only
+	// (finalOutputLine): whole-output matching classified the 2026-11-15
+	// codex round as "agent api exhausted or unavailable" on the strength
+	// of its mid-stream rmcp MCP noise — a round that had completed its
+	// work — and an agent-authored diff or review prose quoting a marker
+	// line is the same forge in miniature. A provider error does end its
+	// output (the litellm faces are exit-time prints), so genuine
+	// exhaustion survives the narrowing unchanged. The integration markers
+	// are checked on the same line and outrank the exhaustion ones: a
+	// round that ends on its MCP transport death is the integration face,
+	// never the provider's.
+	// ponytail: this match IS forgeable — a round whose last printed line
+	// quotes a marker can still be mislabeled; accepted because the
+	// markers are litellm/rmcp-internal shapes an agent has no honest
+	// reason to end on, and the cost is bounded (failover, heartbeat,
+	// park), never silent wrong work.
 	if selected == "aider" || selected == "opencode" || selected == "codex" {
-		if out := res.Stdout + res.Stderr; matchesAny(out, apiErrorTextMarkers) {
-			return res, fmt.Errorf("%w: %s round reported an api error and exited clean: %s",
-				ErrAPIExhausted, selected, out)
+		if last := finalOutputLine(res.Stdout + res.Stderr); last != "" {
+			out := res.Stdout + res.Stderr
+			if matchesAny(last, integrationFailureMarkers) {
+				return res, apiIntegrationError(selected, out)
+			}
+			if matchesAny(last, apiErrorTextMarkers) {
+				return res, fmt.Errorf("%w: %s round reported an api error and exited clean: %s",
+					ErrAPIExhausted, selected, redactSecrets(failureTail(out)))
+			}
 		}
 	}
 	return res, nil
@@ -2115,6 +2674,29 @@ var apiErrorTextMarkers = []string{
 	"api connection error",
 }
 
+// integrationFailureMarkers are the plain-text faces of a jailed round's
+// local-integration failure — the MCP transport shapes an agent prints
+// when a configured local integration cannot be reached or its channel
+// dies (the 2026-11-15 codex run's rmcp face: "http request failed" /
+// "Transport channel closed" against its loopback MCP endpoint). They are
+// matched on the final non-empty output line only (finalOutputLine),
+// never across a whole stream: mid-output integration noise beside
+// completed work is the recorded healthy shape — codex reports the
+// transport failure and finishes the round anyway — and an agent's own
+// diff or review prose quoting a marker line must not mint a failure. A
+// matched line classifies the round as ErrAgentIntegration, never as
+// provider exhaustion. Deliberately absent: connection-refused and bare
+// "http request failed" family shapes that a provider dial or a webfetch
+// could print with equal honesty — a provider connection failure is the
+// exhaustion markers' face (checked beside these, and the two sets are
+// disjoint on purpose), and a webfetch death is a round failure, not an
+// integration verdict. ponytail: the set is the two transport shapes the
+// failed run recorded; a live round's own vocabulary grows it.
+var integrationFailureMarkers = []string{
+	"rmcp",
+	"transport channel closed",
+}
+
 // errAgentStart marks a jailed round whose agent process never launched —
 // ai-jail itself failed to spawn. It says nothing about any conversation,
 // so the session-resume fallback must not treat it as a dead session.
@@ -2128,6 +2710,246 @@ var errAgentStart = errors.New("ai-jail agent start failed")
 // API is still exhausted past that. Either way the work is preserved on
 // the aborted/ branch and the run is resumable via `daedalus continue`.
 var ErrAPIExhausted = errors.New("agent api exhausted or unavailable")
+
+// APIErrorKind is the taxonomy kind of an agent API failure — the typed
+// classification that rides an activity error across the activity→workflow
+// boundary (typedAPIError attaches it as application-error detail data,
+// the one field that survives that boundary as data rather than text) and
+// that the workflow's backoff dispatches on. Provider transients are not a
+// kind of their own: the transientProviderReason rider reclassifies them
+// at the same boundary as before, into the exhaustion face.
+type APIErrorKind int
+
+const (
+	// APIExhausted marks provider 429/dry (and, from the relay pool's
+	// landing onward, a full-pool-dry relay failure): the workflow's
+	// hourly five-heartbeat backoff, unchanged from the pre-kind
+	// behavior.
+	APIExhausted APIErrorKind = iota + 1
+	// APIGenerationArtifact marks a retriable model-output artifact — a
+	// terminal hands failed event carrying class "retriable" whose reason
+	// is the model's own turn coming back broken (the incomplete_tool_call
+	// family, generationArtifactReason). The work is good, the generation
+	// was not: the workflow re-runs the round on a short timer, capped,
+	// then parks — never the hourly crawl.
+	APIGenerationArtifact
+	// APIPoolConfig marks a pool configuration failure — a relay no-match
+	// for the requested model, or a pinned/assigned pool entry deleted or
+	// disabled-and-failing: non-retriable config error, the workflow parks
+	// fast with the model and pool state named. Nothing in this package
+	// mints it yet — the relay's loud 4xx that carries it lands with the
+	// relay core; the kind and the workflow's handling exist first so the
+	// taxonomy is complete at the boundary.
+	APIPoolConfig
+	// APIIntegrationSetup marks a local-integration failure — an MCP
+	// server connection or transport, a hook transport, or the jailed
+	// ai-memory command unavailable: the agent's own configuration reached
+	// for a local integration and the sandbox or the host could not serve
+	// it. Nothing about the provider is wrong, so it is minted as its own
+	// face (apiIntegrationError) with no ErrAPIExhausted membership — no
+	// failover, no dry-hold, no quota heartbeat (the 2026-11-15 codex run
+	// mislabeled exactly this as "agent api exhausted or unavailable" and
+	// would have benched a healthy provider for it) — and the workflow
+	// parks with the captured diagnostics.
+	APIIntegrationSetup
+	// APIAuthConfig marks a provider authentication/configuration
+	// rejection — the provider refused the request on its credentials or
+	// endpoint configuration (the recorded HTTP 401 "Missing
+	// Authentication header" that previously reached the workflow as
+	// exhaustion and sent an operator fixing the wrong layer). Nothing
+	// about capacity is wrong: no ErrAPIExhausted membership, so no
+	// in-activity failover, no dry-hold, and no quota heartbeat — the
+	// workflow parks fast with the category, the provider's evidence, and
+	// the next diagnostic action (the wire's credentials/endpoint
+	// configuration). Distinct from quota/rate-limit exhaustion (429),
+	// which keeps the exhaustion face's bounded hourly retry: a 401 is a
+	// configuration refusal, a 429 a capacity state. Detection is
+	// authConfigRejection (agentstream.go), keyed to the status word and
+	// the rejection vocabulary — never ambiguous text.
+	APIAuthConfig
+)
+
+// APIError is the typed face of a classified agent API failure. The msg
+// names its kind — the exhausted face keeps ErrAPIExhausted's exact
+// wording, the artifact face says "generation artifact" and must never say
+// "api exhausted" — and the chain carries the family sentinel where the
+// kind's remediation still starts from it: the in-activity provider
+// failover and the session-resume exclusion read ErrAPIExhausted
+// membership, exactly as they did before kinds existed, and a
+// generation-artifact failure keeps both (the same conversation handed to
+// the other provider may not produce the artifact). A pool-config error
+// wraps nothing — non-retriable config error, no failover, no dry-hold,
+// no heartbeat.
+type APIError struct {
+	Kind  APIErrorKind
+	cause error
+	msg   string
+}
+
+func (e *APIError) Error() string { return e.msg }
+func (e *APIError) Unwrap() error { return e.cause }
+
+// apiReportError renders the structured api-error report agentAPIError
+// extracted from a round's stream, per its taxonomy kind. The exhausted
+// face is ErrAPIExhausted's historical wrap, byte-identical (the payload
+// redacted of credential shapes, which no recorded payload carried —
+// redactSecrets); the artifact face is its own label — truthful about what
+// killed the round, never the exhaustion wording isAPIExhaustion's
+// workflow-side match would claim; the pool-config face is the typed
+// wrapper with no cause (a config error joins no family — no failover, no
+// dry-hold, no heartbeat); the auth/config face is its own typed wrapper,
+// likewise cause-free and likewise fast-parked by the workflow — the
+// provider refused the request's credentials/configuration, and no retry
+// answers a wrong key. Any kind the helper has no truthful face for is
+// refused, not rendered as exhaustion: the wrap names the unknown kind and
+// carries no ErrAPIExhausted membership, so a kind this helper predates
+// degrades to an ordinary bounded round failure instead of silently
+// stamping the hourly face.
+func apiReportError(kind APIErrorKind, agent, apiErr string) error {
+	// The payload is provider-issued text that may quote the request's own
+	// credentials (an echoed bad key, an authorization header) — no
+	// rendered error carries a credential value, so every face redacts
+	// before rendering.
+	apiErr = redactSecrets(apiErr)
+	if kind == APIGenerationArtifact {
+		return &APIError{
+			Kind:  kind,
+			cause: ErrAPIExhausted,
+			msg:   "agent api generation artifact (retriable): " + agent + " round died on an api error: " + apiErr,
+		}
+	}
+	if kind == APIPoolConfig {
+		return &APIError{
+			Kind: kind,
+			msg:  "agent api pool config error (non-retriable): " + agent + " round died on an api error: " + apiErr,
+		}
+	}
+	if kind == APIAuthConfig {
+		return &APIError{
+			Kind: kind,
+			msg: "agent api authentication/configuration rejected (non-retriable): " + agent +
+				" round was refused by the provider (fix the provider credentials/endpoint configuration for this agent — no retry, failover, or quota wait answers a credential refusal): " + apiErr,
+		}
+	}
+	if kind == APIExhausted {
+		return fmt.Errorf("%w: %s round died on an api error: %s", ErrAPIExhausted, agent, apiErr)
+	}
+	return fmt.Errorf("agent api error report (unknown kind %d): %s round died on an api error: %s",
+		kind, agent, apiErr)
+}
+
+// apiIntegrationError renders the integration face (APIIntegrationSetup):
+// the typed wrapper whose chain carries its own sentinel (ErrAgentIntegration)
+// and nothing else — an integration failure joins no provider family (no
+// failover, no dry-hold, no heartbeat), and the sentinel membership is
+// what keeps the fresh-session fallback (brokenResume) from spending its
+// one start re-entering a dead integration — with the agent and the
+// round's captured output named. The output is the diagnostic the
+// workflow's park reason and Temporal failure carry; the task log already
+// holds it verbatim, and the rendered copy is redacted of credential
+// shapes (redactSecrets) — the criterion is that no rendered error carries
+// a credential value, and a captured round output is the one place an
+// agent could have echoed one. The message must never carry
+// ErrAPIExhausted's text — the exhaustion family's workflow-side match is
+// a text match over the error, and this face is not a member.
+func apiIntegrationError(agent, out string) error {
+	return &APIError{
+		Kind:  APIIntegrationSetup,
+		cause: ErrAgentIntegration,
+		msg: fmt.Sprintf("agent local integration failed (not a provider error): %s round lost a local integration (mcp/hook/ai-memory): %s",
+			agent, redactSecrets(out)),
+	}
+}
+
+// secretKeyPattern matches OpenAI-shaped and Anthropic-shaped key literals
+// (sk-…, sk-ant-…, sk-proj-…) — the credential shapes the relay pool's
+// wires carry — case-insensitive, since real key bodies mix case
+// (sk-ant-api03-…), and long enough (12+ body characters) that a
+// diagnostic naming "sk-test" or similar short fixture text survives
+// untouched.
+var secretKeyPattern = regexp.MustCompile(`(?i)\bsk-(?:ant-|proj-)?[a-z0-9_-]{12,}`)
+
+// secretBearerPattern matches a bearer-token authorization value: the
+// scheme word plus the token that follows it. The separator is same-line
+// whitespace only — [ \t], never \s — so a "bearer" at a line's end cannot
+// reach across the newline and mask the next line's first token (redaction
+// never crosses a line boundary).
+var secretBearerPattern = regexp.MustCompile(`(?i)\bbearer[ \t]+[a-z0-9._~+/=-]{8,}`)
+
+// secretHeaderPattern matches a credential-bearing header, variable, or
+// assignment name (x-api-key:, authorization:, api_key=, … — variable-name
+// prefixes like ANTHROPIC_API_KEY included, so an environment dump is
+// covered) through the rest of its line — the shape a rendered environment
+// or request dump quotes. End-of-line reach keeps multi-token values
+// (Authorization: Basic dXNlcjpwYXNzd29yZA==) from leaking past the first
+// token. The separator is same-line whitespace only — [ \t], never \s, on
+// either side of [: =] — so a credential name at a line's end cannot reach
+// across the newline and mask the line that follows (redaction never
+// crosses a line boundary).
+var secretHeaderPattern = regexp.MustCompile(`(?i)([a-z0-9_-]*(?:x-api-key|api-key|api_key|authorization|auth-token|access-token|auth_token|access_token))([ \t]*[:=][ \t]*)\S.*`)
+
+// secretURLUserPattern matches credentials embedded in an endpoint URL's
+// userinfo position (https://key@host — the shape a relay endpoint or
+// webhook URL can carry) — endpoint context renders without embedded
+// credentials.
+var secretURLUserPattern = regexp.MustCompile(`(?i)\b(https?://)([^\s/@]+)@`)
+
+// redactSecrets masks credential-shaped substrings — key literals, bearer
+// values, credential-header assignments, userinfo in URLs — replacing the
+// value with a ***REDACTED*** marker while keeping the surrounding
+// diagnostic. The acceptance criterion it serves: no rendered error, park
+// reason, workflow failure, or logging context includes an API key, auth
+// token, or other credential value; endpoint context renders without
+// embedded credentials. Matched on credential shapes, never free text, so
+// the redaction cannot mangle an ordinary diagnostic, and every match is
+// line-bounded (the separators are [ \t], never \s — a match never
+// crosses a newline); applied where a
+// round's provider response or captured output is rendered into an error
+// (apiReportError, apiIntegrationError, the plain-text failure wraps).
+func redactSecrets(s string) string {
+	s = secretKeyPattern.ReplaceAllString(s, "sk-***REDACTED***")
+	s = secretBearerPattern.ReplaceAllString(s, "bearer ***REDACTED***")
+	s = secretHeaderPattern.ReplaceAllString(s, "$1$2***REDACTED***")
+	s = secretURLUserPattern.ReplaceAllString(s, "$1***REDACTED***@")
+	return s
+}
+
+// apiErrorKind reports the taxonomy kind an error carries, false when it
+// is no agent API failure. Kind-bearing errors answer through the typed
+// face; any other ErrAPIExhausted-family error (the text-marker wraps, the
+// both-providers-dry hold, the loop kill) answers exhausted — the family's
+// remediation is theirs.
+func apiErrorKind(err error) (APIErrorKind, bool) {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return ae.Kind, true
+	}
+	if errors.Is(err, ErrAPIExhausted) {
+		return APIExhausted, true
+	}
+	return 0, false
+}
+
+// typedAPIError re-renders an activity error that carries a taxonomy kind
+// as a temporal application error with the kind attached as detail data.
+// Across the activity→workflow boundary a plain error survives only as its
+// message text — every wrap's %w chain is flattened, so a typed Go value
+// on the chain would never reach the workflow — and the detail data is
+// the one typed field that does cross, decoded workflow-side into the
+// same APIErrorKind. The message carries verbatim (every workflow-side
+// text match and park reason reads it unchanged); the error type stays
+// empty so ApplicationError.Error() renders exactly that message. Errors
+// with no kind pass through untouched.
+func typedAPIError(err error) error {
+	if err == nil {
+		return err
+	}
+	kind, ok := apiErrorKind(err)
+	if !ok {
+		return err
+	}
+	return temporal.NewApplicationError(err.Error(), "", kind)
+}
 
 // ErrAgentSlotsBusy marks a jailed round that queued for a concurrency
 // slot past slotWaitTimeout and gave up without launching the agent. The
@@ -2204,14 +3026,51 @@ var ErrAgentStuck = errors.New("jailed agent round stuck")
 // is the live-proven failure mode), not the killed face's continuation
 // reply. The workflow routes it like ErrAgentStuck — park, work preserved
 // on the aborted/ branch, operator restarts via `daedalus continue` —
-// with one exception: the slim planner seat salvages instead of parking,
+// with two exceptions: the slim planner seat salvages instead of parking,
 // feeding the stranded prose (the capture envelope below) to the parse
 // round, because a plan round's deliverable IS the prose and the kill did
-// not damage it. brokenResume excludes it like stuck: a no-delivery kill
+// not damage it; and the reviewer seat likewise — its captured prose rides
+// the verdict parse → repair into a synthetic verdict (fail-open), for the
+// same reason: a review's deliverable is the prose too. brokenResume
+// excludes it like stuck: a no-delivery kill
 // of a resumed round surfaces untouched instead of spending its one fresh
 // start re-entering the same contract kill. The class and reason still
 // reach the task log's round-exit dump and the park reason.
 var ErrAgentNoDelivery = errors.New("jailed agent round delivered nothing")
+
+// ErrAgentDetached marks a hands round whose riding activity stopped
+// without the round ending — a worker restart's context cancel, or the
+// worker's own stop channel. The round runs on under its worktree serve
+// daemon (D1, detach-default): the activity disconnected its socket client
+// and returned this face while the round keeps going, its terminal frame
+// left uncollected. It wraps nothing and inherits no remediation family:
+// the workflow's isAgentDetached branches park (work preserved on the
+// aborted/ branch, operator restarts via `daedalus continue`), never
+// re-run and never fail over — a retry here would drive the conversation
+// while the daemon already drives it, the two-drivers failure class the
+// design exists to prevent. brokenResume excludes it for the same reason:
+// the activity-level fresh-start fallback must never spend a detached
+// round's session on a second concurrent driver.
+var ErrAgentDetached = errors.New("jailed agent round detached to its serve daemon")
+
+// ErrAgentIntegration marks a jailed round that failed because a local
+// integration the agent's own configuration reaches for — an MCP server
+// connection or transport, a hook transport, or the jailed ai-memory
+// command — was unavailable or died at its transport. It is its own face
+// on purpose (the pool-config pattern): the only thing its face wraps is
+// this sentinel, so it joins no provider remediation family — not
+// ErrAPIExhausted's failover and quota heartbeat
+// (the provider was never the failing party; the 2026-11-15 codex run
+// mislabeled exactly this — an rmcp MCP transport dead against the jail's
+// closed loopback — as "agent api exhausted or unavailable" and would have
+// benched a healthy provider and crawled the hourly heartbeat for it), not
+// the killed face's continuation. The captured output rides the wrap, so
+// the park reason and the Temporal failure show what the integration said;
+// the task log carried the same output before classification. The workflow
+// parks (apiBackoff's integration face). The message never carries
+// ErrAPIExhausted's text — the exhaustion family's workflow-side match is
+// a text match, and this face is not a member.
+var ErrAgentIntegration = errors.New("agent local integration failed")
 
 // noDeliveryCaptureBegin and noDeliveryCaptureEnd bracket the stranded
 // round text inside an ErrAgentNoDelivery error's message — the salvage
@@ -2241,6 +3100,56 @@ func NoDeliveryCapturedText(err error) string {
 	}
 	text, _, _ := strings.Cut(rest, noDeliveryCaptureEnd)
 	return strings.TrimSpace(text)
+}
+
+// maxFailureTailBytes caps the rendered failure message: ai-jail prints its
+// multi-KB access-report banner before exec'ing the agent, so the banner
+// dominates the message head and Temporal/UI truncation cuts the exit-time
+// error at the tail before anyone sees it. Carry the tail — the face that
+// names the death — instead, the same final-line rule finalOutputLine
+// (below) already applies to classification.
+const maxFailureTailBytes = 2000
+
+// failureTail returns out unchanged when it fits in maxFailureTailBytes,
+// otherwise the last maxFailureTailBytes bytes advanced to the first
+// newline at or after the cut so the first kept line is whole. The banner
+// head is noise; the tail carries the exit-time error line.
+func failureTail(out string) string {
+	if len(out) <= maxFailureTailBytes {
+		return out
+	}
+	tail := out[len(out)-maxFailureTailBytes:]
+	if i := strings.IndexByte(tail, '\n'); i >= 0 {
+		return tail[i+1:]
+	}
+	return tail
+}
+
+// finalOutputLine returns a round's captured output trimmed to its last
+// non-empty line — the face the exit-0 plain-text classification reads.
+// The clean-exit marker match was whole-output: any marker anywhere in a
+// successful round's stream classified it as a provider failure, and the
+// 2026-11-15 codex run's rmcp MCP noise (mid-stream, beside completed
+// work) landed exactly there — "agent api exhausted or unavailable" on a
+// round that had finished its work. An agent-authored diff or review prose
+// quoting a marker line is the same forge in miniature; only a round that
+// ENDS on its failure face is classified by it — a provider error does end
+// its output (the litellm faces are exit-time prints), so genuine
+// exhaustion survives the narrowing unchanged.
+func finalOutputLine(out string) string {
+	for out != "" {
+		i := strings.LastIndexByte(out, '\n')
+		var line string
+		if i < 0 {
+			line, out = out, ""
+		} else {
+			line, out = out[i+1:], out[:i]
+		}
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // matchesAny reports whether s contains any marker, case-insensitively.

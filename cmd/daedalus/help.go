@@ -18,6 +18,8 @@ WORKFLOW COMMANDS
               flags: none
   list        Display past and current sessions on the task queue
               flags: none
+  status      At-a-glance activity: active runs (queued count broken out) and live workers, or idle
+              flags: -v
   log         Show a session's captured task log (~/.local/state/daedalus/<workflow-id>.log)
               flags: --status -cot -cot-n
   wipe        Erase a session's disk work entirely (worktree, branches, logs)
@@ -44,7 +46,7 @@ GLOBAL FLAGS
   -c, --config <path>   Path to config file (./config.yaml, ./.daedalus/config.yaml, or ~/.config/daedalus/config.yaml);
                         rejected by log and the record-driven daemon commands (worker status, worker restart <worker>|all,
                         dash status, dash stop, dash list)
-  -v, --version         Print version and exit
+  -v, --version         Print version and exit (after "status": verbose detail)
   -h, --help            Show this help message
 
 EXAMPLES
@@ -68,12 +70,13 @@ remains accepted as a hidden compatibility alias.
 
 USAGE
   daedalus [-c config.yaml] dash [start|stop|restart|status|list|foreground]
+  daedalus [-c config.yaml] dash start|restart [--no-auth|--reset-pw]
 
 The daemon hosts two listeners. The relay binds 127.0.0.1:<relay_port>
 (default 7778): the reverse proxy every metrics-enabled worker's provider
 rounds stage their calls onto, where the usage ledger is written. The
 dashboard binds :<port> (default 7777) and serves the browser UI's routes
-(/, /workers, /runs, /runs/<id>, /new, /metrics). The daemon is
+(/, /workers, /runs, /runs/<id>/<run>, /new, /metrics). The daemon is
 host-global — one per machine, its ports read from the config of the start
 (or restart) that launched it — while per-project configs only decide
 whether their workers participate (metrics.enabled).
@@ -81,13 +84,16 @@ whether their workers participate (metrics.enabled).
 ACTIONS
   start         (default) Run the daemon detached: logs append to
                 ~/.local/state/daedalus/metrics.log, the pid lives in
-                ~/.local/state/daedalus/metrics.pid.
+                ~/.local/state/daedalus/metrics.pid. The dash key
+                (password) is prompted for hidden first — see THE DASH
+                KEY below; --no-auth skips the ask.
   stop          Terminate the daemon (SIGTERM) and clear its pid file. The
                 ledger persists in the shared metrics db; only
                 storage_backend: memory (the in-process mode) loses the
                 recorded rows on stop.
   restart       Stop + start with the config the restart is invoked with
-                (the ports re-read from disk).
+                (the ports re-read from disk). The dash key prompt runs
+                on the fresh start; --no-auth skips the ask.
   status        Print the daemon's pid, its two ports, its version, and how
                 fresh its published status file is. Record-driven: works
                 from any directory, no config.
@@ -96,12 +102,51 @@ ACTIONS
                 Record-driven too — the endpoint is the daemon's published
                 relay port, so it works from any directory, no config.
   foreground    Run attached to this terminal — the daemon child's mode, and
-                the way to debug a daemon that will not start.
+                the way to debug a daemon that will not start. The dash key
+                arrives as DAEDALUS_DASH_KEY in the environment (set by a
+                prompting start/restart); without it a password-protected
+                store boots locked — unlock on the Keys screen.
+
+START FLAGS
+  --no-auth     Skip the dash key (password) prompt: a fresh store boots
+                plaintext, a password-protected one boots locked — no
+                key reads, saves, or serving until it is unlocked on the
+                Keys screen (or the daemon restarts prompted).
+  --reset-pw    Replace the dash password: prompt the new password twice
+                (hidden; never the old one), wipe the stored managed
+                keys, and seal the store fresh under the new password.
+                Seats and assignments survive whole; the operator
+                re-enters keys through the dashboard afterward. A store
+                with no db yet is created sealed; a store still wearing
+                a legacy <db>.masterkey/<db>.masterbox sidecar is
+                migrated by this flag (the sidecars are removed).
+                --no-auth and --reset-pw are contradictory and cannot
+                be combined.
 
 LIST FLAGS
   --worker <name>   Only this worker's entries.
   --page <n>        The page to print (default 1; 50 entries per page).
   --json            Emit the page as JSON instead of a table.
+
+THE DASH KEY (PASSWORD)
+The managed keys rest sealed under sha256(password) — the dash password is
+the cipher key itself, no salt, no KDF stretch, no master key, no sidecar
+files. "dash start" and "dash restart" prompt for it hidden (nothing on the
+command line, nothing in shell history): on a fresh store the answer is
+optional — blank boots plaintext, a typed password seals the store; on a
+password-protected store it unlocks (a wrong answer re-asks, a blank
+aborts). Any string is accepted, no policy. The unlock lasts until the
+daemon restarts — one entry per boot. Once a password exists, it gates the
+Keys screen and workers and seats can spend keys only while the daemon runs
+unlocked (--no-auth or a lost prompt means locked, refused loud). Seat
+secrets are plaintext columns: a seat's secret is stored and served raw,
+and a seat may bind no key at all (the Keys screen shows an empty binding
+cell until one is picked). The Keys screen offers setting the password
+whenever none is set and unlocking a locked store. To replace an existing
+password, daedalus dash restart --reset-pw prompts a new one twice,
+wipes the stored managed keys, and seals fresh (seats and assignments
+survive); a store still carrying a legacy <db>.masterkey/<db>.masterbox
+sidecar refuses to boot until that flag is run.
 
 SERVING POSTURE
 The relay binds 127.0.0.1 — its listener is unreachable off-host — while
@@ -112,6 +157,9 @@ Restoring a round's real API key requires the registration's secret token
 key. The dashboard binds all interfaces with no authentication — any LAN
 peer can read every run's data and start runs. That is the accepted
 posture for a local tool on a trusted LAN; do not expose the port further.
+The dash password adds one gate to that posture: the Keys screen's
+credential reads, writes, and key-serving all refuse while the store is
+locked. Runs, workers, and metrics views stay open either way.
 
 Workers with metrics on — the default; only an explicit enabled: false
 opts out — gate their start on the relay (an unreachable daemon fails the
@@ -121,6 +169,8 @@ attributed per round.
 
 EXAMPLES
   $ daedalus dash start
+  $ daedalus dash restart --no-auth
+  $ daedalus dash start --reset-pw
   $ daedalus dash list --worker my-worker --page 2
 `
 
@@ -206,7 +256,7 @@ FLAGS
                           (default: the branch you submitted from; an
                           explicitly named branch is verified to exist at
                           submit) plus the
-                          skip flags (skip_parked on by default) turn that
+                          skip flags (each off by default) turn that
                           refusal into a release onto the fallback branch; a
                           paused dependency is never skipped — the gate waits
                           ("temporal workflow unpause" resumes it). Chains
@@ -222,6 +272,16 @@ FLAGS
                           a raw git error (its preserved branch exists only
                           in its own repo).
                           Fresh runs only — rejected in append mode.
+  -dep-force, --dep-force Release this one chain past a dependency that
+                          already stopped without approval — parked, failed,
+                          timed out, canceled, terminated — whatever the
+                          config's skip flags say (the fallback branch is
+                          resolved even with the dependency section disabled,
+                          since a forced release needs somewhere to land). A
+                          vanished dependency id still refuses — that is a
+                          broken submit, not a state to move past. Requires
+                          -dep/--depends; fresh runs only — rejected in
+                          append mode.
   --skip-preflight        Open the run even when the preflight gate's baseline
                           suite is red: the suite still runs and the red result
                           stays on record (task log + history), but the run
@@ -329,13 +389,57 @@ larger max to list more.
 EXAMPLE
   $ daedalus list 25
 `,
+	"status": `daedalus status — is daedalus doing anything right now?
+
+USAGE
+  daedalus [-c config.yaml] status [-v|--verbose]
+
+One command, a few lines, no side effects, scoped to the resolved config's
+task queue (the queue ` + "`daedalus list`" + ` reports): how many runs are
+active — running now, plus queued at their dependency gate (those using or
+about to use tokens) — with the queued count broken out, and how many
+workers are live on this host. No active runs and no live worker: a single
+"idle" line. Parked, failed, and otherwise closed runs are not active and
+never block it. Plain status is read-only — "daedalus worker status" is
+the roster with the stuck-work recapture side effect.
+
+FLAGS
+  -v, --verbose   The overall picture: the task queue and config path, the
+                  live worker count with per-worker name/state rows, the
+                  active runs by id with their status stamps (queued ones
+                  marked), sleeping runs (starved at the quota heartbeat,
+                  waiting on a slot) as their own listing, and the managed-
+                  key face — live key counts per wire, read from the host
+                  relay's count-only /status (no unlock, no key material;
+                  "no managed keys" when none; the relay being down
+                  degrades that block alone, never the command).
+
+EXAMPLES
+  $ daedalus status
+  runs: 3 active (1 queued)
+  workers: 2 live
+
+  $ daedalus status -v
+  queue: daedalus  config: /home/me/deploy/config.yaml
+  workers: 2 live
+    deploy: running (pid 4124)
+    second: not running
+  runs: 3 active (1 queued)
+    daedalus-42: running
+    daedalus-43: pending (queued)
+    daedalus-44: running
+  sleeping: 1
+    daedalus-41: starved
+  keys: 3 live (anthropic: 3) — relay: 2 workers connected
+`,
 	"log": `daedalus log — show a session's captured task log.
 
 USAGE
   daedalus log <workflow-id>
   daedalus log <workflow-id> --status
   daedalus log <workflow-id> -cot
-  daedalus log <workflow-id> -cot -cot-n <N>
+  daedalus log <workflow-id>[/<run-id>] -cot
+  daedalus log <workflow-id>[/<run-id>] -cot -cot-n <N>
 
 Prints the task log ~/.local/state/daedalus/<workflow-id>.log: one block per jailed
 agent or reviewer round — full stdout and stderr, untruncated — and one per
@@ -345,7 +449,7 @@ byte.) Each block header stamps the temporal run id
 (first 8 characters), so a continued session's runs are distinguishable in
 one file. Files untouched for 7 days are pruned along with the worker logs.
 The plain dump ends with a tail block (--status needs none, it is itself
-the brief; -cot carries a bare timestamp line instead — see below):
+the brief; neither does -cot — it prints the bare CoT only, see below):
 
   === log tail: last log 2026-10-07T18:04:05Z — workflow daedalus-42 — <state> ===
 
@@ -362,69 +466,106 @@ With --status, prints a short maintainer-facing brief instead: which agent
 round is running right now (dev, dev-review, test, test-review, or idle),
 when its transcript was last touched, and a one-line digest of the
 transcript's latest entry — the "looks stuck" check. It is computed from
-the task log and the agent transcripts on disk alone, so it works even
-while the worker or Temporal are down, and it is always scoped to the one
-workflow id given. A missing log prints the same not-started error either way.
-The transcript freshness and digest read claude's transcript dir, pi's
-session dir, and codex's rollout tree (the cwd recorded in each rollout
-file attributes it to this worktree), newest wins — a previous run's
-stale transcripts on one side never shadow the other agent's live
-session. opencode keeps no files: its freshness comes from one "opencode
-session list" call against its session database, printed as the newest
-updated stamp with no digest — the messages stay in the database. Aider keeps
-no addressable session state and shows "no transcripts yet"
-even while running; the task log itself is complete for every agent.
+the task log, the worktree's persisted round-ownership record, and the
+agent transcripts on disk alone, so it works even while the worker or
+Temporal are down, and it is always scoped to the one workflow id given.
+A missing log prints the same not-started error either way. Freshness is
+attributed, never newest-wins: each round claims its ownership before
+launch — its round id, run, agent, role, and start, persisted under
+~/.daedalus/sessions — and while that claim is on record, only the
+round's own material may date or digest the brief: the claimed session's
+transcript (claude's transcript dir, pi's session dir, codex's rollout
+tree), or, until a session id has correlated, the single unclaimed
+transcript written since the round started. A round with no claim, no
+correlated session, and no unambiguous window prints "last update:
+unknown"; a claimed session whose transcript has not landed yet prints
+"no transcripts yet" — with the claims on record, a concurrent run's or
+a previous run's transcript cannot pose as this round's: claimed
+sessions are excluded first, and a hit an uncorrelated same-agent
+sibling could own drops out rather than be guessed at. The documented
+exception is the lost-claim race: the record is one file written
+unsynchronized, so two runs staging same-agent rounds in one worktree
+can lose one claim — the loser's own faces still degrade to "unknown"
+or the status line, but the survivor's guards see no sibling claim to
+exclude and its brief can date and digest the claim-less sibling's
+transcript until the survivor's own transcript lands and the window
+turns ambiguous.
+opencode keeps no transcript files: its freshness comes from one
+"opencode session list" call against its session database, printed as the
+claimed session's updated stamp with no digest — the messages stay in the
+database. Aider keeps no addressable session state and shows
+"last update: unknown" even while running; the task log itself is complete
+for every agent.
 
-With -cot, prints the run's chain-of-thought logs instead of the task
-log: one complete section per jailed round (implementation and review),
-read from Temporal history, never truncated. Every section opens with a
-"=====================================" divider, and its header stamps
-the round's Temporal completion time ("=== round 2: dev-review (claude) @
-2026-10-05 14:32:11 UTC ==="), so consecutive rounds read as separate
-blocks instead of one unbroken blob. Rounds with a native
-thinking channel (claude, pi) show their captured thinking;
-openai-wire rounds whose reasoning arrived inline in the answer show the
-<think>-fenced part when the model fenced it (tagless inline CoT cannot
-be told apart from the answer, so it is not guessed at); rounds with no
-CoT at all (aider, opencode, codex) say so per round. Needs the Temporal
-service up: it dials the resolved config's host, or the default when no
-config is found. Reviewer rounds' native thinking is not in history (the
-reviewer activity discards it at capture), so review sections surface
-only fenced inline CoT. A retry of a round appears as its own section —
-each attempt's CoT is its own.
+With -cot, prints the last chain of thought the API outputted for the
+addressed session instead of the task log: the bare CoT text — no
+header, no section framing, no freshness footer. An execution that has
+produced no CoT at all (a text-less turn, nothing yet) prints nothing
+and exits 0; an in-flight one still in prefill shows the previous CoT,
+per the in-flight state machine below. The argument addresses one
+execution: a bare workflow id resolves its latest execution; <workflow-id>/<run-id>
+pins one exactly — a full temporal run id, or a prefix matching exactly
+one of the id's executions (an ambiguous or unknown prefix fails the
+invocation). Two concurrent executions of one workflow id are legal,
+and every face below is scoped to the addressed execution alone — a
+sibling execution's rounds, captures, and transcripts can advance or
+fill nothing.
 
--cot-n <N> (only with -cot) tails the view to the last N completed
-rounds' sections — whole sections only, never truncated mid-section.
+-cot-n <N> (only with -cot) prints instead the addressed execution's
+last N finished rounds' sections from Temporal history — whole sections
+only, never truncated mid-section, oldest first; no live face and no
+footer. Every section opens with a "====================================="
+divider, and its header stamps the round's Temporal completion time
+("=== round 2: dev-review (claude) @ 2026-10-05 14:32:11 UTC ==="), so
+consecutive rounds read as separate blocks instead of one unbroken
+blob. Rounds with a native thinking channel (claude, pi) show their
+captured thinking; openai-wire rounds whose reasoning arrived inline in
+the answer show the <think>-fenced part when the model fenced it
+(tagless inline CoT cannot be told apart from the answer, so it is not
+guessed at); rounds with no CoT at all (aider, opencode, codex) say so
+per round. Needs the Temporal service up: it dials the resolved
+config's host, or the default when no config is found. Reviewer rounds'
+native thinking is not in history (the reviewer activity discards it at
+capture), so review sections surface only fenced inline CoT. A retry of
+a round appears as its own section — each attempt's CoT is its own.
 Round numbers keep their place in the run's full history, so a tailed
 view can open above round 1. 0 prints no completed sections; a negative
-value is a usage error. A live in-flight section, when one exists, always
-follows regardless of the tail — it is newer than every completed round.
+value is a usage error.
 
-The -cot dump ends at the newest material there is — the live section
-while a round is in flight, else the newest finished section — followed
-by one freshness line: a divider and the task log's last-write stamp
-(the timestamp when the last output material arrived), nothing else. No
-state clause and no final/not-final verdict ride on it; the sections'
-own headers carry their completion stamps, and the plain "daedalus log"
-mode keeps its "=== log tail:" footer naming the last log arrival and
-the run's state — run that mode when a verdict is what is needed.
+The bare -cot face follows one state machine. While a round is in
+flight for the addressed execution, the face is that round's own
+content: the relay serves the ongoing provider call's stream as it
+decodes, so the face advances at token grain mid-call — no waiting for
+the call to land. Until the round's own first material lands, the face
+shows the previous CoT — the run-scoped newest capture, else the
+history fallback — instead of blanking. The content comes from the
+round's own sources, keyed to its persisted ownership claim: the
+round-scoped relay capture (one per completed provider call), else the
+claimed session's transcript — claude's and pi's transcript files render
+continuously as the agent writes them; hands's mirrored stream file (its
+stdout stream's last text or delivery prose, kept in the worktree's
+.daedalus-hands/sessions dir) advances per text event with no relay
+involved; codex, opencode, and aider carry only the per-call capture leg
+and stay on the previous CoT with the relay off until the round
+completes. Attribution is the claim, never a newest-file guess — with
+the claims on record, a transcript that cannot be tied to the round in
+flight (another execution's session in the same worktree, an old run
+with no claim) renders nothing of its own, and the lost-claim race
+described above is the exception here too: in its sole-survivor gap the
+claim-less sibling's transcript can render as the round in flight until
+the survivor's own material lands. A round with neither a usable capture
+nor an attributable transcript yet falls through to the previous CoT,
+scoped to this execution — never another execution's material.
 
-While a round is in flight, a live section follows the completed ones:
-the in-flight round's reasoning and assistant text, read from the agent's
-host-side transcript as the agent writes it — claude's and pi's, newest
-file wins. A round whose CoT the live view cannot follow yet — an agent
-whose host transcript the view does not read (aider, opencode, codex),
-or a claude/pi round with no transcript yet or none with assistant
-output in it — renders the same one agent-agnostic in-flight line
-instead: the round's stage and start, then that its CoT appears when the
-round completes; the line claims nothing about transcripts. Between
-rounds there is no live section — the newest
-transcript then belongs to the just-finished round, already rendered
-above. The live section never truncates, and it does not repeat
-a completed section — outside the brief window right after a round
-spawns, before the in-flight round's own transcript file appears, when
-the just-finished round's transcript is still the newest and can read as
-live.
+Between rounds — no round in flight — the face is the last content the
+API outputted for the execution: the run-scoped newest relay capture,
+else the last round's claimed transcript, else the newest CoT-bearing
+finished round from the addressed execution's Temporal history (the
+daemon-down or aged-out fallback). The captured response renders whole,
+whatever its length; the relay's 1 MiB cap and its inline truncation
+marker bound the captured prompt instead — the request side, which this
+face never renders (it stays reachable through the capture record,
+/capture).
 
 -c/--config is rejected for every log mode: the raw log and --status read
 the file by name alone, no config needed; -cot dials the resolved
@@ -435,6 +576,7 @@ EXAMPLES
   $ daedalus log daedalus-42
   $ daedalus log daedalus-42 --status
   $ daedalus log daedalus-42 -cot
+  $ daedalus log daedalus-42/1a2b3c4d -cot
   $ daedalus log daedalus-42 -cot -cot-n 3
 `,
 	"worker": `daedalus worker — manage the Temporal worker daemon.
@@ -576,10 +718,10 @@ earlier init wrote, so to hold two slices pass both profiles in one call
 
   prompt   The prompt: block — project-wise prompt overrides, a directory
            of replacement prompts resolved and validated at worker startup.
-  slim     The self-hosted-LLM slice for the aider/pi agents: the slim:
-           block, the openai: block, and anthropic's context_tokens and
-           max_output_tokens. The base always keeps agent, thinking, and
-           max_concurrent_agent_runs, so the file stands alone.
+   slim     The self-hosted-LLM slice for the aider/pi agents: the slim:
+            block with slim.planner, slim.parser, and slim.final_review.
+            The base always keeps agent, thinking, and
+            max_concurrent_agent_runs, so the file stands alone.
 
 "daedalus init prompt <dir>" — a second word naming no profile — scaffolds
 the prompt-override directory <dir> instead: every prompt's current
@@ -627,18 +769,17 @@ CONFIGURATION REFERENCE
                         Jailed-agent rounds this worker runs at once; further
                         rounds queue (default 2; slim.enabled: true forces 1)
   slim                  Slim mode section for small self-hosted models
-                        (aider/pi): enabled: true gives one jailed-agent
-                        round at a time (no two provider requests in
-                        flight) and aider's weak/editor models pinned to
-                        AIDER_MODEL under DAEDALUS_SLIM; parser_model, when
-                        set, starts the worker's loopback tool-call relay,
-                        which lifts text-encoded tool calls into the native
-                        wire pi executes (the parser model is resolved
-                        against the openai-channel upstream — the provider
-                        section's url when its type is openai, else
-                        openai.url); the per-model
-                        limits stay operator-side — see config-example.yaml
-                        for the per-agent prerequisites
+                         (aider/pi): enabled: true gives one jailed-agent
+                         round at a time (no two provider requests in
+                         flight) and aider's weak/editor models pinned to
+                         AIDER_MODEL under DAEDALUS_SLIM; slim.parser, when
+                         set, starts the worker's loopback tool-call relay,
+                         which lifts text-encoded tool calls into the native
+                         wire pi executes (the parser model is resolved
+                         against slim.parser.url falling back to the
+                         provider's serving url); the per-model
+                         limits stay operator-side — see config-example.yaml
+                         for the per-agent prerequisites
   mid                   Mid-tier mode for capable remote models on the
                         deployment's own provider channel (either wire):
                         requires verdict_repair (marker-less review
@@ -657,6 +798,15 @@ CONFIGURATION REFERENCE
                         "<task_queue>-test" queue, schedulable only by its
                         own workers — flip it and upgrade this
                         deployment's daemons in the same pass.
+  priority              This deployment's consumer priority in the host's
+                        managed key pool (only consulted when a serving
+                        section sets managed_key): 1 highest, 3 the
+                        default; out of range fails the load. It orders
+                        the waits — a saturated key's hold queue and the
+                        revival that wakes provider-starved runs as a
+                        dried key comes back — never the routing: a
+                        lower priority waits longer at the same key, it
+                        is not served by a different one.
   metrics               Host metrics participation: on unless the config
                         opts out (enabled: false). The worker's start is
                         gated on the host metrics daemon ("daedalus
@@ -667,7 +817,13 @@ CONFIGURATION REFERENCE
                         auth); relay_port (default 7778) the loopback
                         relay. The daemon is host-global — one per
                         machine, its ports taken from the config it was
-                        started with
+                        started with. The managed key pool (managed_key)
+                        lives here: its enrolled keys rest encrypted in
+                        the shared metrics database under a master
+                        keyfile beside it — the db file alone reads as
+                        noise, but a backup of the pair (db + keyfile)
+                        contains live key material — treat it like the
+                        keys themselves
   bug_filing            Out-of-scope-bug filing toggle. Off by default (the
                         section absent, or enabled: false): no bug files are
                         written and out-of-scope bugs surface in round
@@ -693,16 +849,21 @@ CONFIGURATION REFERENCE
                         configured, a colon in dir (it is composed into the
                         jail's mount spec). Any other bytes render verbatim
                         into the round prompts
-  test_output           Suite-output dump toggle. Off by default (the
-                        section absent, or enabled: false): nothing is
-                        written beyond today's task log. When enabled, the
-                        native test suite execution each round writes its
-                        complete combined output to
+  test_output           Suite-output dump shape. Dumping is unconditional:
+                        the native test suite execution each round writes
+                        its complete combined output to
                         <test_output.dir>/<timestamp>.log in the run's
                         worktree and the run's tester, reviewer, and result
                         report are told the path — the fix loop can then
                         read the full record inside its sandbox instead of
-                        a transport-bounded tail. The dir is kept out of
+                        a transport-bounded excerpt (the record must stay
+                        readable inside the sandbox, or triage starves).
+                        Off by default (the section absent, or enabled:
+                        false), <test_output.dir> is the default
+                        .daedalus/test-output path and nothing mirrors; the
+                        section shapes the dumping, it does not switch it
+                        off. When enabled, a configured dir applies and
+                        mirroring goes live. The dir is kept out of
                         "git status" via .git/info/exclude, so the dump
                         never joins the deliverable diff; the run's
                         worktree cleanup removes it. dir empty keeps the
@@ -716,36 +877,6 @@ CONFIGURATION REFERENCE
                         "test" or carries the "-test" suffix — suite
                         queues derive from it (shared_test_queue) and must
                         never collide with a main queue.
-  anthropic.url         Anthropic API base URL (default https://api.anthropic.com)
-  anthropic.key         Anthropic API key (optional — skipped if unset)
-  anthropic.model       Model for the jailed agent (agent default if unset)
-  anthropic.heartbeat_model
-                        Small/fast model for tiny prompts, exported as
-                        ANTHROPIC_DEFAULT_HAIKU_MODEL and used by the
-                        "worker status" probe (agent default if unset)
-  anthropic.timeout_ms  Agent API timeout in ms, exported as API_TIMEOUT_MS
-                        (default 3000000 = 50 minutes)
-  anthropic.context_tokens
-                        Jailed agent context window in tokens: exported as
-                        CLAUDE_CODE_MAX_CONTEXT_TOKENS for claude, and the
-                        input side of aider's staged model metadata;
-                        ignored by opencode/pi/codex (0 = agent default)
-  anthropic.max_output_tokens
-                        Jailed agent completion cap in tokens: re-exported
-                        as CLAUDE_CODE_MAX_OUTPUT_TOKENS for claude, and
-                        both sides of the 8192 constant in aider's staged
-                        model metadata; ignored by opencode/pi/codex (0 =
-                        aider constant / agent API default)
-  openai.top_p/presence_penalty/top_k/min_p/repetition_penalty
-                        Sampler knobs for rounds served by the openai
-                        section, consumed by aider's staged model settings
-                        (top_k/min_p ride extra_body); pi ignores them
-                        until its passthrough is probed (0 = omitted from
-                        the request entirely)
-  openai.url/key/model  Optional OpenAI settings injected into the agent
-                        environment; aider and codex rounds consume the
-                        section directly (aider via --model openai/<model>,
-                        codex via per-invocation -c overrides)
   provider              Wire-agnostic primary provider (the preferred
                         section): type (required — anthropic or openai;
                         missing or unknown is a load error) selects the wire
@@ -759,10 +890,27 @@ CONFIGURATION REFERENCE
                         names the "worker status" probe's wire shape.
                         Per-field precedence (role
                         overrides > provider > legacy): a field the provider
-                        section sets wins over the legacy sections', an
-                        unset one falls through to the legacy value; the
-                        legacy anthropic:/openai: sections are compatibility
-                        and keep working unchanged
+                         section sets wins; an unset one leaves the legacy
+                         value; provider: is the only source — there are no
+                         legacy anthropic:/openai: sections.
+  provider.managed_key  Enroll this wire in the host's managed key pool
+                          (the metrics daemon juggles a set of enrolled keys
+                          instead of this section's own): "" off (default),
+                          "pool" rides the pool's assignments — any other
+                          value is a load error (the pinned-alias mode is
+                          retired; a single-key deployment puts its url/key
+                          straight in the provider section). A managed section
+                          carries no key or url of its own (the pool entries
+                          own both — setting them together is a load error),
+                          and the pool needs the metrics relay enabled (also a
+                          load error).
+                        top-level priority orders this deployment's waits;
+                        per-entry quota fields (provider, refresh window
+                        and time) are set per entry on the dash's keys
+                        screen — picking a provider (z.ai plan quota,
+                        openrouter key credits, claude or openai
+                        subscription) turns quota management on and derives
+                        the subscription flag — not in this config
   provider.heartbeat    Which request "worker status" spends to learn the
                         backend is alive — a property of the backend behind
                         url, not of the wire rounds speak: openai (GET

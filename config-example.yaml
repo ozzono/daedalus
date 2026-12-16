@@ -160,9 +160,10 @@ max_requests_per_minute: 0
 # output, whole = easy for weak models); for pi, set contextWindow and
 # maxTokens per model in ~/.pi/agent/models.json (honest values — pi
 # over-stuffs prompts otherwise) plus compaction (reserveTokens/
-# keepRecentTokens) in ~/.pi/agent/settings.json. The jail bridges all of
-# these: aider reads the worker's exported environment, and the jail's pi
-# preset mounts ~/.pi read-write.
+# keepRecentTokens) in ~/.pi/agent/settings.json. These reach the jail:
+# aider reads the worker's exported environment, and daedalus explicitly
+# mounts ~/.pi read-write for the round (the pi preset no longer bridges
+# it — ai-jail 3.x defaults agent-state mounting off).
 # slim also gates the run flow: with slim.enabled: true, a "daedalus run" without
 # an explicit -w/--workflow starts the slim flow — the micro-stepped
 # atomic loop for limited models (a planner round writes the plan in
@@ -178,26 +179,30 @@ slim:
   # Breaking reshape (2026-10-02): the former top-level "slim: true"
   # boolean moved here.
   enabled: false
-  # Model the tool-call relay (a worker-hosted loopback reverse proxy)
-  # uses to normalize lifted arguments: pi executes only native
-  # tool_calls, which text-emitting models like qwen2.5-coder never send —
-  # they emit fenced JSON in the message content instead. With a
-  # parser_model set (and the openai section above configured), the relay
-  # inspects pi's chat-completions traffic, and an answer that is exactly
-  # one JSON object naming one of the request's own tools is converted
-  # into a native tool call, its arguments normalized by this model via
-  # ollama structured output against the tool's own schema. That schema
-  # conformance holds on ollama and other format-honoring parser
-  # upstreams; an OpenAI-compatible upstream that silently ignores
-  # ollama's format field leaves the arguments checked only as a JSON
-  # object. Prose is never
-  # converted (reviewer verdicts are content), and any relay or parser
-  # failure degrades to the old inert-text behavior — never a new run
-  # failure. Resolved against the openai-channel upstream (the provider
-  # section's url when its type is openai, else the openai section's);
-  # create the tag on the model host before setting it. Empty (the
-  # default) keeps the relay off.
-  parser_model: ""
+  # The slim parse seat's provider override (slim.parser): url, key, model.
+  # The tool-call relay's lift normalization and the parse-salvage activity
+  # consult this first. url/key fall back to provider's serving url/key;
+  # key may be omitted. Unset — the parser inherits provider's serving
+  # url/key and the DAEDALUS_SLIM_PARSER_MODEL environment variable as
+  # today. Empty (the default) keeps the relay off and the salvage layer
+  # unarmed: text-encoded tool calls from text-emitting models stay inert.
+  parser:
+    url: ""
+    key: ""
+    model: ""
+  # The slim plan round's provider override (slim.planner): url, key, model.
+  # The slim-plan step consults this first; url/key fall back to provider's
+  # serving url/key; key may be omitted. Unset — the planner inherits the
+  # serving provider's values.
+  planner:
+    url: ""
+    key: ""
+    model: ""
+  # Terminal review gate (slim.final_review): nil (unset) or true routes
+  # the slim terminal review through provider.reviewer → provider
+  # (serving); explicit false uses the serving provider values directly,
+  # with no reviewer override. Defaults to true.
+  final_review: true
   # Ceiling on the task input a slim run may embed, in o200k_base tokens,
   # counted after the automatic shrink pass (internal/shrink) has minimized
   # it; a raw input whose biased-high chars/4 estimate is already over the
@@ -274,6 +279,15 @@ max_concurrent_tests: 2
 # suites; flip it and upgrade this deployment's daemons in the same pass,
 # or suites sit Scheduled with no poller on the new queue.
 shared_test_queue: true
+# This deployment's consumer priority in the host's managed key pool —
+# only consulted when a serving section enrolls in the pool through
+# managed_key (see the provider: section below). 1 is admitted first, 3
+# last: it orders this worker's requests in a saturated key's hold queue
+# and its runs' revival when a dried key comes back. It never reroutes
+# anything — a lower priority waits longer at the same key, it is not
+# served by a different one. 0/unset = 3. Out-of-range values fail the
+# load.
+priority: 3
 
 temporal:
   # Temporal frontend address. 7233 is Temporal's own default, so a plain
@@ -326,163 +340,8 @@ temporal:
 # likewise unprobed for every knob row — no lever assumed — but note the
 # codex column says nothing about provider serving: the openai section's
 # url/key/model reach codex rounds regardless, bridged through codex's own
-# per-invocation "-c" config overrides (see the openai section below); only
-# these knob rows have no codex route.
-
-# Legacy compatibility section — the preferred home for these values is the
-# provider: section below (wire-agnostic; its comment states the precedence
-# order). This section keeps working unchanged and indefinitely; where the
-# provider section sets a field, that value wins and this section's is
-# ignored.
-anthropic:
-  # API base URL. Empty (the default) means "use whatever the worker's
-  # environment already provides" — set it only to override, e.g. a
-  # proxy/gateway.
-  url: ""
-  # API key. Optional: when set it is injected into the jailed agent's
-  # environment (never logged or passed via command-line arguments); when
-  # unset, the agent authenticates via the worker's inherited environment
-  # or its own login.
-  key: ""
-  # Model for the jailed agent; empty means the agent's own default.
-  model: ""
-  # Small/fast model for tiny prompts (session-title generation and the
-  # like), exported as ANTHROPIC_DEFAULT_HAIKU_MODEL — the var the jailed
-  # claude reads for its small/fast model. "worker status" also probes the
-  # provider with it (falling back to model) when set. Unrelated to the
-  # workflow layer's quota heartbeats. Empty means the agent's own default.
-  heartbeat_model: ""
-  # API request timeout for the jailed agent, in milliseconds, exported as
-  # API_TIMEOUT_MS. Agent rounds run long — builds, whole-repo analyses — so
-  # the default is generous: 3000000 = 50 minutes. Zero/unset falls back to
-  # this default; there is no inherit-the-environment escape hatch.
-  timeout_ms: 3000000
-  # Context window for the jailed agent's model, in tokens. When set, it
-  # exports as CLAUDE_CODE_MAX_CONTEXT_TOKENS (which jailed claude honors
-  # for its compaction/budget math), replaces the input side of the
-  # model metadata staged for aider rounds, lands as contextWindow on
-  # the model entry staged for openai-served pi rounds, and lands as
-  # limit.context on the entry staged for openai-served opencode rounds
-  # (that staged file rides OPENCODE_CONFIG, whose precedence against a
-  # repo-committed opencode.json was never probed); codex
-  # ignores it. Zero/unset means each agent's own default.
-  context_tokens: 0
-  # Completion cap for the jailed agent's rounds, in tokens. When set, it
-  # replaces both sides of the 8k constant in the model metadata staged
-  # for aider rounds (the metadata's max_output_tokens and
-  # extra_params.max_tokens), claude's round env gains
-  # CLAUDE_CODE_MAX_OUTPUT_TOKENS (the var claude 2.1.283's own error text
-  # names for its request-level max_tokens override), lands as
-  # maxTokens on the model entry staged for openai-served pi rounds, and
-  # lands as limit.output on the entry staged for openai-served opencode
-  # rounds. codex has
-  # no wired route. Zero/unset keeps aider's 8192 constant and every other
-  # agent's API default.
-  max_output_tokens: 0
-
-openai:
-  # Legacy compatibility section — the preferred home is the provider:
-  # section above with type: openai (per-field precedence: a field the
-  # provider section sets wins, an unset one falls through to this
-  # section's). Kept working unchanged and indefinitely.
-  # Optional OpenAI settings, injected into the jailed agent's environment
-  # (OPENAI_BASE_URL / OPENAI_API_BASE / OPENAI_API_KEY / OPENAI_MODEL —
-  # both URL vars carry the same value, because litellm versions disagree
-  # on which they honor) for tooling the agent runs. When set, an aider
-  # round also consumes the section directly: the worker selects aider's
-  # model with "--model openai/<model>" (the openai/ prefix is what routes
-  # aider's litellm layer to the custom endpoint instead of
-  # api.openai.com) and stages model metadata sized for self-hosted models
-  # into the worktree's .daedalus-aider/ scratch dir. A pi round consumes
-  # it too: pi honors OPENAI_API_KEY but has no base-URL env channel (a
-  # key alone would silently dial api.openai.com), so the worker stages
-  # the section as a provider entry in the host's ~/.pi/agent/models.json
-  # and selects the model with "--model <id>/<model>", where <id> is a
-  # round-unique "daedalus-openai-<token>" entry — concurrent rounds (two
-  # workers on one host, or two runs in one worker) each stage and read
-  # their own entry, and it is removed when the round ends. The
-  # entry carries the base URL, an ${OPENAI_API_KEY} template (the key
-  # value itself never lands on disk), and the model with the window/output
-  # cap and sampler knobs below; an openai section without url or without
-  # model fails a pi round before launch rather than let it dial the cloud
-  # default. The guard keys on the exported env vars, not on this section:
-  # a foreground run inherits the invoking shell, so an ambient
-  # OPENAI_API_KEY with no OPENAI_BASE_URL/OPENAI_MODEL fails pi rounds
-  # the same way — unset it or export a full section. A codex round
-  # consumes the section too, though codex reads no OPENAI_* var natively:
-  # the worker bridges it per invocation through codex's own "-c" config
-  # overrides (a staged model_providers entry carrying the base URL, the
-  # key's env-var NAME — the key value itself never lands in argv or on
-  # disk — and codex's responses wire, plus --model). Same failure posture
-  # as pi's: an openai section without url or without model fails a codex
-  # round before launch, and the guard keys on the exported env vars, so
-  # an ambient partial section fails codex rounds the same way. The
-  # section's timeout and sampler knobs have no codex route (a
-  # model_providers entry carries no request params) — the backend's own
-  # defaults stand. Same rule as
-  # anthropic.url: empty = inherit the environment.
-  url: ""
-  key: ""
-  model: ""
-  # API request timeout for jailed rounds served by this section, in
-  # milliseconds, exported as API_TIMEOUT_MS (it replaces anthropic's
-  # whenever url above is set). Zero/unset falls back to anthropic's
-  # timeout value, so a ceiling always applies; set it explicitly for
-  # self-hosted endpoints whose litellm would otherwise apply only ~600s
-  # on its own. pi ignores the exported var; its pi staging bridge merges
-  # this value into the host's ~/.pi/agent/settings.json as both
-  # retry.provider.timeoutMs (the SDK's time-to-headers ceiling) and the
-  # top-level httpIdleTimeoutMs (the undici dispatcher header/body-idle
-  # ceiling that actually kills a buffered upstream — pi's 5-minute
-  # defaults otherwise), so this one field bounds pi rounds too.
-  # Note that merge overwrites whatever values the host user had set for
-  # their own interactive pi on these keys — inherent: settings.json is
-  # pi's only channel for them — and httpIdleTimeoutMs is pi's global
-  # dispatcher ceiling, scoping every HTTP request pi makes (interactive
-  # rounds included), not just staged-round provider calls. Keep the
-  # value at least as long as one
-  # honest reviewer turn at the served model's pace: pi folding first
-  # makes rounds exit verdict-less, the run parks after three such rounds
-  # in a row, and review_timeout never fires because pi gives up before
-  # the round ceiling could.
-  timeout_ms: 0
-  # Sampler knobs for rounds served by this section — sampler behavior is
-  # a property of the backend behind url, shared by every agent that dials
-  # it. Consumed today by aider's staged model settings (temperature,
-  # top_p, presence_penalty, and repetition_penalty as standard litellm
-  # params, top_k and min_p under extra_body — litellm's syntax for params
-  # it does not map natively) and by pi's staged models.json entry (all
-  # six as top-level OpenAI-completions request params, sent straight to
-  # url). claude is out of scope. Zero/unset means the
-  # field is omitted from the request entirely — never sent as a default,
-  # so the backend's own sampler values stand (an explicit 0 above is
-  # therefore the same as unset).
-  top_p: 0
-  # Sampling temperature for rounds served by this section. Slim's design
-  # target is a low-temperature planner (0.2) with top_p 0.9, but samplers
-  # are deployment-level — there is no per-phase machinery — so set them
-  # here and they apply to every round of every run served by this
-  # section.
-  temperature: 0
-  presence_penalty: 0
-  top_k: 0
-  min_p: 0
-  # Anti-loop penalty re-landed from the 2026-09-25 self-hosted round,
-  # where it was the empirically decisive loop fix (its constants were
-  # probe-verified live against the tenor litellm proxy but lost before
-  # landing).
-  repetition_penalty: 0
-  # Stage the disable-thinking encoding onto this section's rounds' wire
-  # requests — chat_template_kwargs {"enable_thinking": false}, the
-  # Qwen3-template convention, so a hybrid-thinking serving brain (a
-  # Qwen3-template model) runs its rounds non-thinking instead of burning
-  # its output budget on a reasoning channel. Consumed by the pi and aider
-  # stagings (the same rounds the sampler knobs above reach); agents
-  # without a wire staging ignore it. true is the only value that sends a
-  # signal: false/unset leaves the backend's own thinking default
-  # standing. Reviewer rounds key on the reviewer section's
-  # disable_thinking instead — the two never cross.
-  disable_thinking: false
+# per-invocation "-c" config overrides; only these knob rows have no
+# codex route.
 
 # The wire-agnostic primary provider: the PREFERRED section for serving a
 # model. Its type — not the section name — selects the wire format, so one
@@ -491,21 +350,12 @@ openai:
 # values export on the env channel its type names (ANTHROPIC_* or
 # OPENAI_*), so every consumer — jailed claude, the aider/pi/codex/opencode
 # staging, "worker status", the slim tool relay — serves a provider-served
-# round exactly as it would the equivalent legacy section. The legacy
-# anthropic:/openai: sections below are the compatibility surface, kept
-# working unchanged and indefinitely. When both are present, precedence is
-# per field, provider wins: each field set in this section overwrites the
-# same channel field from the legacy sections, and each field left unset
-# here falls through to the legacy value (a same-wire legacy section
-# alongside is legal and simply loses every contested field). The full
-# resolution order for any round's provider values: the per-role overrides
-# (dev:, reviewer:, final_reviewer: below) beat this section, which beats
-# the legacy sections. A legacy section aimed at the other wire keeps
-# serving that wire (the cross-wire migration path, e.g. this section with
-# type: openai for a self-hosted model while jailed claude stays on the
-# anthropic: section) — except the wire-agnostic knobs, the sizing pair and
-# timeout_ms, which are one channel whichever wire serves: a value set in
-# this section wins over either legacy section's.
+# round through this section alone. There are no legacy anthropic:/openai:
+# sections; provider: is the only source. The reviewer role's nested
+# override (provider.reviewer, below) chains provider.reviewer → this
+# section; unset reviewer fields fall back to the serving values here.
+# The slim planner (slim.planner), parser (slim.parser), and terminal
+# review gate (slim.final_review) live under slim:.
 provider:
   # Wire format this section serves, and the env channel its values export
   # on: "anthropic" or "openai". Required — a missing or unknown value is a
@@ -525,6 +375,37 @@ provider:
   # to the jailed agent: it reaches the metrics ledger through the worker's
   # registration. Unset, the key's usage buckets by model as before.
   key_alias: ""
+  # Enroll this wire in the host's managed key pool: the metrics daemon
+  # then owns this wire's serving credential, juggling a set of enrolled
+  # keys (edited on the dash's keys screen) instead of this section's
+  # own. "" (unset, the default) is off — the section's url/key serve
+  # every round exactly as before. "pool" rides the pool's assignments:
+  # the relay picks the serving key per request, redirecting around dry
+  # entries and holding at a saturated one (top-level priority above
+  # orders the waits). Any other non-empty value pins this wire to the
+  # pool entry of that alias — that entry always, never rerouted. Rules:
+  # a managed section carries no endpoint of its own — the pool entries
+  # own the url and the key material — so managed_key together with key
+  # or url here is a load error, as is managed_key while metrics.enabled
+  # is false (the pool lives in the metrics daemon). Under managed mode
+  # the worker registers no local real key for the wire: rounds stage
+  # the relay path with the synthetic attribution key and the relay
+  # substitutes the serving entry's credential. A role override or
+  # fallback with its own key/url bypasses the pool; without, it
+  # inherits managed mode. Posture note: pool keys rest encrypted in the
+  # shared metrics database under a master keyfile beside it — the db
+  # file alone reads as noise, but a backup of the pair (db + keyfile)
+  # contains live key material — treat it like the keys themselves.
+  managed_key: ""
+  # Quota management for enrolled entries is per-entry and set on the
+  # dash's keys screen, not in this config: every entry carries an
+  # optional quota provider (empty = off; four members — "plan-quota",
+  # "openrouter-key", "claude", "openai"; an unknown member is refused
+  # loud) whose pick alone turns quota checks on and derives the
+  # subscription flag, and an optional declared quota window (not set /
+  # 5h / weekly / 24h / monthly) that shapes that entry's dry-boundary
+  # derivation. The relay also reads quota state passively off proxied
+  # response headers; none of it is configured here.
   # Small/fast model for tiny prompts, exported as
   # ANTHROPIC_DEFAULT_HAIKU_MODEL and probed by "worker status" — an
   # anthropic-wire knob (claude's var is its only consumer), so an
@@ -592,16 +473,24 @@ provider:
   # stagings (the same rounds the sampler knobs above reach); agents
   # without a wire staging ignore it. true is the only value that sends a
   # signal: false/unset leaves the backend's own thinking default
-  # standing. Reviewer rounds key on the reviewer section's
-  # disable_thinking instead — the two never cross. Like the sampler
-  # knobs, an openai-wire property: an anthropic-typed provider carrying
-  # it is a load error.
+  # standing. false/unset leaves the backend's own thinking default
+  # standing. Like the sampler knobs, an openai-wire property: an
+  # anthropic-typed provider carrying it is a load error.
   disable_thinking: false
+  # The reviewer round's nested provider override (provider.reviewer):
+  # url, key, model. Reviewer rounds consult this first; each unset field
+  # falls back to this section's serving value, so an unset group is
+  # byte-identical to serving-only behavior. The terminal review gate
+  # (slim.final_review) decides whether this override applies at all.
+  reviewer:
+    url: ""
+    key: ""
+    model: ""
 
 # Secondary provider for automatic failover — fully independent of the
 # primary: the url/key/model may point at a different vendor's
-# anthropic-compatible endpoint, sharing nothing with the anthropic:
-# section above. When a jailed round fails with the primary API exhausted
+# anthropic-compatible endpoint, sharing nothing with the provider section
+# above. When a jailed round fails with the primary API exhausted
 # (429 quota), the worker retries the round once against these values and
 # keeps using them until the primary's quota window resets (parsed from
 # the provider's reset message when present, else 20m/40m/60m escalating
@@ -637,61 +526,10 @@ fallback:
 # rounds: the slim flow's plan, parse, step, and fix rounds among them.
 # Every field is optional and independently settable; unset (the default)
 # means dev rounds authenticate and request the serving provider's values
-# exactly like before. The fields work like the reviewer section's below
-# (same env channel, same override rules); the thinking knob's unset case
-# falls back to the openai section's disable_thinking, which is what dev
-# rounds keyed on before this section existed.
+# exactly like before. The thinking knob's unset case falls back to the
+# provider's disable_thinking, which is what dev rounds keyed on before
+# this section existed.
 dev:
-  url: ""
-  key: ""
-  model: ""
-  context_tokens: 0
-  disable_thinking: false
-
-# Reviewer rounds' own provider endpoint and model. Absent (the default):
-# the reviewer rounds (code reviewer, test reviewer, docs reviewer)
-# authenticate exactly like the implementing agent's rounds — the serving
-# provider's endpoint, key, and model. Setting url and/or key overrides
-# just those values for reviewer rounds: they dial url with key while
-# implementing and test rounds keep the primary's (and a failover stint
-# keeps the reviewer on its own endpoint too — the override applies on
-# both provider sides). model overrides just the model id: reviewer rounds
-# request it from the reviewer endpoint, or from the serving endpoint when
-# url is unset — the same-endpoint-different-brain split, no proxy alias
-# needed. The values travel worker env only (never workflow history,
-# activity inputs, or argv). pi's staging bridge reads the overridden
-# OPENAI_* values, so pi reviewer rounds stage the reviewer endpoint and
-# model.
-reviewer:
-  url: ""
-  key: ""
-  model: ""
-  # Reviewer rounds' own context window in tokens, staged like the serving
-  # anthropic.context_tokens (pi's ContextWindow, aider's staged metadata,
-  # opencode's limit.context, claude's own var): only the review rounds'
-  # budget arithmetic changes. 0/unset keeps the serving window.
-  context_tokens: 0
-  # Stage the disable-thinking encoding onto reviewer rounds' wire
-  # requests — chat_template_kwargs {"enable_thinking": false}, the
-  # Qwen3-template convention, so a hybrid-thinking reviewer brain (a
-  # Qwen3-template model) runs its review rounds non-thinking. Consumed by
-  # the pi and aider stagings; agents without a wire staging (claude,
-  # codex, opencode) ignore it. false/unset sends no signal — the
-  # backend's own thinking default stands. This keys on the reviewer
-  # section alone: openai's disable_thinking below never reaches reviewer
-  # rounds, and vice versa.
-  disable_thinking: false
-
-# The terminal review's own provider overrides — the slim flow's last
-# sub-task's review loop, the rounds that see the cumulative diff of the
-# whole run (every earlier sub-task's accepted work is in the tree by
-# then): the motivating case is a bigger window or a different brain for
-# exactly that review. Every field falls back, per field: final_reviewer
-# unset → reviewer's value → the serving provider's — so setting only
-# model gives the terminal review a different brain on the reviewer's
-# endpoint, and an all-unset section stages byte-identically to the
-# reviewer chain.
-final_reviewer:
   url: ""
   key: ""
   model: ""
@@ -789,14 +627,18 @@ bug_filing:
   dir: ""
   mirror: ""
 
-# Native test-suite output dumping. Off by default (the section absent, or
-# enabled: false): nothing is written and suite output reaches the run's
-# task log only, as before. When enabled, every suite execution writes its
-# complete combined output to <dir>/<timestamp>.log in the run's worktree
-# (a same-second collision gains a -2, -3, … suffix, never an overwrite)
-# and the run's tester and reviewer are told the path — a worktree-relative
+# Native test-suite output dumping. Dumping is unconditional: every suite
+# execution, green included, writes its complete combined output to
+# <dir>/<timestamp>.log in the run's worktree (a same-second collision
+# gains a -2, -3, … suffix, never an overwrite) and the run's tester and
+# reviewer are told the path, so the entry classification and every jailed
+# round can always read the full record. Off by default (the section
+# absent, or enabled: false), dir is the default .daedalus/test-output
+# path and nothing mirrors; the section shapes the dumping, it does not
+# switch it off. Enabling applies a configured dir and, when set, mirrors
+# the dumps to the host. A worktree-relative
 # dir puts the dump inside the agent sandbox's only mounted tree, so a fix
-# loop holding a transport-bounded tail can read the full record. Files
+# loop holding a transport-bounded excerpt can read the full record. Files
 # accumulate in the worktree; the run's worktree cleanup disposes of them.
 # The dump is transient and never part of the deliverable: the activity
 # keeps the dir out of "git status" via the repository's .git/info/exclude.
@@ -813,6 +655,31 @@ test_output:
   dir: ""
   mirror: ""
 
+# The jailed ai-memory option: the explicit, command-based memory access
+# for jailed agent rounds, whatever the agent (the mounts ride the shared
+# launcher, not an agent branch). Off by default (the section absent, or
+# enabled: false): no jail mount names ai-memory and rounds behave exactly
+# as before — an agent whose own configuration reaches for memory reports
+# the gap through its output, which daedalus classifies as a
+# local-integration failure, never as provider exhaustion. When enabled,
+# each jailed round's sandbox gains the installed ai-memory command (the
+# Homebrew Cellar install resolved from the worker's PATH, mapped
+# read-only at its host prefix) and its state directory (mapped read-write
+# at its host path). The command interface is the only supported
+# transport: daedalus never dials an ai-memory MCP HTTP endpoint and never
+# forwards a port for it (the only MCP ports a jailed codex round forwards
+# are the ones its own codex config declares). state_dir, when set, names
+# the host directory the command keeps its store in (~/.ai-memory when
+# empty); it is the store's host path, so it must be absolute or ~/… —
+# never the filesystem root, never a colon — and the round's sandbox sees
+# it at the same path. An enabled option whose command cannot be resolved
+# (not on the worker's PATH, or not a Homebrew Cellar install) fails the
+# round before it launches, naming the offending path — a deliberately
+# armed option never degrades into a silently memory-less round.
+ai_memory:
+  enabled: false
+  state_dir: ""
+
 # What a run chained behind another (-dep/--depends) does when its
 # dependency stops without approval. The default — every skip flag false,
 # no fallback branch — is the historical refusal: the waiting run fails
@@ -825,21 +692,25 @@ test_output:
 # and names this key as the fix); an explicitly set branch is verified to
 # exist at submit, so a typo fails the run before the dependency gate
 # instead of after it; the resolved name is frozen into the run,
-# so a config edit cannot retarget an in-flight chain. skip_parked defaults
-# true: a parked dependency is the one stopped state whose work survives on
-# its aborted branch (resumable with "daedalus continue"), so its
-# dependent routinely starts rather than strands. skip_failed, skip_stuck
-# (the dependency ran past its timeouts and was killed), and skip_canceled
-# (canceled or terminated) default false — a dependency that died those
-# ways produced nothing to build on, and releasing past one is an explicit
-# choice. A paused dependency is outside every skip set: it has not
+# so a config edit cannot retarget an in-flight chain. Every skip flag —
+# skip_parked included — defaults false: a dependency that stopped without
+# approval refuses the chain by default, even a parked one whose work
+# survives on its aborted branch (resumable with "daedalus continue") —
+# a dependent released past a park starts from a fallback branch no
+# approved dependency delivered. Moving past one anyway is an explicit
+# choice: the flags here, or the per-run "-dep-force", which releases a
+# single chain past any stopped state whatever this section says.
+# skip_failed, skip_stuck (the dependency ran past its timeouts and was
+# killed), and skip_canceled (canceled or terminated) default false for
+# the same reason — a dependency that died those ways produced nothing to
+# build on. A paused dependency is outside every skip set: it has not
 # stopped, so the gate waits and logs the unpause line
 # ("temporal workflow unpause"). enabled: false restores the unconditional
 # refusal whatever the other fields say.
 dependency:
   enabled: true
   fallback_branch: ""
-  skip_parked: true
+  skip_parked: false
   skip_failed: false
   skip_stuck: false
   skip_canceled: false
@@ -885,10 +756,16 @@ metrics:
   # out explicitly here — or every worker start/restart fails its
   # daemon probe.
   enabled: false
-  # The dashboard's port, bound on the LAN (no auth — any LAN peer can
-  # read run data and start runs; that is a decided, accepted posture for
-  # a localhost operator tool serving your own network). 0 (unset) = 7777.
+  # The dashboard's port. The listener is unauthenticated; the serving
+  # posture is revisited by the future whole-tool-access task.
+  # 0 (unset) = 7777.
   port: 7777
+  # The dashboard's bind host. Unset binds all interfaces (dual-stack —
+  # loopback and the LAN alike, the pre-Q3-A posture; no auth — any LAN
+  # peer can read run data, start runs, and edit the key pool; prefer an
+  # ssh tunnel for remote access). An explicit host (0.0.0.0, 127.0.0.1)
+  # pins the listener there. The relay stays loopback-only regardless.
+  # bind: 0.0.0.0
   # The relay's port, bound to 127.0.0.1 only — physically unreachable
   # off-host. Must differ from port (one port cannot host both
   # listeners; equality fails the load). 0 (unset) = 7778.
@@ -902,7 +779,18 @@ metrics:
   # storage_backend: sqlite
   # The shared metrics database file (storage_path). Unset =
   # ~/.config/daedalus/metrics.db; set it to relocate. Meaningless with
-  # storage_backend: memory (a load error named together).
+  # storage_backend: memory (a load error named together). The managed
+  # key pool's enrolled keys rest AES-256-GCM encrypted in this file under
+  # sha256(dash password) — the password is the cipher key, no salt, no
+  # KDF, no master key, no sidecar files; the sealed state is two rows in
+  # a store_meta table inside the db. Seat secrets are plaintext columns.
+  # The dash password is chosen at "daedalus dash start"/"restart" (a
+  # hidden prompt; blank on a fresh store boots plaintext; --no-auth
+  # skips the ask; --reset-pw replaces it without asking for the old one,
+  # wiping the stored keys), or set on the dash's keys screen. Once set,
+  # every later start prompts for it, and workers spend keys only while
+  # the daemon runs unlocked. Losing the password loses the stored keys:
+  # re-enter them through the dashboard.
   # The relay ledger's retention (ledger_max_age): per-request rows older
   # than this are pruned, once an hour and once at daemon boot. Unset =
   # 720h (45 days); an explicit 0s keeps every row forever. Meaningless

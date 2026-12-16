@@ -35,6 +35,10 @@ package activities
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -45,6 +49,65 @@ import (
 	"github.com/ozzono/daedalus/internal/metricsrelay"
 	"go.temporal.io/sdk/activity"
 )
+
+// RelayPoolLivenessActivity reads the relay's replay-safe pool summary. It
+// deliberately fails closed: an unavailable or pre-pool relay means the
+// workflow keeps its hourly exhaustion heartbeat rather than guessing that
+// capacity exists.
+func RelayPoolLivenessActivity(ctx context.Context) (bool, error) {
+	type poolState struct {
+		Live int `json:"live"`
+	}
+	var doc struct {
+		Pools map[string]poolState `json:"pools"`
+	}
+	var managed []string
+	for _, wire := range strings.Split(envLookup(os.Environ(), config.ManagedWiresEnv), ",") {
+		if wire = strings.TrimSpace(wire); wire != "" {
+			managed = append(managed, wire)
+		}
+	}
+	if len(managed) == 0 {
+		return false, nil
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, root := range []string{envLookup(os.Environ(), config.MetricsRelayAnthropicEnv), envLookup(os.Environ(), config.MetricsRelayOpenAIEnv)} {
+		if root == "" {
+			continue
+		}
+		u, err := url.Parse(root)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		u.Path = "/status"
+		u.RawQuery = ""
+		u.Fragment = ""
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(&doc)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || decodeErr != nil {
+			continue
+		}
+		allLive := true
+		for _, wire := range managed {
+			if doc.Pools[wire].Live == 0 {
+				allLive = false
+				break
+			}
+		}
+		if allLive {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 // metricsRoundEnv selects and stages the round's capture path: the
 // agent-native OTLP path when the worker exported the otel endpoint
@@ -67,10 +130,22 @@ func metricsRoundEnv(ctx context.Context, env []string, role SessionRole, agent 
 	if endpoint == "" || (agent != "claude" && agent != "codex") {
 		return metricsRelayEnv(ctx, env, role), nil, ""
 	}
-	if agentOTelCapable(agent) {
+	// A managed wire (the key pool enrolled, config managed_key) keeps its
+	// rounds on the relay path even for an OTLP-capable CLI: the relay's
+	// managed path refuses an unkeyed request — an OTLP-only round
+	// presents no registration token to gate the pool credential with —
+	// so the one-capture-path-per-round contract keeps holding through
+	// the relay, whose ledger rows also stamp the serving entry's alias.
+	// That hold binds only while a relay root is still staged: the
+	// override and fallback paths strip the roots and keep the otel
+	// endpoint (see its config comment), and such a round serves through
+	// its own endpoint, so it keeps the agent-native path — OTLP capture
+	// never touches provider routing, and the receiver folds it into the
+	// same ledger. Gating it here would only blind the ledger.
+	if (metricsRelayRoot(env) == "" || len(managedWiresOf(env)) == 0) && agentOTelCapable(agent) {
 		if agent == "claude" {
 			worker := envLookup(env, "DAEDALUS_WORKER_NAME")
-			task, roleName, round := metricsAttributionParts(ctx, role)
+			task, roleName, round, _ := metricsAttributionParts(ctx, role)
 			return claudeOtelEnv(env, endpoint, worker, task, roleName, round), nil, endpoint
 		}
 		return env, codexOtelArgs(endpoint), endpoint
@@ -79,6 +154,30 @@ func metricsRoundEnv(ctx context.Context, env []string, role SessionRole, agent 
 		return env, nil, ""
 	}
 	return metricsRelayEnv(ctx, env, role), nil, ""
+}
+
+// managedWiresOf reads the worker's managed-key-pool enrollment off the
+// round env (the worker exports the wire names at boot,
+// config.ManagedWiresEnv): wire → present. Empty when the worker enrolls
+// nothing — every staging path then behaves exactly as before.
+func managedWiresOf(env []string) map[string]bool {
+	wires := map[string]bool{}
+	for _, w := range strings.Split(envLookup(env, config.ManagedWiresEnv), ",") {
+		if w = strings.TrimSpace(w); w != "" {
+			wires[w] = true
+		}
+	}
+	return wires
+}
+
+// metricsRelayRoot returns the round's staged relay root: one root serves
+// both wires, so either var's presence means the worker staged metrics on
+// — empty when metrics are off, or when an override stripped the vars.
+func metricsRelayRoot(env []string) string {
+	if root := envLookup(env, config.MetricsRelayAnthropicEnv); root != "" {
+		return root
+	}
+	return envLookup(env, config.MetricsRelayOpenAIEnv)
 }
 
 // claudeOtelEnv stages the eight documented env names a metrics-on
@@ -217,10 +316,7 @@ func parseVersion(out string) ([]int, bool) {
 func metricsRelayEnv(ctx context.Context, env []string, role SessionRole) []string {
 	// One relay root serves both wires; either var's presence means the
 	// worker staged metrics on.
-	root := envLookup(env, config.MetricsRelayAnthropicEnv)
-	if root == "" {
-		root = envLookup(env, config.MetricsRelayOpenAIEnv)
-	}
+	root := metricsRelayRoot(env)
 	if root == "" {
 		return env
 	}
@@ -241,8 +337,21 @@ func metricsRelayEnv(ctx context.Context, env []string, role SessionRole) []stri
 	if token := envLookup(env, config.MetricsRelayTokenEnv); key != "" && token != "" {
 		key += "-rk-" + token
 	}
-	// Anthropic wire: claude-family rounds.
-	if base := envLookup(env, "ANTHROPIC_BASE_URL"); base != "" {
+	managed := managedWiresOf(env)
+	// Anthropic wire: claude-family rounds. A managed wire stages the
+	// relay path constructed from the root alone — its section carries no
+	// provider base URL (the pool entries own the endpoints) — and the
+	// synthetic key installs even into an empty credential slot, since no
+	// local real key exists to displace and an unkeyed managed round
+	// would be refused. The identity-less corner (no activity context —
+	// tests) stays unstaged: the round rides ambient rather than a
+	// guaranteed relay refusal.
+	if managed[metricsrelay.WireAnthropic] {
+		if key != "" {
+			env = stageManagedWire(env, root, worker, metricsrelay.WireAnthropic,
+				"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", key)
+		}
+	} else if base := envLookup(env, "ANTHROPIC_BASE_URL"); base != "" {
 		if staged := metricsrelay.StagedBase(root, worker, metricsrelay.WireAnthropic, base); staged != "" {
 			env = setEnvVar(env, "ANTHROPIC_BASE_URL", staged)
 			// Keyed round: the synthetic key rides the credential slot
@@ -256,61 +365,95 @@ func metricsRelayEnv(ctx context.Context, env []string, role SessionRole) []stri
 	// OpenAI wire: pi, aider, codex-family rounds. OPENAI_API_BASE rides
 	// the same value as OPENAI_BASE_URL when present (litellm versions
 	// disagree on which they honor — see fallbackEnv).
-	base := envLookup(env, "OPENAI_BASE_URL")
-	if base == "" {
-		base = envLookup(env, "OPENAI_API_BASE")
-	}
-	if base != "" {
-		if staged := metricsrelay.StagedBase(root, worker, metricsrelay.WireOpenAI, base); staged != "" {
-			env = setEnvVar(env, "OPENAI_BASE_URL", staged)
-			if envLookup(env, "OPENAI_API_BASE") != "" {
-				env = setEnvVar(env, "OPENAI_API_BASE", staged)
-			}
-			if key != "" && envLookup(env, "OPENAI_API_KEY") != "" {
-				env = setEnvVar(env, "OPENAI_API_KEY", key)
+	if managed[metricsrelay.WireOpenAI] {
+		if key != "" {
+			env = stageManagedWire(env, root, worker, metricsrelay.WireOpenAI,
+				"OPENAI_BASE_URL", "OPENAI_API_KEY", key)
+			env = setEnvVar(env, "OPENAI_API_BASE", envLookup(env, "OPENAI_BASE_URL"))
+		}
+	} else {
+		base := envLookup(env, "OPENAI_BASE_URL")
+		if base == "" {
+			base = envLookup(env, "OPENAI_API_BASE")
+		}
+		if base != "" {
+			if staged := metricsrelay.StagedBase(root, worker, metricsrelay.WireOpenAI, base); staged != "" {
+				env = setEnvVar(env, "OPENAI_BASE_URL", staged)
+				if envLookup(env, "OPENAI_API_BASE") != "" {
+					env = setEnvVar(env, "OPENAI_API_BASE", staged)
+				}
+				if key != "" && envLookup(env, "OPENAI_API_KEY") != "" {
+					env = setEnvVar(env, "OPENAI_API_KEY", key)
+				}
 			}
 		}
 	}
 	return env
 }
 
-// attributionScrub is the key builder's parse-anchor scrub: the workflow
-// id is stripped of the delimiters the relay's parseAttribution splits on
-// so the first "-role-" always starts the role part.
-var attributionScrub = strings.NewReplacer("-role-", "_role_", "-round-", "_round_")
+// stageManagedWire points one managed wire's round at the relay path and
+// installs the synthetic attribution key: the base URL is constructed from
+// the relay root alone (StagedManagedBase — no upstream path prefix to
+// preserve, the serving pool entry's origin carries whatever path the CLI
+// appends), and the credential slot takes the synthetic key even though
+// the slot was empty. The relay's managed path substitutes the serving
+// entry's credential and stamps its alias on the ledger row.
+func stageManagedWire(env []string, root, worker, wire, baseVar, keyVar, key string) []string {
+	env = setEnvVar(env, baseVar, metricsrelay.StagedManagedBase(root, worker, wire))
+	env = setEnvVar(env, keyVar, key)
+	return env
+}
 
-// metricsAttributionParts returns the synthetic attribution's three parts
+// AttributionScrub is the key builder's parse-anchor scrub: the workflow
+// id is stripped of the delimiters the relay's parseAttribution splits on
+// so the first "-role-" always starts the role part. Exported for the
+// dash's pool orchestration, which maps a listed workflow id to the
+// ledger's task spelling with the same replacement (forward only — the
+// scrub is not invertible, and the forward direction is all anyone
+// needs).
+var AttributionScrub = strings.NewReplacer("-role-", "_role_", "-round-", "_round_")
+
+// attributionScrub is the package-local spelling of AttributionScrub, kept
+// because the suite pins the scrub under this name.
+var attributionScrub = AttributionScrub
+
+// metricsAttributionParts returns the synthetic attribution's four parts
 // — the workflow id scrubbed of the parse anchors, the role (empty named
-// none, matching the key's naming), and the activity id as the round
-// number — the shape both the attribution key and the otel resource
-// attributes carry. Empty task/round outside a real activity context
-// (tests): the key is "" and staged resource attributes classify as
-// foreign at the receiver.
-func metricsAttributionParts(ctx context.Context, role SessionRole) (task, roleName, round string) {
-	workflowID, _ := taskLogIdentity(ctx)
-	task = attributionScrub.Replace(workflowID)
+// none, matching the key's naming), the activity id as the round number,
+// and the Temporal run id — the shape both the attribution key and the
+// otel resource attributes carry. The run id disambiguates the relay's
+// per-round capture: two executions of one workflow share the workflow id
+// and the first RunJailedAgentActivity's activity id, so only the run id
+// keeps both runs' captures standing. Empty task/round outside a real
+// activity context (tests): the key is "" and staged resource attributes
+// classify as foreign at the receiver.
+func metricsAttributionParts(ctx context.Context, role SessionRole) (task, roleName, round, run string) {
+	workflowID, runID := taskLogIdentity(ctx)
+	task = AttributionScrub.Replace(workflowID)
 	round = metricsActivityID(ctx)
 	roleName = string(role)
 	if roleName == "" {
 		roleName = "none"
 	}
-	return task, roleName, round
+	return task, roleName, round, runID
 }
 
 // metricsAttributionKey builds the synthetic per-round API key the relay
 // parses for the ledger. The activity id is Temporal's per-schedule id —
-// stable across retries, unique per round, so it is the round number.
-// "" when identity is unavailable (outside a real activity context —
-// tests): the round then stages the relay path only and attributes at
-// worker level.
+// stable across retries, unique per round, so it is the round number;
+// the run id rides the -run- segment, ahead of the optional -rk- token
+// tail (the relay splits the token off first, then cuts on -run-) so
+// concurrent executions of one workflow file distinct captures. "" when
+// identity is unavailable (outside a real activity context — tests): the
+// round then stages the relay path only and attributes at worker level.
 func metricsAttributionKey(ctx context.Context, role SessionRole) string {
-	task, roleName, round := metricsAttributionParts(ctx, role)
-	if task == "" || round == "" {
+	task, roleName, round, run := metricsAttributionParts(ctx, role)
+	if task == "" || round == "" || run == "" {
 		return ""
 	}
 	// The delimiters are the relay's parse anchors (see
 	// metricsrelay.parseAttribution).
-	return "task-" + task + "-role-" + roleName + "-round-" + round
+	return "task-" + task + "-role-" + roleName + "-round-" + round + "-run-" + run
 }
 
 // metricsActivityID recovers the scheduled activity's id; "" outside an

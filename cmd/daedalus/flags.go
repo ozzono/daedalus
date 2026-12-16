@@ -83,6 +83,13 @@ type flags struct {
 	// proceeds — a red baseline is the submitter's stated premise, and
 	// the flow's own suite gating is the expected route for the fix.
 	skipPreflight bool
+	// depForce, set via -dep-force/--dep-force on `run` alongside
+	// -dep/--depends, releases this single chain past a dependency that
+	// already stopped without approval — parked, failed, timed out,
+	// canceled, terminated — whatever the config's skip flags say. A vanished
+	// dependency id still refuses: that is a broken submit, not a state
+	// to move past.
+	depForce bool
 	// status, set via --status on `log`, prints the task's status brief
 	// instead of the raw log.
 	status bool
@@ -106,6 +113,19 @@ type flags struct {
 	// there -f re-scopes from run's --file to force; everywhere else -f
 	// keeps its global meaning and --force is unknown.
 	force bool
+	// rotateKeys, set via --rotate-keys on `dash`, orders the daemon's
+	// managed key pool by ascending time to each key's declared quota
+	// boundary — use-it-or-lose-it draining toward the refresh (the
+	// metricsrelay rotateKeys posture) — instead of the tier/LRU ladder.
+	// A daemon-boot flag like --no-auth's scope: the detached child
+	// re-parses it from its spawn argv (metricsStart's childFlags), and
+	// record-driven dash actions and every other subcommand reject it.
+	rotateKeys bool
+	// verbose, set via -v/--verbose on `status`, renders the detailed
+	// face: the context line, per-worker rows, the runs by id, the
+	// sleeping runs, and the keys block. Position-0 -v stays the version
+	// flag (see the parse rule below).
+	verbose bool
 }
 
 // flagSpec is one command-line flag: its semantic name (value-taking flags
@@ -148,12 +168,17 @@ var flagTable = map[string]flagSpec{
 	"-d":               {name: "detach"},
 	"--detach":         {name: "detach"},
 	"--skip-preflight": {name: "skip-preflight"},
+	"-dep-force":       {name: "dep-force"},
+	"--dep-force":      {name: "dep-force"},
 	"--yes":            {name: "yes"},
 	"--status":         {name: "status"},
 	"-cot":             {name: "cot"},
 	"--cot":            {name: "cot"},
 	"-cot-n":           {name: "cot-n", value: true},
 	"--cot-n":          {name: "cot-n", value: true},
+	"--rotate-keys":    {name: "rotate-keys"},
+	"-v":               {name: "verbose"},
+	"--verbose":        {name: "verbose"},
 }
 
 // parseFlags extracts -c/--config and -w/--workflow (which may appear
@@ -210,6 +235,16 @@ func parseFlags(args []string) (f flags, rest []string, err error) {
 parse:
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		// A `-v` ahead of every positional word is the version flag, not
+		// verbose: the version short-circuit matches args[0] (main.go's
+		// dispatch), so it must reach the dispatch as a positional word —
+		// `daedalus -v` keeps printing the version, and `daedalus -c x -v`
+		// does too. After a command word, -v re-scopes to verbose through
+		// the table like any boolean flag.
+		if a == "-v" && len(rest) == 0 {
+			rest = append(rest, a)
+			continue
+		}
 		// "--" ends flag parsing: everything after it is positional, so a
 		// prompt that happens to start with -c or --workflow= survives.
 		if a == "--" {
@@ -260,6 +295,8 @@ parse:
 			f.detach = true
 		case "skip-preflight":
 			f.skipPreflight = true
+		case "dep-force":
+			f.depForce = true
 		case "yes":
 			f.yes = true
 		case "force":
@@ -268,6 +305,10 @@ parse:
 			f.status = true
 		case "cot":
 			f.cot = true
+		case "rotate-keys":
+			f.rotateKeys = true
+		case "verbose":
+			f.verbose = true
 		}
 	}
 	// -p/--prefix only means anything on a fresh `run`; reject it elsewhere —
@@ -330,6 +371,17 @@ parse:
 	if f.skipPreflight && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
 		return f, nil, errors.New("--skip-preflight only applies to a fresh run")
 	}
+	// Likewise --dep-force: the forced release rides the workflow input,
+	// decided once at the fresh run's start, so only a fresh `run` can
+	// carry it — append mode steers a pipeline whose dependency was
+	// already resolved or never existed.
+	if f.depForce && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+		return f, nil, errors.New("--dep-force only applies to a fresh run")
+	}
+	// And it means nothing without the chain it forces past.
+	if f.depForce && f.depends == "" {
+		return f, nil, errors.New("--dep-force only applies alongside -dep/--depends")
+	}
 	// The record-driven worker commands (`worker restart all`, `worker
 	// restart <name>`, `worker status`) work from the recorded configs
 	// alone; an explicit -c there is silently ignored by every step —
@@ -387,6 +439,13 @@ parse:
 	if f.status && !isTaskLog(rest) {
 		return f, nil, errors.New("--status only applies to daedalus log <workflow-id>")
 	}
+	// -v/--verbose is `status`'s detail switch; anywhere else it would be
+	// an option the subcommand ignores — reject it. A `-v` ahead of every
+	// positional word never reaches here (the parse loop leaves it as the
+	// version flag for the dispatch's args[0] short-circuit).
+	if f.verbose && (len(rest) == 0 || rest[0] != "status") {
+		return f, nil, errors.New("verbose only applies to daedalus status")
+	}
 	// -cot is `log`'s other mode switch — the chain-of-thought view, read
 	// from Temporal history; anywhere else it would be an option the
 	// subcommand ignores, exactly like --status above.
@@ -407,6 +466,16 @@ parse:
 	// destructive-erase confirmation and has no meaning anywhere else.
 	if f.yes && len(rest) > 0 && rest[0] != "wipe" {
 		return f, nil, errors.New("--yes only applies to daedalus wipe <workflow-id>")
+	}
+	// And --rotate-keys is the dash boot's switch: it shapes the managed
+	// key pool's serving order inside the daemon process, so every other
+	// subcommand could only parse it to drop it — reject it instead of
+	// accepting a silent no-op (the same posture as -t/--type's sweeps
+	// above; the record-driven dash actions take the daemon's own argv
+	// face and no flags of their own, so dash status, stop, and list
+	// reject it here via the same isMetricsRecordRead sweep -c uses).
+	if f.rotateKeys && (len(rest) == 0 || rest[0] != "dash" || isMetricsRecordRead(rest)) {
+		return f, nil, errors.New("--rotate-keys only applies to daedalus dash")
 	}
 	return f, rest, nil
 }

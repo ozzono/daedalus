@@ -3,12 +3,15 @@ package activities
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/ozzono/daedalus/internal/config"
 	"gopkg.in/yaml.v3"
@@ -136,12 +139,13 @@ func TestStageHandsProviderUnstageableShapes(t *testing.T) {
 
 // TestStageHandsProviderStagesOpenaiConfig pins the openai-wire bridge:
 // any openai export selects the openai wire and stages a provider-only
-// config into the worktree scratch — with the /v1 tail stripped so hands
-// (which appends /v1/chat/completions itself) dials the same URL the
-// SDK-convention agents dial from the shared section, the key landing
-// literally (hands shows no env-template expansion — the exposure is the
-// 0600 git-excluded scratch file, never a review diff), and hands's own
-// `config init` defaults for the numeric knobs.
+// config into the worktree scratch — with the url staged verbatim (hands
+// dials <base>/chat/completions on a version-rooted base, so the shared
+// openai.url needs no surgery: stripping the /v1 tail would strand a
+// /v1-tailed provider with a bare base), the key landing literally (hands
+// shows no env-template expansion — the exposure is the 0600 git-excluded
+// scratch file, never a review diff), and hands's own `config init`
+// defaults for the numeric knobs.
 func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 	t.Run("keyed backend stages the literal key and hands's own defaults", func(t *testing.T) {
 		wt := gitRepo(t)
@@ -156,8 +160,8 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 		if f.Provider.Type != "openai" {
 			t.Errorf("provider.type = %q, want openai", f.Provider.Type)
 		}
-		if f.Provider.URL != "https://llm.example" {
-			t.Errorf("provider.url = %q, want the /v1 tail stripped", f.Provider.URL)
+		if f.Provider.URL != "https://llm.example/v1" {
+			t.Errorf("provider.url = %q, want it staged verbatim — the version-rooted base hands appends /chat/completions to", f.Provider.URL)
 		}
 		if f.Provider.Key != "sk-secret-do-not-stage" {
 			t.Errorf("provider.key = %q, want the literal value — hands has no env-template expansion", f.Provider.Key)
@@ -229,8 +233,8 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 			t.Fatalf("stageHandsProvider: %v", err)
 		}
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.URL != "http://localhost:4000" {
-			t.Errorf("provider.url = %q, want OPENAI_API_BASE's value with the /v1 tail stripped", f.Provider.URL)
+		if f.Provider.URL != "http://localhost:4000/v1" {
+			t.Errorf("provider.url = %q, want OPENAI_API_BASE's value staged verbatim", f.Provider.URL)
 		}
 	})
 
@@ -244,7 +248,7 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 			t.Fatalf("stageHandsProvider: %v", err)
 		}
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.URL != "https://primary.example" {
+		if f.Provider.URL != "https://primary.example/v1" {
 			t.Errorf("provider.url = %q, want OPENAI_BASE_URL's value", f.Provider.URL)
 		}
 	})
@@ -263,7 +267,7 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("a trailing slash before the /v1 tail still strips", func(t *testing.T) {
+	t.Run("a trailing slash stages verbatim too", func(t *testing.T) {
 		wt := gitRepo(t)
 		if err := stageHandsProvider(handsEnv(
 			"OPENAI_BASE_URL=https://llm.example/v1/",
@@ -272,8 +276,36 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 			t.Fatalf("stageHandsProvider: %v", err)
 		}
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.URL != "https://llm.example" {
-			t.Errorf("provider.url = %q, want https://llm.example", f.Provider.URL)
+		if f.Provider.URL != "https://llm.example/v1/" {
+			t.Errorf("provider.url = %q, want it staged verbatim — no trimming of any kind", f.Provider.URL)
+		}
+	})
+
+	// The named provider shapes of the verbatim contract — a version root
+	// sitting mid-path, a compatibility endpoint, an export already
+	// carrying the method path, and a multi-segment relay path: hands
+	// appends /chat/completions to whatever base the env supplies, so
+	// none of these may be trimmed, rewritten, or re-rooted.
+	t.Run("named provider shapes stage verbatim", func(t *testing.T) {
+		for _, url := range []string{
+			"https://api.z.ai/api/coding/paas/v4",
+			"https://api.cohere.com/compatibility/v1",
+			"https://relay.example/v1/chat/completions",
+			"http://127.0.0.1:9000/relay/worker/openai/api/coding/paas/v4",
+		} {
+			t.Run(url, func(t *testing.T) {
+				wt := gitRepo(t)
+				if err := stageHandsProvider(handsEnv(
+					"OPENAI_BASE_URL="+url,
+					"OPENAI_MODEL=glm",
+				), wt); err != nil {
+					t.Fatalf("stageHandsProvider: %v", err)
+				}
+				f, _ := readStagedHandsConfig(t, wt)
+				if f.Provider.URL != url {
+					t.Errorf("provider.url = %q, want %q staged verbatim", f.Provider.URL, url)
+				}
+			})
 		}
 	})
 
@@ -282,9 +314,8 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 	// is the whitespace-preceded '#' (binary-probed 2026-10-25 —
 	// https://llm.example/v1 #frag loads as https://llm.example/v1) and
 	// other structure-significant characters, while a bare mid-word '#'
-	// does not truncate. The /v1 strip is a suffix match and cannot fire
-	// once a fragment trails the /v1, so the staged value carries the
-	// tail verbatim.
+	// does not truncate. The staged value carries the tail and the
+	// fragment verbatim.
 	t.Run("a fragment-bearing url stages quoted", func(t *testing.T) {
 		wt := gitRepo(t)
 		if err := stageHandsProvider(handsEnv(
@@ -306,8 +337,7 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 	// unquoted writer emits a plain scalar whose ' #' starts a comment —
 	// hands's loader loads it as https://llm.example/v1, fragment gone
 	// (binary-probed 2026-10-25) — so the decoded assertion alone fails
-	// on a revert, while the quoted writer passes both halves. The value
-	// ends in '#frag', so the /v1 suffix strip cannot fire here either.
+	// on a revert, while the quoted writer passes both halves.
 	t.Run("a whitespace-preceded fragment stages quoted and decodes whole", func(t *testing.T) {
 		wt := gitRepo(t)
 		if err := stageHandsProvider(handsEnv(
@@ -325,8 +355,8 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 		}
 	})
 
-	// The strip composes on the URL only — a slashed model id must stage
-	// verbatim or hands would select a model that does not exist.
+	// A slashed model id must stage verbatim or hands would select a
+	// model that does not exist.
 	t.Run("slashed model id survives", func(t *testing.T) {
 		wt := gitRepo(t)
 		if err := stageHandsProvider(handsEnv(
@@ -356,7 +386,7 @@ func TestStageHandsProviderStagesOpenaiConfig(t *testing.T) {
 			t.Fatalf("stageHandsProvider: %v", err)
 		}
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.Type != "openai" || f.Provider.URL != "https://open.example" || f.Provider.Model != "glm" {
+		if f.Provider.Type != "openai" || f.Provider.URL != "https://open.example/v1" || f.Provider.Model != "glm" {
 			t.Errorf("staged provider = %+v, want the openai family's values", f.Provider)
 		}
 		if f.Provider.Key == "sk-a" {
@@ -798,7 +828,12 @@ func TestParseHandsUsage(t *testing.T) {
 // subcommand with resume and still stages; and both unbridgeable
 // provider shapes fail the round before ai-jail is ever invoked.
 func TestHandsRoundStagesProvider(t *testing.T) {
-	t.Run("openai-served round carries the rw-map and the typed headless set", func(t *testing.T) {
+	// The round no longer launches as its own jailed process: hands rides
+	// the per-worktree serve daemon. The jail argv is the daemon's (one
+	// spawn per worktree, the grants frozen at spawn), and the round's own
+	// command line travels in the socket's start frame — the pinned
+	// transport the tests read back through the daemon's log.
+	t.Run("the daemon jail carries the worktree mount and the serve face", func(t *testing.T) {
 		scrubBugFilingEnv(t)
 		home := fakeHome(t)
 		t.Setenv("DAEDALUS_AGENT", "hands")
@@ -806,78 +841,100 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 		t.Setenv("OPENAI_API_KEY", "sk-local")
 		t.Setenv("OPENAI_MODEL", "glm-selfhost")
 		t.Setenv("OPENAI_API_BASE", "https://selfhost.example/v1")
-		wt := gitRepo(t)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
 		log := newStubLog(t)
-		stubBin(t, "ai-jail", "exit 0")
+		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "sess-stage-1").step(),
+			serveDelivered(1, "staged and delivered").step(),
+		)))
 
-		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		res, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 			WorktreePath: wt,
 			Prompt:       "fix the bug",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("RunJailedAgentActivity: %v", err)
 		}
 
 		calls := readCalls(t, log)
 		if len(calls) != 1 {
-			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+			t.Fatalf("ai-jail called %d times, want 1 — one daemon spawn, the ride itself launches nothing", len(calls))
 		}
 		src := filepath.Join(wt, handsScratchDir, ".config", "hands")
 		dst := filepath.Join(home, ".config", "hands")
 		assertArgs(t, calls[0].Args, slices.Concat(
-			[]string{"--worktree",
+			[]string{
+				"--worktree",
 				"--no-save-config",
 				"--allow-host",
-				"selfhost.example"},
-			roundEnvRiders(calls[0].Env),
-			[]string{"--mask",
+				"selfhost.example",
+				"--rw-map",
+				src + ":" + dst,
+				"--mask",
 				".claude/settings.json",
 				"--mask",
 				".claude/settings.local.json",
 				"--mask",
 				homeClaudeMask(t),
-				"--rw-map",
-				src + ":" + dst,
 				"--",
 				"hands",
-				"round",
-				"--format",
-				"json",
+				"serve",
 			},
-		), "ai-jail")
-		// The rider invariant, in its true form under the collapse: hands'
-		// --env segment equals the generic vouched riders exactly — the
-		// staged-config bridge adds no builder --env of its own (hands
-		// reads no agent-state var; the staged file is the whole bridge).
-		var argvRiders []string
-		for i := 0; i+1 < len(calls[0].Args); i++ {
-			if calls[0].Args[i] == "--env" {
-				argvRiders = append(argvRiders, "--env", calls[0].Args[i+1])
-			}
+		), "daemon jail argv")
+
+		// The round rides the socket: the start frame carries hands's
+		// protocol.Request with the worktree and prompt populated, the
+		// round id is the synthetic process-stable one (no activity
+		// context in the tests), and no attach follows — the start
+		// auto-attaches the starting connection (hands serve §5.1).
+		frames := readServeTransport(t, transport)
+		if len(frames) != 1 || frames[0].Request == nil {
+			t.Fatalf("transport holds %d frames (%v), want the one start frame — the start auto-attaches, no attach follows", len(frames), frames)
 		}
-		if !slices.Equal(argvRiders, roundEnvRiders(calls[0].Env)) {
-			t.Errorf("hands rider segment %v, want the generic vouched riders %v exactly", argvRiders, roundEnvRiders(calls[0].Env))
+		start := frames[0]
+		if start.V != 1 || start.Op != "start" {
+			t.Fatalf("first frame = %+v, want a v1 start frame with a request", start)
 		}
-		// The bytes the jailed hands would read carry the bridge, with
-		// the /v1 tail stripped.
+		if want := fmt.Sprintf("hands-%d", os.Getpid()); start.Request.RoundID != want {
+			t.Errorf("start round id = %q, want the synthetic %q", start.Request.RoundID, want)
+		}
+		if start.Request.Worktree != wt {
+			t.Errorf("start worktree = %q, want the round's worktree %q populated", start.Request.Worktree, wt)
+		}
+		if start.Request.Prompt != "fix the bug" {
+			t.Errorf("start prompt = %q, want the prompt (the request's own transport)", start.Request.Prompt)
+		}
+		// The bytes the jailed hands reads carry the bridge, the url
+		// verbatim (the version-rooted base hands appends /chat/completions
+		// to) — staged before the spawn so the daemon's child rounds read
+		// it through the rw mount at their own launch.
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example" || f.Provider.Key != "sk-local" || f.Provider.Model != "glm-selfhost" {
+		if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example/v1" || f.Provider.Key != "sk-local" || f.Provider.Model != "glm-selfhost" {
 			t.Errorf("staged provider = %+v, want the round's openai wiring", f.Provider)
 		}
 		assertHandsScratchExcluded(t, wt)
+		if res.Text != "staged and delivered" {
+			t.Errorf("res.Text = %q, want the delivery summary the ride folded", res.Text)
+		}
 	})
 
-	// The resumed shape arrives with the whole post-`--` argv precomposed
-	// (headless nil), so resume replaces the round subcommand and the
-	// format flags trail — the resumed stream stays typed like a fresh
-	// one — and the provider staging runs on this path too.
-	t.Run("resumed round replaces the round subcommand and still stages", func(t *testing.T) {
+	// A resuming round keeps the daemon it already rides and stages the
+	// provider on this path too — a failover restage reaches a long-lived
+	// daemon. The jail argv never changes per round; whatever the caller
+	// precomposes rides no frame (the session travels in the request).
+	t.Run("a resuming round still stages and rides the daemon", func(t *testing.T) {
 		scrubBugFilingEnv(t)
 		home := fakeHome(t)
 		t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
 		t.Setenv("OPENAI_MODEL", "glm-selfhost")
-		wt := gitRepo(t)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
 		log := newStubLog(t)
-		stubBin(t, "ai-jail", "exit 0")
+		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "sess-stage-2").step(),
+			serveDelivered(1, "resumed delivery").step(),
+		)))
 
 		if _, err := runJailedRound(context.Background(), os.Environ(), "", "hands", wt, "fix the bug",
 			agentResumeArgs("hands", "sess-hands-1", nil)...); err != nil {
@@ -886,34 +943,26 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 
 		calls := readCalls(t, log)
 		if len(calls) != 1 {
-			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+			t.Fatalf("ai-jail called %d times, want 1 — the resume rides the daemon, no per-round spawn", len(calls))
+		}
+		frames := readServeTransport(t, transport)
+		if len(frames) != 1 || frames[0].Request == nil {
+			t.Fatalf("transport = %+v, want the one start frame", frames)
+		}
+		if frames[0].Request.Prompt != "fix the bug" {
+			t.Errorf("start prompt = %q, want the prompt", frames[0].Request.Prompt)
 		}
 		src := filepath.Join(wt, handsScratchDir, ".config", "hands")
 		dst := filepath.Join(home, ".config", "hands")
-		assertArgs(t, calls[0].Args, slices.Concat(
-			[]string{"--worktree",
-				"--no-save-config",
-				"--allow-host",
-				"selfhost.example"},
-			roundEnvRiders(calls[0].Env),
-			[]string{"--mask",
-				".claude/settings.json",
-				"--mask",
-				".claude/settings.local.json",
-				"--mask",
-				homeClaudeMask(t),
-				"--rw-map",
-				src + ":" + dst,
-				"--",
-				"hands",
-				"resume",
-				"sess-hands-1",
-				"--format",
-				"json",
-			},
-		), "ai-jail")
+		assertArgs(t, calls[0].Args[len(calls[0].Args)-11:], []string{
+			"--rw-map", src + ":" + dst,
+			"--mask", ".claude/settings.json",
+			"--mask", ".claude/settings.local.json",
+			"--mask", homeClaudeMask(t),
+			"--", "hands", "serve",
+		}, "daemon jail argv tail")
 		f, _ := readStagedHandsConfig(t, wt)
-		if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example" {
+		if f.Provider.Type != "openai" || f.Provider.URL != "https://selfhost.example/v1" {
 			t.Errorf("staged provider = %+v, want the resumed round staged too", f.Provider)
 		}
 	})
@@ -966,151 +1015,64 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 	})
 }
 
-// TestHandsRoundStagesSamplerFlags pins the slim sampler knobs' argv seam
-// on the jailed hands round: the worker's installed slim sampler state —
-// the resolved set (config slim.ResolvedSampler) SetSlimSampler installs
-// at startup — rides the fresh `hands round` command line as repeatable
-// `--sampler k=v` flags appended after the fixed headless set (ruling
-// D1's transport: the knobs travel as argv, never an env the harness
-// reads). Nothing installed — a non-slim worker — stages no flag, so the
-// requests keep the serving stack's own defaults and the argv stays
-// byte-identical. There is no corrupt-payload path to pin: the state is
-// typed config state and config's strict slim unmarshal rejects an
-// unknown knob at load, so staging cannot render a flag hands would
-// refuse. A resumed round — the precomposed `hands resume` argv, whose
-// flag surface the staging contract was not verified against — skips the
-// flags even with the full set installed.
-func TestHandsRoundStagesSamplerFlags(t *testing.T) {
-	t.Run("fresh round stages the resolved defaults after the headless set", func(t *testing.T) {
-		scrubBugFilingEnv(t)
-		home := fakeHome(t)
-		t.Setenv("DAEDALUS_AGENT", "hands")
-		t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
-		t.Setenv("OPENAI_API_KEY", "sk-local")
-		t.Setenv("OPENAI_MODEL", "glm-selfhost")
-		t.Setenv("OPENAI_API_BASE", "https://selfhost.example/v1")
-		installSlimSampler(t, config.SlimConfig{Enabled: true}.ResolvedSampler())
-		wt := gitRepo(t)
-		log := newStubLog(t)
-		stubBin(t, "ai-jail", "exit 0")
+// TestHandsServeDropsSlimSamplerKnobs pins ruling D8 on the serve path:
+// the slim sampler knobs ride only `hands round`'s --sampler flag — never
+// the config file, never the serve wire — so serve rounds run the serving
+// provider's baked defaults. The worker's installed slim sampler state
+// (the resolved set config slim.ResolvedSampler SetSlimSampler installs
+// at startup) must therefore never surface on the start frame: the
+// request body has no argv transport to leak into, and the round still
+// completes. The state is typed config state and config's strict slim
+// unmarshal rejects an unknown knob at load, so there is no corrupt-
+// payload face to pin.
+func TestHandsServeDropsSlimSamplerKnobs(t *testing.T) {
+	handsServeRoundEnv(t)
+	installSlimSampler(t, config.SlimConfig{Enabled: true}.ResolvedSampler())
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+		serveStarted(0, "sess-sampler-serve").step(),
+		serveDelivered(1, "delivered on baked defaults").step(),
+	)))
 
-		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
-			WorktreePath: wt,
-			Prompt:       "fix the bug",
-		}); err != nil {
-			t.Fatalf("RunJailedAgentActivity: %v", err)
-		}
+	if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: wt,
+		Prompt:       "fix the bug",
+	}); err != nil {
+		t.Fatalf("RunJailedAgentActivity: %v", err)
+	}
 
-		calls := readCalls(t, log)
-		if len(calls) != 1 {
-			t.Fatalf("ai-jail called %d times, want 1", len(calls))
-		}
-		src := filepath.Join(wt, handsScratchDir, ".config", "hands")
-		dst := filepath.Join(home, ".config", "hands")
-		assertArgs(t, calls[0].Args, slices.Concat(
-			[]string{"--worktree",
-				"--no-save-config",
-				"--allow-host",
-				"selfhost.example"},
-			roundEnvRiders(calls[0].Env),
-			[]string{"--mask",
-				".claude/settings.json",
-				"--mask",
-				".claude/settings.local.json",
-				"--mask",
-				homeClaudeMask(t),
-				"--rw-map",
-				src + ":" + dst,
-				"--",
-				"hands",
-				"round",
-				"--format",
-				"json",
-				"--sampler",
-				"temperature=0.7",
-				"--sampler",
-				"min_p=0.05",
-				"--sampler",
-				"repetition_penalty=1.1",
-				"--sampler",
-				"no_repeat_ngram_size=20",
-			},
-		), "ai-jail")
-	})
+	assertNoArgvTransport(t, transport)
+}
 
-	t.Run("nothing installed stages no flag", func(t *testing.T) {
-		scrubBugFilingEnv(t)
-		fakeHome(t)
-		t.Setenv("DAEDALUS_AGENT", "hands")
-		t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
-		t.Setenv("OPENAI_API_KEY", "sk-local")
-		t.Setenv("OPENAI_MODEL", "glm-selfhost")
-		t.Setenv("OPENAI_API_BASE", "https://selfhost.example/v1")
-		installSlimSampler(t, config.SlimConfig{})
-		wt := gitRepo(t)
-		log := newStubLog(t)
-		stubBin(t, "ai-jail", "exit 0")
-
-		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
-			WorktreePath: wt,
-			Prompt:       "fix the bug",
-		}); err != nil {
-			t.Fatalf("RunJailedAgentActivity: %v", err)
-		}
-
-		calls := readCalls(t, log)
-		if len(calls) != 1 {
-			t.Fatalf("ai-jail called %d times, want 1", len(calls))
-		}
-		if contains(calls[0].Args, "--sampler") {
-			t.Errorf("fresh hands round staged a --sampler flag without an installed set: %v", calls[0].Args)
-		}
-	})
-
-	t.Run("resumed round skips the flags", func(t *testing.T) {
-		scrubBugFilingEnv(t)
-		fakeHome(t)
-		t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
-		t.Setenv("OPENAI_MODEL", "glm-selfhost")
-		installSlimSampler(t, config.SlimConfig{Enabled: true}.ResolvedSampler())
-		wt := gitRepo(t)
-		log := newStubLog(t)
-		stubBin(t, "ai-jail", "exit 0")
-
-		if _, err := runJailedRound(context.Background(), os.Environ(), "", "hands", wt, "fix the bug",
-			agentResumeArgs("hands", "sess-hands-1", nil)...); err != nil {
-			t.Fatalf("runJailedRound: %v", err)
-		}
-
-		calls := readCalls(t, log)
-		if len(calls) != 1 {
-			t.Fatalf("ai-jail called %d times, want 1", len(calls))
-		}
-		if contains(calls[0].Args, "--sampler") {
-			t.Errorf("resumed hands round staged a --sampler flag — the precomposed argv is not the verified receiver: %v", calls[0].Args)
-		}
-		assertArgs(t, calls[0].Args[len(calls[0].Args)-6:], []string{
-			"--", "hands", "resume", "sess-hands-1", "--format", "json",
-		}, "resumed argv tail")
-	})
+// handsServeRoundEnv is handsNoDeliveryRoundEnv plus the OPENAI_API_BASE
+// alias the argv-pinning tests staged explicitly.
+func handsServeRoundEnv(t *testing.T) {
+	t.Helper()
+	handsNoDeliveryRoundEnv(t)
+	t.Setenv("OPENAI_API_BASE", "https://selfhost.example/v1")
 }
 
 // TestHandsRoundRecordsKilledSessionAndResumes pins the hands tracking
-// loop end to end: a round killed at its first provider failure still
-// leaves its started event behind, the id is recorded from the round's
-// own stdout (no transcript face exists for the watchers), the staleness
+// loop end to end: a ride whose daemon connection dies mid-round (the
+// serve face of a killed round — a deliberate stop's group kill, a crash)
+// still leaves its started frame behind, the id is recorded from the
+// frames the ride folded before the death (no transcript face exists for
+// the watchers), the cot watcher riding the ride mirrors the last prose
+// into the hands sessions dir for the freshness faces, the staleness
 // check shells `hands export` with HOME pointed at the scratch store, and
-// the retry resumes that conversation — `resume <id>` replacing the round
-// subcommand, the format flags trailing.
+// the retry resumes that conversation — on the same daemon, the recorded
+// session carried in the retry's start frame's session field (ruling D2).
 func TestHandsRoundRecordsKilledSessionAndResumes(t *testing.T) {
 	scrubBugFilingEnv(t)
-	home := fakeHome(t)
+	fakeHome(t)
 	t.Setenv("DAEDALUS_AGENT", "hands")
 	t.Setenv("OPENAI_BASE_URL", "https://selfhost.example/v1")
 	t.Setenv("OPENAI_API_KEY", "sk-local")
 	t.Setenv("OPENAI_MODEL", "glm-selfhost")
 	t.Setenv("OPENAI_API_BASE", "https://selfhost.example/v1")
-	wt := gitRepo(t)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
 	scratch := filepath.Join(wt, handsScratchDir)
 
 	// The staleness stub writes its own log: a separate STUB_LOG from the
@@ -1119,16 +1081,27 @@ func TestHandsRoundRecordsKilledSessionAndResumes(t *testing.T) {
 	stubBin(t, "hands", "echo \"ENV:HOME=$HOME\" >> \"$STUB_LOG\"\nexit 0")
 	log := newStubLog(t)
 	// Round one: hands mints its session before any model turn, then the
-	// round dies to a signal.
-	stubBin(t, "ai-jail",
-		`printf '%s\n' '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"sess-hands-1"}}' '{"round_id":"r-1","seq":1,"kind":"usage","payload":{"input_tokens":10,"output_tokens":2,"cost_dollars":0.01}}'`+"\nkill -9 $$")
+	// daemon's connection dies mid-round — the ride folds what landed and
+	// reports the death.
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(
+		round(
+			serveStarted(0, "sess-hands-1").step(),
+			serveUsage(1).step(),
+			handsServeStep{Close: true},
+		),
+		round(
+			serveStarted(0, "sess-hands-2").step(),
+			serveUsageFigures(1, 100, 20, 0.42).step(),
+			serveDelivered(2, "resumed and delivered").step(),
+		),
+	))
 
 	if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 		WorktreePath: wt,
 		Prompt:       "implement",
 		Role:         RoleDev,
 	}); !errors.Is(err, ErrAgentKilled) {
-		t.Fatalf("first round error = %v, want ErrAgentKilled", err)
+		t.Fatalf("first round error = %v, want ErrAgentKilled — the daemon died mid-round, and the round died with it", err)
 	}
 	id, stale := recordedAgentSession(context.Background(), "hands", wt, RoleDev)
 	if id != "sess-hands-1" || stale {
@@ -1145,9 +1118,7 @@ func TestHandsRoundRecordsKilledSessionAndResumes(t *testing.T) {
 
 	// Round two: the retry, with no workflow-provided id and the retry
 	// license set — the workflow latches it once the killed attempt
-	// actually launched.
-	stubBin(t, "ai-jail",
-		`printf '%s\n' '{"round_id":"r-2","seq":0,"kind":"started","payload":{"session":"sess-hands-2"}}' '{"round_id":"r-2","seq":1,"kind":"delivered","payload":{"payload":{"summary":"resumed and delivered","files_changed":["a.go"]}}}' '{"round_id":"r-2","seq":2,"kind":"usage","payload":{"input_tokens":100,"output_tokens":20,"cost_dollars":0.42}}'; exit 0`)
+	// actually launched. It rides the same daemon: one spawn total.
 	res, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 		WorktreePath: wt,
 		Prompt:       "continue the work",
@@ -1166,33 +1137,43 @@ func TestHandsRoundRecordsKilledSessionAndResumes(t *testing.T) {
 	if res.Usage.CostUSD != 0.42 || res.Usage.InputTokens != 100 {
 		t.Errorf("res.Usage = %+v, want the summed usage figures", res.Usage)
 	}
-
-	src := filepath.Join(wt, handsScratchDir, ".config", "hands")
-	dst := filepath.Join(home, ".config", "hands")
-	calls := readCalls(t, log)
-	if len(calls) != 2 {
-		t.Fatalf("ai-jail called %d times, want 2 (killed round, retry)", len(calls))
+	// The cot watcher rode the frames: the delivered summary is mirrored
+	// into the hands sessions dir — the file the freshness faces serve
+	// hands mid-round, no relay — and the prose-less killed round left no
+	// mirror of its own. The literal path: the mirror lives in the scratch
+	// store, where the staged config's git exclusion and the worktree's
+	// wipe cover it.
+	mirror, mirrorErr := os.ReadFile(filepath.Join(wt, handsScratchDir, "sessions", "sess-hands-2.txt"))
+	if mirrorErr != nil {
+		t.Fatalf("read the hands mirror: %v", mirrorErr)
 	}
-	assertArgs(t, calls[0].Args, slices.Concat(
-		[]string{"--worktree", "--no-save-config",
-			"--allow-host", "selfhost.example"},
-		roundEnvRiders(calls[0].Env),
-		[]string{"--mask", ".claude/settings.json",
-			"--mask", ".claude/settings.local.json",
-			"--mask", homeClaudeMask(t),
-			"--rw-map", src + ":" + dst,
-			"--", "hands", "round", "--format", "json"},
-	), "killed round")
-	assertArgs(t, calls[1].Args, slices.Concat(
-		[]string{"--worktree", "--no-save-config",
-			"--allow-host", "selfhost.example"},
-		roundEnvRiders(calls[1].Env),
-		[]string{"--mask", ".claude/settings.json",
-			"--mask", ".claude/settings.local.json",
-			"--mask", homeClaudeMask(t),
-			"--rw-map", src + ":" + dst,
-			"--", "hands", "resume", "sess-hands-1", "--format", "json"},
-	), "retry round")
+	if got := string(mirror); got != "resumed and delivered" {
+		t.Errorf("hands mirror = %q, want the delivery summary last-wins", got)
+	}
+	if _, err := os.Stat(filepath.Join(wt, handsScratchDir, "sessions", "sess-hands-1.txt")); !os.IsNotExist(err) {
+		t.Errorf("the prose-less killed round left a mirror behind: %v", err)
+	}
+
+	// One daemon spawn carried both rides; the retry's start frame
+	// resumes the recorded conversation — in the request's session field,
+	// the wire's only session channel (ruling D2).
+	calls := readCalls(t, log)
+	if len(calls) != 1 {
+		t.Fatalf("ai-jail called %d times, want 1 (one daemon for the killed round and the retry)", len(calls))
+	}
+	frames := readServeTransport(t, transport)
+	if len(frames) != 2 {
+		t.Fatalf("transport holds %d frames, want the two start frames (killed round, retry)", len(frames))
+	}
+	if frames[0].Request == nil || frames[0].Request.Session != "" {
+		t.Errorf("killed round start = %+v, want a fresh conversation (empty session)", frames[0].Request)
+	}
+	if frames[1].Request == nil || frames[1].Request.Session != "sess-hands-1" {
+		t.Errorf("retry start = %+v, want the recorded conversation sess-hands-1 resumed in the request's session field", frames[1].Request)
+	}
+	if frames[1].Request != nil && frames[1].Request.Prompt != "continue the work" {
+		t.Errorf("retry prompt = %q, want the retry's own prompt", frames[1].Request.Prompt)
+	}
 }
 
 // handsNoDeliveryRoundEnv stages the serving provider env a jailed hands
@@ -1208,31 +1189,31 @@ func handsNoDeliveryRoundEnv(t *testing.T) {
 }
 
 // TestHandsRoundNoDeliveryKillClassifies pins the deliver-contract kill's
-// classification at the round boundary: a hands round whose stream carries
-// its prose turns as text events and dies on a terminal failed event of
-// class "no-delivery" (non-zero exit) wraps ErrAgentNoDelivery — never
-// ErrAPIExhausted, though its session id embeds "402" (the live
-// misclassification the all-digit boundary rule exists for) — and carries
-// the stranded prose as the salvage envelope NoDeliveryCapturedText
-// extracts. The text events use the probe-settled live shape — the prose
-// flat on the payload, the level failed carries class and reason at — the
-// shape whose mis-decode degraded the salvage to a park. The wrap degrades
-// to unsalvageable, never a mis-sliced plan: a capture already carrying an
-// envelope marker ships bare. A signal death outranks the stream report
-// exactly as it outranks the stuck report, and the event shape is deaf on
-// a non-hands agent — only hands's typed stream can mint the face.
+// classification at the round boundary: a hands ride whose frames carry
+// its prose turns as text events and die on a terminal failed event of
+// class "no-delivery" wraps ErrAgentNoDelivery — never ErrAPIExhausted,
+// though its session id embeds "402" (the live misclassification the
+// all-digit boundary rule exists for) — and carries the stranded prose as
+// the salvage envelope NoDeliveryCapturedText extracts. The text events
+// use the probe-settled live shape — the prose flat on the payload, the
+// level failed carries class and reason at — the shape whose mis-decode
+// degraded the salvage to a park. The wrap degrades to unsalvageable,
+// never a mis-sliced plan: a capture already carrying an envelope marker
+// ships bare. A daemon connection dying mid-round outranks any partial
+// stream exactly as the signal death once outranked the stream report —
+// the death is the classification input, the prose is not — and the event
+// shape is deaf on a non-hands agent — only hands's typed stream can mint
+// the face.
 func TestHandsRoundNoDeliveryKillClassifies(t *testing.T) {
-	noDeliveryStream := `printf '%s\n' \
-  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-2a8464029e36"}}' \
-  '{"round_id":"r-1","seq":1,"kind":"text","payload":{"text":"Sub-task 1 (implement, adder.go): add the adder."}}' \
-  '{"round_id":"r-1","seq":2,"kind":"failed","payload":{"class":"no-delivery","reason":"2 turns with no delivery tool call"}}'
-exit 1`
-
 	t.Run("kill classifies with the salvage envelope", func(t *testing.T) {
 		handsNoDeliveryRoundEnv(t)
-		wt := gitRepo(t)
-		newStubLog(t)
-		stubBin(t, "ai-jail", noDeliveryStream)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "conv-2a8464029e36").step(),
+			serveText(1, "Sub-task 1 (implement, adder.go): add the adder.").step(),
+			serveFailed(2, "no-delivery", "2 turns with no delivery tool call").step(),
+		)))
 
 		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 			WorktreePath: wt,
@@ -1261,12 +1242,12 @@ exit 1`
 
 	t.Run("marker-colliding capture ships bare", func(t *testing.T) {
 		handsNoDeliveryRoundEnv(t)
-		wt := gitRepo(t)
-		newStubLog(t)
-		stubBin(t, "ai-jail", `printf '%s\n' \
-  '{"round_id":"r-1","seq":0,"kind":"text","payload":{"text":"planning... `+noDeliveryCaptureBegin+`"}}' \
-  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"no-delivery","reason":"2 turns with no delivery tool call"}}'
-exit 1`)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveText(0, "planning... "+noDeliveryCaptureBegin).step(),
+			serveFailed(1, "no-delivery", "2 turns with no delivery tool call").step(),
+		)))
 
 		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 			WorktreePath: wt,
@@ -1282,12 +1263,12 @@ exit 1`)
 
 	t.Run("empty capture ships bare", func(t *testing.T) {
 		handsNoDeliveryRoundEnv(t)
-		wt := gitRepo(t)
-		newStubLog(t)
-		stubBin(t, "ai-jail", `printf '%s\n' \
-  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-1"}}' \
-  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"no-delivery","reason":"killed before any turn"}}'
-exit 1`)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "conv-1").step(),
+			serveFailed(1, "no-delivery", "killed before any turn").step(),
+		)))
 
 		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 			WorktreePath: wt,
@@ -1301,18 +1282,22 @@ exit 1`)
 		}
 	})
 
-	t.Run("signal death outranks the stream report", func(t *testing.T) {
+	t.Run("a mid-round connection death outranks the stream report", func(t *testing.T) {
 		handsNoDeliveryRoundEnv(t)
-		wt := gitRepo(t)
-		newStubLog(t)
-		stubBin(t, "ai-jail", strings.TrimSuffix(noDeliveryStream, "exit 1")+"\nkill -9 $$")
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "conv-2a8464029e36").step(),
+			serveText(1, "Sub-task 1 (implement, adder.go): add the adder.").step(),
+			handsServeStep{Close: true},
+		)))
 
 		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 			WorktreePath: wt,
 			Prompt:       "plan the work",
 		})
 		if !errors.Is(err, ErrAgentKilled) {
-			t.Fatalf("error = %v, want ErrAgentKilled — the wait-status-derived death outranks the stream report", err)
+			t.Fatalf("error = %v, want ErrAgentKilled — the daemon's death is the classification input, not the partial stream", err)
 		}
 		if errors.Is(err, ErrAgentNoDelivery) {
 			t.Errorf("error %v also carries the no-delivery face, want the kill alone", err)
@@ -1321,11 +1306,92 @@ exit 1`)
 
 	t.Run("the event shape is deaf on a non-hands agent", func(t *testing.T) {
 		newStubLog(t)
-		stubBin(t, "ai-jail", noDeliveryStream)
+		stubBin(t, "ai-jail", `printf '%s\n' \
+  '{"round_id":"r-1","seq":0,"kind":"text","payload":{"text":"planning... something"}}' \
+  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"no-delivery","reason":"2 turns with no delivery tool call"}}'
+exit 1`)
 
 		_, err := runJailedRound(context.Background(), jailedPiRoundEnv(), "", "claude", gitRepo(t), "plan the work")
 		if err == nil || errors.Is(err, ErrAgentNoDelivery) || errors.Is(err, ErrAPIExhausted) {
 			t.Fatalf("error = %v, want the generic failure — the class field is hands's alone, and the uuid's embedded 402 is not an exhaustion marker", err)
+		}
+	})
+}
+
+// TestHandsRoundDeliveryInvalidKillClassifies pins the deliver contract's
+// schema-refusal face at the round boundary: a hands ride whose refused
+// deliver tool call carries the authoritative deliverable in
+// payload.call.args.content, whose last text event is bare whitespace (the
+// live 2026-11-30 kill shape — a complete review ending in a bare
+// CHANGES_REQUESTED marker, files_changed a string where the schema wants
+// an array, the field that triggered the class), and whose terminal failed
+// event declares class "delivery-invalid" wraps
+// ErrAgentNoDelivery — the same sentinel the no-delivery face mints, so
+// every existing consumer (reviewer salvage, per-seat routing) fires
+// unchanged — with the matched class named verbatim in the wrap and the
+// refused content riding as the salvage envelope, the blank text event
+// never blanking the capture. handsStuck stays deaf to the class, and a
+// stuck-class stream still routes the stuck face (one class per terminal
+// event, the faces mutually exclusive).
+func TestHandsRoundDeliveryInvalidKillClassifies(t *testing.T) {
+	t.Run("kill classifies with the salvage envelope from the refused deliver", func(t *testing.T) {
+		handsNoDeliveryRoundEnv(t)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "conv-2a8464029e36").step(),
+			serveEvent(`{"round_id":"r-1","seq":1,"kind":"tool_call","payload":{"call":{"id":"call_04012700","name":"deliver","args":{"summary":"Plan review complete","files_changed":"","content":"# Plan Review — Bootstrap Terminal Dino (Phase 1)\n\nthe adder overflows on large inputs\n\nCHANGES_REQUESTED"}}}}`).step(),
+			serveText(2, "\n\n").step(),
+			serveFailed(3, "delivery-invalid", "the delivery violates the schema again: payload.files_changed is not a array").step(),
+		)))
+
+		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "review the plan",
+		})
+		if !errors.Is(err, ErrAgentNoDelivery) {
+			t.Fatalf("error = %v, want ErrAgentNoDelivery — the schema-refusal face mints the same sentinel", err)
+		}
+		if errors.Is(err, ErrAPIExhausted) {
+			t.Errorf("error %v rides the exhaustion family, want the no-delivery face — the provider was healthy throughout (only the delivery contract refused)", err)
+		}
+		for _, want := range []string{
+			"hands round died on a no-delivery kill",
+			"class delivery-invalid: the delivery violates the schema again: payload.files_changed is not a array",
+			noDeliveryCaptureBegin,
+			noDeliveryCaptureEnd,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q should contain %q", err, want)
+			}
+		}
+		wantCapture := "# Plan Review — Bootstrap Terminal Dino (Phase 1)\n\nthe adder overflows on large inputs\n\nCHANGES_REQUESTED"
+		if got := NoDeliveryCapturedText(err); got != wantCapture {
+			t.Errorf("NoDeliveryCapturedText = %q, want the refused deliver content (the blank text event never wins)", got)
+		}
+	})
+
+	t.Run("a stuck-class stream still routes the stuck face", func(t *testing.T) {
+		handsNoDeliveryRoundEnv(t)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "conv-stuck").step(),
+			serveFailed(1, "stuck", "no wire events for 14m0s").step(),
+		)))
+
+		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+		})
+		if !errors.Is(err, ErrAgentStuck) {
+			t.Fatalf("error = %v, want ErrAgentStuck — the stuck routing must not regress", err)
+		}
+		if errors.Is(err, ErrAgentNoDelivery) {
+			t.Errorf("error %v also carries the no-delivery face, want the stuck face alone", err)
+		}
+		if !strings.Contains(err.Error(), "class stuck: no wire events for 14m0s") {
+			t.Errorf("error %q should contain the stuck composite", err)
 		}
 	})
 }
@@ -1339,24 +1405,135 @@ exit 1`)
 func TestHandsRoundTransient409ReclassifiesToRescue(t *testing.T) {
 	resetProviderState(t)
 	handsNoDeliveryRoundEnv(t)
-	wt := gitRepo(t)
-	newStubLog(t)
-	stubBin(t, "ai-jail", `printf '%s\n' \
-  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-unload"}}' \
-  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"terminal","reason":"409 Model glm-selfhost is busy; cannot start work while unload is pending (try again shortly)"}}'
-exit 1`)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	stubHandsServeDaemon(t, handsServeScriptOf(round(
+		serveStarted(0, "conv-unload").step(),
+		serveFailed(1, "terminal", "409 Model glm-selfhost is busy; cannot start work while unload is pending (try again shortly)").step(),
+	)))
 
 	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 		WorktreePath: wt,
 		Prompt:       "do things",
 	})
-	if !errors.Is(err, ErrAPIExhausted) {
-		t.Fatalf("error = %v, want ErrAPIExhausted — the transient serving state must reach the rescue, not park as a genuine failure", err)
-	}
+	// The transient serving state must reach the rescue, not park as a
+	// genuine failure: the exhaustion wrap rides the typed kind across the
+	// boundary.
+	typedKindRide(t, err, APIExhausted)
 	if errors.Is(err, ErrAgentNoDelivery) || errors.Is(err, ErrAgentStuck) {
 		t.Errorf("error %v rides a round-level face, want the exhaustion route alone", err)
 	}
 	if !strings.Contains(err.Error(), "unload is pending") {
 		t.Errorf("error %q must keep the serving stack's reason for the heartbeat's diagnostics", err)
 	}
+}
+
+// TestHandsRoundGenerationArtifactRidesTypedKind pins the artifact face at
+// the round boundary: a hands round whose terminal failed event declares
+// class "retriable" with a model-output artifact reason (the
+// incomplete_tool_call family) routes into the artifact face — its own
+// label, never the exhaustion wording the workflow-side text match would
+// mis-claim — and the activity boundary re-renders it as the typed
+// application error whose detail data carries the taxonomy kind the
+// workflow's backoff dispatches on (the failover-and-dry-hold machinery
+// already ran above this return, reading the family sentinel the artifact
+// face keeps on its chain).
+func TestHandsRoundGenerationArtifactRidesTypedKind(t *testing.T) {
+	resetProviderState(t)
+	handsNoDeliveryRoundEnv(t)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	stubHandsServeDaemon(t, handsServeScriptOf(round(
+		serveStarted(0, "conv-artifact").step(),
+		serveFailed(1, "retriable", "incomplete_tool_call: the tool call arrived truncated").step(),
+	)))
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: wt,
+		Prompt:       "do things",
+	})
+	if err == nil {
+		t.Fatal("want error when the round dies on a generation artifact")
+	}
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("error = %v, want the typed application-error ride across the activity boundary", err)
+	}
+	var kind APIErrorKind
+	if !appErr.HasDetails() {
+		t.Fatalf("application error %q carries no detail data; the kind is the one typed field that crosses the boundary", appErr.Error())
+	}
+	if derr := appErr.Details(&kind); derr != nil {
+		t.Fatalf("Details: %v", derr)
+	}
+	if kind != APIGenerationArtifact {
+		t.Errorf("detail kind = %d, want APIGenerationArtifact", kind)
+	}
+	for _, want := range []string{
+		"agent api generation artifact (retriable)",
+		"hands round died on an api error",
+		"incomplete_tool_call",
+	} {
+		if !strings.Contains(appErr.Error(), want) {
+			t.Errorf("error %q should contain %q", appErr.Error(), want)
+		}
+	}
+	if strings.Contains(appErr.Error(), "api exhausted") {
+		t.Errorf("artifact label %q must never say \"api exhausted\"", appErr.Error())
+	}
+}
+
+// TestHandsRoundDropsPerRoundExtraArgs pins ruling D4 at the round
+// boundary: the hands-only extras (the slim planner's pinned
+// `--skip-tool-check` staging) ride the other agents' ai-jail argv and are
+// dropped on the serve path — the wire has no channel for them, and
+// --skip-tool-check is a parsed-but-never-consumed flag in hands (the
+// no-tool-call tolerance applies regardless), so dropping it loses
+// nothing. A staged set therefore neither fails the serve round nor
+// surfaces on the start frame. The drop must never reach a non-hands CLI:
+// an unknown flag would fail those rounds at launch, so their argv keeps
+// the extras off.
+func TestHandsRoundDropsPerRoundExtraArgs(t *testing.T) {
+	t.Run("the hands extras never ride the serve frame", func(t *testing.T) {
+		handsServeRoundEnv(t)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "sess-xa-serve").step(),
+			serveDelivered(1, "delivered without the extras").step(),
+		)))
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		assertNoArgvTransport(t, transport)
+	})
+
+	t.Run("a non-hands CLI drops the extras", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		t.Setenv("DAEDALUS_AGENT", "claude")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if contains(calls[0].Args, "--skip-tool-check") {
+			t.Errorf("claude argv %v carries the hands-only extras — an unknown flag would fail the round at launch", calls[0].Args)
+		}
+	})
 }

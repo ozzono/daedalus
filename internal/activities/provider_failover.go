@@ -206,9 +206,13 @@ func fallbackEnv() []string {
 
 // reviewRole reports whether the role is one of the review conversations —
 // the roles that never edit and stage from the reviewer chain. The pi edit
-// guardrail and the per-role provider resolution both route on it.
+// guardrail and the per-role provider resolution both route on it. The
+// test-phase entry classification (RoleTriage) is in the set: it is a
+// read-only judgment seat that stages from the same reviewer chain (the
+// same per-role model wiring a reviewer round dials — a config choice per
+// deployment, never code).
 func reviewRole(role SessionRole) bool {
-	return role == RoleDevReview || role == RoleTestReview || role == RoleFinalReview
+	return role == RoleDevReview || role == RoleTestReview || role == RoleFinalReview || role == RoleTriage
 }
 
 // applyRoleOverride writes one resolved role override onto the round env:
@@ -256,42 +260,55 @@ func applyRoleOverride(env []string, url, key, model, window string) []string {
 	return env
 }
 
-// reviewerEnv pins a reviewer round's endpoint, key, model, and context
-// window to the config's reviewer chain (ReviewerURLEnv / ReviewerKeyEnv /
-// ReviewerModelEnv / ReviewerContextTokensEnv, exported by runWorker when
-// reviewer.url/key/model/context_tokens are set): reviewers dial their own
-// url/key and request their own model and window while dev and test rounds
-// keep the serving provider's. Applied to the round's assembled
-// environment — primary or fallback side alike — in runJailedRound, the
-// one invoker every jailed round goes through. The slim flow's terminal
-// review (RoleFinalReview, the last sub-task's review loop — the rounds
-// that see the cumulative diff of the whole run) resolves the same chain
-// with one precedence step: a final_reviewer field set wins, an unset
-// field falls back to the reviewer section's, and an unset reviewer field
-// leaves the serving value — the fallback chain, resolved per field, per
-// round. All vars absent (the default) leaves the environment untouched.
+// reviewerEnv pins a reviewer round's endpoint, key, and model to the
+// provider.reviewer chain (ProviderReviewerURLEnv / ProviderReviewerKeyEnv /
+// ProviderReviewerModelEnv, exported by runWorker from config provider.
+// reviewer.url/key/model): reviewers dial their own url/key and request
+// their own model while dev and test rounds keep the serving provider's.
+// Each unset reviewer field falls back to the serving provider's value
+// (ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY / ANTHROPIC_MODEL, already on
+// the round env from AgentEnv), so an unset group is byte-identical to
+// serving-only behavior. Applied to the round's assembled environment —
+// primary or fallback side alike — in runJailedRound, the one invoker
+// every jailed round goes through. The slim flow's terminal review
+// (RoleFinalReview, the last sub-task's review loop — the rounds that see
+// the cumulative diff of the whole run) is gated by slim.final_review:
+// DAEDALUS_SLIM_FINAL_REVIEW=false routes it at the serving provider
+// values directly with no reviewer override; unset or true applies the
+// provider.reviewer → serving chain. All vars absent (the default) leaves
+// the environment untouched.
 func reviewerEnv(env []string, role SessionRole) []string {
 	if !reviewRole(role) {
 		return env
 	}
-	final := role == RoleFinalReview
-	// pick resolves one dimension along the chain: the reviewer section's
-	// value for a plain reviewer round; the final_reviewer section's value
-	// when set — else the reviewer section's — for the terminal review.
-	pick := func(reviewerVar, finalVar string) string {
-		if final {
-			if v := os.Getenv(finalVar); v != "" {
-				return v
-			}
-			return os.Getenv(reviewerVar)
-		}
-		return os.Getenv(reviewerVar)
+	if role == RoleFinalReview && os.Getenv(config.SlimFinalReviewEnv) == "false" {
+		return env
 	}
 	return applyRoleOverride(env,
-		pick(config.ReviewerURLEnv, config.FinalReviewerURLEnv),
-		pick(config.ReviewerKeyEnv, config.FinalReviewerKeyEnv),
-		pick(config.ReviewerModelEnv, config.FinalReviewerModelEnv),
-		pick(config.ReviewerContextTokensEnv, config.FinalReviewerContextTokensEnv),
+		os.Getenv(config.ProviderReviewerURLEnv),
+		os.Getenv(config.ProviderReviewerKeyEnv),
+		os.Getenv(config.ProviderReviewerModelEnv),
+		"",
+	)
+}
+
+// plannerEnv applies slim.planner to RolePlanner rounds — the slim flow's
+// planner stage (SlimWorkflow's plan and re-plan rounds), which dials the
+// planner chain slim.planner → provider (serving); url/key fall back to
+// the serving values already on the round env from AgentEnv, key may be
+// omitted. Unset leaves the serving provider's values untouched — the
+// planner stage then serves on the same model as the coding rounds, the
+// role collapse this chain exists to break. Applied in
+// runJailedRoundFolders before anything reads the round env.
+func plannerEnv(env []string, role SessionRole) []string {
+	if role != RolePlanner {
+		return env
+	}
+	return applyRoleOverride(env,
+		os.Getenv(config.SlimPlannerURLEnv),
+		os.Getenv(config.SlimPlannerKeyEnv),
+		os.Getenv(config.SlimPlannerModelEnv),
+		"",
 	)
 }
 
@@ -320,29 +337,19 @@ func devEnv(env []string, role SessionRole) []string {
 // round env (WireThinkingEnv) — the one channel the provider stagings read
 // for it, since their signatures take the env alone. Each role keys on its
 // own section's disable_thinking alone, and an unset knob sends nothing
-// even when another section toggles (never-send-a-default) — with two
-// chain steps: the terminal review (RoleFinalReview) falls back to the
-// reviewer section's knob when its own is unset, and the dev role falls
-// back to the openai section's, which is the dev rounds' pre-role behavior
-// (review rounds fall back to nothing: each review role controls its own
-// brain). The exports carry only the off value ("off"; runWorker's
+// even when another section toggles (never-send-a-default) — with the dev
+// role falling back to the provider's disable_thinking (OpenAIThinkingEnv),
+// exactly what dev rounds keyed on before the section existed. Review
+// roles no longer carry a per-role thinking override (the reviewer and
+// final_reviewer sections are removed); they follow the provider's own
+// setting. The exports carry only the off value ("off"; runWorker's
 // disable_thinking export), matched strictly like DAEDALUS_THINKING — an
 // ambient garbage value is never read as an off. Set-or-removed every
 // round, so a stale foreground export can never leak into a round whose
 // config says nothing.
 func wireThinkingEnv(env []string, role SessionRole) []string {
 	name := config.OpenAIThinkingEnv
-	switch {
-	case role == RoleFinalReview:
-		name = config.FinalReviewerThinkingEnv
-		if os.Getenv(name) != "off" {
-			// The fallback chain: the final reviewer's unset knob resolves
-			// to the reviewer section's.
-			name = config.ReviewerThinkingEnv
-		}
-	case reviewRole(role):
-		name = config.ReviewerThinkingEnv
-	case role == RoleDev:
+	if role == RoleDev {
 		name = config.DevThinkingEnv
 		if os.Getenv(name) != "off" {
 			// The dev role's unset knob resolves to the serving section's —

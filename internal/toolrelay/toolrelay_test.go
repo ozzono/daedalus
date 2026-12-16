@@ -53,9 +53,9 @@ func (rec *recorder) all() []recordedRequest {
 
 // startStubRelay starts a relay whose upstream is srv plus the /v1 path
 // prefix the openai section carries, closed at test cleanup.
-func startStubRelay(t *testing.T, srv *httptest.Server, parserModel string) *Relay {
+func startStubRelay(t *testing.T, srv *httptest.Server, parserURL, parserKey, parserModel string) *Relay {
 	t.Helper()
-	r, err := Start(srv.URL+"/v1", parserModel, 0)
+	r, err := Start(srv.URL+"/v1", parserURL, parserKey, parserModel, 0)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -236,7 +236,7 @@ type decodedSynthetic struct {
 func TestCloseIsQuiet(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer up.Close()
-	r, err := Start(up.URL+"/v1", "parser", 0)
+	r, err := Start(up.URL+"/v1", "", "", "parser", 0)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -318,7 +318,7 @@ func TestPinsAcceptEncodingIdentity(t *testing.T) {
 		negotiate(w, r, forward)
 	}))
 	defer up.Close()
-	relay := startStubRelay(t, up, "parser-model")
+	relay := startStubRelay(t, up, "", "", "parser-model")
 
 	// pi's dial negotiates gzip — the header the relay must overwrite, not
 	// merely drop, on both of its own dials.
@@ -368,7 +368,7 @@ func TestPinsAcceptEncodingIdentity(t *testing.T) {
 // instead of serving a relay that 502s every request.
 func TestStartRejectsUnusableUpstream(t *testing.T) {
 	for _, upstream := range []string{"127.0.0.1:11434", "http:///v1", "://bad"} {
-		r, err := Start(upstream, "parser", 0)
+		r, err := Start(upstream, "", "", "parser", 0)
 		if err == nil {
 			r.Close()
 			t.Errorf("Start(%q) = nil error, want rejection", upstream)
@@ -380,7 +380,7 @@ func TestStartRejectsUnusableUpstream(t *testing.T) {
 // own loopback address plus the upstream's path prefix, so pi's request
 // paths land on the relay exactly as they would land on the upstream.
 func TestRelayURLCarriesUpstreamPath(t *testing.T) {
-	r, err := Start("http://upstream.example:11434/v1", "parser", 0)
+	r, err := Start("http://upstream.example:11434/v1", "", "", "parser", 0)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -409,7 +409,7 @@ func TestNonCompletionsPassThroughVerbatim(t *testing.T) {
 		w.Write([]byte("upstream-reply"))
 	}))
 	defer up.Close()
-	relay := startStubRelay(t, up, "parser")
+	relay := startStubRelay(t, up, "", "", "parser")
 
 	for _, c := range []struct {
 		name string
@@ -471,7 +471,7 @@ func TestLiftsTextEncodedToolCall(t *testing.T) {
 			rec := &recorder{}
 			up := stubUpstream(rec, c.forward, http.StatusOK, c.parserOut)
 			defer up.Close()
-			relay := startStubRelay(t, up, "parser-model")
+			relay := startStubRelay(t, up, "", "", "parser-model")
 
 			status, body := postCompletions(t, relay.URL(), toolsRequestBody(t, c.stream))
 			if status != http.StatusOK {
@@ -671,7 +671,7 @@ func TestLiftFailurePassesThrough(t *testing.T) {
 				}))
 			}
 			defer up.Close()
-			relay := startStubRelay(t, up, "parser-model")
+			relay := startStubRelay(t, up, "", "", "parser-model")
 
 			status, body := postCompletions(t, relay.URL(), c.req(t))
 			if status != c.wantStatus {
@@ -697,7 +697,7 @@ func TestUpstreamUnreachableServes502(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	up.Close() // take the port away: the relay's upstream is dead
 
-	relay, err := Start(up.URL+"/v1", "parser", 0)
+	relay, err := Start(up.URL+"/v1", "", "", "parser", 0)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -1010,6 +1010,236 @@ func TestElideToolResult(t *testing.T) {
 	})
 }
 
+// TestSanitizeEmptyAssistant pins the request-side sanitize's walk: every
+// assistant message with neither usable content (empty string,
+// whitespace-only, absent, or null) nor tool_calls is rebuilt with
+// emptyAssistantMarker as its content; everything else — other roles even
+// when empty, assistant turns with content or tool_calls, parts-array
+// content, bodies that are not chat completions at all — leaves the body
+// untouched, so the sanitize is hygiene and never a new failure path. A
+// rebuilt message keeps its own raw fields (role, reasoning trail, any
+// extra keys) and its index: only the content key is rewritten.
+func TestSanitizeEmptyAssistant(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		body    []byte
+		wantNil bool
+		check   func(t *testing.T, out []byte)
+	}{
+		{
+			name:    "body is not JSON",
+			body:    []byte("not a chat completion"),
+			wantNil: true,
+		},
+		{
+			name:    "body carries no messages",
+			body:    []byte(`{"model":"m","stream":false}`),
+			wantNil: true,
+		},
+		{
+			name: "assistant with content rides",
+			body: completionsWithMessages(t,
+				map[string]any{"role": "user", "content": "run the thing"},
+				map[string]any{"role": "assistant", "content": "Let me check."},
+			),
+			wantNil: true,
+		},
+		{
+			name:    "assistant content beside explicit null tool_calls rides",
+			body:    []byte(`{"model":"m","messages":[{"role":"assistant","content":"done","tool_calls":null}]}`),
+			wantNil: true,
+		},
+		{
+			name:    "native tool_calls ride beside empty content",
+			body:    []byte(`{"model":"m","messages":[{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}]}`),
+			wantNil: true,
+		},
+		{
+			// The remaining content variants of the briefed matrix, on the
+			// tool_calls side: any tool-call-bearing assistant turn rides
+			// whatever its content holds — the guard reads tool_calls first.
+			name:    "whitespace-only content beside native tool_calls rides",
+			body:    []byte(`{"model":"m","messages":[{"role":"assistant","content":"  \n\t ","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}]}`),
+			wantNil: true,
+		},
+		{
+			name:    "absent content beside native tool_calls rides",
+			body:    []byte(`{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}]}`),
+			wantNil: true,
+		},
+		{
+			name:    "empty user content rides (only assistant turns are repaired)",
+			body:    completionsWithMessages(t, map[string]any{"role": "user", "content": ""}),
+			wantNil: true,
+		},
+		{
+			name:    "empty tool content rides",
+			body:    completionsWithMessages(t, map[string]any{"role": "tool", "tool_call_id": "c1", "content": ""}),
+			wantNil: true,
+		},
+		{
+			name:    "system message with absent content rides",
+			body:    completionsWithMessages(t, map[string]any{"role": "system"}),
+			wantNil: true,
+		},
+		{
+			// ponytail: only the plain-string content shape the served
+			// rounds speak is repaired; a parts-array turn rides untouched.
+			name:    "assistant content in parts-array form rides",
+			body:    []byte(`{"model":"m","messages":[{"role":"assistant","content":[{"type":"text","text":""}]}]}`),
+			wantNil: true,
+		},
+		{
+			name: "empty-string assistant content is repaired",
+			body: completionsWithMessages(t,
+				map[string]any{"role": "user", "content": "run the thing"},
+				map[string]any{"role": "assistant", "content": ""},
+			),
+			check: func(t *testing.T, out []byte) { checkRepairedAt(t, out, 1, 2) },
+		},
+		{
+			name: "whitespace-only assistant content is repaired",
+			body: completionsWithMessages(t,
+				map[string]any{"role": "assistant", "content": "  \n\t "},
+			),
+			check: func(t *testing.T, out []byte) { checkRepairedAt(t, out, 0, 1) },
+		},
+		{
+			name: "null assistant content is repaired",
+			body: completionsWithMessages(t,
+				map[string]any{"role": "assistant", "content": nil},
+			),
+			check: func(t *testing.T, out []byte) { checkRepairedAt(t, out, 0, 1) },
+		},
+		{
+			name: "absent assistant content is repaired",
+			body: completionsWithMessages(t,
+				map[string]any{"role": "user", "content": "go"},
+				map[string]any{"role": "assistant"},
+			),
+			check: func(t *testing.T, out []byte) { checkRepairedAt(t, out, 1, 2) },
+		},
+		{
+			name:  "explicit null tool_calls beside empty content are repaired through",
+			body:  []byte(`{"model":"m","messages":[{"role":"assistant","content":"","tool_calls":null}]}`),
+			check: func(t *testing.T, out []byte) { checkRepairedAt(t, out, 0, 1) },
+		},
+		{
+			name: "the rebuild keeps the message's other raw fields",
+			body: []byte(`{"model":"m","messages":[{"role":"assistant","content":"","reasoning_content":"thought hard","name":"planner"}]}`),
+			check: func(t *testing.T, out []byte) {
+				var wire struct {
+					Messages []map[string]json.RawMessage `json:"messages"`
+				}
+				if err := json.Unmarshal(out, &wire); err != nil {
+					t.Fatalf("parse repaired body: %v", err)
+				}
+				if len(wire.Messages) != 1 {
+					t.Fatalf("messages = %d, want 1", len(wire.Messages))
+				}
+				msg := wire.Messages[0]
+				var role, reasoning, name string
+				if err := json.Unmarshal(msg["role"], &role); err != nil || role != "assistant" {
+					t.Errorf("role = %s (%v), want assistant preserved", msg["role"], err)
+				}
+				if err := json.Unmarshal(msg["reasoning_content"], &reasoning); err != nil || reasoning != "thought hard" {
+					t.Errorf("reasoning_content = %s (%v), want it preserved through the rebuild", msg["reasoning_content"], err)
+				}
+				if err := json.Unmarshal(msg["name"], &name); err != nil || name != "planner" {
+					t.Errorf("name = %s (%v), want it preserved through the rebuild", msg["name"], err)
+				}
+				var content string
+				if err := json.Unmarshal(msg["content"], &content); err != nil || content != emptyAssistantMarker {
+					t.Errorf("content = %s, want the marker", msg["content"])
+				}
+			},
+		},
+		{
+			name: "several empties are all repaired with the count stable",
+			body: completionsWithMessages(t,
+				map[string]any{"role": "user", "content": "go"},
+				map[string]any{"role": "assistant", "content": ""},
+				map[string]any{"role": "assistant", "content": "mid-turn prose"},
+				map[string]any{"role": "assistant", "content": " \t"},
+				map[string]any{"role": "assistant", "content": "last"},
+			),
+			check: func(t *testing.T, out []byte) {
+				var wire struct {
+					Messages []json.RawMessage `json:"messages"`
+				}
+				if err := json.Unmarshal(out, &wire); err != nil {
+					t.Fatalf("parse repaired body: %v", err)
+				}
+				if len(wire.Messages) != 5 {
+					t.Fatalf("messages = %d, want 5 (marker-fill, never drop)", len(wire.Messages))
+				}
+				checkRepairedAt(t, out, 1, 5)
+				checkRepairedAt(t, out, 3, 5)
+				for _, c := range []struct {
+					i             int
+					role, content string
+				}{
+					{0, "user", "go"},
+					{2, "assistant", "mid-turn prose"},
+					{4, "assistant", "last"},
+				} {
+					var msg struct {
+						Role    string `json:"role"`
+						Content string `json:"content"`
+					}
+					if err := json.Unmarshal(wire.Messages[c.i], &msg); err != nil {
+						t.Fatalf("parse message %d: %v", c.i, err)
+					}
+					if msg.Role != c.role || msg.Content != c.content {
+						t.Errorf("message %d = %s, want it untouched (%s: %q)", c.i, wire.Messages[c.i], c.role, c.content)
+					}
+				}
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := sanitizeEmptyAssistant(c.body)
+			if c.wantNil {
+				if got != nil {
+					t.Fatalf("sanitizeEmptyAssistant rewrote the body:\n%s", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatal("sanitizeEmptyAssistant = nil, want the body rewritten")
+			}
+			c.check(t, got)
+		})
+	}
+}
+
+// checkRepairedAt asserts that the message at index i of the rewritten body
+// is exactly the marker-filled repair — content swapped for
+// emptyAssistantMarker, the role kept — inside a body of n messages: the
+// marker-fill contract that keeps message count and indices stable.
+func checkRepairedAt(t *testing.T, out []byte, i, n int) {
+	t.Helper()
+	var wire struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &wire); err != nil {
+		t.Fatalf("parse repaired body: %v", err)
+	}
+	if len(wire.Messages) != n {
+		t.Fatalf("messages = %d, want %d (marker-fill keeps the count stable)", len(wire.Messages), n)
+	}
+	var repaired struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(wire.Messages[i], &repaired); err != nil {
+		t.Fatalf("parse repaired message %d: %v", i, err)
+	}
+	if repaired.Role != "assistant" || repaired.Content != emptyAssistantMarker {
+		t.Errorf("message %d = %s, want the assistant turn marker-filled with %q", i, wire.Messages[i], emptyAssistantMarker)
+	}
+}
+
 // TestRelayElidesOversizedToolResultOnForward pins the cap end to end on
 // the pure-forwarder path (no parser model — the rate-cap configuration the
 // cap shares): a completions request whose tool result exceeds
@@ -1025,7 +1255,7 @@ func TestRelayElidesOversizedToolResultOnForward(t *testing.T) {
 		w.Write([]byte(`{"upstream":"reply"}`))
 	}))
 	defer up.Close()
-	relay := startStubRelay(t, up, "")
+	relay := startStubRelay(t, up, "", "", "")
 
 	toolResult := strings.Repeat("a", 8000) + strings.Repeat("x", 4000) + strings.Repeat("b", 8000)
 	status, body := postCompletions(t, relay.URL(), completionsWithMessages(t,
@@ -1079,6 +1309,150 @@ func TestRelayElidesOversizedToolResultOnForward(t *testing.T) {
 	}
 }
 
+// TestRelayRepairsEmptyAssistantOnForward pins the sanitize end to end on
+// the pure-forwarder path (no parser model — the rate-cap/hygiene
+// configuration every openai-channel worker now runs): a completions
+// request carrying a reasoning-only empty assistant turn is forwarded with
+// that message marker-filled — message count and the other messages
+// untouched — and a Content-Length describing the rewritten body, while the
+// client still sees the upstream's reply bytes verbatim. A clean body is
+// forwarded byte-identically with its Content-Length untouched, and one
+// request carrying both hazards is repaired and elided in a single rewrite.
+func TestRelayRepairsEmptyAssistantOnForward(t *testing.T) {
+	newUpstream := func() (*recorder, *httptest.Server) {
+		rec := &recorder{}
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			rec.add(r, body)
+			w.Write([]byte(`{"upstream":"reply"}`))
+		}))
+		return rec, up
+	}
+	forwardedMessages := func(t *testing.T, req recordedRequest, n int) []json.RawMessage {
+		t.Helper()
+		var wire struct {
+			Messages []json.RawMessage `json:"messages"`
+		}
+		if err := json.Unmarshal(req.Body, &wire); err != nil {
+			t.Fatalf("parse forwarded body %s: %v", req.Body, err)
+		}
+		if len(wire.Messages) != n {
+			t.Fatalf("forwarded %d messages, want %d", len(wire.Messages), n)
+		}
+		return wire.Messages
+	}
+	expectContentLength := func(t *testing.T, req recordedRequest) {
+		t.Helper()
+		if req.ContentLength != int64(len(req.Body)) {
+			t.Errorf("forwarded Content-Length = %d, want %d (the rewritten body's length)", req.ContentLength, len(req.Body))
+		}
+	}
+
+	t.Run("empty assistant turn is marker-filled", func(t *testing.T) {
+		rec, up := newUpstream()
+		defer up.Close()
+		relay := startStubRelay(t, up, "", "", "")
+
+		status, body := postCompletions(t, relay.URL(), completionsWithMessages(t,
+			map[string]any{"role": "user", "content": "list the repo"},
+			map[string]any{"role": "assistant", "content": ""},
+			map[string]any{"role": "tool", "tool_call_id": "call_1", "content": "file list"},
+		))
+		if status != http.StatusOK || string(body) != `{"upstream":"reply"}` {
+			t.Fatalf("relay reply = %d/%q, want the upstream's bytes verbatim", status, body)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		msgs := forwardedMessages(t, reqs[0], 3)
+		var repaired struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(msgs[1], &repaired); err != nil {
+			t.Fatalf("parse forwarded assistant message: %v", err)
+		}
+		if repaired.Role != "assistant" || repaired.Content != emptyAssistantMarker {
+			t.Errorf("forwarded message 1 = %s, want the empty assistant turn marker-filled", msgs[1])
+		}
+		var user struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(msgs[0], &user); err != nil || user.Role != "user" || user.Content != "list the repo" {
+			t.Errorf("forwarded message 0 = %s, want it untouched", msgs[0])
+		}
+		var tool struct {
+			Role       string `json:"role"`
+			Content    string `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+		}
+		if err := json.Unmarshal(msgs[2], &tool); err != nil || tool.Role != "tool" || tool.Content != "file list" || tool.ToolCallID != "call_1" {
+			t.Errorf("forwarded message 2 = %s, want it untouched", msgs[2])
+		}
+		expectContentLength(t, reqs[0])
+	})
+
+	t.Run("a clean body is forwarded byte-identically", func(t *testing.T) {
+		rec, up := newUpstream()
+		defer up.Close()
+		relay := startStubRelay(t, up, "", "", "")
+
+		requestBody := completionsWithMessages(t,
+			map[string]any{"role": "user", "content": "list the repo"},
+			map[string]any{"role": "assistant", "content": "Running ls."},
+		)
+		if status, body := postCompletions(t, relay.URL(), requestBody); status != http.StatusOK || string(body) != `{"upstream":"reply"}` {
+			t.Fatalf("relay reply = %d/%q, want the upstream's bytes verbatim", status, body)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		if string(reqs[0].Body) != string(requestBody) {
+			t.Errorf("forwarded body was not replayed byte-identically:\ngot  %q\nwant %q", reqs[0].Body, requestBody)
+		}
+		expectContentLength(t, reqs[0])
+	})
+
+	t.Run("one request carrying both hazards is rewritten once", func(t *testing.T) {
+		rec, up := newUpstream()
+		defer up.Close()
+		relay := startStubRelay(t, up, "", "", "")
+
+		toolResult := strings.Repeat("a", 8000) + strings.Repeat("x", 4000) + strings.Repeat("b", 8000)
+		if status, body := postCompletions(t, relay.URL(), completionsWithMessages(t,
+			map[string]any{"role": "assistant", "content": ""},
+			map[string]any{"role": "tool", "tool_call_id": "call_1", "content": toolResult},
+		)); status != http.StatusOK {
+			t.Fatalf("relay reply = %d/%q, want 200", status, body)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		msgs := forwardedMessages(t, reqs[0], 2)
+		var repaired struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(msgs[0], &repaired); err != nil || repaired.Role != "assistant" || repaired.Content != emptyAssistantMarker {
+			t.Errorf("forwarded message 0 = %s, want the empty assistant turn marker-filled", msgs[0])
+		}
+		var tool struct {
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(msgs[1], &tool); err != nil {
+			t.Fatalf("parse forwarded tool message: %v", err)
+		}
+		if !strings.Contains(tool.Content, "[output truncated: 4000 of 20000 chars elided") {
+			t.Errorf("forwarded tool result was not elided alongside the repair")
+		}
+		expectContentLength(t, reqs[0])
+	})
+}
+
 // TestRateLimiterPacesUpstream pins the sliding-window contract: the
 // first max acquisitions of a window pass immediately, the next waits
 // until the oldest expires and frees a slot.
@@ -1117,7 +1491,7 @@ func TestStartRateLimitedPacesCompletions(t *testing.T) {
 		mu.Unlock()
 		w.Write([]byte(`{}`))
 	}))
-	r, err := Start(up.URL+"/v1", "", 2)
+	r, err := Start(up.URL+"/v1", "", "", "", 2)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}

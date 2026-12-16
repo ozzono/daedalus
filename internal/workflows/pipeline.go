@@ -124,7 +124,8 @@ type PipelineInput struct {
 	// TestOutputDir is the worktree-relative folder each suite run's
 	// complete output is dumped into (config test_output, resolved at
 	// start). Empty — dumping off, or a run whose input predates the
-	// field — means no dump, byte-identical behavior. It rides the
+	// field — still dumps, into the activity's DefaultTestOutputDir
+	// fallback; the field only moves the dumps elsewhere. It rides the
 	// pipeline input, not worker env: with a shared test queue a foreign
 	// deployment's worker may run the suite, and env would apply the
 	// wrong deployment's dir.
@@ -184,6 +185,42 @@ type PipelineInput struct {
 	// the empty FallbackBranch refuses, replay-safe in the loud direction
 	// like every zero-value fallback here.
 	Dependency config.DependencyConfig
+	// DepForce, set by `run -dep-force` on a fresh run, releases this run
+	// past a dependency that already stopped without approval — parked,
+	// failed, timed out, canceled, terminated — whatever the section's
+	// skip flags say (dependencyReleases' force set); a vanished
+	// dependency id ("not found") still fails the run, and so does a
+	// forced release with no fallback branch to land on. The decision is
+	// made once, at the fresh run's start, and travels with the run like
+	// the skip flags. False — every run before the field existed, and
+	// every run without the flag — keeps the skip-flag table, replay-safe.
+	DepForce bool
+	// SlimParseSalvageTimeout bounds the slim parse-salvage activity —
+	// both its Temporal StartToCloseTimeout and, carried on the activity
+	// input, the parsing-AI HTTP request deadline, so the outer window is
+	// the configured budget rather than a truncation of it (config slim.
+	// parse_salvage_timeout, resolved at start like the round timeouts).
+	// Zero — a run whose input predates the field, replayed by a newer
+	// worker — falls back to config.DefaultSlimParseSalvageTimeout; an
+	// explicit config 0 resolved to UnlimitedTimeout at Load, the same
+	// sentinel the round timeouts travel on.
+	SlimParseSalvageTimeout time.Duration
+	// DisablePlanReview, when true, skips the plan→review loop and sends
+	// the draft plan directly to the parse round. Nil or false — a run
+	// whose input predates the field, or the default — keeps the review.
+	// Set via config slim.disable_plan_review; a continued run keeps the
+	// aborted attempt's recorded value, frozen at start like the policy
+	// fields.
+	DisablePlanReview *bool
+	// ExtraArgs are the per-round argv flags forwarded verbatim to
+	// AgentRunInput.ExtraArgs on every agent-round dispatch (runAgent).
+	// They live on the input only as the slim-plan round's carrier: set
+	// solely around that one round (the slim planner's pinned
+	// --skip-tool-check hands contract) and cleared immediately after
+	// runAgent returns, so the re-ask, the parse, every slim-step, and
+	// every fix round launch with their existing argv. Nil — the default
+	// — means no extra flags, replay-safe like every other input field.
+	ExtraArgs []string
 }
 
 // maxConsecutiveTimeouts caps how many timed-out rounds in a row the
@@ -211,6 +248,14 @@ const maxVerdictlessReviews = 3
 // in contract: that one promotes an APPROVED classification, this one only
 // spares the strike budget.
 const confidentVerdictlessSkip = 0.9
+
+// repairRoutingConfidence is the confidence a repair classification of a
+// marker-less triage round must exceed before classifyEntry routes on it:
+// above it the classified marker routes exactly like a parsed one, below
+// it (and with an empty annotation, and for every APPROVED classification —
+// acceptance is the repair layer's own >= 0.9 promotion) the round stays
+// inconclusive and parks, the fail-open the pre-repair behavior pinned.
+const repairRoutingConfidence = 0.8
 
 // unchangedDiffNote is the re-prompt appended to a review round's comments
 // when the worktree's diff is unchanged since the reviewer's previous
@@ -241,6 +286,24 @@ const maxIdenticalVerdicts = 3
 // exhausted (hard cap, rate limit, overload) before retrying the same
 // round unchanged.
 const quotaHeartbeatInterval = time.Hour
+
+// artifactBackoffInterval is how long a run sleeps before re-running a
+// round that died on a model-output generation artifact
+// (activities.APIGenerationArtifact). The work and prompt are sound and
+// the generation regenerates, so a short wait covers the transient
+// truncation — never the hourly crawl, whose premise (a dry provider) is
+// false for an artifact.
+const artifactBackoffInterval = 30 * time.Second
+
+// maxArtifactRetries caps the short artifact re-runs; past it the run
+// parks instead of looping on a generation that never comes back whole.
+const maxArtifactRetries = 3
+
+// poolLiveRetryInterval is the exhausted backoff's short wait when the
+// relay pool still reports live capacity: the relay redirects the retry's
+// request to a live key, so the round re-runs soon and the hourly
+// heartbeat budget is not spent on a pool that can serve.
+const poolLiveRetryInterval = 30 * time.Second
 
 // slotBackoffInterval is how long a run sleeps before re-queueing a round
 // that gave up waiting for an agent concurrency slot
@@ -287,6 +350,12 @@ const maxPostPokeProbes = 10
 // maintainer restart instead of failing.
 const maxQuotaHeartbeats = 5
 
+// maxPoolLiveBackoffs caps the consecutive short retries when the
+// exhausted hit lands on a pool that still has live capacity. Past it the
+// run parks on the same exhaustion budget as a dry pool instead of
+// looping 30s re-runs.
+const maxPoolLiveBackoffs = 5
+
 // maxTestPhaseRebuilds caps how many REBUILD verdicts the green stage may
 // absorb before parking the run: each rebuild cycle is a full suite run
 // plus two agent rounds on the provider budget, and a loop that cannot
@@ -298,6 +367,18 @@ const maxQuotaHeartbeats = 5
 // resetting could only ever serve a loop slow enough to be worth a
 // maintainer's eyes anyway.
 const maxTestPhaseRebuilds = 8
+
+// maxConsecutiveRedRounds caps how many consecutive red suite rounds a
+// tester-led phase may absorb before parking the run. The red path loops
+// tester ↔ suite with no reviewer in between — a red result never reaches
+// one — so the reviewer-side churn caps (maxIdenticalVerdicts,
+// maxVerdictlessReviews) cannot bound its non-convergence, and the bound
+// moves into the loop itself. The count is raw and consecutive: a green
+// suite round resets it (the streak broke), but round-to-round variation
+// within the red streak resets nothing — a tester that changes the failure
+// every round without ever converging is still a loop worth a maintainer's
+// eyes. Parked at the bound with the last failure inventory in the reason.
+const maxConsecutiveRedRounds = 8
 
 // ErrAwaitingMaintainer parks a run instead of failing it with a raw error:
 // the API stayed exhausted past every heartbeat, or the reviewer halted with
@@ -451,6 +532,23 @@ func suiteFreshnessEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, suiteFreshnessChangeID, workflow.DefaultVersion, 1) == 1
 }
 
+// reviewerStampChangeID gates the reviewer-completion lastEdit stamp
+// behind its own version marker, for the same replay reason as the
+// markers above: the stamp feeds suiteStale, so a stamp appearing in the
+// replay of a history recorded without it flips the recorded branch at
+// the terminal approval and park gates — a test-phase re-entry or forced
+// suite run where history holds the finalize — wedging the run with a
+// nondeterminism failure at the next worker upgrade. Its own marker, not
+// the terminal gate's (suiteFreshnessChangeID): gate-era histories
+// already carry that marker at 1, and stamping in their replays would
+// re-create the wedge this marker prevents. Pre-marker replays stamp
+// nothing, exactly as their history recorded them.
+const reviewerStampChangeID = "reviewer-completion-lastedit-stamp"
+
+func reviewerStampEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, reviewerStampChangeID, workflow.DefaultVersion, 1) == 1
+}
+
 func setRunStatus(ctx workflow.Context, s RunStatus) {
 	workflow.UpsertSearchAttributes(ctx, map[string]interface{}{DaedalusStatusAttr: string(s)})
 }
@@ -541,7 +639,7 @@ func skillLabel(i int, entry string) string {
 // session — the default reviewer's and each skill reviewer's fixes ride
 // the same implementing conversation.
 func (r *pipelineRun) devFixRound(comments string, touchesJail bool) error {
-	fixPrompt, err := template.ImplementFix(comments, template.Jail{Touches: touchesJail})
+	fixPrompt, err := template.ImplementFix(comments, bugDir(), template.Jail{Touches: touchesJail})
 	if err != nil {
 		return fmt.Errorf("build implement-fix prompt: %w", err)
 	}
@@ -570,9 +668,41 @@ func (r *pipelineRun) taskFocus(what string) string {
 // whole chain: every skill must approve too. Feature-dev's first pass and
 // the test-only flow's post-rebuild review land here, so a rebuild
 // re-enters the same reviewer conversations instead of starting cold.
+// codePhaseSuiteLogs runs the repository's own suite host-side before a
+// code review, so the reviewer receives compile and test evidence it cannot
+// produce itself — the jail has no network egress and no host toolchains,
+// and a reviewer verdict that demands an in-sandbox build parks sound work
+// (the reviewer-gates-on-green park class). The code phase's gate is the
+// review itself, so any non-park failure degrades to empty logs and the
+// reviewer judges by reading alone, exactly as before this evidence
+// existed; a park is the workflow's own terminal state and returns.
+func (r *pipelineRun) codePhaseSuiteLogs() (string, error) {
+	command, err := r.resolveTestCommand()
+	if err != nil {
+		if errors.Is(err, ErrAwaitingMaintainer) {
+			return "", err
+		}
+		r.logger.Warn("Code review proceeds without suite evidence: no test command resolved", "Error", err)
+		return "", nil
+	}
+	result, err := r.runSuite(command)
+	if err != nil {
+		if errors.Is(err, ErrAwaitingMaintainer) {
+			return "", err
+		}
+		r.logger.Warn("Code review proceeds without suite evidence: suite run failed", "Error", err)
+		return "", nil
+	}
+	return result.Logs, nil
+}
+
 func (r *pipelineRun) codeReviewLoop(touchesJail bool) error {
 	for {
-		verdict, err := r.review(reviewOpts{focus: r.taskFocus("the implementation"), agentReply: r.devReply, role: activities.RoleDevReview, session: &r.devReviewSession, touchesJail: touchesJail})
+		testLogs, err := r.codePhaseSuiteLogs()
+		if err != nil {
+			return err
+		}
+		verdict, err := r.review(reviewOpts{focus: r.taskFocus("the implementation"), agentReply: r.devReply, role: activities.RoleDevReview, session: &r.devReviewSession, touchesJail: touchesJail, testLogs: testLogs})
 		if err != nil {
 			return fmt.Errorf("code review: %w", err)
 		}
@@ -593,7 +723,11 @@ func (r *pipelineRun) codeReviewLoop(touchesJail bool) error {
 	for i, entry := range r.input.ReviewSkillList {
 		label := skillLabel(i, entry)
 		for {
-			verdict, err := r.review(reviewOpts{focus: r.taskFocus("the implementation"), agentReply: r.devReply, role: activities.RoleDevReview, session: &r.skillDevReviewSessions[i], touchesJail: touchesJail, skill: entry})
+			testLogs, err := r.codePhaseSuiteLogs()
+			if err != nil {
+				return err
+			}
+			verdict, err := r.review(reviewOpts{focus: r.taskFocus("the implementation"), agentReply: r.devReply, role: activities.RoleDevReview, session: &r.skillDevReviewSessions[i], touchesJail: touchesJail, skill: entry, testLogs: testLogs})
 			if err != nil {
 				return fmt.Errorf("skill review %s: %w", label, err)
 			}
@@ -617,19 +751,20 @@ func (r *pipelineRun) codeReviewLoop(touchesJail bool) error {
 
 // rebuildRound spends one REBUILD against the test phase's shared cap
 // (maxTestPhaseRebuilds): a dev-role agent run on the finding — the one
-// dev-code path a test-phase flow carries deliberately — then the full
-// code review loop gates the rebuilt state before the caller's test loop
-// resumes. That gate is codeReviewLoop whole: a flow whose other reviews
-// are skill-free (test-only) still re-enters the feature-dev chain
-// review_skill_list included, because the rebuild is where the run's
-// implementation-review budget is spent — on the path that writes
-// application code. reply is the dev round's answer; both callers re-point
+// dev-code path a test-phase flow carries deliberately. The caller's loop
+// gates the rebuilt state: the suite re-runs first, and the code gate in
+// the green branch is where the implementation review lands — after the
+// suite has validated the rebuilt tree green, never before. reply is the
+// dev round's answer; both callers re-point
 // their latest-reply tracking at it, since the test reviewer must next see
 // the round that produced the change it is looking at, not the
 // pre-rebuild tester. restart reports whether the test phase must start
 // over; false is a park (cap spent) or a failed round — err is the
-// workflow's return, never dropped.
-func (r *pipelineRun) rebuildRound(finding string, touchesJail bool) (reply activities.AgentRunResult, restart bool, err error) {
+// workflow's return, never dropped. A restart also re-arms the
+// test-phase entry-classification gate and clears its session
+// (triageArmed/triageSession) — every dev rebuild restart re-fires a
+// fresh classification, not only a triage verdict's own.
+func (r *pipelineRun) rebuildRound(finding string) (reply activities.AgentRunResult, restart bool, err error) {
 	r.testRebuilds++
 	if r.testRebuilds > maxTestPhaseRebuilds {
 		r.logger.Info("Test phase exceeded the rebuild cap; parking the run")
@@ -638,7 +773,7 @@ func (r *pipelineRun) rebuildRound(finding string, touchesJail bool) (reply acti
 	}
 	r.logger.Info("Test review requested a rebuild; returning to the dev cycle",
 		"Rebuilds", r.testRebuilds, "Of", maxTestPhaseRebuilds)
-	prompt, err := template.Rebuild(finding)
+	prompt, err := template.Rebuild(finding, bugDir())
 	if err != nil {
 		return activities.AgentRunResult{}, false, fmt.Errorf("build rebuild prompt: %w", err)
 	}
@@ -646,16 +781,26 @@ func (r *pipelineRun) rebuildRound(finding string, touchesJail bool) (reply acti
 	if err != nil {
 		return activities.AgentRunResult{}, false, fmt.Errorf("rebuild agent run: %w", err)
 	}
-	if err := r.codeReviewLoop(touchesJail); err != nil {
-		return activities.AgentRunResult{}, false, fmt.Errorf("post-rebuild code review: %w", err)
-	}
+	// The rebuild replaced the code the standing classification judged:
+	// its verdict and conversation may not survive the restart (Q6), and
+	// the restarted loop's first failed suite must re-classify (Q7's
+	// rebuild re-entry) — so the gate re-arms here, on every restart,
+	// whichever reviewer issued the rebuild.
+	r.triageArmed = true
+	r.triageSession = ""
 	return reply, true, nil
 }
 
 // FeatureDevWorkflow drives a full issue-development cycle in two
 // review-gated phases: (1) implementation ↔ code review until the reviewer
 // approves, then (2) tests ↔ test review until the reviewer approves AND the
-// native test suite passes. When the run carries a review_skill_list, each
+// native suite passes. The test phase opens with an entry classification —
+// a read-only RoleTriage round the first failed suite routes through before
+// the tester loop begins: REBUILD spends a capped dev rebuild (re-arming a
+// fresh classification on re-entry), changes-requested hands the tester the
+// allowed-to-fail / move-forward-green directives, and after entry the loop
+// runs ungated, every subsequent red going straight to the tester. When the
+// run carries a review_skill_list, each
 // phase's gate extends to one more ping-pong per listed skill after the
 // default reviewer approves — the code phase routing a skill's feedback
 // through the dev session, the test phase through the tester's, both with
@@ -697,9 +842,10 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 
 	// codeReviewLoop runs implementation ↔ code-review rounds until the
 	// code reviewer approves — then one ping-pong per review_skill_list
-	// entry, in order. Both the first pass and a test-phase REBUILD land
-	// here, so the rebuild re-enters the same reviewer conversations
-	// instead of starting cold.
+	// entry, in order. The gate lives inside the test loop's green branch:
+	// no implementation review is scheduled before a suite has validated
+	// the tree, and a rebuild re-enters the same reviewer conversations
+	// on green instead of starting cold.
 	codeReviewLoop := func() error {
 		return run.codeReviewLoop(touchesJail)
 	}
@@ -708,7 +854,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	// A continued run opens on the aborted attempt's preserved work.
 	var initialPrompt string
 	if input.BaseBranch != "" {
-		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, true)
+		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, bugDir(), true)
 	} else {
 		initialPrompt, err = template.Implement(input.Prompt, bugDir(), true)
 	}
@@ -759,22 +905,18 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 			}
 		}
 	}
-	if !handoff {
-		if err := codeReviewLoop(); err != nil {
-			return "", err
-		}
-	}
-
 	// Phase 2: tests ↔ test review, until the reviewer approves AND the
 	// native suite passes. The tester's latest reply travels to its
 	// reviewer, which alone can verdict REBUILD — routing an
 	// implementation-level finding back through the dev cycle (above)
-	// before the test loop resumes with both sessions intact.
+	// before the test loop resumes with both sessions intact. The code
+	// gate lives inside the loop: the implementation review opens only on
+	// a green suite, so it never sees a delta the suite has not validated.
 	var testsPrompt string
 	if handoff {
 		testsPrompt, err = template.TestsForTask(input.Prompt, bugDir())
 	} else {
-		testsPrompt, err = template.Tests(bugDir())
+		testsPrompt, err = template.TestsForChange(input.Prompt, bugDir())
 	}
 	if err != nil {
 		return "", fmt.Errorf("build tests prompt: %w", err)
@@ -805,7 +947,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 			session = &run.skillTestReviewSessions[skillIdx]
 			entry = run.input.ReviewSkillList[skillIdx]
 		}
-		return run.review(reviewOpts{focus: "the test suite", testLogs: result.Logs, testsInScope: true, agentReply: testerReply.Text, role: activities.RoleTestReview, session: session, skill: entry})
+		return run.review(reviewOpts{focus: run.taskFocus("the test suite"), testLogs: result.Logs, testsInScope: true, agentReply: testerReply.Text, role: activities.RoleTestReview, session: session, skill: entry})
 	}
 
 	// testFixRound feeds a failed round back to the tester: the red suite
@@ -826,12 +968,13 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	}
 
 	// rebuildRound spends one REBUILD against the test phase's shared cap
-	// (pipelineRun.rebuildRound): the dev round rides the dev session, the
-	// whole code gate re-reviews its change, and the tester's latest-reply
-	// tracking moves to the rebuild round — the reviewer's next look must
-	// describe the change it is reviewing.
+	// (pipelineRun.rebuildRound): the dev round rides the dev session, and
+	// the tester's latest-reply tracking moves to the rebuild round — the
+	// reviewer's next look must describe the change it is reviewing. The
+	// caller's loop re-validates the rebuilt state: suite first, the code
+	// gate on green.
 	rebuildRound := func(finding string) (restart bool, err error) {
-		reply, restart, err := run.rebuildRound(finding, touchesJail)
+		reply, restart, err := run.rebuildRound(finding)
 		if !restart {
 			return false, err
 		}
@@ -839,6 +982,102 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 		return true, nil
 	}
 
+	// entryClassification consults the armed gate on a failed suite —
+	// wherever in the phase that failure surfaced (the main loop or the
+	// skill chain): the classification round disarms the gate and routes
+	// its verdict. REBUILD restarts the dev loop and re-arms the gate;
+	// changes-requested rides the tester's fix round; anything else
+	// parks. A marker-less round the repair layer classified above
+	// repairRoutingConfidence routes like its classified marker instead
+	// of parking (a confident classification is a real verdict with a
+	// missed marker); only an unclassified or under-threshold round —
+	// or any approval, promoted or classified — stays inconclusive.
+	// Both continue-actions re-enter the phase at the top, exactly
+	// like the red-first path. Reports whether the red was routed and the
+	// caller must re-enter its loop at the top; false carries the run's
+	// outcome (a park or a failure) in err.
+	classifyEntry := func(result activities.TestResult) (bool, error) {
+		run.triageArmed = false
+		verdict, err := run.review(reviewOpts{
+			focus:      run.taskFocus("the test-phase entry classification"),
+			testLogs:   result.Logs,
+			agentReply: run.devReply,
+			role:       activities.RoleTriage,
+			session:    &run.triageSession,
+			baseline:   run.baselineFace,
+			triage:     true,
+		})
+		if err != nil {
+			return false, fmt.Errorf("test-phase entry classification: %w", err)
+		}
+		if verdict.NeedsMaintainer {
+			run.logger.Info("Test-phase entry classification halted the run for maintainer input")
+			return false, run.park(fmt.Sprintf("test-phase entry classification halted the run — the task cannot be completed as stated: %s",
+				verdict.Comments))
+		}
+		// The repair layer's classification of a marker-less round is a
+		// real verdict with a missed marker (the strike reform's premise):
+		// above repairRoutingConfidence it routes exactly like the parsed
+		// marker would — maintainer to the park above, rebuild to dev,
+		// changes to the tester's fix round (the note rides testFixPrompt).
+		// An empty annotation, an under-threshold one, and every APPROVED
+		// classification fall through to the inconclusive park below —
+		// the fail-open, and an unrouted red may not proceed.
+		if verdict.NoVerdict && verdict.LikelyConfidence > repairRoutingConfidence {
+			switch verdict.LikelyVerdict {
+			case "NEEDS_MAINTAINER":
+				run.logger.Info("Test-phase entry classification halted the run for maintainer input")
+				return false, run.park(fmt.Sprintf("test-phase entry classification halted the run — the task cannot be completed as stated: %s",
+					verdict.Comments))
+			case "REBUILD":
+				restart, rerr := rebuildRound(verdict.Comments)
+				if !restart {
+					return false, rerr
+				}
+				return true, nil
+			case "CHANGES_REQUESTED":
+				if err := testFixRound(result, verdict); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+		}
+		if verdict.Approved || verdict.NoVerdict {
+			what := "emitted no verdict"
+			if verdict.Approved {
+				what = "approved a red suite"
+			}
+			run.logger.Info("Test-phase entry classification was inconclusive; parking the run")
+			return false, run.park(fmt.Sprintf("test-phase entry classification was inconclusive — the classifier %s on a red suite, and an unrouted red may not proceed; a maintainer must arbitrate: %s%s",
+				what, verdict.Comments, verdictNote(verdict)))
+		}
+		if verdict.Rebuild {
+			restart, rerr := rebuildRound(verdict.Comments)
+			if !restart {
+				return false, rerr
+			}
+			return true, nil
+		}
+		// Changes-requested: the classification's move-forward-green
+		// directives ride the tester's fix round (Q4: the tester
+		// updates the failing tests to the handoff's intended
+		// behavior). The gate stays disarmed — the loop is ungated
+		// from here.
+		if err := testFixRound(result, verdict); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	// The entry classification arms here: the first failed suite of this
+	// test-phase entry routes through the classification round before the
+	// tester loop begins (Q7's entry review), handing the loop its
+	// allowed-to-fail / move-forward-green directives — or routing a
+	// rebuild back to dev. A fresh classification conversation per entry:
+	// no verdict survives a dev-loop restart (Q6), so the session is
+	// cleared at every arm.
+	run.triageArmed = true
+	run.triageSession = ""
 	// The gate is green suite + every reviewer's approval: the default
 	// reviewer first, then one ping-pong per review_skill_list entry in
 	// order, each able to park, request test fixes, or verdict REBUILD
@@ -856,75 +1095,159 @@ testPhase:
 		if err != nil {
 			return "", err
 		}
-		verdict, err := reviewSuite(result, -1)
-		if err != nil {
-			return "", fmt.Errorf("test review: %w", err)
-		}
-		if verdict.NeedsMaintainer {
-			run.logger.Info("Test review halted the run for maintainer input")
-			return "", run.park(fmt.Sprintf("test review halted the run — the task cannot be completed as stated: %s",
-				verdict.Comments))
-		}
-		if verdict.Rebuild {
-			restart, rerr := rebuildRound(verdict.Comments)
-			if !restart {
-				return "", rerr
+
+		if result.Passed {
+			run.consecutiveRedRounds = 0
+			// The code gate rides the suite's green: the implementation
+			// reviewer is scheduled only against a tree the suite just
+			// validated, never a delta no execution has run against. A
+			// handoff run skips the gate until a rebuild has written
+			// application code — an empty diff would park the blind-
+			// collection review instead of acting on the task — while a
+			// rebuild always gets the gate. The gate's fix rounds move the
+			// tree, so a stale suite re-enters the phase: green
+			// revalidation before the suite reviewer is consulted.
+			if !handoff || run.testRebuilds > 0 {
+				if err := codeReviewLoop(); err != nil {
+					return "", err
+				}
+				if run.suiteGate && run.suiteStale() {
+					continue testPhase
+				}
 			}
-			continue
-		}
-		if result.Passed && verdict.Approved {
-			for i, entry := range run.input.ReviewSkillList {
-				label := skillLabel(i, entry)
-				for first := true; ; first = false {
-					if !first {
-						// A fix round moved the tree: this skill's next
-						// round reviews a fresh suite execution.
-						result, err = suiteRound()
+			verdict, err := reviewSuite(result, -1)
+			if err != nil {
+				return "", fmt.Errorf("test review: %w", err)
+			}
+			if verdict.NeedsMaintainer {
+				run.logger.Info("Test review halted the run for maintainer input")
+				return "", run.park(fmt.Sprintf("test review halted the run — the task cannot be completed as stated: %s",
+					verdict.Comments))
+			}
+			if verdict.Rebuild {
+				restart, rerr := rebuildRound(verdict.Comments)
+				if !restart {
+					return "", rerr
+				}
+				continue
+			}
+			if result.Passed && verdict.Approved {
+				for i, entry := range run.input.ReviewSkillList {
+					label := skillLabel(i, entry)
+					for first := true; ; first = false {
+						if !first {
+							result, err = suiteRound()
+							if err != nil {
+								return "", err
+							}
+							// A red round engages no reviewer — the reviewer
+							// chain (and its park and REBUILD verdicts) runs on
+							// green suites only — but the armed entry gate
+							// still does: a green-first entry's first failed
+							// suite surfaces here, and routing it to the
+							// tester as bare logs would be the
+							// regression-masking path the gate exists to
+							// intercept, leaving the classification armed to
+							// fire arbitrarily late in the main loop. The
+							// classified verdict re-enters the phase at the
+							// top exactly like the red-first path above.
+							// Ungated reds (after entry) keep the post-entry
+							// handling: the streak counter caps and parks
+							// with the failure inventory, and the tester gets
+							// a logs-only fix round before this skill's next
+							// look. A timed-out suite produced no inventory
+							// to classify and skips the gate here too.
+							if !result.Passed {
+								if run.triageArmed && !result.TimedOut {
+									routed, err := classifyEntry(result)
+									if err != nil || !routed {
+										return "", err
+									}
+									continue testPhase
+								}
+								run.consecutiveRedRounds++
+								if run.consecutiveRedRounds >= maxConsecutiveRedRounds {
+									return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
+										maxConsecutiveRedRounds, result.Logs))
+								}
+								if err := testFixRound(result, activities.ReviewResult{}); err != nil {
+									return "", err
+								}
+								continue
+							}
+							run.consecutiveRedRounds = 0
+						}
+						verdict, err := reviewSuite(result, i)
 						if err != nil {
+							return "", fmt.Errorf("test skill review %s: %w", label, err)
+						}
+						if verdict.NeedsMaintainer {
+							run.logger.Info("Skill test review halted the run for maintainer input")
+							return "", run.park(fmt.Sprintf("skill test review (%s) halted the run — the task cannot be completed as stated: %s",
+								label, verdict.Comments))
+						}
+						if verdict.Rebuild {
+							restart, rerr := rebuildRound(verdict.Comments)
+							if !restart {
+								return "", rerr
+							}
+							continue testPhase
+						}
+						if result.Passed && verdict.Approved {
+							run.logger.Info("Skill test review approved", "Skill", label)
+							break
+						}
+						if err := testFixRound(result, verdict); err != nil {
 							return "", err
 						}
 					}
-					verdict, err := reviewSuite(result, i)
-					if err != nil {
-						return "", fmt.Errorf("test skill review %s: %w", label, err)
-					}
-					if verdict.NeedsMaintainer {
-						run.logger.Info("Skill test review halted the run for maintainer input")
-						return "", run.park(fmt.Sprintf("skill test review (%s) halted the run — the task cannot be completed as stated: %s",
-							label, verdict.Comments))
-					}
-					if verdict.Rebuild {
-						restart, rerr := rebuildRound(verdict.Comments)
-						if !restart {
-							return "", rerr
-						}
-						continue testPhase
-					}
-					if result.Passed && verdict.Approved {
-						run.logger.Info("Skill test review approved", "Skill", label)
-						break
-					}
-					if err := testFixRound(result, verdict); err != nil {
-						return "", err
-					}
 				}
+				if run.suiteGate && run.suiteStale() {
+					run.logger.Info("Suite stale at approval (agent rounds ran after the last suite execution); re-entering the test phase")
+					continue testPhase
+				}
+				return run.finalize()
 			}
-			// Terminal freshness gate (approve side): agent rounds ran
-			// after the last suite execution — the reviews above approved a
-			// tree no suite has seen in its final shape. Approving anyway
-			// would be the incident this gate closes (a run reaching its
-			// terminal state with the final code never validated), so the
-			// run re-enters the test phase instead: a fresh suite
-			// execution, the default reviewer first. One re-entry, no loop —
-			// the suite run at the top of the phase postdates every edit,
-			// so a coincident green-plus-approval closes the run.
-			if run.suiteGate && run.suiteStale() {
-				run.logger.Info("Suite stale at approval (agent rounds ran after the last suite execution); re-entering the test phase")
-				continue testPhase
+			// Green suite with a bare fix-request verdict: the reviewer's
+			// comments ride to the tester exactly like a skill reviewer's
+			// (above), and the loop re-enters at the top — the red path
+			// below stays red-suite-only, its streak counter untouched by
+			// green rounds.
+			if err := testFixRound(result, verdict); err != nil {
+				return "", err
 			}
-			return run.finalize()
+			continue
 		}
-		if err := testFixRound(result, verdict); err != nil {
+
+		// Red result. The entry gate first: the first failed suite of an
+		// armed entry routes through the classification round (RoleTriage)
+		// before the tester loop runs — wherever that first failure
+		// surfaces, here or inside the skill chain below. REBUILD
+		// restarts the dev loop and re-arms the gate — no classification
+		// verdict survives a dev-loop restart (Q6's new-review gate);
+		// CHANGES_REQUESTED rides the tester's next fix round as its
+		// directives (the allowed-to-fail / move-forward-green set, Q4's
+		// mechanic); anything else parks for the maintainer rather than
+		// guess. After entry the loop is ungated: every subsequent red
+		// goes straight to the tester below, no review or classification
+		// round in between. A timed-out suite produced no failure
+		// inventory to classify — it routes straight to the tester like
+		// any post-entry red.
+		if run.triageArmed && !result.TimedOut {
+			routed, err := classifyEntry(result)
+			if err != nil || !routed {
+				return "", err
+			}
+			continue
+		}
+
+		run.consecutiveRedRounds++
+		if run.consecutiveRedRounds >= maxConsecutiveRedRounds {
+			return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
+				maxConsecutiveRedRounds, result.Logs))
+		}
+
+		if err := testFixRound(result, activities.ReviewResult{}); err != nil {
 			return "", err
 		}
 	}
@@ -995,6 +1318,16 @@ func (r *pipelineRun) preFlightGate() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// The baseline suite face (r.baselineFace): the preflight execution's
+	// verdict, threaded to the test-phase entry classification as its
+	// regressive/additive anchor's baseline evidence. A timed-out baseline
+	// produced no verdict — the face stays unavailable rather than guess.
+	if !result.TimedOut {
+		r.baselineFace = "green"
+		if !result.Passed {
+			r.baselineFace = "red"
+		}
+	}
 	if result.Passed {
 		r.logger.Info("Preflight suite green; opening the first session", "Command", command)
 		return command, nil
@@ -1038,7 +1371,7 @@ func testFixPrompt(result activities.TestResult, verdict activities.ReviewResult
 	if !verdict.Approved {
 		comments = verdict.Comments + verdictNote(verdict)
 	}
-	prompt, err := template.TestsFix(logs, comments)
+	prompt, err := template.TestsFix(logs, comments, bugDir())
 	if err != nil {
 		// The templates are compile-time-validated (template.Must); an
 		// execution failure is a packaging bug. Fail the workflow loudly
@@ -1110,9 +1443,51 @@ func isPromptOverflow(err error) bool {
 // Crossing the worker→workflow boundary an activity error survives only as
 // the application error's message text, and the activities wrap the
 // sentinel with %w (directly in runJailed, nested inside test-command
-// discovery), so a plain substring match covers every case.
+// discovery), so a plain substring match covers every case. Two taxonomy
+// faces deliberately do not match: the activities' generation-artifact
+// errors carry their own label — "generation artifact", never "api
+// exhausted" — and so do the local-integration errors ("agent local
+// integration failed", never the provider's name for anything); both
+// kinds travel as typed detail data (apiErrorKind), so the backoff
+// dispatch reads the kind, never this match.
 func isAPIExhaustion(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAPIExhausted.Error())
+}
+
+// apiErrorKind reads the taxonomy kind an activity error carries across
+// the worker→workflow boundary. The activities attach it as typed detail
+// data on the application error (activities.typedAPIError) — the one
+// field that crosses as data rather than text, so no substring over a
+// message an agent could have printed decides the backoff. Decoded
+// against the known set: a detail that decodes to anything else carries
+// no kind. Old histories record no details (pre-kind errors traveled as
+// text alone), so their replays answer false and fall back to
+// isAPIExhaustion — the same hourly decisions that history recorded.
+func apiErrorKind(err error) (activities.APIErrorKind, bool) {
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) || !appErr.HasDetails() {
+		return 0, false
+	}
+	var k activities.APIErrorKind
+	if appErr.Details(&k) != nil {
+		return 0, false
+	}
+	switch k {
+	case activities.APIExhausted, activities.APIGenerationArtifact, activities.APIPoolConfig, activities.APIIntegrationSetup, activities.APIAuthConfig:
+		return k, true
+	}
+	return 0, false
+}
+
+// isAgentAPIError reports whether err is an agent API failure at all — the
+// gate every backoff dispatch routes through: a typed taxonomy kind
+// (apiErrorKind), or the pre-kind exhaustion face whose text match is
+// isAPIExhaustion's own boundary.
+func isAgentAPIError(err error) bool {
+	if _, ok := apiErrorKind(err); ok {
+		return true
+	}
+	return isAPIExhaustion(err)
 }
 
 // isNoSuite reports whether err is the activities' ErrNoSuite. Crossing
@@ -1158,7 +1533,7 @@ func isAgentKilled(err error) bool {
 // stream's terminal failed event, class "stuck"). Same boundary note as
 // isAPIExhaustion: the sentinel travels as error text, so a substring
 // match carries it. The genuine classification is structured (the
-// activities' handsStuck reads the stream's class field under the
+// activities' handsWatchdogStuck reads the stream's class field under the
 // hands-only gate), but this match runs on the composed error string and
 // the sibling wraps embed round output verbatim — the generic death path
 // carries stdout+stderr, the exhaustion wraps the same — so a round of
@@ -1173,13 +1548,27 @@ func isAgentStuck(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAgentStuck.Error())
 }
 
+// isAgentDetached reports whether err is the activities'
+// ErrAgentDetached — a hands round whose riding activity stopped (a worker
+// restart's context cancel, or the worker's own stop) while the round ran
+// on under its worktree serve daemon. Same boundary note as isAgentStuck:
+// the sentinel travels as error text, so a substring match carries it —
+// and it is machine-derived in the worker (the ride's disconnect outcome),
+// never output text an agent could plant. The workflow parks on it (D1,
+// detach-default): the round is never re-run while the daemon may still be
+// driving it, and `daedalus continue` resumes from the preserved tree.
+func isAgentDetached(err error) bool {
+	return err != nil && strings.Contains(err.Error(), activities.ErrAgentDetached.Error())
+}
+
 // isAgentNoDelivery reports whether err is the activities'
 // ErrAgentNoDelivery — a jailed hands round the harness killed on its
 // deliver contract (its structured stream's terminal failed event, class
 // "no-delivery"). Same boundary note as isAgentStuck: the genuine
-// classification is structured (the activities' handsNoDelivery reads the
-// stream's class field under the hands-only gate), but this match runs on
-// the composed error string and the sibling wraps embed round output —
+// classification is structured (the activities' handsWatchdogNoDeliver
+// reads the stream's class field under the hands-only gate), but this
+// match runs on the composed error string and the sibling wraps embed
+// round output —
 // though only the no-delivery wrap embeds the labeled salvage envelope,
 // and a planted envelope merely shapes what a salvage-armed caller feeds
 // its parser, never the classification itself. ponytail: the sentinel

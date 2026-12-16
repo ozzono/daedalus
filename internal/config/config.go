@@ -73,6 +73,13 @@ const (
 	// bound work that has burned the full 15 minutes in practice, and a
 	// timed-out cleanup risks losing the aborted-work snapshot.
 	DefaultCleanupTimeout = 30 * time.Minute
+	// DefaultSlimParseSalvageTimeout bounds one parse-salvage parsing-AI
+	// call (config slim.parse_salvage_timeout) when unset: the call
+	// transcribes a whole stranded plan into a subtask queue — thousands
+	// of completion tokens on the small self-hosted hardware the slim flow
+	// targets — so the default gives a slow seat room without letting a
+	// wedged one hold the run.
+	DefaultSlimParseSalvageTimeout = 30 * time.Minute
 	// UnlimitedTimeout is the ceiling an explicit 0 round timeout resolves
 	// to. Temporal has no unlimited StartToCloseTimeout: a zero is rejected
 	// outright server-side (BadScheduleActivityAttributes, "a valid
@@ -188,23 +195,32 @@ const (
 	// suite on a foreign deployment's worker, and each deployment
 	// mirrors onto its own host.
 	TestOutputMirrorEnv = "DAEDALUS_TEST_OUTPUT_MIRROR"
-	// ReviewerURLEnv, ReviewerKeyEnv, and ReviewerModelEnv carry the
-	// reviewer section's endpoint (reviewer.url / reviewer.key /
-	// reviewer.model) into the jailed-round builder, which pins reviewer
-	// rounds' provider endpoint and model to them while implementing and
-	// test rounds keep the serving provider's. Exported only when set —
-	// absent means reviewers share the implementing agent's endpoint and
-	// model exactly as before.
-	ReviewerURLEnv   = "DAEDALUS_REVIEWER_BASE_URL"
-	ReviewerKeyEnv   = "DAEDALUS_REVIEWER_API_KEY"
-	ReviewerModelEnv = "DAEDALUS_REVIEWER_MODEL"
-	// ReviewerContextTokensEnv carries the reviewer section's
-	// context_tokens — reviewer rounds' own context window, staged like
-	// the serving anthropic.context_tokens (ContextTokensEnv → pi's
-	// ContextWindow, aider's staged metadata input side, opencode's
-	// limit.context, claude's own var). Exported only when set — absent
-	// means reviewer rounds keep the serving window.
-	ReviewerContextTokensEnv = "DAEDALUS_REVIEWER_CONTEXT_TOKENS"
+	// AIMemoryStateEnv carries the jailed ai-memory option's resolved host
+	// state directory (ai_memory.enabled + ai_memory.state_dir, see
+	// AIMemoryStateDir) — the state the jailed ai-memory command reads and
+	// writes. Exported only when the ai_memory section is enabled: absent
+	// means the option is off and the jailed-round builder mounts nothing,
+	// and the absence is load-bearing (the worker unsets it symmetrically
+	// and the daemon-spawn scrub keeps a stale shell export out). It
+	// travels worker env rather than pipeline input because the dir is a
+	// host path, like BugMirrorEnv.
+	AIMemoryStateEnv = "DAEDALUS_AI_MEMORY_STATE"
+	// CodexMCPPortsEnv carries the jailed codex rounds' MCP-forward set —
+	// the comma-separated loopback ports the worker derived from the codex
+	// config's [mcp_servers.*] url entries at worker start
+	// (activities.CodexMCPPorts). The indirection is the trust boundary:
+	// the config the derivation reads is mounted read-write into every
+	// jailed codex round (codexJailMounts, for auth and session tracking),
+	// so deriving the forwards per round would let one compromised round
+	// arm its own host-loopback forwards for every later round — durably,
+	// the file outliving the run — by writing a single url line into it.
+	// Resolved at worker start, the set is worker state a round cannot
+	// mutate. Exported only when the derivation yields ports: absent means
+	// no forwards, the same load-bearing absence as AIMemoryStateEnv, with
+	// the same symmetric unset and daemon-spawn scrub so a stale shell
+	// export cannot arm forwards the config-derived resolution did not
+	// name.
+	CodexMCPPortsEnv = "DAEDALUS_CODEX_MCP_PORTS"
 	// DevURLEnv, DevKeyEnv, DevModelEnv, DevContextTokensEnv, and
 	// DevThinkingEnv carry the dev section's overrides (dev.url / key /
 	// model / context_tokens / disable_thinking) into the jailed-round
@@ -218,43 +234,65 @@ const (
 	DevModelEnv         = "DAEDALUS_DEV_MODEL"
 	DevContextTokensEnv = "DAEDALUS_DEV_CONTEXT_TOKENS"
 	DevThinkingEnv      = "DAEDALUS_DEV_THINKING"
-	// FinalReviewerURLEnv, FinalReviewerKeyEnv, FinalReviewerModelEnv,
-	// FinalReviewerContextTokensEnv, and FinalReviewerThinkingEnv carry
-	// the final_reviewer section's overrides into the jailed-round
-	// builder for the terminal review — the last slim sub-task's review
-	// loop, the rounds that see the cumulative diff of the whole run.
-	// Each unset field falls back, per round, to the reviewer section's
-	// (ReviewerURLEnv / ReviewerKeyEnv / ReviewerModelEnv /
-	// ReviewerContextTokensEnv / ReviewerThinkingEnv), then to the
-	// serving sections — resolved by reviewerEnv and wireThinkingEnv.
-	// Exported only when set — absent means the final review stages from
-	// the reviewer chain exactly as before.
-	FinalReviewerURLEnv           = "DAEDALUS_FINAL_REVIEWER_BASE_URL"
-	FinalReviewerKeyEnv           = "DAEDALUS_FINAL_REVIEWER_API_KEY"
-	FinalReviewerModelEnv         = "DAEDALUS_FINAL_REVIEWER_MODEL"
-	FinalReviewerContextTokensEnv = "DAEDALUS_FINAL_REVIEWER_CONTEXT_TOKENS"
-	FinalReviewerThinkingEnv      = "DAEDALUS_FINAL_REVIEWER_THINKING"
-	// OpenAIThinkingEnv and ReviewerThinkingEnv carry the openai and
-	// reviewer sections' disable_thinking knobs to the jailed-round
-	// builder, which resolves them per role into WireThinkingEnv — the
-	// round-env var the provider stagings read (pi's staged samplingParams,
-	// aider's extra_body) to stage the disable-thinking encoding onto the
-	// wire request. Exported only when set ("off"; an explicit
-	// disable_thinking: true) — absent means that role's rounds send no
-	// thinking signal and the backend's own default stands. All three are
+	// ProviderReviewerURLEnv, ProviderReviewerKeyEnv, and
+	// ProviderReviewerModelEnv carry the provider.reviewer endpoint
+	// (provider.reviewer.url / key / model) into the worker environment.
+	// reviewerEnv applies them to reviewer rounds on the chain
+	// provider.reviewer → provider (serving): an unset reviewer field
+	// falls back to the serving provider's value, so an unset group is
+	// byte-identical to serving-only behavior. Exported only when set;
 	// scrubbed from the daemon spawn (ProviderEnvVars) like every other
 	// provider-derived value.
-	OpenAIThinkingEnv   = "DAEDALUS_OPENAI_THINKING"
-	ReviewerThinkingEnv = "DAEDALUS_REVIEWER_THINKING"
-	WireThinkingEnv     = "DAEDALUS_WIRE_THINKING"
+	ProviderReviewerURLEnv   = "DAEDALUS_PROVIDER_REVIEWER_BASE_URL"
+	ProviderReviewerKeyEnv   = "DAEDALUS_PROVIDER_REVIEWER_API_KEY"
+	ProviderReviewerModelEnv = "DAEDALUS_PROVIDER_REVIEWER_MODEL"
+	// SlimPlannerURLEnv, SlimPlannerKeyEnv, and SlimPlannerModelEnv
+	// carry the slim.planner endpoint (slim.planner.url / key / model)
+	// into the worker environment. plannerEnv applies them to the slim
+	// flow's planner stage (RolePlanner — the plan and re-plan rounds) on
+	// the chain slim.planner → provider (serving). url/key fall back to
+	// provider's url/key when unset; key may be omitted. Exported only
+	// when set; scrubbed from the daemon spawn (ProviderEnvVars) like
+	// every other provider-derived value — an unset group must leave the
+	// planner stage on the serving values, never on a stale shell export.
+	SlimPlannerURLEnv   = "DAEDALUS_SLIM_PLANNER_BASE_URL"
+	SlimPlannerKeyEnv   = "DAEDALUS_SLIM_PLANNER_API_KEY"
+	SlimPlannerModelEnv = "DAEDALUS_SLIM_PLANNER_MODEL"
+	// SlimParserURLEnv, SlimParserKeyEnv, and SlimParserModelEnv carry
+	// the slim.parser endpoint (slim.parser.url / key / model) into the
+	// worker environment, replacing the flat slim.parser_model. The tool
+	// relay's lift normalization and the parse-salvage activity consult
+	// slim.parser first; url/key fall back to provider's url/key, key may
+	// be omitted, and the model falls back to DAEDALUS_SLIM_PARSER_MODEL
+	// as today.
+	SlimParserURLEnv   = "DAEDALUS_SLIM_PARSER_URL"
+	SlimParserKeyEnv   = "DAEDALUS_SLIM_PARSER_API_KEY"
+	SlimParserModelEnv = "DAEDALUS_SLIM_PARSER_MODEL"
+	// SlimFinalReviewEnv carries slim.final_review (*bool, default true)
+	// into the worker environment. "false" routes the terminal review at
+	// the serving provider values directly (no reviewer override); unset
+	// or "true" applies the provider.reviewer → serving chain.
+	SlimFinalReviewEnv = "DAEDALUS_SLIM_FINAL_REVIEW"
+	// OpenAIThinkingEnv carries the provider section's disable_thinking
+	// knob to the jailed-round builder, which resolves it per role into
+	// WireThinkingEnv — the round-env var the provider stagings read
+	// (pi's staged samplingParams, aider's extra_body) to stage the
+	// disable-thinking encoding onto the wire request. Exported only
+	// when set ("off"; an explicit disable_thinking: true) — absent means
+	// that role's rounds send no thinking signal and the backend's own
+	// default stands. Scrubbed from the daemon spawn (ProviderEnvVars)
+	// like every other provider-derived value.
+	OpenAIThinkingEnv  = "DAEDALUS_OPENAI_THINKING"
+	WireThinkingEnv    = "DAEDALUS_WIRE_THINKING"
 	// ToolRelayURLEnv carries the staged base URL of the worker's slim
 	// tool-call relay (internal/toolrelay) — the relay's loopback address
-	// plus the openai upstream's path prefix, so pi's request paths land
-	// on the relay exactly as they would land on the upstream. Exported
-	// only while the relay is running; absent means pi dials the upstream
-	// directly, the pre-relay behavior. Unset symmetrically and scrubbed
-	// from the daemon spawn (ProviderEnvVars) so a stale export can never
-	// point a new worker's rounds at a dead relay.
+	// plus the openai upstream's path prefix, so pi's and opencode's
+	// request paths land on the relay exactly as they would land on the
+	// upstream. Exported only while the relay is running; absent means pi
+	// and opencode dial the upstream directly, the pre-relay behavior.
+	// Unset symmetrically and scrubbed from the daemon spawn
+	// (ProviderEnvVars) so a stale export can never point a new worker's
+	// rounds at a dead relay.
 	ToolRelayURLEnv = "DAEDALUS_TOOL_RELAY_URL"
 	// VerdictRepairURLEnv, VerdictRepairModelEnv, and VerdictRepairKeyEnv
 	// carry the verdict_repair section's endpoint (url / model / key) to
@@ -262,11 +300,19 @@ const (
 	// marker-less reviewer output into one of the four verdict markers.
 	// Exported only when set — absent means the repair layer is off and
 	// marker-less rounds keep the pre-repair behavior. The key is optional
-	// (a local relay needs none); all three are scrubbed from the daemon
+	// (a local relay needs none); all are scrubbed from the daemon
 	// spawn (ProviderEnvVars) like every other provider-derived value.
 	VerdictRepairURLEnv   = "DAEDALUS_VERDICT_REPAIR_URL"
 	VerdictRepairModelEnv = "DAEDALUS_VERDICT_REPAIR_MODEL"
 	VerdictRepairKeyEnv   = "DAEDALUS_VERDICT_REPAIR_KEY"
+	// VerdictRepairPathEnv carries the verdict_repair section's request
+	// path suffix to the same decision client: present (even empty) it is
+	// the literal suffix appended to the url — empty dials the bare url,
+	// the Cloudflare Workers AI run-route face — while absent leaves the
+	// client's default /systemone append standing. Exported whenever the
+	// config's path key is set, empty value included, because presence is
+	// the signal; scrubbed with its three siblings.
+	VerdictRepairPathEnv = "DAEDALUS_VERDICT_REPAIR_PATH"
 	// MetricsRelayAnthropicEnv and MetricsRelayOpenAIEnv carry the staged
 	// base URLs of the metrics relay (internal/metricsrelay) for each
 	// provider wire: the relay's loopback address plus the worker-scoped
@@ -283,6 +329,16 @@ const (
 	// round at an upstream it was not registered for.
 	MetricsRelayAnthropicEnv = "DAEDALUS_METRICS_RELAY_ANTHROPIC_URL"
 	MetricsRelayOpenAIEnv    = "DAEDALUS_METRICS_RELAY_OPENAI_URL"
+	// DashKeyEnv is the dash key (password)'s one transport into the
+	// re-exec'd `dash foreground` daemon: `dash start`/`restart` prompts
+	// for it hidden (never a flag — nothing on argv, nothing in shell
+	// history) and hands it to the daemon child through this variable,
+	// where it unlocks the managed keys' master box. Invisible in `ps`,
+	// and /proc/<pid>/environ is same-user-only on a single-user host.
+	// It is deliberately not a worker var (never scrubbed, never exported
+	// to rounds) — it lives only in the daemon child's environment and is
+	// never logged.
+	DashKeyEnv = "DAEDALUS_DASH_KEY"
 	// MetricsRelayTokenEnv is the registration's secret restoration token:
 	// minted by the worker, presented at registration (the relay stores it
 	// and never returns it), and exported by the worker for staging —
@@ -305,18 +361,23 @@ const (
 	// metrics is enabled and the worker registered; absent — metrics
 	// off — means no round stages any capture path.
 	MetricsOtelEndpointEnv = "DAEDALUS_METRICS_OTEL_ENDPOINT"
-	// SlimParserModelEnv carries the slim flow's parser model (config
-	// slim.parser_model) to the worker process env for the parse-salvage
-	// activity: when a slim parse round dies on the deliver contract with
-	// its transcription stranded as captured text, the activity dials this
-	// model at the openai channel's upstream (OPENAI_API_BASE /
-	// OPENAI_BASE_URL, already exported by AgentEnv) for one automatic
-	// transcription pass before the kill parks. Exported only when set —
-	// absent means the salvage layer is off and a no-delivery parse kill
-	// parks exactly as before — and scrubbed from the daemon spawn
-	// (WorkerEnvVars) so a stale export cannot arm a config that says
-	// nothing.
-	SlimParserModelEnv = "DAEDALUS_SLIM_PARSER_MODEL"
+	// ManagedWiresEnv names the worker's wires enrolled in the managed key
+	// pool (config managed_key on the provider or legacy sections),
+	// comma-separated ("anthropic,openai"). The round staging reads it to
+	// point those wires' rounds at the relay path and install the
+	// synthetic attribution key even into an empty credential slot — a
+	// managed wire registers no local real key, and the relay refuses an
+	// unkeyed managed round rather than spend a pool credential ungated —
+	// and to keep the agent-native OTLP path off them (an OTLP-only round
+	// presents no registration token, which the managed path requires).
+	// Exported only when metrics is enabled and at least one wire
+	// enrolls; absent means no wire is managed and every round stages
+	// exactly as before. Unset symmetrically and scrubbed from the daemon
+	// spawn (ProviderEnvVars); it reaches the round env (it is not
+	// worker-side), and the relay vars' removal by the failover and
+	// reviewer override paths leaves it inert there — the staging never
+	// runs without its relay root.
+	ManagedWiresEnv = "DAEDALUS_MANAGED_WIRES"
 )
 
 // TemporalConfig describes the Temporal deployment daedalus talks to.
@@ -377,6 +438,17 @@ type AnthropicConfig struct {
 	// provider's model entry; codex has no wired route. Zero
 	// (unset) keeps the aider constant and every other agent's API default.
 	MaxOutputTokens int `yaml:"max_output_tokens"`
+	// ManagedKey is ProviderConfig.ManagedKey's legacy-section spelling:
+	// the same enrollment of the anthropic wire in the managed key pool,
+	// with the same rules — "" off, "pool" on. Any other value is a load
+	// error: the pinned-alias mode is retired — single-key deployments put
+	// their url/key straight in the provider section (the unmanaged path)
+	// or set managed_key: pool. A load error together with this section's
+	// key or url, and one while the metrics relay is disabled. A provider
+	// section's set value wins per the per-field merge; unset here falls
+	// through nowhere — the field exists only where a serving section
+	// carries an endpoint.
+	ManagedKey string `yaml:"managed_key"`
 }
 
 // FallbackConfig is a fully independent secondary provider: its url/key/
@@ -453,11 +525,19 @@ type RoleOverrideConfig struct {
 // classify-only endpoint: when a reviewer round's output carries no
 // parseable verdict marker, the review activity asks this model to read the
 // review and name the most likely verdict among the four markers. url is
-// the /v1 base of a decision-model endpoint speaking the systemone
-// contract (POST <url>/systemone — the OpenAI-compat chat paths reject
+// the decision-model endpoint's base: the client appends the request path
+// /systemone (the systemone contract — the OpenAI-compat chat paths reject
 // decision-capable models, so a chat-completions URL cannot serve here);
 // with Ollama serving tev1 that is http://localhost:11434/v1 and model
-// tev1:latest. key is optional (a local relay needs none). Absent (the
+// tev1:latest. path overrides the suffix: set, <url><path> is dialed
+// verbatim — an explicitly-empty path dials the bare url, the Cloudflare
+// Workers AI run-route face
+// (https://api.cloudflare.com/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef),
+// which serves the same systemone contract with no suffix; route and body
+// model must name the matched pair (Cloudflare refuses a mismatch with
+// HTTP 422), an operator duty. The pointer keeps unset (default suffix)
+// distinct from explicitly empty (verbatim). key is optional (a local
+// relay needs none). Absent (the
 // default) the repair layer is off: marker-less rounds keep the pre-repair
 // behavior. Under slim mode the section is required (url and model), since
 // slim's small models are the marker-less-exit generator and this layer is
@@ -466,6 +546,11 @@ type VerdictRepairConfig struct {
 	URL   string `yaml:"url"`
 	Model string `yaml:"model"`
 	Key   string `yaml:"key"`
+	// Path overrides the client's request-path suffix: nil (unset) keeps
+	// the default <url>/systemone append; set, the value is the literal
+	// suffix — an empty string dials the bare url. The pointer carries the
+	// unset-vs-explicitly-empty distinction a plain string cannot.
+	Path *string `yaml:"path,omitempty"`
 }
 
 // ThinkingDisabled reports an explicit thinking: false — the only setting
@@ -563,6 +648,15 @@ type OpenAIConfig struct {
 	// exactly as before; a probe pinning a different shape edits the one
 	// staging spot per consuming agent.
 	DisableThinking bool `yaml:"disable_thinking"`
+	// ManagedKey is ProviderConfig.ManagedKey's legacy-section spelling:
+	// the same enrollment of the openai wire in the managed key pool,
+	// with the same rules — "" off, "pool" on. Any other value is a load
+	// error: the pinned-alias mode is retired — single-key deployments put
+	// their url/key straight in the provider section (the unmanaged path)
+	// or set managed_key: pool. A load error together with this section's
+	// key or url, and one while the metrics relay is disabled. A provider
+	// section's set value wins per the per-field merge.
+	ManagedKey string `yaml:"managed_key"`
 }
 
 // ProviderConfig is the wire-agnostic primary provider section: its type
@@ -597,6 +691,41 @@ type OpenAIConfig struct {
 // aider/pi/codex/opencode staging, the status probe, the slim tool relay —
 // serves a provider-served round with no per-agent knowledge of the
 // section.
+// ProviderReviewerConfig is the reviewer role's nested provider override
+// group (provider.reviewer): endpoint url, key, and model. Each field is
+// independently settable; any subset is legal. Unset fields fall back to
+// the serving provider's values, so an unset group is byte-identical to
+// serving-only behavior. There is no context-window or thinking knob here
+// — those stay on the serving section.
+type ProviderReviewerConfig struct {
+	URL   string `yaml:"url"`
+	Key   string `yaml:"key"`
+	Model string `yaml:"model"`
+}
+
+// SlimPlannerConfig is the slim plan round's nested provider override
+// group (slim.planner): endpoint url, key, and model. The slim-plan step
+// consults this first; url/key fall back to provider's url/key, key may
+// be omitted. An unset group means the planner inherits the serving
+// provider's values.
+type SlimPlannerConfig struct {
+	URL   string `yaml:"url"`
+	Key   string `yaml:"key"`
+	Model string `yaml:"model"`
+}
+
+// SlimParserConfig is the slim parse seat's nested provider override
+// group (slim.parser), replacing the flat slim.parser_model string: the
+// tool-call relay's lift normalization and the parse-salvage activity
+// consult this first. url/key fall back to provider's url/key, key may be
+// omitted. Unset → the parser inherits provider's serving url/key and the
+// DAEDALUS_SLIM_PARSER_MODEL environment variable as today.
+type SlimParserConfig struct {
+	URL   string `yaml:"url"`
+	Key   string `yaml:"key"`
+	Model string `yaml:"model"`
+}
+
 type ProviderConfig struct {
 	// Type selects the wire format and the env channel the values export
 	// on: "anthropic" (ANTHROPIC_*) or "openai" (OPENAI_*). Required — a
@@ -621,6 +750,26 @@ type ProviderConfig struct {
 	// sections and role overrides carry no alias, so a key_alias misplaced
 	// there is a load error, not a silent no-op.
 	KeyAlias string `yaml:"key_alias"`
+	// ManagedKey enrolls this section's wire in the host's managed key
+	// pool (the metrics daemon's key juggling): "" (unset) stays off —
+	// the section's own url/key serve every round exactly as before;
+	// "pool" rides the pool's key assignments, the relay picking the
+	// serving key per request (redirecting around dry entries). Any
+	// other value is a load error: the pinned-alias mode is retired —
+	// single-key deployments put their url/key straight in the provider
+	// section (the unmanaged path, where provider.reviewer's env override
+	// still works) or set managed_key: pool. A managed section carries no
+	// endpoint of its own: the pool entries own the url and the key
+	// material, so setting managed_key together with key or url here is
+	// a load error — as is setting it while the metrics relay is
+	// disabled, since the pool lives in the relay process. Under managed
+	// mode the worker registers no local real key for the wire: rounds
+	// stage the relay path with the synthetic attribution key, and the
+	// relay substitutes the serving entry's credential. A role override
+	// or fallback with its own key/url bypasses the pool (its relay
+	// staging is stripped); without, it inherits this section's managed
+	// mode per the usual per-field merge.
+	ManagedKey string `yaml:"managed_key"`
 	// HeartbeatModel is AnthropicConfig.HeartbeatModel's counterpart:
 	// exported as ANTHROPIC_DEFAULT_HAIKU_MODEL and probed by `worker
 	// status`. It is an anthropic-wire knob (claude's small/fast-model var
@@ -683,6 +832,12 @@ type ProviderConfig struct {
 	// openai-wire property like the sampler knobs above, so an
 	// anthropic-typed provider carrying it is a load error.
 	DisableThinking bool `yaml:"disable_thinking"`
+	// Reviewer is the reviewer round's nested provider override
+	// (provider.reviewer): url, key, model. Each unset field falls back to
+	// this section's serving value, so an unset group is byte-identical to
+	// serving-only behavior. The terminal review (slim.final_review) gates
+	// whether this override applies at all.
+	Reviewer ProviderReviewerConfig `yaml:"reviewer"`
 }
 
 // validate rejects the provider sections Load refuses, with Load's
@@ -744,6 +899,12 @@ func (p ProviderConfig) validate() error {
 	if p.Type == FallbackTypeAnthropic && p.DisableThinking {
 		return fmt.Errorf("disable_thinking applies only to the openai wire (a chat-completions request param; no anthropic-wire staging consumes it) — remove it from an anthropic-typed provider")
 	}
+	// managed_key is pool-only: unset (off) or "pool". A pinned alias is
+	// retired — single-key deployments put their url/key straight in the
+	// provider section (the unmanaged path) or set managed_key: pool.
+	if p.ManagedKey != "" && p.ManagedKey != "pool" {
+		return fmt.Errorf("managed_key %q: the pinned-alias mode is retired — managed_key accepts unset (off) or %q only; put the wire's url/key straight in the provider section (the unmanaged path, where provider.reviewer's env override still works) or set managed_key: pool", p.ManagedKey, "pool")
+	}
 	return nil
 }
 
@@ -771,16 +932,70 @@ type BugFilingConfig struct {
 	Mirror string `yaml:"mirror"`
 }
 
-// TestOutputConfig toggles dumping each native test suite's complete
-// combined output into a worktree file. Off (the section absent, or
-// enabled: false — the default), no file is written and the run behaves
-// byte-identically to before. On, RunTestSuiteActivity writes the full
-// output to <dir>/<timestamp>.log in the run's worktree and names the path
-// to the jailed tester and reviewer — a worktree-relative dir puts the dump
-// inside the ai-jail sandbox's only mounted tree, so the fix loop holding a
-// transport-bounded tail can read the complete record (the task-log
-// pointer is decorative to a jailed agent; the daemon's task-log dir is
-// not mounted).
+// AIMemoryConfig is the jailed ai-memory option (config ai_memory): the
+// explicit, command-based memory access for jailed agent rounds. Off — the
+// section absent, or enabled: false — is the default and reproduces the
+// historical behavior byte for byte: no jail mount names ai-memory, and a
+// round whose agent configuration reaches for memory reports the gap
+// through its own output (classified as a local-integration failure, never
+// as provider exhaustion — see activities' ErrAgentIntegration). On, the
+// jailed-round builder maps the installed ai-memory command and its state
+// directory into every jailed round's sandbox, whatever the agent — memory
+// is an agent-agnostic capability, not an agent branch. The command
+// interface is the only supported transport: never an MCP HTTP endpoint,
+// and no host port is forwarded for it (the only ports a jailed round
+// forwards are its provider/relay grants and the MCP ports its own codex
+// config declares).
+type AIMemoryConfig struct {
+	// Enabled gates the whole section: false (and the absent section)
+	// mounts nothing.
+	Enabled bool `yaml:"enabled"`
+	// StateDir names the host directory the ai-memory command keeps its
+	// store in, mapped read-write into the round's sandbox at the same
+	// host path — the jailed command must resolve its store where the
+	// host has it, exactly like codex's state dir (CODEX_HOME/~/.codex).
+	// Empty — the default — means ~/.ai-memory; the field exists because
+	// the store's layout is the installed command's own choice and this
+	// surface must not guess beyond that default. Same accepted shapes and
+	// rejection rules as bug_filing.mirror (see ResolveMirror): absolute
+	// or ~/…, never the filesystem root, never a colon (the path composes
+	// into the jail's --rw-map <source>:<dest> mount spec).
+	StateDir string `yaml:"state_dir"`
+}
+
+// AIMemoryStateDir reports the effective host state directory the jailed
+// ai-memory option maps: "" when the section is off (the load-bearing
+// absence — the worker exports the env var only when on), the resolved
+// ai_memory.state_dir when set, the ~/.ai-memory default otherwise.
+func (c Config) AIMemoryStateDir() (string, error) {
+	if !c.AIMemory.Enabled {
+		return "", nil
+	}
+	dir := c.AIMemory.StateDir
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve ai-memory state dir: %w", err)
+		}
+		dir = filepath.Join(home, ".ai-memory")
+	}
+	return ResolveMirror("ai_memory state_dir", dir)
+}
+
+// TestOutputConfig shapes the dumping each native test suite round does
+// into a worktree file. Dumping is unconditional: every round, green
+// included, RunTestSuiteActivity writes the complete combined output to
+// <dir>/<timestamp>.log in the run's worktree and names the path to the
+// jailed tester and reviewer, because a round whose complete record no
+// jailed round can read starves the entry classification — a
+// worktree-relative dir puts the dump inside the ai-jail sandbox's only
+// mounted tree, so the fix loop holding a transport-bounded excerpt can
+// read the complete record (the task-log pointer is decorative to a
+// jailed agent; the daemon's task-log dir is not mounted). Off (the
+// section absent, or enabled: false — the default), dir is
+// DefaultTestOutputDir and nothing mirrors; the section shapes the
+// dumping, it does not switch it off. On, the configured dir and mirror
+// take effect.
 // Dir empty keeps DefaultTestOutputDir. Unlike bug_filing's files, a dump
 // is transient and never part of the deliverable: the activity keeps the
 // dir out of `git status` via .git/info/exclude.
@@ -822,9 +1037,12 @@ type DependencyConfig struct {
 	FallbackBranch string `yaml:"fallback_branch"`
 	// SkipParked releases a run past a dependency that ended in a park
 	// (preserved on its aborted branch, resumable with `daedalus
-	// continue`). Default true — a parked dependency is the one stopped
-	// state whose work survives, so its dependent is routinely started
-	// rather than stranded; tri-state like Enabled for the same reason.
+	// continue`). Default false, like every other skip flag: a parked
+	// origin released its dependent onto the fallback branch no approved
+	// dependency delivered (the branch-tail-fmt release, 2026-11-29), so
+	// moving past a park — even one whose work survives — is an explicit
+	// choice: the config flag, or the per-run `-dep-force`. Tri-state
+	// like Enabled for the same reason.
 	SkipParked *bool `yaml:"skip_parked,omitempty"`
 	// SkipFailed releases past a dependency whose workflow failed. Default
 	// false: a failed dependency produced nothing to build on.
@@ -843,10 +1061,11 @@ func (d DependencyConfig) EnabledOrDefault() bool {
 	return d.Enabled == nil || *d.Enabled
 }
 
-// SkipParkedOrDefault reports the effective skip_parked: true unless an
-// explicit false was loaded (the default — nil — is on).
+// SkipParkedOrDefault reports the effective skip_parked: false unless an
+// explicit true was loaded (the default — nil — is off, like every other
+// skip flag).
 func (d DependencyConfig) SkipParkedOrDefault() bool {
-	return d.SkipParked == nil || *d.SkipParked
+	return d.SkipParked != nil && *d.SkipParked
 }
 
 // ReleasePosture reports whether the section can release a dependent run
@@ -869,18 +1088,43 @@ type SlimConfig struct {
 	// and the run flow's slim default (a defaulted -w reroutes to the slim
 	// flow).
 	Enabled bool `yaml:"enabled"`
-	// ParserModel names the model the worker's tool-call relay
-	// (internal/toolrelay) uses to normalize lifted arguments, resolved
-	// against the openai section's upstream via ollama structured output.
-	// The same model is the slim flow's parsing seat for the parse-salvage
-	// activity (SlimParseSalvageActivity): a slim parse round killed on the
-	// deliver contract with captured prose gets one automatic transcription
-	// pass at it (exported as SlimParserModelEnv) before the kill parks.
-	// Empty — the default — means the relay never starts and the salvage
-	// layer never fires, and slim rounds behave exactly as before the relay
-	// existed: text-encoded tool calls from text-emitting models stay inert
-	// (pi executes only native tool_calls).
-	ParserModel string `yaml:"parser_model"`
+	// Parser is the slim parse seat's nested provider override
+	// (slim.parser): url, key, model. It replaces the flat
+	// slim.parser_model string. The tool-call relay's lift normalization
+	// and the parse-salvage activity consult this first; url/key fall
+	// back to provider's url/key, key may be omitted. Unset → the parser
+	// inherits provider's serving url/key and the
+	// DAEDALUS_SLIM_PARSER_MODEL environment variable as today.
+	Parser SlimParserConfig `yaml:"parser"`
+	// Planner is the slim plan round's nested provider override
+	// (slim.planner): url, key, model. The slim-plan step consults this
+	// first; url/key fall back to provider's url/key, key may be omitted.
+	// Unset → the planner inherits the serving provider's values.
+	Planner SlimPlannerConfig `yaml:"planner"`
+	// FinalReview gates the slim terminal review: nil (unset) or true
+	// routes it through provider.reviewer → serving; explicit false uses
+	// the serving provider values directly (no reviewer override).
+	FinalReview *bool `yaml:"final_review,omitempty"`
+	// SlimParseSalvageTimeout is the timeout for the parse-salvage
+	// activity — the Temporal activity StartToCloseTimeout and, carried on
+	// the activity input, the parsing-AI HTTP request deadline, so the
+	// outer window is the configured budget rather than a truncation of
+	// it. A Go duration string ("30m", "0s", etc.). Default 30m when
+	// unset; explicit 0s means unlimited, resolved to the UnlimitedTimeout
+	// sentinel at Load like the round timeouts. Negative values are a
+	// config load error. It is a ceiling on the parse salvage HTTP call,
+	// not a model window — hence not context_tokens — and matches the
+	// round-timeout precedent: the resolved value rides the workflow
+	// input (PipelineInput.SlimParseSalvageTimeout) at run start, the
+	// channel the other activity ceilings travel on, not an env var.
+	SlimParseSalvageTimeout *time.Duration `yaml:"parse_salvage_timeout,omitempty"`
+	// DisablePlanReview opts the slim flow out of its plan-review loop:
+	// when true, the draft plan proceeds straight to the parse round and
+	// no reviewer round judges it. Nil (the key absent) or false keeps
+	// the review — the planner's draft is judged and iterated until an
+	// approval or the loop's park. The resolved value rides the workflow
+	// input (PipelineInput.DisablePlanReview) at run start.
+	DisablePlanReview *bool `yaml:"disable_plan_review,omitempty"`
 	// MaxInputTokens is the slim input gate's ceiling: a `daedalus run` that
 	// resolves to the slim flow refuses to start when its task input — the
 	// shrunken text (internal/shrink) the run would embed in every round
@@ -947,6 +1191,22 @@ func (s SlimConfig) MaxInputTokensOrDefault() int {
 		return s.MaxInputTokens
 	}
 	return DefaultSlimMaxInputTokens
+}
+
+// SlimParseSalvageTimeoutOrDefault returns the configured slim parse
+// salvage timeout, defaulting to DefaultSlimParseSalvageTimeout when
+// unset. An explicit 0s resolves to UnlimitedTimeout (the round runs
+// unbounded under operator supervision only) — the same resolution
+// applyDefaults performs for the round timeouts, kept here so a raw,
+// defaults-unapplied section resolves the same way.
+func (s SlimConfig) SlimParseSalvageTimeoutOrDefault() time.Duration {
+	if s.SlimParseSalvageTimeout != nil {
+		if *s.SlimParseSalvageTimeout == 0 {
+			return UnlimitedTimeout
+		}
+		return *s.SlimParseSalvageTimeout
+	}
+	return DefaultSlimParseSalvageTimeout
 }
 
 // The slim-default sampler knobs: the four dials the verbatim-repetition
@@ -1082,8 +1342,24 @@ func (s *SlimConfig) UnmarshalYAML(value *yaml.Node) error {
 			if err := val.Decode(&s.Enabled); err != nil {
 				return err
 			}
-		case "parser_model":
-			if err := val.Decode(&s.ParserModel); err != nil {
+		case "parser":
+			if err := val.Decode(&s.Parser); err != nil {
+				return err
+			}
+		case "planner":
+			if err := val.Decode(&s.Planner); err != nil {
+				return err
+			}
+		case "final_review":
+			if err := val.Decode(&s.FinalReview); err != nil {
+				return err
+			}
+		case "parse_salvage_timeout":
+			if err := val.Decode(&s.SlimParseSalvageTimeout); err != nil {
+				return err
+			}
+		case "disable_plan_review":
+			if err := val.Decode(&s.DisablePlanReview); err != nil {
 				return err
 			}
 		case "max_input_tokens":
@@ -1191,6 +1467,15 @@ type MetricsConfig struct {
 	// defaults to DefaultMetricsUIPort; equal to relay_port is a load
 	// error — one port, one listener.
 	Port int `yaml:"port"`
+	// Bind is the dashboard UI listener's host: empty (unset) binds all
+	// interfaces — the listener dials ":port", Go's dual-stack wildcard,
+	// so the dashboard answers on loopback (127.0.0.1 and ::1) and the
+	// LAN alike, the pre-Q3-A posture Q17 decided. An explicit host
+	// (e.g. "0.0.0.0" or "127.0.0.1") pins the listener there. The
+	// serving posture around the managed-key CRUD is revisited by the
+	// future whole-tool-access task; the relay listener stays
+	// loopback-only either way.
+	Bind string `yaml:"bind,omitempty"`
 	// RelayPort is the daemon's relay listener, bound to 127.0.0.1 only —
 	// the relay is unreachable off-host by construction (the UI mux may
 	// serve the LAN; the relay never does). Zero (unset) defaults to
@@ -1242,6 +1527,10 @@ func (m *MetricsConfig) UnmarshalYAML(value *yaml.Node) error {
 			}
 		case "port":
 			if err := val.Decode(&m.Port); err != nil {
+				return err
+			}
+		case "bind":
+			if err := val.Decode(&m.Bind); err != nil {
 				return err
 			}
 		case "relay_port":
@@ -1337,17 +1626,17 @@ type Config struct {
 	MaxConcurrentAgentRuns int `yaml:"max_concurrent_agent_runs"`
 	// MaxRequestsPerMinute, when positive, paces this deployment's
 	// provider traffic through the worker's loopback relay
-	// (internal/toolrelay): jailed pi rounds' chat-completions requests —
-	// agent and reviewer alike — are forwarded only up to this many per
-	// sliding one-minute window, a request beyond the cap waiting inside
-	// the relay until the window frees. The point is a provider whose API
-	// tier rate-limits by request count: staying under the cap avoids the
-	// 429 quota-heartbeat crawl instead of absorbing it. Enforcement rides
-	// the relay's staging, so it covers exactly the rounds the relay
-	// serves (pi on the openai channel; a reviewer.url or openai-fallback
-	// override bypasses it) — Load rejects the key with any other agent or
-	// without an openai url, where it would be silently inert. Zero
-	// (unset) means unthrottled.
+	// (internal/toolrelay): jailed pi and opencode rounds'
+	// chat-completions requests — agent and reviewer alike — are forwarded
+	// only up to this many per sliding one-minute window, a request beyond
+	// the cap waiting inside the relay until the window frees. The point
+	// is a provider whose API tier rate-limits by request count: staying
+	// under the cap avoids the 429 quota-heartbeat crawl instead of
+	// absorbing it. Enforcement rides the relay's staging, so it covers
+	// exactly the rounds the relay serves (pi and opencode on the openai
+	// channel; a reviewer.url or openai-fallback override bypasses it) —
+	// Load rejects the key with any other agent or without an openai url,
+	// where it would be silently inert. Zero (unset) means unthrottled.
 	MaxRequestsPerMinute int `yaml:"max_requests_per_minute"`
 	// Slim targets small self-hosted models (small context window, low max
 	// output tokens) on the aider and pi agents: when enabled, the worker
@@ -1355,10 +1644,11 @@ type Config struct {
 	// clamped to 1, so no two provider requests are ever in flight) and
 	// exports DAEDALUS_SLIM=1, under which jailed aider rounds pin
 	// AIDER_WEAK_MODEL/AIDER_EDITOR_MODEL to the effective AIDER_MODEL.
-	// With parser_model also set (and the openai section configured), the
-	// worker additionally starts the loopback tool-call relay
-	// (internal/toolrelay), which lifts text-encoded tool calls into the
-	// native tool_calls wire pi executes. Applies to the deployment, not
+	// With parser_model also set, slim additionally arms the worker's
+	// loopback relay (internal/toolrelay, started on any openai channel
+	// for its request-side hygiene) with the lift job: text-encoded tool
+	// calls become the native tool_calls wire pi executes. Applies to the
+	// deployment, not
 	// to an agent: valid regardless of `agent`, so a `run --cli aider`
 	// override needs no config edit. The per-value limits (model ids,
 	// context/output budgets) stay operator-side — see
@@ -1414,15 +1704,23 @@ type Config struct {
 	// (TestQueueFor) that only workers started from this config poll, so
 	// a stale worker of any other deployment can no longer serve — or
 	// fail — its suites.
-	SharedTestQueue *bool           `yaml:"shared_test_queue"`
-	Temporal        TemporalConfig  `yaml:"temporal"`
-	Anthropic       AnthropicConfig `yaml:"anthropic"`
-	OpenAI          OpenAIConfig    `yaml:"openai"`
+	SharedTestQueue *bool `yaml:"shared_test_queue"`
+	// Priority is this deployment's consumer priority in the host's
+	// managed key pool (when any of its wires enrolls through
+	// provider.managed_key / the legacy sections' managed_key): 1 highest,
+	// 3 lowest. It orders this worker's admission everywhere the pool
+	// arbitrates waiting — the throttle gate's hold queue at a saturated
+	// key, and the revival admissions that wake provider-starved runs as
+	// a dried key comes back. It never reroutes anything: a lower
+	// priority waits longer at the same key, it is not served by a
+	// different one. Out-of-range values are a load error; unset defaults
+	// to 3 (the pool's own default for an unregistered consumer).
+	Priority  int             `yaml:"priority"`
+	Temporal  TemporalConfig  `yaml:"temporal"`
 	// Provider is the wire-agnostic primary provider section (see
-	// ProviderConfig) — the preferred config surface; the legacy
-	// anthropic:/openai: sections are compatibility. Nil — the key absent,
-	// the default — means the legacy sections stand alone, behavior
-	// byte-identical to before the section existed.
+	// ProviderConfig) — the single canonical model setting. The legacy
+	// anthropic:/openai: sections are removed; provider is the only source.
+	// Nil — the key absent — is a load error: type is required.
 	Provider *ProviderConfig `yaml:"provider"`
 	// Fallback is the independent secondary provider failover uses when
 	// the primary is API-exhausted. Inactive unless Enabled.
@@ -1432,17 +1730,6 @@ type Config struct {
 	// among them. Empty (the section absent) means dev rounds share the
 	// serving sections' values exactly as before.
 	Dev RoleOverrideConfig `yaml:"dev"`
-	// Reviewer is the reviewer rounds' own provider override group; empty
-	// (the section absent) means reviewers share the implementing agent's.
-	Reviewer RoleOverrideConfig `yaml:"reviewer"`
-	// FinalReviewer is the terminal review's own provider override group —
-	// the last slim sub-task's review loop, the rounds that see the
-	// cumulative diff of the whole run (the motivating case: a bigger
-	// window or a different brain for exactly that review). Every unset
-	// field falls back to the reviewer section's, then to the serving
-	// sections; empty (the section absent) means the final review stages
-	// from the reviewer chain.
-	FinalReviewer RoleOverrideConfig `yaml:"final_reviewer"`
 	// ReviewSkillList is the ordered list of extra skill reviews each
 	// review-gated phase of the feature-dev flow appends after its default
 	// reviewer approves: the default daedalus review ping-pong runs first,
@@ -1476,6 +1763,9 @@ type Config struct {
 	// historical default) or release onto a fallback branch (see
 	// DependencyConfig).
 	Dependency DependencyConfig `yaml:"dependency"`
+	// AIMemory is the jailed ai-memory option (see AIMemoryConfig); off —
+	// the section absent — is the default and mounts nothing.
+	AIMemory AIMemoryConfig `yaml:"ai_memory"`
 	// Metrics is the metrics-subsystem gate; on unless Enabled is
 	// explicitly false (see MetricsConfig). Global daemon, per-project
 	// switch: the daemon is host-global (one port pair, one process),
@@ -1583,6 +1873,7 @@ func timeoutRender(d *time.Duration) *durationValue {
 type metricsRender struct {
 	Enabled        *bool          `yaml:"enabled,omitempty"`
 	Port           int            `yaml:"port"`
+	Bind           string         `yaml:"bind,omitempty"`
 	RelayPort      int            `yaml:"relay_port"`
 	StorageBackend string         `yaml:"storage_backend,omitempty"`
 	StoragePath    string         `yaml:"storage_path,omitempty"`
@@ -1595,6 +1886,7 @@ func metricsRenderOf(m MetricsConfig) metricsRender {
 	r := metricsRender{
 		Enabled:        m.Enabled,
 		Port:           m.Port,
+		Bind:           m.Bind,
 		RelayPort:      m.RelayPort,
 		StorageBackend: m.StorageBackend,
 		StoragePath:    m.StoragePath,
@@ -1606,9 +1898,95 @@ func metricsRenderOf(m MetricsConfig) metricsRender {
 	return r
 }
 
+// slimRender mirrors SlimConfig for the render: the parse salvage timeout
+// rides *durationValue so it prints loadable ("30m0s", "0s" — never a
+// nanosecond int, which yaml.v3 refuses to decode back into a duration;
+// see durationValue). The nil stays nil — an unset key renders absent, so
+// an explicit 0 renders as its own "0s", distinct from unset.
+type slimRender struct {
+	Enabled                 bool             `yaml:"enabled"`
+	Parser                  slimParserRender `yaml:"parser"`
+	Planner                 slimPlannerRender `yaml:"planner"`
+	FinalReview             *bool            `yaml:"final_review,omitempty"`
+	SlimParseSalvageTimeout *durationValue   `yaml:"parse_salvage_timeout,omitempty"`
+	DisablePlanReview       *bool            `yaml:"disable_plan_review,omitempty"`
+	MaxInputTokens          int              `yaml:"max_input_tokens"`
+	Temperature             *float64         `yaml:"temperature,omitempty"`
+	TopP                    *float64         `yaml:"top_p,omitempty"`
+	TopK                    *int             `yaml:"top_k,omitempty"`
+	MinP                    *float64         `yaml:"min_p,omitempty"`
+	Seed                    *int             `yaml:"seed,omitempty"`
+	FrequencyPenalty        *float64         `yaml:"frequency_penalty,omitempty"`
+	PresencePenalty         *float64         `yaml:"presence_penalty,omitempty"`
+	RepetitionPenalty       *float64         `yaml:"repetition_penalty,omitempty"`
+	RepetitionContextSize   *int             `yaml:"repetition_context_size,omitempty"`
+	NoRepeatNgramSize       *int             `yaml:"no_repeat_ngram_size,omitempty"`
+	NgramWindow             *int             `yaml:"ngram_window,omitempty"`
+	XTCProbability          *float64         `yaml:"xtc_probability,omitempty"`
+	XTCThreshold            *float64         `yaml:"xtc_threshold,omitempty"`
+}
+
+// slimParserRender mirrors SlimParserConfig for the render.
+type slimParserRender struct {
+	URL   string `yaml:"url"`
+	Key   string `yaml:"key"`
+	Model string `yaml:"model"`
+}
+
+// slimPlannerRender mirrors SlimPlannerConfig for the render.
+type slimPlannerRender struct {
+	URL   string `yaml:"url"`
+	Key   string `yaml:"key"`
+	Model string `yaml:"model"`
+}
+
+// slimRenderOf projects a SlimConfig onto its render shape — the parse
+// salvage timeout through durationValue, everything else verbatim.
+func slimRenderOf(s SlimConfig) slimRender {
+	return slimRender{
+		Enabled:                 s.Enabled,
+		Parser:                  slimParserRenderOf(s.Parser),
+		Planner:                 slimPlannerRenderOf(s.Planner),
+		FinalReview:             s.FinalReview,
+		SlimParseSalvageTimeout: timeoutRender(s.SlimParseSalvageTimeout),
+		DisablePlanReview:       s.DisablePlanReview,
+		MaxInputTokens:          s.MaxInputTokens,
+		Temperature:             s.Temperature,
+		TopP:                    s.TopP,
+		TopK:                    s.TopK,
+		MinP:                    s.MinP,
+		Seed:                    s.Seed,
+		FrequencyPenalty:        s.FrequencyPenalty,
+		PresencePenalty:         s.PresencePenalty,
+		RepetitionPenalty:       s.RepetitionPenalty,
+		RepetitionContextSize:   s.RepetitionContextSize,
+		NoRepeatNgramSize:       s.NoRepeatNgramSize,
+		NgramWindow:             s.NgramWindow,
+		XTCProbability:          s.XTCProbability,
+		XTCThreshold:            s.XTCThreshold,
+	}
+}
+
+func slimParserRenderOf(p SlimParserConfig) slimParserRender {
+	return slimParserRender{
+		URL:   p.URL,
+		Key:   p.Key,
+		Model: p.Model,
+	}
+}
+
+func slimPlannerRenderOf(p SlimPlannerConfig) slimPlannerRender {
+	return slimPlannerRender{
+		URL:   p.URL,
+		Key:   p.Key,
+		Model: p.Model,
+	}
+}
+
 // renderConfig mirrors Config field-for-field so a re-marshal prints every
 // field in struct order with the durations carried by durationValue; the
-// nested sections marshal as themselves. The round timeouts ride *durationValue
+// duration-bearing nested sections project through their render shapes
+// (metricsRender, slimRender). The round timeouts ride *durationValue
 // (the omitempty family): a nil — the key was absent — renders absent, so an
 // explicit 0 ("0s", unlimited) stays distinct from unset on the round-trip.
 type renderConfig struct {
@@ -1624,16 +2002,13 @@ type renderConfig struct {
 	MaxRequestsPerMinute   int                 `yaml:"max_requests_per_minute"`
 	MaxConcurrentTests     int                 `yaml:"max_concurrent_tests"`
 	SharedTestQueue        *bool               `yaml:"shared_test_queue,omitempty"`
-	Slim                   SlimConfig          `yaml:"slim"`
+	Priority               int                 `yaml:"priority"`
+	Slim                   slimRender          `yaml:"slim"`
 	Mid                    bool                `yaml:"mid"`
 	Temporal               TemporalConfig      `yaml:"temporal"`
-	Anthropic              AnthropicConfig     `yaml:"anthropic"`
-	OpenAI                 OpenAIConfig        `yaml:"openai"`
 	Provider               *ProviderConfig     `yaml:"provider,omitempty"`
 	Fallback               FallbackConfig      `yaml:"fallback"`
 	Dev                    RoleOverrideConfig  `yaml:"dev"`
-	Reviewer               RoleOverrideConfig  `yaml:"reviewer"`
-	FinalReviewer          RoleOverrideConfig  `yaml:"final_reviewer"`
 	ReviewSkillList        []string            `yaml:"review_skill_list"`
 	VerdictRepair          VerdictRepairConfig `yaml:"verdict_repair"`
 	BugFiling              BugFilingConfig     `yaml:"bug_filing"`
@@ -1667,16 +2042,13 @@ func (c Config) RenderYAML() (string, error) {
 		MaxRequestsPerMinute:   c.MaxRequestsPerMinute,
 		MaxConcurrentTests:     c.MaxConcurrentTests,
 		SharedTestQueue:        c.SharedTestQueue,
-		Slim:                   c.Slim,
+		Priority:               c.Priority,
+		Slim:                   slimRenderOf(c.Slim),
 		Mid:                    c.Mid,
 		Temporal:               c.Temporal,
-		Anthropic:              c.Anthropic,
-		OpenAI:                 c.OpenAI,
 		Provider:               c.Provider,
 		Fallback:               c.Fallback,
 		Dev:                    c.Dev,
-		Reviewer:               c.Reviewer,
-		FinalReviewer:          c.FinalReviewer,
 		ReviewSkillList:        c.ReviewSkillList,
 		VerdictRepair:          c.VerdictRepair,
 		BugFiling:              c.BugFiling,
@@ -1691,9 +2063,10 @@ func (c Config) RenderYAML() (string, error) {
 // agents lists the accepted config Agent values. pi and aider authenticate through the
 // provider env vars the worker already exports (ANTHROPIC_API_KEY,
 // OPENAI_API_KEY, ...) with three caveats: pi also reads ~/.pi/agent/auth.json,
-// which the jail's pi preset bridges in read-write (probe-verified — see
-// jailedAgentCLI) and which takes priority over the env vars for the same
-// provider, so a stale host /login wins; pi honors the openai section's key
+// which reaches the jail through the explicit read-write mount piJailMounts
+// (the jail's pi preset no longer bridges it — ai-jail 3.x defaults
+// agent-state mounting off) and which takes priority over the env vars for
+// the same provider, so a stale host /login wins; pi honors the openai section's key
 // env var but no base-URL env var, so openai-served pi rounds are bridged
 // through a staged ~/.pi/agent/models.json provider entry instead
 // (stagePiProvider — an openai section missing url or model fails the round
@@ -1785,85 +2158,71 @@ func ValidateWorkerID(id string) error {
 	return nil
 }
 
-// ProviderChannels resolves the config's two provider channels — the
-// structs whose fields AgentEnv exports and worker tooling probes/dials. A
-// legacy-only config resolves to its own sections verbatim. With a provider
-// section, precedence is per field, provider wins: the channel the type
-// names takes each of the provider section's set fields and keeps the
-// same-named legacy section's value wherever the provider field is unset;
-// the other wire's legacy section passes through untouched, still serving
-// its own wire exactly as a legacy-only config's does. The wire-agnostic
-// knobs are one channel whichever wire serves, so a set provider value
-// overrides them wherever their exporters read them: the sizing pair rides
-// the anthropic-side struct — the same channel those exports have always
-// used, now fed preferentially from the section that may legally carry
-// them — and the request ceiling is stamped on both sides, so AgentEnv's
-// legacy ordering can never pick a legacy ceiling over a set provider one.
+// ProviderChannels resolves the config's provider channel — the struct whose
+// fields AgentEnv exports and worker tooling probes/dials. provider: is the
+// only source; there is no legacy merge. The channel the type names takes
+// each of the provider section's set fields. A nil provider section means
+// no channel is serving (zero values).
 func (c Config) ProviderChannels() (AnthropicConfig, OpenAIConfig) {
 	if c.Provider == nil {
-		return c.Anthropic, c.OpenAI
+		return AnthropicConfig{}, OpenAIConfig{}
 	}
 	p := *c.Provider
-	anth, open := c.Anthropic, c.OpenAI
 	if p.Type == FallbackTypeAnthropic {
-		if p.URL != "" {
-			anth.URL = p.URL
-		}
-		if p.Key != "" {
-			anth.Key = p.Key
-		}
-		if p.Model != "" {
-			anth.Model = p.Model
-		}
-		if p.HeartbeatModel != "" {
-			anth.HeartbeatModel = p.HeartbeatModel
-		}
-	} else {
-		if p.URL != "" {
-			open.URL = p.URL
-		}
-		if p.Key != "" {
-			open.Key = p.Key
-		}
-		if p.Model != "" {
-			open.Model = p.Model
-		}
-		// The samplers' zero-ness is their unset marker (an explicit 0 is
-		// indistinguishable from unset by the absent-never-sent discipline),
-		// so per-field fall-through keys on it directly.
-		for _, s := range []struct {
-			pv float64
-			lv *float64
-		}{
-			{p.TopP, &open.TopP},
-			{p.Temperature, &open.Temperature},
-			{p.PresencePenalty, &open.PresencePenalty},
-			{p.TopK, &open.TopK},
-			{p.MinP, &open.MinP},
-			{p.RepetitionPenalty, &open.RepetitionPenalty},
-		} {
-			if s.pv != 0 {
-				*s.lv = s.pv
-			}
-		}
-		// A never-send-a-default knob — false and unset are the same no
-		// signal — so the legacy true fills the one gap a bool's zero-ness
-		// cannot see.
-		if p.DisableThinking {
-			open.DisableThinking = true
-		}
+		return AnthropicConfig{
+			URL:           p.URL,
+			Key:           p.Key,
+			Model:         p.Model,
+			HeartbeatModel: p.HeartbeatModel,
+			TimeoutMS:     p.TimeoutMS,
+			ContextTokens: p.ContextTokens,
+			MaxOutputTokens: p.MaxOutputTokens,
+			ManagedKey:    p.ManagedKey,
+		}, OpenAIConfig{}
 	}
-	if p.ContextTokens != 0 {
-		anth.ContextTokens = p.ContextTokens
+	return AnthropicConfig{}, OpenAIConfig{
+		URL:              p.URL,
+		Key:              p.Key,
+		Model:            p.Model,
+		TimeoutMS:        p.TimeoutMS,
+		TopP:             p.TopP,
+		Temperature:      p.Temperature,
+		PresencePenalty:  p.PresencePenalty,
+		TopK:             p.TopK,
+		MinP:             p.MinP,
+		RepetitionPenalty: p.RepetitionPenalty,
+		DisableThinking:  p.DisableThinking,
+		ManagedKey:       p.ManagedKey,
 	}
-	if p.MaxOutputTokens != 0 {
-		anth.MaxOutputTokens = p.MaxOutputTokens
+}
+
+// ManagedWires reads the config's managed-key-pool enrollment off the
+// resolved provider channels: wire → the registration marker the worker
+// sends ("pool" rides the assignments; the pinned-alias mode is retired).
+// Empty when nothing enrolls — every consumer (the worker's registration,
+// the round staging) then keeps the unmanaged behavior byte-identically.
+func (c Config) ManagedWires() map[string]string {
+	anth, open := c.ProviderChannels()
+	wires := map[string]string{}
+	if anth.ManagedKey != "" {
+		wires["anthropic"] = anth.ManagedKey
 	}
-	if p.TimeoutMS != 0 {
-		anth.TimeoutMS = p.TimeoutMS
-		open.TimeoutMS = p.TimeoutMS
+	if open.ManagedKey != "" {
+		wires["openai"] = open.ManagedKey
 	}
-	return anth, open
+	return wires
+}
+
+// ConsumerPriority returns the deployment's D22 consumer priority for the
+// pool's wait arbitration, folded onto the 1–3 vocabulary: out-of-range
+// values read as the default 3, matching the relay's own clamp for an
+// unregistered consumer. Load rejects out-of-range values, so this sees
+// them only on a config built without Load.
+func (c Config) ConsumerPriority() int {
+	if c.Priority < 1 || c.Priority > 3 {
+		return 3
+	}
+	return c.Priority
 }
 
 // AgentWireConflict reports whether this config's serving channels leave
@@ -1885,6 +2244,12 @@ func (c Config) ProviderChannels() (AnthropicConfig, OpenAIConfig) {
 // serves tooling and openai-wire agents — so the conflict is a property of
 // the launch, checked before any worktree or round exists, on the start
 // path and the continue path alike, never a silent degradation mid-run.
+//
+// A half-specified channel is a conflict too: an openai channel staging a
+// url without a model sends the round at the bridged endpoint with the
+// agent's own default model — aider silently, opencode/codex/pi as a
+// round-start refusal — so the openai-wire branch refuses that shape the
+// same submit-time way, naming the provider.model remedy.
 func (c Config) AgentWireConflict(agent string) error {
 	anth, open := c.ProviderChannels()
 	switch agent {
@@ -1900,6 +2265,9 @@ func (c Config) AgentWireConflict(agent string) error {
 	case "pi", "codex", "opencode", "aider":
 		if open.URL == "" && anth.URL != "" {
 			return fmt.Errorf("agent %q cannot be served by this config: it is served only through the openai channel and the config's only serving endpoint is the anthropic wire's custom URL — pi reads no ANTHROPIC_BASE_URL (and daedalus stages no anthropic-side entry), and codex/opencode/aider have no anthropic channel at all; set an openai url or run an agent that speaks the anthropic wire", agent)
+		}
+		if open.URL != "" && open.Model == "" {
+			return fmt.Errorf("agent %q cannot be served by this config: the openai channel stages a url without a model — the round would dial the bridged endpoint with the agent's own default model (aider silently, opencode/codex/pi as a round-start refusal); set provider.model, or unset the url", agent)
 		}
 	}
 	return nil
@@ -1957,17 +2325,10 @@ func (c Config) AgentEnv() []string {
 	// litellm versions disagree on which they honor — export both so either
 	// resolution lands on the configured endpoint.
 	add("OPENAI_API_BASE", open.URL)
-	// API_TIMEOUT_MS comes from whichever channel is serving the jailed
-	// round. With a provider section carrying timeout_ms, ProviderChannels
-	// has already stamped that ceiling on both channels, so this ordering
-	// yields it. With the provider ceiling unset, the legacy ordering
-	// stands: an openai section with a timeout wins when its URL is set,
-	// and an openai section without one falls back to anthropic's value
-	// (Load defaults it), keeping the invariant that the jailed agent gets
-	// an explicit ceiling either way — exporting "0" would zero the
-	// client's ceiling rather than clear it, and exporting nothing would
-	// leave a mixed config's claude rounds (anthropic-served, openai
-	// configured for tooling) with no ceiling at all.
+	// API_TIMEOUT_MS comes from the serving provider channel. ProviderChannels
+	// has already stamped the provider's timeout_ms on both channels, so this
+	// yields it; zero (unset) is exported as API_TIMEOUT_MS=0, which the
+	// client reads as an unset ceiling rather than a zero ceiling.
 	timeoutMS := anth.TimeoutMS
 	if open.URL != "" && open.TimeoutMS != 0 {
 		timeoutMS = open.TimeoutMS
@@ -1985,11 +2346,24 @@ func (c Config) AgentEnv() []string {
 		add("DAEDALUS_FALLBACK_MODEL", f.Model)
 		add("DAEDALUS_FALLBACK_HEARTBEAT_MODEL", f.HeartbeatModel)
 	}
-	add(ReviewerURLEnv, c.Reviewer.URL)
-	add(ReviewerKeyEnv, c.Reviewer.Key)
+	if c.Provider != nil {
+		add(ProviderReviewerURLEnv, c.Provider.Reviewer.URL)
+		add(ProviderReviewerKeyEnv, c.Provider.Reviewer.Key)
+		add(ProviderReviewerModelEnv, c.Provider.Reviewer.Model)
+	}
+	if c.Slim.FinalReview != nil {
+		add(SlimFinalReviewEnv, strconv.FormatBool(*c.Slim.FinalReview))
+	}
 	add(VerdictRepairURLEnv, c.VerdictRepair.URL)
 	add(VerdictRepairModelEnv, c.VerdictRepair.Model)
 	add(VerdictRepairKeyEnv, c.VerdictRepair.Key)
+	// The path var rides on presence, not value: an explicitly-empty path
+	// — the Cloudflare face — must reach the client as a present-empty
+	// var, so the add helper's empty-skip cannot carry it. Nil exports
+	// nothing and the client keeps its /systemone default.
+	if c.VerdictRepair.Path != nil {
+		env = append(env, VerdictRepairPathEnv+"="+*c.VerdictRepair.Path)
+	}
 	return env
 }
 
@@ -2025,12 +2399,6 @@ func (c Config) RoleOverrideEnv() []string {
 	add(DevModelEnv, c.Dev.Model)
 	addWindow(DevContextTokensEnv, c.Dev.ContextTokens)
 	addThinking(DevThinkingEnv, c.Dev.DisableThinking)
-	addWindow(ReviewerContextTokensEnv, c.Reviewer.ContextTokens)
-	add(FinalReviewerURLEnv, c.FinalReviewer.URL)
-	add(FinalReviewerKeyEnv, c.FinalReviewer.Key)
-	add(FinalReviewerModelEnv, c.FinalReviewer.Model)
-	addWindow(FinalReviewerContextTokensEnv, c.FinalReviewer.ContextTokens)
-	addThinking(FinalReviewerThinkingEnv, c.FinalReviewer.DisableThinking)
 	return env
 }
 
@@ -2045,12 +2413,6 @@ func RoleOverrideEnvVars() []string {
 		DevModelEnv,
 		DevContextTokensEnv,
 		DevThinkingEnv,
-		ReviewerContextTokensEnv,
-		FinalReviewerURLEnv,
-		FinalReviewerKeyEnv,
-		FinalReviewerModelEnv,
-		FinalReviewerContextTokensEnv,
-		FinalReviewerThinkingEnv,
 	}
 }
 
@@ -2086,31 +2448,30 @@ func ProviderEnvVars() []string {
 		"DAEDALUS_FALLBACK_API_KEY",
 		"DAEDALUS_FALLBACK_MODEL",
 		"DAEDALUS_FALLBACK_HEARTBEAT_MODEL",
-		ReviewerURLEnv,
-		ReviewerKeyEnv,
-		ReviewerModelEnv,
-		ReviewerContextTokensEnv,
+		ProviderReviewerURLEnv,
+		ProviderReviewerKeyEnv,
+		ProviderReviewerModelEnv,
+		SlimPlannerURLEnv,
+		SlimPlannerKeyEnv,
+		SlimPlannerModelEnv,
 		DevURLEnv,
 		DevKeyEnv,
 		DevModelEnv,
 		DevContextTokensEnv,
 		DevThinkingEnv,
-		FinalReviewerURLEnv,
-		FinalReviewerKeyEnv,
-		FinalReviewerModelEnv,
-		FinalReviewerContextTokensEnv,
-		FinalReviewerThinkingEnv,
 		OpenAIThinkingEnv,
-		ReviewerThinkingEnv,
 		WireThinkingEnv,
+		SlimFinalReviewEnv,
 		VerdictRepairURLEnv,
 		VerdictRepairModelEnv,
 		VerdictRepairKeyEnv,
+		VerdictRepairPathEnv,
 		ToolRelayURLEnv,
 		MetricsRelayAnthropicEnv,
 		MetricsRelayOpenAIEnv,
 		MetricsRelayTokenEnv,
 		MetricsOtelEndpointEnv,
+		ManagedWiresEnv,
 		BugDirEnv,
 		BugMirrorEnv,
 		TestOutputMirrorEnv,
@@ -2134,10 +2495,14 @@ func WorkerEnvVars() []string {
 		"DAEDALUS_MAX_CONCURRENT_AGENT_RUNS",
 		"DAEDALUS_MAX_CONCURRENT_TESTS",
 		"DAEDALUS_SLIM",
+		SlimParserURLEnv,
+		SlimParserKeyEnv,
 		SlimParserModelEnv,
 		"DAEDALUS_THINKING",
 		"DAEDALUS_STREAM",
 		"DAEDALUS_AGENT",
+		AIMemoryStateEnv,
+		CodexMCPPortsEnv,
 		"OPENCODE_CONFIG",
 		"DAEDALUS_WORKER_DAEMON",
 	}
@@ -2158,8 +2523,9 @@ func AllWorkerEnvVars() []string {
 // consumes before the jail spawn, so it never needs to reach the round
 // env (RoundEnvVars): the fallback section (provider_failover.go reads it
 // to build failover envs and bench dry providers), the per-role provider
-// endpoints — reviewer, dev, final-reviewer — and the verdict-repair
-// endpoint (reviewerEnv, devEnv, and the repair pass read them
+// endpoints — reviewer, dev, final-reviewer, the slim planner chain —
+// and the verdict-repair
+// endpoint (reviewerEnv, devEnv, plannerEnv, and the repair pass read them
 // worker-side; all carry credentials), the metrics-staging inputs
 // (metricsRelayEnv reads them pre-spawn and stages their output onto the
 // provider vars themselves), and the bug/mirror host paths (the prompt
@@ -2172,15 +2538,15 @@ var roundEnvWorkerSideVars = map[string]bool{
 	"DAEDALUS_FALLBACK_API_KEY":         true,
 	"DAEDALUS_FALLBACK_MODEL":           true,
 	"DAEDALUS_FALLBACK_HEARTBEAT_MODEL": true,
-	ReviewerURLEnv:                      true,
-	ReviewerKeyEnv:                      true,
 	DevURLEnv:                           true,
 	DevKeyEnv:                           true,
-	FinalReviewerURLEnv:                 true,
-	FinalReviewerKeyEnv:                 true,
+	SlimPlannerURLEnv:                   true,
+	SlimPlannerKeyEnv:                   true,
+	SlimPlannerModelEnv:                 true,
 	VerdictRepairURLEnv:                 true,
 	VerdictRepairModelEnv:               true,
 	VerdictRepairKeyEnv:                 true,
+	VerdictRepairPathEnv:                true,
 	MetricsRelayAnthropicEnv:            true,
 	MetricsRelayOpenAIEnv:               true,
 	MetricsRelayTokenEnv:                true,
@@ -2240,6 +2606,11 @@ func RoundEnvVars() []string {
 		"http_proxy", "https_proxy", "no_proxy",
 		"SSL_CERT_FILE", "SSL_CERT_DIR",
 		"GOPROXY", "GONOPROXY", "GOPRIVATE", "GOINSECURE", "GOSUMDB", "GOFLAGS", "GOTOOLCHAIN",
+		// Conscious vouch (ai-jail 3.4.0 stamp): GOMODCACHE is correct
+		// only while the worker-env value matches ai-jail's mounted
+		// default ($HOME/go/pkg/mod); ponytail: a custom path would
+		// point the jail at an unmounted location.
+		"GOMODCACHE",
 	)
 }
 
@@ -2416,17 +2787,18 @@ func (c Config) validate(path string) error {
 	}
 	// A set cap must be enforceable, never silently inert: the pacing lives
 	// in the worker's loopback relay (internal/toolrelay), which forwards
-	// the openai channel and is staged only into pi rounds. Any other
-	// shape — no openai url to resolve the relay's upstream against, or an
-	// agent whose rounds never read the relay's staged URL — would load a
-	// knob that throttles nothing, so it fails at load naming the key.
+	// the openai channel and is staged into pi and opencode rounds. Any
+	// other shape — no openai url to resolve the relay's upstream against,
+	// or an agent whose rounds never read the relay's staged URL — would
+	// load a knob that throttles nothing, so it fails at load naming the
+	// key.
 	if c.MaxRequestsPerMinute > 0 {
 		_, open := c.ProviderChannels()
 		if open.URL == "" {
 			return fmt.Errorf("config %s: max_requests_per_minute: no openai url to relay — the cap is enforced by the worker's loopback provider relay, which forwards the openai channel; set openai.url or remove the key", path)
 		}
-		if c.Agent != "pi" {
-			return fmt.Errorf("config %s: max_requests_per_minute: only pi rounds are staged through the worker's provider relay — set agent: pi or remove the key", path)
+		if c.Agent != "pi" && c.Agent != "opencode" {
+			return fmt.Errorf("config %s: max_requests_per_minute: only pi rounds and opencode rounds are staged through the worker's provider relay — set agent: pi or opencode or remove the key", path)
 		}
 	}
 	if c.MaxConcurrentTests < 0 {
@@ -2434,6 +2806,13 @@ func (c Config) validate(path string) error {
 	}
 	if c.Slim.MaxInputTokens < 0 {
 		return fmt.Errorf("config %s: slim.max_input_tokens: must not be negative", path)
+	}
+	// The parse salvage timeout rides the round timeouts' contract: an
+	// explicit negative is a load error naming the key (an unset key and
+	// an explicit 0 are the defaults' and the sentinel's business, both
+	// resolved by applyDefaults).
+	if c.Slim.SlimParseSalvageTimeout != nil && *c.Slim.SlimParseSalvageTimeout < 0 {
+		return fmt.Errorf("config %s: slim.parse_salvage_timeout: must not be negative", path)
 	}
 	// The slim sampler floats join the openai section's finite check (same
 	// rationale: NaN/Inf pass every comparison against zero and cannot travel
@@ -2494,74 +2873,59 @@ func (c Config) validate(path string) error {
 			return fmt.Errorf("config %s: review_skill_list: entry %d is empty — every entry is a /name or hand-written prompt text", path, i+1)
 		}
 	}
-	if c.Anthropic.ContextTokens < 0 {
-		return fmt.Errorf("config %s: anthropic.context_tokens: must not be negative", path)
-	}
-	// The per-role override groups stage the same window var the serving
+	// The per-role override group stages the same window var the serving
 	// section does, so a negative is the same export bug there: rejected
-	// at load, every other subset shape legal (any-subset is the groups'
+	// at load, every other subset shape legal (any-subset is the group's
 	// contract — validation adds no cross-field rules).
-	for _, g := range []struct {
-		name string
-		toks int
-	}{
-		{"dev.context_tokens", c.Dev.ContextTokens},
-		{"reviewer.context_tokens", c.Reviewer.ContextTokens},
-		{"final_reviewer.context_tokens", c.FinalReviewer.ContextTokens},
-	} {
-		if g.toks < 0 {
-			return fmt.Errorf("config %s: %s: must not be negative", path, g.name)
-		}
-	}
-	if c.Anthropic.MaxOutputTokens < 0 {
-		return fmt.Errorf("config %s: anthropic.max_output_tokens: must not be negative", path)
-	}
-	// The ceiling joins every other numeric knob in the negative check:
-	// applyDefaults only fills zero, so a negative survives defaulting and
-	// would export verbatim as API_TIMEOUT_MS=-5 — a negative ceiling on
-	// the jailed agent's client rather than a load error.
-	if c.Anthropic.TimeoutMS < 0 {
-		return fmt.Errorf("config %s: anthropic.timeout_ms: must not be negative", path)
-	}
-	if c.OpenAI.TimeoutMS < 0 {
-		return fmt.Errorf("config %s: openai.timeout_ms: must not be negative", path)
-	}
-	// presence_penalty is exempt from the negative check: its API range is
-	// [-2, 2], so a negative value is a legal request, not a typo.
-	// NaN/Inf are rejected for all five: they pass every comparison
-	// against 0 and would render as non-float literals ("NaN.0") in the
-	// staged aider settings, silently dropping the whole file.
-	for _, p := range []struct {
-		name  string
-		v     float64
-		negOK bool
-	}{
-		{"top_p", c.OpenAI.TopP, false},
-		{"temperature", c.OpenAI.Temperature, false},
-		{"presence_penalty", c.OpenAI.PresencePenalty, true},
-		{"top_k", c.OpenAI.TopK, false},
-		{"min_p", c.OpenAI.MinP, false},
-		{"repetition_penalty", c.OpenAI.RepetitionPenalty, false},
-	} {
-		if math.IsNaN(p.v) || math.IsInf(p.v, 0) {
-			return fmt.Errorf("config %s: openai.%s: must be a finite number", path, p.name)
-		}
-		if !p.negOK && p.v < 0 {
-			return fmt.Errorf("config %s: openai.%s: must not be negative", path, p.name)
-		}
+	if c.Dev.ContextTokens < 0 {
+		return fmt.Errorf("config %s: dev.context_tokens: must not be negative", path)
 	}
 	// The provider section: its own field rules (type required, negatives,
-	// wire-knob placement), then the precedence rule. Provider beats legacy
-	// per field — ProviderChannels resolves the merge — so a legacy section
-	// alongside, same wire or the other, is legal and uncontested: the
-	// provider section's set fields win, its unset fields fall through to
-	// the legacy values, and the other wire's legacy section keeps serving
-	// its own wire. There is no contested-field rejection to make; every
-	// field has a defined winner.
-	if p := c.Provider; p != nil {
-		if err := p.validate(); err != nil {
+	// wire-knob placement). There is no legacy merge anymore — provider is
+	// the only source — so every field's winner is the section itself.
+	if c.Provider != nil {
+		if err := c.Provider.validate(); err != nil {
 			return fmt.Errorf("config %s: provider: %w", path, err)
 		}
+	}
+	// The managed-key enrollment owns its channel's endpoint: the pool
+	// entries carry the url and the key material, so a channel that both
+	// enrolls and names its own key or url has no defined serving shape —
+	// rejected at load naming the wire and both facts, never silently
+	// resolved toward either side. The check runs on the resolved
+	// channels (ProviderChannels' per-field merge), not the raw sections:
+	// provider.managed_key over a legacy endpoint field — or the inverse —
+	// lands both on one channel, where the pool would silently win while
+	// the section's own key and url go inert. Role overrides and fallback
+	// name their own sections and never merge here, so a resolved hit is
+	// always this conflict.
+	anth, open := c.ProviderChannels()
+	for _, s := range []struct {
+		section          string
+		managed, key, ur string
+	}{
+		{"anthropic", anth.ManagedKey, anth.Key, anth.URL},
+		{"openai", open.ManagedKey, open.Key, open.URL},
+	} {
+		if s.managed == "pool" && (s.key != "" || s.ur != "") {
+			return fmt.Errorf("config %s: %s: managed_key (%q) is set together with this wire's own endpoint (key %q, url %q) — a managed section carries no key or url of its own: the pool entries own both, so delete them (provider section or legacy %s section) or remove managed_key", path, s.section, s.managed, s.key, s.ur, s.section)
+		}
+	}
+	// The pool lives in the metrics relay process: an enrollment with the
+	// relay disabled would stage nothing, register nothing, and only ever
+	// surface as a worker-boot-time puzzle — the load names both facts
+	// instead, so the operator fixes one line.
+	if managed := c.ManagedWires(); len(managed) > 0 && !c.MetricsEnabled() {
+		var wires []string
+		for _, w := range []string{"anthropic", "openai"} {
+			if m, ok := managed[w]; ok {
+				wires = append(wires, w+"="+m)
+			}
+		}
+		return fmt.Errorf("config %s: managed_key (%s) is set while the metrics relay is disabled (metrics.enabled: false) — the pool lives in the metrics daemon; re-enable metrics or remove the managed_key lines", path, strings.Join(wires, ", "))
+	}
+	if c.Priority < 1 || c.Priority > 3 {
+		return fmt.Errorf("config %s: priority: %d out of range 1-3 — this deployment's consumer priority in the managed key pool (1 highest, 3 lowest; unset defaults to 3)", path, c.Priority)
 	}
 	if f := c.Fallback; f.Active() {
 		if f.URL == "" || f.Key == "" || f.Model == "" {
@@ -2621,6 +2985,14 @@ func (c Config) validate(path string) error {
 	}
 	if _, err := ResolveMirror("test_output mirror", c.TestOutput.Mirror); err != nil {
 		return fmt.Errorf("config %s: test_output: %w", path, err)
+	}
+	// The ai-memory state dir is a host path composed into the jail's
+	// --rw-map spec; validate the value regardless of the toggle so a typo
+	// fails load even while the option is inert (the mirrors' posture).
+	if c.AIMemory.StateDir != "" {
+		if _, err := ResolveMirror("ai_memory state_dir", c.AIMemory.StateDir); err != nil {
+			return fmt.Errorf("config %s: ai_memory: %w", path, err)
+		}
 	}
 	return nil
 }
@@ -2757,9 +3129,6 @@ func (c *Config) applyDefaults() {
 	if c.Temporal.TaskQueue == "" {
 		c.Temporal.TaskQueue = DefaultTaskQueue
 	}
-	if c.Anthropic.TimeoutMS == 0 {
-		c.Anthropic.TimeoutMS = DefaultAnthropicTimeoutMS
-	}
 	// The round timeouts carry their own third state: nil (key absent)
 	// takes the default, an explicit 0 resolves to UnlimitedTimeout —
 	// Temporal rejects a zero StartToCloseTimeout outright, so "no ceiling"
@@ -2785,11 +3154,25 @@ func (c *Config) applyDefaults() {
 	} else if *c.CleanupTimeout == 0 {
 		c.CleanupTimeout = durationPtr(UnlimitedTimeout)
 	}
+	// The slim parse salvage timeout joins the round timeouts' third
+	// state: nil takes the default, an explicit 0 resolves to the
+	// UnlimitedTimeout sentinel (the activity schedules on it, and
+	// Temporal rejects a zero StartToCloseTimeout outright).
+	if c.Slim.SlimParseSalvageTimeout == nil {
+		c.Slim.SlimParseSalvageTimeout = durationPtr(DefaultSlimParseSalvageTimeout)
+	} else if *c.Slim.SlimParseSalvageTimeout == 0 {
+		c.Slim.SlimParseSalvageTimeout = durationPtr(UnlimitedTimeout)
+	}
 	if c.MaxConcurrentAgentRuns == 0 {
 		c.MaxConcurrentAgentRuns = DefaultMaxConcurrentAgentRuns
 	}
 	if c.MaxConcurrentTests == 0 {
 		c.MaxConcurrentTests = DefaultMaxConcurrentTests
+	}
+	// The pool consumer priority: unset is the lowest (3), matching the
+	// relay's own default for an unregistered consumer.
+	if c.Priority == 0 {
+		c.Priority = 3
 	}
 	if c.Metrics.Port == 0 {
 		c.Metrics.Port = DefaultMetricsUIPort
@@ -2799,8 +3182,5 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Fallback.Type == "" {
 		c.Fallback.Type = DefaultFallbackType
-	}
-	if c.Anthropic.TimeoutMS == 0 {
-		c.Anthropic.TimeoutMS = DefaultAnthropicTimeoutMS
 	}
 }

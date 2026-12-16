@@ -39,7 +39,7 @@ func TestPrompts(t *testing.T) {
 		"bugfix", "bugfix_fix", "continue", "implement", "implement_fix",
 		"investigate", "investigate_fix", "rebuild", "refactor", "refactor_fix",
 		"review", "slim_fix", "slim_parse", "slim_parse_reask", "slim_plan",
-		"slim_step", "tests", "tests_failed", "tests_review",
+		"slim_step", "tests", "tests_failed", "tests_review", "triage",
 	}
 	got := Prompts()
 	if !slices.Equal(got, want) {
@@ -175,6 +175,17 @@ func TestLoadOverridesRejects(t *testing.T) {
 			want: "(with a diff handoff attached)",
 		},
 		{
+			// The plan-review branch's guard, same shape: the plan-review
+			// startup render is the one shape where .PlanReview is true, so
+			// a broken reference behind a surviving {{if .PlanReview}} —
+			// invisible to the zero-value and handoff renders — fails the
+			// start instead of killing the first slim plan review mid-run.
+			name: "broken access behind the plan-review guard",
+			files: map[string]string{"review.md": "{{if .PlanReview}}{{.PlanReview.Nope}}{{end}} " +
+				"APPROVED CHANGES_REQUESTED NEEDS_MAINTAINER REBUILD"},
+			want: "(in the plan-review framing)",
+		},
+		{
 			// Whole-word matching: DISAPPROVED contains APPROVED as a
 			// substring, and the source-level contains-check this guard once
 			// used took it as vouching for the verdict.
@@ -244,7 +255,7 @@ func TestLoadOverridesPathForms(t *testing.T) {
 	if err := LoadOverrides("overrides", base); err != nil {
 		t.Fatalf("LoadOverrides(relative): %v", err)
 	}
-	if got, err := Rebuild("x"); err != nil || !strings.Contains(got, "RELATIVE REBUILD x") {
+	if got, err := Rebuild("x", ""); err != nil || !strings.Contains(got, "RELATIVE REBUILD x") {
 		t.Errorf("Rebuild after relative load = %q, %v; want the override", got, err)
 	}
 
@@ -309,13 +320,13 @@ func TestLoadOverridesInstalls(t *testing.T) {
 	if err != nil || !strings.Contains(got, "CUSTOM REVIEW the change") {
 		t.Errorf("Review after override = %q, %v; want the replacement (all four verdict words passed the guard)", got, err)
 	}
-	got, err = Rebuild("x")
+	got, err = Rebuild("x", "")
 	if err != nil || !strings.Contains(got, "CUSTOM DEFINE x") {
 		t.Errorf("Rebuild after override = %q, %v; want the own-name define body rendered as the root tree", got, err)
 	}
 
 	// A prompt the directory does not name stays embedded.
-	got, err = Continue("t", "fb")
+	got, err = Continue("t", "fb", "")
 	if err != nil || !strings.Contains(got, "continuing a previous attempt") {
 		t.Errorf("Continue after unrelated overrides = %q, %v; want the embedded prompt", got, err)
 	}
@@ -453,7 +464,7 @@ func TestLoadOverridesAtomicity(t *testing.T) {
 	if err := LoadOverrides(mixed, t.TempDir()); err == nil {
 		t.Fatal("LoadOverrides(mixed directory) = nil, want the implement.md rejection")
 	}
-	got, err := Rebuild("x")
+	got, err := Rebuild("x", "")
 	if err != nil || !strings.Contains(got, "REBUILD — the test phase's review") {
 		t.Errorf("Rebuild after failed load = %q, %v; want the embedded prompt", got, err)
 	}
@@ -474,7 +485,7 @@ func TestLoadOverridesAtomicity(t *testing.T) {
 	if err := LoadOverrides("", t.TempDir()); err != nil {
 		t.Fatalf("LoadOverrides(empty dir argument): %v", err)
 	}
-	got, err = Rebuild("x")
+	got, err = Rebuild("x", "")
 	if err != nil || !strings.Contains(got, "CUSTOM ONE x") {
 		t.Errorf("Rebuild after failed re-loads = %q, %v; want the previously installed set kept", got, err)
 	}
@@ -517,7 +528,7 @@ func TestPromptSpecs(t *testing.T) {
 	}
 	wantReview := []string{
 		"AcceptanceCriteria", "AgentReply", "BugDir", "ClaimReview", "Diff",
-		"Focus", "Handoff", "JailSpec", "ReproInScope", "SkillInstructions",
+		"Focus", "Handoff", "JailSpec", "PlanReview", "ReproInScope", "SkillInstructions",
 		"TestLogs", "TestsInScope", "TouchesJail",
 	}
 	if !slices.Equal(byName["review"].Fields, wantReview) {

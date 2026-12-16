@@ -28,11 +28,14 @@ import (
 // provider families are exported (the staged-config-agent convention —
 // pi, codex, opencode, and aider all stage from it); the anthropic family
 // serves when no openai endpoint exists, because hands speaks both wires
-// itself (provider.type, probed live: the openai face dials
-// <url>/v1/chat/completions, the anthropic face <url>/v1/messages — both
-// on a /v1-less base, so an openai URL staged from the shared section is
-// stripped of its /v1 tail, the shape the pi-style convention carries, to
-// keep every openai-wire agent dialing the same URL from one config).
+// itself (provider.type: the openai face dials <base>/chat/completions on
+// a version-rooted base — hands's SDK-convention URL (commit 3c95691),
+// the shape pi and opencode already stage; maintainer ruling D1 — and the
+// anthropic face <url>/v1/messages). The shared openai.url therefore
+// stages verbatim: the base carries the version root hands appends the
+// method path to, so every openai-wire agent dials the same URL from one
+// config — stripping the tail (surgery for hands's former /v1-appending
+// face) would strand a /v1-tailed provider with a bare base.
 
 // handsScratchDir is the worktree scratch dir holding the staged config
 // and hands's session store (<dir>/.config/hands/); excludeAgentArtifacts
@@ -48,6 +51,18 @@ const handsScratchDir = ".daedalus-hands"
 // jailed rounds wrote.
 func handsStateHome(worktreePath string) string {
 	return filepath.Join(worktreePath, handsScratchDir)
+}
+
+// HandsSessionsDir is the per-worktree dir holding daedalus's mirrored
+// hands faces — one <conversation uuid>.txt per session, each the last
+// chain of thought the round's stream carried (handsCotWatcher's
+// overwrites). It mirrors PiSessionsDir's per-worktree convention: one
+// addressable session dir per worktree, keyed by the worktree path —
+// here the scratch dir itself, so the exclusion that keeps the staged
+// config out of git (excludeAgentArtifacts in stageHandsProvider) covers
+// the mirrors too, and a wiped worktree takes its stale mirrors with it.
+func HandsSessionsDir(worktree string) string {
+	return filepath.Join(handsStateHome(worktree), "sessions")
 }
 
 // handsWireDefaults are the numeric defaults `hands config init` writes
@@ -96,15 +111,6 @@ func stageHandsProvider(env []string, worktreePath string) error {
 		}
 	} else if url == "" || model == "" {
 		return fmt.Errorf("hands round: the openai section is half-specified (url %q, model %q) — it cannot be staged and the round would fail at launch; set openai.url and openai.model, or unset the ambient OPENAI_* exports", url, model)
-	}
-	if wire == "openai" {
-		// hands appends /v1/chat/completions to its base; the shared
-		// openai.url carries the /v1 tail for the SDK-convention agents
-		// (pi, aider). Strip one tail so every openai-wire agent dials the
-		// same URL from one config. The relay composes correctly: its
-		// staged prefix already carries the path, and the path hands
-		// appends is what the relay forwards upstream.
-		url = strings.TrimSuffix(strings.TrimRight(url, "/"), "/v1")
 	}
 	timeout := handsDefaultTimeoutMS
 	if n, err := strconv.Atoi(strings.TrimSpace(envLookup(env, "API_TIMEOUT_MS"))); err == nil && n > 0 {
@@ -260,13 +266,16 @@ func handsTranscriptExists(worktreePath, id string) bool {
 	return cmd.Run() == nil
 }
 
-// handsSessionID extracts the session id a hands round minted, from the
-// round's captured stdout: the started event's payload.session — a uuid
-// distinct from round_id, emitted before the first model turn (the
-// transcript watchers have no hands face; this stream is the only source).
-// The last started event wins, though one round mints exactly one. A line
-// that does not parse, or a stream with no started event (a round killed
+// handsSessionID extracts the session id a hands round minted, from a
+// captured stdout stream: the started event's payload.session — a uuid
+// distinct from round_id, emitted before the first model turn. The last
+// started event wins, though one round mints exactly one. A line that
+// does not parse, or a stream with no started event (a round killed
 // before hands wrote anything), reports false and nothing is recorded.
+// Retired with the one-shot stdout scrape: production records the session
+// from the serve ride's decoded frames (rideHandsServeRound), so this
+// adapter has no production caller — it stays only as the stdout-parse
+// face the classification pins hold in place.
 func handsSessionID(stdout string) (string, bool) {
 	id := ""
 	for _, line := range strings.Split(stdout, "\n") {

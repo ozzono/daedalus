@@ -73,6 +73,7 @@ details>summary::-webkit-details-marker{display:none}
    <a class="tab {{if eq .Nav "workers"}}on{{end}}" href="/workers">Workers</a>
    <a class="tab {{if eq .Nav "new"}}on{{end}}" href="/new">New Task</a>
    <a class="tab {{if eq .Nav "models"}}on{{end}}" href="/models">Models</a>
+   <a class="tab {{if eq .Nav "keys"}}on{{end}}" href="/keys">Keys</a>
    <a class="tab {{if eq .Nav "metrics"}}on{{end}}" href="/metrics">Metrics</a>
   </nav>
   <div class="ml-auto flex items-center gap-3 text-xs">
@@ -252,18 +253,23 @@ if(!window.__ddWired){
   }
  });
  /* a poll's innerHTML swap replaces the region's DOM wholesale, so a swap
-    landing on open reading state destroys it: the test excerpt's scroll
-    resets, a selection — mid-drag included — dies, and an open details
-    (the run detail's log tail and CoT box) collapses. A poll whose target
-    holds an active selection or an open details skips its swap (the next
-    content change retries); a plain click leaves a collapsed caret and a
-    closed details, which veto nothing. Otherwise the excerpt pre's scroll
-    offset is carried across the swap. The hx-trigger-ancestor match keeps
-    this scoped to the polled regions — boosted navigations and the
-    New-Task panel swap through the same events. A vetoed poll still
-    counts as polled — the ring resets and last-polled advances — so the
-    stall signal stays about the feed, not the withheld swap. */
- var ddScroll=0;
+    landing on open reading state destroys it: a selection — mid-drag
+    included — dies, and an open details (the run detail's log tail and
+    CoT box) collapses. A poll whose target holds an active selection or
+    an open details skips its swap (the next content change retries); a
+    plain click leaves a collapsed caret and a closed details, which veto
+    nothing. Otherwise every long text box (the data-ddas pres) rides the
+    swap by its toggle: enabled, the box re-bottoms — the live tail the
+    refresh's latest data promises; disabled, the reader's scroll offset
+    and the toggle's own state are carried across (the toggle resets to
+    its checked default in the fresh markup, so the pre-swap state is
+    what restores it — no persistence beyond the page, by design). The
+    hx-trigger-ancestor match keeps this scoped to the polled regions —
+    boosted navigations and the New-Task panel swap through the same
+    events. A vetoed poll still counts as polled — the ring resets and
+    last-polled advances — so the stall signal stays about the feed, not
+    the withheld swap. */
+ var ddBox={};
  document.body.addEventListener('htmx:beforeSwap',function(ev){
   var t=ev.detail.target;
   if(!ev.detail.shouldSwap||!t||!t.closest('[hx-trigger]'))return;
@@ -276,14 +282,26 @@ if(!window.__ddWired){
    ev.detail.shouldSwap=false;
    return;
   }
-  var pre=t.querySelector('pre');
-  if(pre)ddScroll=pre.scrollTop;
+  ddBox={};
+  document.querySelectorAll('pre[data-ddas]').forEach(function(p){
+   var n=p.getAttribute('data-ddas');
+   var i=p.parentElement.querySelector('input[data-ddas="'+n+'"]');
+   ddBox[n]={top:p.scrollTop,live:!i||i.checked};
+  });
  });
  document.body.addEventListener('htmx:afterSwap',function(ev){
-  var t=ev.detail.target;
+  /* an outerHTML swap detaches the detail target (htmx replaces it wholesale
+     and fires afterSwap on the inserted elements), so a detached region
+     resolves from the firing element instead — the fresh content itself */
+  var t=ev.detail.target&&ev.detail.target.isConnected?ev.detail.target:ev.target.closest('[hx-trigger]');
   if(!t||!t.closest('[hx-trigger]'))return;
-  var pre=t.querySelector('pre');
-  if(pre)pre.scrollTop=ddScroll;
+  t.querySelectorAll('pre[data-ddas]').forEach(function(p){
+   var n=p.getAttribute('data-ddas'),s=ddBox[n];
+   var i=p.parentElement.querySelector('input[data-ddas="'+n+'"]');
+   if(!i)return;
+   if(s&&!s.live)i.checked=false;
+   p.scrollTop=(!s||i.checked)?p.scrollHeight:s.top;
+  });
  });
  /* the Models tab's what-if modal: every fetch into #preview-body opens
     the dialog, so the shell is up at once and the fold fills it — and a
@@ -426,7 +444,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 {{define "frag_runs"}}
 {{range .Rows}}
  <tr class="mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40">
-  <td class="mcell p-3" data-th="Workflow id"><a class="mono text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.WorkflowID}}">{{.WorkflowID}}</a></td>
+  <td class="mcell p-3" data-th="Workflow id"><a class="mono text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.WorkflowID}}/{{.RunID}}">{{.WorkflowID}}</a></td>
   <td class="mcell" data-th="Status"><span class="badge {{.Badge}}">{{.Status}}</span></td>
   <td class="mcell mono" data-th="Issue">{{if .Issue}}#{{.Issue}}{{else}}-{{end}}</td>
   <td class="mcell mono" data-th="Repo">{{if .Repo}}{{.Repo}}{{else}}-{{end}}</td>
@@ -442,7 +460,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "page_run"}}{{template "head" .Chrome.Title}}{{template "header" .Chrome}}
 <main class="mx-auto max-w-[103.7rem] px-4 py-6">
-<div hx-get="/runs/{{.D.WorkflowID}}/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+<div hx-get="/runs/{{.D.WorkflowID}}/{{.D.RunID}}/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
 {{template "frag_run" .D}}
 </div>
 </main>
@@ -495,7 +513,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card overflow-x-auto mb-4">
  <table class="mtable w-full text-sm min-w-[640px]">
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-   <tr><th scope="col" class="p-3">Round</th><th scope="col">Role</th><th scope="col">Agent</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Duration</th><th scope="col">Cost USD</th></tr>
+   <tr><th scope="col" class="p-3">Round</th><th scope="col">Role</th><th scope="col">Agent</th><th scope="col" title="the serving pool entry the round's calls rode (D18) — the ledger fold's newest stamp">Key</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Duration</th><th scope="col">Cost USD</th></tr>
   </thead>
   <tbody>
   {{range .Usage}}
@@ -503,6 +521,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="mcell p-3 mono" data-th="Round">{{.Round}}</td>
     <td class="mcell" data-th="Role">{{.Role}}</td>
     <td class="mcell mono" data-th="Agent">{{if .Agent}}{{.Agent}}{{else}}-{{end}}</td>
+    <td class="mcell mono" data-th="Key">{{if .Alias}}{{.Alias}}{{else}}-{{end}}</td>
     {{if .NA}}
      <td colspan="4" class="mcell text-slate-500">n/a</td>
     {{else}}
@@ -510,11 +529,11 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     {{end}}
    </tr>
   {{else}}
-   <tr class="mcard"><td colspan="7" class="p-4 text-center text-slate-500">No captured usage for this run's agents.</td></tr>
+   <tr class="mcard"><td colspan="8" class="p-4 text-center text-slate-500">No captured usage for this run's agents.</td></tr>
   {{end}}
   </tbody>
   <tfoot class="border-t border-slate-200 dark:border-slate-800 font-semibold">
-   <tr class="mcard"><td class="mcell p-3" colspan="6">Total cost</td><td class="mcell mono">{{.TotalCost}}</td></tr>
+   <tr class="mcard"><td class="mcell p-3" colspan="7">Total cost</td><td class="mcell mono">{{.TotalCost}}</td></tr>
   </tfoot>
  </table>
 </div>
@@ -546,8 +565,9 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <div class="flex items-center gap-2 mb-2">
   <span class="badge {{if .TestPassed}}b-run{{else}}b-fail{{end}}">{{if .TestPassed}}suite green{{else}}suite red{{end}}</span>
   {{if .TestCommand}}<span class="mono text-xs text-slate-500">{{.TestCommand}}</span>{{end}}
+  <label class="ml-auto text-xs text-slate-500 cursor-pointer select-none shrink-0"><input type="checkbox" data-ddas="test" checked class="align-[-1px]"> live tail</label>
  </div>
- <pre class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.TestExcerpt}}</pre>
+ <pre data-ddas="test" class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.TestExcerpt}}</pre>
 </div>
 {{end}}
 
@@ -560,13 +580,14 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 <details class="card p-4 mb-4">
  <summary class="text-sm font-medium">Task log tail</summary>
- <pre class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto mt-2 text-slate-700 dark:text-slate-300">{{.LogTail}}</pre>
+ <div class="text-right mt-2"><label class="text-xs text-slate-500 cursor-pointer select-none"><input type="checkbox" data-ddas="log" checked class="align-[-1px]"> live tail</label></div>
+ <pre data-ddas="log" class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto mt-2 text-slate-700 dark:text-slate-300">{{.LogTail}}</pre>
 </details>
 
 <details class="card p-4 mb-4">
- <summary class="text-sm font-medium">Last round CoT</summary>
- <div hx-get="/runs/{{.WorkflowID}}/cot" hx-trigger="toggle once from:closest details" hx-swap="innerHTML">
-  <p class="text-sm text-slate-500 mt-2">Loads on first open — the CoT walk reads the run's whole Temporal history, so it stays out of the polled body; a round in flight keeps the box on its own 5s poll until the round ends.</p>
+ <summary class="text-sm font-medium">Last CoT</summary>
+ <div hx-get="/runs/{{.WorkflowID}}/{{.RunID}}/cot" hx-trigger="toggle once from:closest details" hx-swap="innerHTML">
+  <p class="text-sm text-slate-500 mt-2">Loads on first open — the box keeps its own 5s poll while it is open, so a round in flight updates live.</p>
  </div>
 </details>
 {{end}}
@@ -575,16 +596,17 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card p-4 text-sm text-red-600 dark:text-red-400">{{.}}</div>
 {{end}}
 
-{{define "frag_cot"}}{{/* .Poll arms the box's own poll on the wrapper, or on the placeholder <p> when the walk found no sections yet (hx-swap outerHTML keeps the arm self-replacing): a live section re-fetches until its round ends so the `last write` stamp advances, and a lagging idle serve re-fetches until the walk catches up. The client holds the fetches while the box is closed (the foot script's beforeRequest veto). */}}
+{{define "frag_cot"}}{{/* the addressed execution's last CoT, framed with the task-log section grammar when the log holds a round of this run: .Head is the material's own cotHeader line and .Tail the matching last-update line (the frame rides outside the scrolling box, so a live tail keeps it in view). .Poll arms the box's own poll on the wrapper, or on the placeholder <p> when the execution has no CoT output yet (hx-swap outerHTML keeps the arm self-replacing). The client holds the fetches while the box is closed (the foot script's beforeRequest veto). */}}
 {{if .Err}}
 <div class="text-sm text-red-600 dark:text-red-400">{{.Err}}</div>
 {{else if .Body}}
-<div{{if .Poll}} hx-get="/runs/{{.ID}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>
-<div class="mono text-xs text-slate-500 mb-1">{{.Head}}</div>
-<pre class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.Body}}</pre>
+<div{{if .Poll}} hx-get="/runs/{{.ID}}/{{.Run}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>
+<div class="flex items-center justify-between gap-2 mb-1"><span class="mono text-xs text-slate-500 break-all">{{.Head}}</span><label class="text-xs text-slate-500 cursor-pointer select-none shrink-0"><input type="checkbox" data-ddas="cot" checked class="align-[-1px]"> live tail</label></div>
+<pre data-ddas="cot" class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.Body}}</pre>
+{{if .Tail}}<div class="mono text-xs text-slate-500 mt-1">{{.Tail}}</div>{{end}}
 </div>
 {{else}}
-<p class="text-sm text-slate-500 mt-2"{{if .Poll}} hx-get="/runs/{{.ID}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>No jailed agent rounds in this run's history yet.</p>
+<p class="text-sm text-slate-500 mt-2"{{if .Poll}} hx-get="/runs/{{.ID}}/{{.Run}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>No CoT output from this execution yet.</p>
 {{end}}
 {{end}}
 
@@ -596,17 +618,18 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 {{template "foot"}}
 {{end}}
 
-{{define "usage_table"}}{{/* the replicated column set both usage tables render; .Head names the key column */}}
+{{define "usage_table"}}{{/* the replicated column set both usage tables render; .Head names the key column. Consumer stamps the consumer era the row's calls rode (D20): worker / seat / the unmanaged dash. */}}
 <div class="card overflow-x-auto mb-4">
- <table class="mtable w-full text-sm text-center min-w-[1180px]">
+ <table class="mtable w-full text-sm text-center min-w-[1240px]">
   <thead class="text-center text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-   <tr><th scope="col" class="p-3">{{.Head}}</th><th scope="col">Calls</th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Cache R</th><th scope="col">Cache W</th><th scope="col">Runs</th><th scope="col">Dev</th><th scope="col">Test</th><th scope="col">Review</th><th scope="col">Hit %</th><th scope="col">2xx</th><th scope="col">429</th><th scope="col">4xx</th><th scope="col">5xx</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">req/min</th><th scope="col">Last</th><th scope="col">Cost USD</th></tr>
+   <tr><th scope="col" class="p-3">{{.Head}}</th><th scope="col">Consumer</th><th scope="col">Calls</th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Cache R</th><th scope="col">Cache W</th><th scope="col">Runs</th><th scope="col">Dev</th><th scope="col">Test</th><th scope="col">Review</th><th scope="col">Hit %</th><th scope="col">2xx</th><th scope="col">429</th><th scope="col">4xx</th><th scope="col">5xx</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">req/min</th><th scope="col">Last</th><th scope="col">Cost USD</th></tr>
   </thead>
   <tbody>
   {{$h := .Head}}
   {{range .Rows}}
    <tr class="mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70">
     <td class="mcell p-3 mono" data-th="{{$h}}">{{if .Src}}otel-{{end}}{{.Key}}</td>
+    <td class="mcell" data-th="Consumer">{{if .Consumer}}{{.Consumer}}{{else}}—{{end}}</td>
     <td class="mcell" data-th="Calls">{{.Calls}}</td>
     <td class="mcell mono" data-th="In">{{tok .In}}</td>
     <td class="mcell mono" data-th="Out">{{tok .Out}}</td>
@@ -622,7 +645,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="mcell mono" data-th="Cost USD">{{if .Priced}}{{usd .Cost}}{{else}}—{{end}}</td>
    </tr>
   {{else}}
-   <tr class="mcard"><td colspan="20" class="p-4 text-center text-slate-500">Nothing relayed yet.</td></tr>
+   <tr class="mcard"><td colspan="21" class="p-4 text-center text-slate-500">Nothing relayed yet.</td></tr>
   {{end}}
   </tbody>
  </table>
@@ -781,17 +804,74 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
    <div class="font-medium mb-2">Relay-served calls by worker</div>
    {{if .Relay.Worker}}
    <table class="w-full text-sm">
-    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Worker</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Errors</th><th scope="col" class="font-medium pb-2">Last</th></tr></thead>
+    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Worker</th><th scope="col" class="font-medium pb-2">Consumer</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Errors</th><th scope="col" class="font-medium pb-2">Last</th></tr></thead>
     <tbody>
     {{range .Relay.Worker}}<tr class="border-t border-slate-200 dark:border-slate-800">
-      <td class="py-1 mono">{{.Worker}}</td><td>{{.Calls}}</td><td>{{.In}}</td><td>{{.Out}}</td><td>{{.Errors}}</td><td>{{.Last}}</td>
+      <td class="py-1 mono">{{.Worker}}</td><td class="text-xs">{{if .Consumer}}{{.Consumer}}{{else}}—{{end}}</td><td>{{.Calls}}</td><td>{{.In}}</td><td>{{.Out}}</td><td>{{.Errors}}</td><td>{{.Last}}</td>
     </tr>{{end}}
     </tbody>
    </table>
    {{else}}<p class="text-sm text-slate-500">No relayed calls recorded yet.</p>{{end}}
-   <p class="text-xs text-slate-500 mt-2">Only relay-served rounds appear here — a round dialing its CLI-default upstream directly never passes the relay. Per-round rows: <span class="mono">daedalus dash list</span>.</p>
+   <p class="text-xs text-slate-500 mt-2">Only relay-served rounds appear here — a round dialing its CLI-default upstream directly never passes the relay. Seats list beside the workers with their consumer type, never merged into them. Per-round rows: <span class="mono">daedalus dash list</span>.</p>
   </div>
  </div>
+ {{if .Managed}}
+ <div class="card p-4 mt-4">
+  <div class="font-medium mb-2">Managed keys</div>
+  {{if .Managed.Keys}}
+  <div class="overflow-x-auto">
+  <table class="w-full text-sm min-w-[640px]">
+   <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Key</th><th scope="col" class="font-medium pb-2">Status</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Cost USD</th><th scope="col" class="font-medium pb-2">Assigned workers</th></tr></thead>
+   <tbody>
+   {{range .Managed.Keys}}<tr class="border-t border-slate-200 dark:border-slate-800">
+     <td class="py-1 mono"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
+     <td><span class="badge {{.Badge}}">{{.Status}}</span></td>
+     <td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td><td class="mono">{{.Cost}}</td>
+     <td class="text-xs">{{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}{{$w}}{{end}}{{else}}<span class="text-slate-500">none assigned</span>{{end}}</td>
+   </tr>{{end}}
+   </tbody>
+  </table>
+  </div>
+  {{else}}<p class="text-sm text-slate-500">No keys enrolled.</p>{{end}}
+  <p class="text-xs text-slate-500 mt-2">The pool's per-entry fold over the relay ledger — every call an entry served, redirects included. A worker-registered key_alias colliding with an enrolled alias folds into its row until renamed.</p>
+ </div>
+ <div class="card p-4 mt-4">
+  <div class="font-medium mb-2">Seats</div>
+  {{if .Managed.Seats}}
+  <table class="w-full text-sm">
+   <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Seat</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Cost USD</th></tr></thead>
+   <tbody>
+   {{range .Managed.Seats}}<tr class="border-t border-slate-200 dark:border-slate-800">
+     <td class="py-1 mono"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?seat={{.Seat}}">{{.Seat}}</a></td>
+     <td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td><td class="mono">{{.Cost}}</td>
+   </tr>{{end}}
+   </tbody>
+  </table>
+  {{else}}<p class="text-sm text-slate-500">No seats configured.</p>{{end}}
+  {{if .Managed.SeatKeys}}
+  <div class="text-xs text-slate-500 mt-3 mb-1">By bound key</div>
+  <table class="w-full text-sm">
+   <tbody>
+   {{range .Managed.SeatKeys}}<tr class="border-t border-slate-200 dark:border-slate-800">
+     <td class="py-1 mono">{{.Seat}}</td><td class="mono text-slate-500">{{.Alias}}</td><td>{{.Calls}}</td>
+   </tr>{{end}}
+   </tbody>
+  </table>
+  {{end}}
+  {{if .Managed.SeatModels}}
+  <div class="text-xs text-slate-500 mt-3 mb-1">By model</div>
+  <table class="w-full text-sm">
+   <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Seat</th><th scope="col" class="font-medium pb-2">Model</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th></tr></thead>
+   <tbody>
+   {{range .Managed.SeatModels}}<tr class="border-t border-slate-200 dark:border-slate-800">
+     <td class="py-1 mono">{{.Seat}}</td><td class="mono">{{if .Model}}{{.Model}}{{else}}unknown{{end}}</td><td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td>
+   </tr>{{end}}
+   </tbody>
+  </table>
+  {{end}}
+  <p class="text-xs text-slate-500 mt-2">Seats sit beside — never inside — the worker bands: static one-key consumers on the relay's seat paths, attributed <span class="mono">seat:&lt;name&gt;</span>.</p>
+ </div>
+ {{end}}
  <div class="card p-4 mt-4 text-sm text-slate-500 flex items-center justify-between flex-wrap gap-3">
   <p class="m-0">These aggregates are the daemon's own folds over the relay ledger — the same records <span class="mono">daedalus dash list</span> pages through. The embedded golens-metrics dashboard charts the same ledger, fed per append, over at <span class="mono">/full-metrics</span>.</p>
   <a class="btn whitespace-nowrap" href="/full-metrics" hx-boost="false">Check full-metrics</a>
@@ -859,12 +939,556 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400">{{.Error}} <span class="text-slate-500">Form state preserved.</span></div>
 {{else if .OK}}
 <div class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm">
- <div>Task submitted to <span class="mono">{{.Queue}}</span>. Workflow <a class="mono text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.Workflow}}">{{.Workflow}}</a></div>
+ <div>Task submitted to <span class="mono">{{.Queue}}</span>. Workflow <a class="mono text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.Workflow}}/{{.RunID}}">{{.Workflow}}</a></div>
  {{if .Warning}}<div class="mt-1 text-amber-700 dark:text-amber-400 text-xs">{{.Warning}}</div>{{end}}
  <div class="mt-2 flex gap-2">
   <a class="btn text-xs" href="/runs?queue={{.Queue}}">View in Runs Feed</a>
   <a class="btn text-xs" href="/new">Submit Another Task</a>
  </div>
 </div>
+{{end}}
+{{end}}
+
+{{define "page_keys"}}{{template "head" .Chrome.Title}}{{template "header" .Chrome}}
+<main class="mx-auto max-w-[103.7rem] px-4 py-6">
+ <h1 class="text-lg font-semibold mb-1">Keys</h1>
+ <p class="text-sm text-slate-500 mb-4">Managed key pool · desktop view · runtime state read in-process from the relay</p>
+ <div id="keys-flash" class="mb-3"></div>
+ {{if .Flash}}
+ <div class="card p-3 text-sm">
+  {{.Flash}}
+  {{if .Collision}}
+  <div class="mt-1 text-amber-700 dark:text-amber-400 text-xs">Alias collision: worker{{if gt (len .Collision) 1}}s{{end}} {{range $i, $w := .Collision}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}} register{{if eq (len .Collision) 1}}s{{end}} this alias as {{if eq (len .Collision) 1}}its{{else}}their{{end}} key_alias — ledger rows fold onto one name until the alias is renamed or the worker re-registers without it.</div>
+  {{end}}
+ </div>
+ {{end}}
+ <div id="key-auth-slot" class="mb-3">{{template "frag_key_auth" .Auth}}</div>
+  <div hx-get="/keys/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+{{template "frag_keys" .View}}
+  </div>
+  <script>
+  /* the Check Now flash fades after 2 refresh rounds: the row check faces
+     render frag_flash_check carrying data-check-flash; the page counts
+     the polled /keys/body div's round completions (its after-swap, the
+     round boundary) since the marked flash landed — the mid-flight round
+     plus one full round — then fades the card out and removes it, leaving
+     the slot empty. A hidden tab runs no rounds (the poll trigger's guard),
+     so the fade waits for rounds to resume. Another action's flash
+     (delete, re-enable, seat) replaces the node and drops the fade with
+     it; a re-check re-arms from zero. The flash slot itself is never
+     swapped by the poll, and the form's Check verdict is a different
+     slot — both untouched here. */
+  (function(){
+   var flash = document.getElementById('keys-flash'), poll = document.querySelector('div[hx-get="/keys/body"]');
+   if (!flash || !poll) return;
+   var node = null, rounds = 0;
+   flash.addEventListener('htmx:afterSwap', function(){
+    node = flash.querySelector('[data-check-flash]');
+    rounds = 0;
+   });
+   poll.addEventListener('htmx:afterSwap', function(){
+    if (!node) return;
+    if (!node.isConnected) { node = null; return; }
+    if (++rounds < 2) return;
+    var el = node;
+    node = null;
+    el.classList.add('transition-opacity','duration-700','opacity-0');
+    el.addEventListener('transitionend', function(){ el.remove(); });
+    setTimeout(function(){ if (el.isConnected) el.remove(); }, 800);
+   });
+  })();
+  </script>
+ <div id="key-test" class="mb-4"></div>
+ <div id="key-form-slot">{{template "frag_key_form" .KeyForm}}</div>
+ <div id="seat-form-slot" class="mt-4">{{template "frag_seat_form" .SeatForm}}</div>
+ {{if .SeatSnippet.Name}}
+ <div id="seat-snippet" class="card p-5 mt-4">
+  <div class="font-medium mb-2">Worker config for seat <span class="mono">{{.SeatSnippet.Name}}</span></div>
+  <pre class="mono text-xs bg-slate-100 dark:bg-slate-800/60 rounded-lg p-3 overflow-x-auto mb-2">provider:
+  type: {{.SeatSnippet.Type}}
+  url: {{.SeatSnippet.URL}}{{if .SeatSnippet.HasSecret}}
+  key: &lt;the seat's secret&gt;{{end}}</pre>
+  <p class="text-xs text-slate-500 mt-2">The seat's secret gates on <span class="mono">Authorization: Bearer</span> only — claude (the anthropic wire) sends <span class="mono">X-Api-Key</span>, so keep an anthropic-wire seat secretless.</p>
+  <p class="text-xs text-slate-500 mt-1">A seat binds exactly one key, so it serves one class at a time: point <span class="mono">provider.reviewer.url</span> (plus <span class="mono">key</span>) at a second seat bound to a reviewer-class key to route review rounds there — seat traffic carries no role signal, so one seat cannot route by class.</p>
+ </div>
+ {{end}}
+ <div id="decision-api" class="mt-4">
+  <div class="mb-1 font-medium">Decision API</div>
+   <p class="text-xs text-slate-500 mb-2">The marker-less review verdict repair's endpoint (the <span class="mono">/v1</span> base, systemone decision contract), exported at worker boot under the env names below — the source the review activity reads. {{if .Decision.Managed}}These are the dash-managed entry's values (alias <span class="mono">verdict_repair</span>, wire <span class="mono">decision</span>) — a saved entry overrides the config's <span class="mono">verdict_repair</span> section at worker boot{{if .Decision.Sealed}} only while the store is unsealed; this store is password-sealed and workers hold no dash password, so their boots read it locked and the config's section stands{{end}}.{{else}}These are the config's <span class="mono">verdict_repair</span> section's values; a dash-managed entry, once saved{{if .DecisionForm.Open}} below{{end}}, overrides them at worker boot{{if .Decision.Sealed}} only while the store is unsealed — this store is password-sealed and workers hold no dash password, so their boots would read it locked and keep this section{{end}}.{{end}}</p>
+  <div class="card overflow-x-auto mb-4">
+   <table class="w-full text-sm text-left">
+    <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+     <tr><th scope="col" class="p-3">URL</th><th scope="col">Model</th><th scope="col">Key</th><th scope="col">Boot export</th></tr>
+    </thead>
+    <tbody>
+     <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 align-top">
+      <td class="p-3 mono text-xs">{{.Decision.URL}}</td>
+      <td class="mono text-xs pt-3">{{.Decision.Model}}</td>
+      <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.Decision.Key}}</td>
+      <td class="mono text-xs pt-3">{{.Decision.Export}}</td>
+     </tr>
+    </tbody>
+   </table>
+   {{if not .Decision.Set}}<div class="p-3 text-xs text-amber-700 dark:text-amber-400 border-t border-slate-200 dark:border-slate-800">Not configured — the repair layer is off, and every marker-less review verdict parks unrouted. {{if .DecisionForm.Open}}Save the entry below (url and model required, key optional).{{else}}Set the <span class="mono">verdict_repair</span> section (url, model, optional key) in the config{{if .View.Locked}}, or unlock the store above to edit the entry here{{end}}.{{end}}</div>{{end}}
+  </div>
+  {{if .DecisionForm.Open}}{{template "frag_decision_form" .DecisionForm}}{{else if .DecisionForm.Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.DecisionForm.Err}}</div>{{end}}
+ </div>
+</main>
+{{template "foot"}}
+{{end}}
+
+{{define "frag_keys"}}{{/* the Keys tab's polled region: the entry table, the stopped-FIFO strip, and the seats table. The forms below stay outside it — a poll may never swap editable inputs. */}}
+{{if .NotWired}}
+<div class="card p-6 text-center text-sm text-slate-500">The managed key pool is not wired — it needs the sqlite metrics store (memory mode keeps no keys). Enroll keys here once the daemon persists its metrics.</div>
+{{else}}
+{{if .StoreErr}}<div class="card p-3 mb-3 text-sm text-red-600 dark:text-red-400">store read failed: {{.StoreErr}}</div>{{end}}
+{{if .Locked}}<div class="card p-3 mb-3 text-sm text-amber-700 dark:text-amber-400">Key store locked — the daemon booted without the dash password, so keys cannot be read, saved, or served to workers. Enter the password below to unlock until the next restart, or restart without <span class="mono">--no-auth</span>.</div>
+{{else if .NoPassword}}<div class="card p-3 mb-3 text-sm">No dash password is set — the keys rest under the local master keyfile only. Set one below to seal the store: it gates this screen and, once set, workers spend keys only while the daemon runs unlocked.</div>{{end}}
+{{if .Stops}}
+<div class="card p-3 mb-3 text-sm">
+ <div class="lbl mb-1">Stopped FIFO — unserved, stop order</div>
+ {{range .Stops}}
+ <div class="mono text-xs py-0.5"><span class="text-slate-500">{{.Wire}}</span> · {{.Worker}} · priority {{.Priority}} · <span class="text-amber-700 dark:text-amber-400">{{.Reason}}</span> · stopped {{.At}}</div>
+ {{end}}
+</div>
+{{end}}
+<div class="card overflow-x-auto mb-4">
+ <table class="w-full text-sm text-left min-w-[1360px]">
+  <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+    <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Quota</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th><th scope="col">Actions</th></tr>
+  </thead>
+  <tbody>
+  {{range .Rows}}
+   <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+    <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
+    <td class="mono text-xs pt-3">{{.Wire}} {{if eq .Class "reviewer"}}<span class="badge b-wait" title="reviewer class — rides review rounds only">reviewer</span>{{end}}</td>
+    <td class="mono text-xs pt-3">{{.Host}}</td>
+    <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.KeyMasked}}</td>
+    <td class="pt-3">{{.Tier}}</td>
+    <td class="mono text-xs pt-3">{{.CapWorkers}}</td>
+    <td class="mono text-xs pt-3">{{.CapRuns}}</td>
+    <td class="text-xs pt-3">
+     {{if .QuotaWindowType}}<span class="badge b-idle mono">{{.QuotaWindowType}}</span> {{end}}{{.QuotaUsedPercent}}{{if ne .QuotaReset "—"}} · {{.QuotaReset}}{{end}}{{if ne .QuotaNext "—"}} · {{.QuotaNext}}{{end}}
+    </td>
+    <td class="pt-3">{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
+    <td class="pt-3">
+     <span class="badge {{.Badge}}">{{.Status}}</span>
+     {{if .Note}}<div class="text-xs text-slate-500 mt-0.5">{{.Note}}</div>{{end}}
+     {{if .Probe}}<div class="text-xs text-slate-500">probe: {{.Probe}}</div>{{else if $.Degraded}}<div class="text-xs text-slate-500">probe: —</div>{{end}}
+    </td>
+    <td class="text-xs pt-3">
+     {{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}}{{else}}<span class="text-slate-500">no workers assigned</span>{{end}}
+     <div class="text-slate-500">{{if .Seats}}seats: {{range $i, $st := .Seats}}{{if $i}}, {{end}}<span class="mono">{{$st}}</span>{{end}}{{else}}no seats bound{{end}}</div>
+    </td>
+    <td class="text-xs pt-3">
+     {{if $.Degraded}}—{{else if gt .HoldCount 0}}<span class="text-amber-700 dark:text-amber-400">{{.HoldCount}} held</span><div class="text-slate-500">{{range $i, $c := .Holding}}{{if $i}}, {{end}}<span class="mono">{{$c}}</span>{{end}}</div>{{else}}<span class="text-slate-500">no holds</span>{{end}}
+    </td>
+    <td class="mono text-xs pt-3">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
+    <td class="p-3 whitespace-nowrap">
+     <a class="btn !px-2 !py-1 text-xs" href="/keys?edit={{.Alias}}">Edit</a>
+     <a class="btn !px-2 !py-1 text-xs" href="/keys?replicate={{.Alias}}">Replicate</a>
+     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/test" hx-target="#key-test" hx-swap="innerHTML">Test</button>
+     {{if .Dryable}}<button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>{{end}}
+     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button>
+     {{if and (not .Expired) (ne .DryKind "dry-permanent")}}
+     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/check" hx-target="#keys-flash" hx-swap="innerHTML">Check Now</button>
+     {{end}}
+    </td>
+   </tr>
+  {{else}}
+    {{if .Locked}}<tr><td colspan="14" class="p-6 text-center text-slate-500">The key store is locked — unlock above to see the enrolled keys.</td></tr>{{else}}<tr><td colspan="14" class="p-6 text-center text-slate-500">No keys enrolled — add the first one below.</td></tr>{{end}}
+  {{end}}
+  </tbody>
+ </table>
+</div>
+<div class="mb-2 font-medium">Seats</div>
+<div class="card overflow-x-auto mb-4">
+ <table class="w-full text-sm text-left min-w-[860px]">
+  <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+   <tr><th scope="col" class="p-3">Seat</th><th scope="col">Secret</th><th scope="col">Bound key</th><th scope="col">Priority</th><th scope="col">Enabled</th><th scope="col">Calls</th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Cost USD</th><th scope="col">Actions</th></tr>
+  </thead>
+  <tbody>
+  {{range .Seats}}
+   <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40">
+    <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?seat={{.Name}}">{{.Name}}</a></td>
+    <td class="text-xs">{{if .HasSecret}}<span class="badge b-idle" title="a secret is saved — it is never rendered">set</span>{{else}}<span class="text-slate-500">none (open, loopback)</span>{{end}}</td>
+    <td class="mono text-xs">{{if .BoundAlias}}<a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.BoundAlias}}">{{.BoundAlias}}</a> <span class="badge b-idle">{{.BoundState}}</span>{{else}}-{{end}}</td>
+    <td>{{.Priority}}</td>
+    <td>{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
+    <td class="mono text-xs">{{.Calls}}</td>
+    <td class="mono text-xs">{{tok .In}}</td>
+    <td class="mono text-xs">{{tok .Out}}</td>
+    <td class="mono text-xs">{{.Cost}}</td>
+    <td class="p-3 whitespace-nowrap"><button type="button" class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400" hx-post="/seats/{{pathseg .Name}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button></td>
+   </tr>
+  {{else}}
+   <tr><td colspan="10" class="p-6 text-center text-slate-500">No seats — a seat is a named caller riding one bound key through <span class="mono">/seat/&lt;name&gt;/&lt;wire&gt;/…</span>.</td></tr>
+  {{end}}
+  </tbody>
+ </table>
+</div>
+{{if $.Degraded}}<p class="text-xs text-slate-500">Relay runtime state unavailable — the tables render from the store alone; holds, probes, and the stopped FIFO answer —.</p>{{end}}
+{{end}}
+{{end}}
+
+{{define "frag_key_auth"}}{{/* the Keys tab's password face, outside the polled region — a poll may never swap editable inputs. A locked store renders the unlock field; an unciphered one the set-password field with the cipher-legacy toggle; nothing otherwise (not wired, or unlocked with the box present). The password is write-only — it is never rendered back. */}}
+{{if or .Locked .NoPassword}}
+<div id="key-auth" class="card p-5">
+ <div class="font-medium mb-2">{{if .Locked}}Unlock the key store{{else}}Set a dash password{{end}}</div>
+ {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
+ <form hx-post="/keys/unlock" hx-target="#key-auth" hx-swap="outerHTML">
+  <div class="flex items-end gap-3 flex-wrap">
+   <div>
+    <label class="lbl" for="kf-password">Password</label>
+    <input id="kf-password" name="password" type="password" class="inp mono" autocomplete="off">
+   </div>
+   {{if .NoPassword}}
+   <label class="flex items-center gap-2 text-sm pb-2"><input type="checkbox" name="cipher" value="1"{{if .Cipher}} checked{{end}}> Also cipher pre-existing plaintext keys</label>
+   {{end}}
+   <button type="submit" class="btn">{{if .Locked}}Unlock{{else}}Set password{{end}}</button>
+  </div>
+  {{if .NoPassword}}<p class="text-xs text-slate-500 mt-2">Any string is accepted — no policy. Every later <span class="mono">dash start</span>/<span class="mono">restart</span> prompts for it (<span class="mono">--no-auth</span> boots locked instead); <span class="mono">--reset-pw</span> wipes the stored managed keys and seals fresh under a new one (seats and assignments survive); a store with no password rests plaintext.</p>{{end}}
+ </form>
+</div>
+{{end}}
+{{end}}
+
+{{define "frag_key_form"}}{{/* the entry add/edit form. The key input is write-only — the material is never rendered back, only its mask in the placeholder. The edit submit carries the D18 confirm. */}}
+<div id="key-form" class="card p-5">
+ <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
+  <div class="font-medium">{{if .Editing}}Edit key <span class="mono">{{.Alias}}</span>{{else}}Add a pool key{{end}}</div>
+  {{if .Editing}}<a class="btn text-xs" href="/keys">Cancel</a>{{end}}
+ </div>
+ {{if .Collision}}
+ <div class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400 mb-3">Alias collision: worker{{if gt (len .Collision) 1}}s{{end}} {{range $i, $w := .Collision}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}} register{{if eq (len .Collision) 1}}s{{end}} this alias as {{if eq (len .Collision) 1}}its{{else}}their{{end}} key_alias — ledger rows fold onto one name until the alias is renamed or the worker re-registers without it.</div>
+ {{end}}
+ {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
+ <form hx-post="/keys" hx-target="#key-form" hx-swap="outerHTML"{{if .Editing}} hx-confirm="{{.SubmitConfirm}}"{{end}}>
+  <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+   <div>
+    <label class="lbl" for="kf-alias">Alias</label>
+    {{if .Editing}}<input type="hidden" name="alias" value="{{.Alias}}"><input id="kf-alias" class="inp mono" value="{{.Alias}}" disabled title="the alias is the entry's identity — delete and re-add to rename">{{else}}<input id="kf-alias" name="alias" class="inp mono" value="{{.Alias}}">{{end}}
+    {{if .Errors.alias}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.alias}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-wire">Wire</label>
+    <select id="kf-wire" name="wire" class="inp mono">
+     <option value="anthropic" {{if eq .Wire "anthropic"}}selected{{end}}>anthropic</option>
+     <option value="openai" {{if eq .Wire "openai"}}selected{{end}}>openai</option>
+    </select>
+    {{if .Errors.wire}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.wire}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-class">Class</label>
+    <select id="kf-class" name="class" class="inp mono">
+     <option value="dev" {{if ne .Class "reviewer"}}selected{{end}}>dev</option>
+     <option value="reviewer" {{if eq .Class "reviewer"}}selected{{end}}>reviewer</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Review rounds ride reviewer keys (dev work never touches them); with none enrolled, dev keys serve review rounds.</p>
+    {{if .Errors.class}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.class}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-url">Upstream url</label>
+    <input id="kf-url" name="url" class="inp mono" placeholder="https://relay.example.net" value="{{.URL}}">
+    <p class="text-xs text-slate-500 mt-1">scheme://host with an optional base path — the path composes before the wire's provider path, replacing its version slot; a pasted endpoint tail (<span class="mono">/chat/completions</span>, <span class="mono">/messages</span>) is trimmed.</p>
+    {{if .Errors.url}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.url}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-preset">Provider preset <span class="font-normal">(optional)</span></label>
+    <select id="kf-preset" class="inp mono" onchange="kfPresetFill()">
+     <option value="" selected>— none —</option>
+     <option value="zai-payg">Z.AI PaYG</option>
+     <option value="zai-plan">Z.AI Plan</option>
+     <option value="openrouter">OpenRouter</option>
+     <option value="cohere">Cohere</option>
+     <option value="anthropic">Anthropic</option>
+     <option value="openai">OpenAI</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Fills the url for the picked provider on this form's wire — a pair the provider does not document fills nothing, and the field stays yours to edit.</p>
+   </div>
+   <div>
+    <label class="lbl" for="kf-key">API key</label>
+    <input id="kf-key" name="key" type="password" class="inp mono" placeholder="{{if .Editing}}saved ({{.KeyMasked}}) — retype to change{{else}}paste the key{{end}}" autocomplete="new-password">
+    <p class="text-xs text-slate-500 mt-1">Write-only: {{if .Editing}}re-submitted only when changed — blank keeps the saved key{{else}}stored once, never rendered back{{end}}.</p>
+    {{if .Errors.key}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.key}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-models">Models <span class="font-normal">(comma-separated — empty serves everything)</span></label>
+    <input id="kf-models" name="models" class="inp mono" placeholder="model-a, model-b" value="{{.Models}}">
+   </div>
+   <div>
+    <label class="lbl" for="kf-tier">Tier</label>
+    <select id="kf-tier" name="tier" class="inp mono">
+     <option value="1" {{if eq .Tier 1}}selected{{end}}>1</option>
+     <option value="2" {{if eq .Tier 2}}selected{{end}}>2</option>
+     <option value="3" {{if eq .Tier 3}}selected{{end}}>3</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Tier defaults: 4 / 2 / 1 workers and runs.</p>
+    {{if .Errors.tier}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.tier}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-mw">Max workers <span class="font-normal">(empty = tier default)</span></label>
+    <input id="kf-mw" name="max_workers" class="inp mono" inputmode="numeric" value="{{.MaxWorkers}}">
+    {{if .Errors.max_workers}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.max_workers}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-mr">Max runs <span class="font-normal">(empty = tier default)</span></label>
+    <input id="kf-mr" name="max_runs" class="inp mono" inputmode="numeric" value="{{.MaxRuns}}">
+    {{if .Errors.max_runs}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.max_runs}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-exp">Expiry <span class="font-normal">(empty = no expiration)</span></label>
+    <input id="kf-exp" name="expires" type="datetime-local" class="inp mono" value="{{.Expires}}">
+    <p class="text-xs text-slate-500 mt-1">Setting a future date or clearing it returns an expired key to the pool automatically — no probe, no re-enable.</p>
+    {{if .Errors.expires}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.expires}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-qfmt">Quota provider <span class="font-normal">(optional)</span></label>
+    <select id="kf-qfmt" name="quota_format" class="inp mono">
+     <option value="" {{if eq .QuotaFormat ""}}selected{{end}}>— none —</option>
+     <option value="plan-quota" {{if eq .QuotaFormat "plan-quota"}}selected{{end}}>Z.ai (plan quota)</option>
+     <option value="openrouter-key" {{if eq .QuotaFormat "openrouter-key"}}selected{{end}}>OpenRouter (key credits)</option>
+     <option value="claude" {{if eq .QuotaFormat "claude"}}selected{{end}}>Claude (subscription)</option>
+     <option value="openai" {{if eq .QuotaFormat "openai"}}selected{{end}}>OpenAI (subscription)</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Picking a provider turns quota management on: the relay fetches that provider's quota status on its own triggers — probes, the check-now button, and ~1 minute after any 429; saving a newly picked provider fires the first check. No interval polling.</p>
+    {{if .Errors.quota_format}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_format}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-qwin">Refresh window <span class="font-normal">(optional)</span></label>
+    <select id="kf-qwin" name="quota_window" class="inp mono" onchange="var a=document.getElementById('kf-qanchor-wrap');if(a)a.style.display=this.value?'':'none';var s=document.getElementById('kf-qwin2-wrap');if(s)s.style.display=this.value==='5h'?'':'none';">
+     <option value="" {{if eq .QuotaWindow ""}}selected{{end}}>not set</option>
+     <option value="5h" {{if eq .QuotaWindow "5h"}}selected{{end}}>5h</option>
+     <option value="weekly" {{if eq .QuotaWindow "weekly"}}selected{{end}}>weekly</option>
+     <option value="24h" {{if eq .QuotaWindow "24h"}}selected{{end}}>24h</option>
+     <option value="monthly" {{if eq .QuotaWindow "monthly"}}selected{{end}}>monthly</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Shapes the refresh time's derivation and a dried key's stand-down default — the provider's own stated boundary (429 reset text, headers, endpoint payloads) overrules whatever is declared here.</p>
+    {{if .Errors.quota_window}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window}}</p>{{end}}
+   </div>
+   <div id="kf-qanchor-wrap"{{if and (not .QuotaWindow) (not .Errors.quota_window_anchor)}} style="display:none"{{end}}>
+    <label class="lbl" for="kf-qanchor">Refresh anchor <span class="font-normal">(optional, server-local)</span></label>
+    <input id="kf-qanchor" name="quota_window_anchor" class="inp mono" placeholder="{{if eq .QuotaWindow "weekly"}}Saturday@09:00{{else if eq .QuotaWindow "monthly"}}15@09:00{{else}}03:00{{end}}" value="{{.QuotaWindowAnchor}}">
+    <p class="text-xs text-slate-500 mt-1">The declared refresh boundary the key revives on: day@HH:MM — a weekday (or 1-7, Sunday=1) for weekly, a day-of-month for monthly, the day required and the HH:MM optional (12:00 server-local default); HH:MM alone for 5h/24h. A provider-stated boundary overrules it.</p>
+    {{if .Errors.quota_window_anchor}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window_anchor}}</p>{{end}}
+   </div>
+   <div id="kf-qwin2-wrap"{{if ne .QuotaWindow "5h"}} style="display:none"{{end}}>
+    <label class="lbl" for="kf-qwin2">Second window <span class="font-normal">(optional — 5h keys)</span></label>
+    <select id="kf-qwin2" name="quota_window_2" class="inp mono" onchange="var a=document.getElementById('kf-qanchor2-wrap');if(a)a.style.display=this.value?'':'none';">
+     <option value="" {{if eq .QuotaWindow2 ""}}selected{{end}}>not set</option>
+     <option value="weekly" {{if eq .QuotaWindow2 "weekly"}}selected{{end}}>weekly</option>
+     <option value="monthly" {{if eq .QuotaWindow2 "monthly"}}selected{{end}}>monthly</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">A second refill boundary beside the 5h window: a dried key stands down past both windows' next refills, and the rotation ordering rides the second window's boundary.</p>
+    {{if .Errors.quota_window_2}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window_2}}</p>{{end}}
+   </div>
+   <div id="kf-qanchor2-wrap"{{if and (not .QuotaWindow2) (not .Errors.quota_window_anchor_2)}} style="display:none"{{end}}>
+    <label class="lbl" for="kf-qanchor2">Second refresh anchor <span class="font-normal">(optional, server-local)</span></label>
+    <input id="kf-qanchor2" name="quota_window_anchor_2" class="inp mono" placeholder="{{if eq .QuotaWindow2 "weekly"}}Saturday@09:00{{else if eq .QuotaWindow2 "monthly"}}15@09:00{{end}}" value="{{.QuotaWindowAnchor2}}">
+    <p class="text-xs text-slate-500 mt-1">A weekday (or 1-7, Sunday=1) for weekly, a day-of-month for monthly — the day is required; the HH:MM is optional and defaults to 12:00 server-local. A provider-stated boundary overrules it.</p>
+    {{if .Errors.quota_window_anchor_2}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_window_anchor_2}}</p>{{end}}
+   </div>
+   <div class="flex items-end pb-1">
+    <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" class="h-4 w-4"{{if .Enabled}} checked{{end}}> Enabled</label>
+   </div>
+  </div>
+  {{if and .Editing .DryKind}}
+  <div class="mt-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400 flex items-center gap-3 flex-wrap">
+   <span>Dry state: <span class="badge b-wait mono">{{.DryKind}}</span></span>
+   {{if .Expired}}
+   <span class="btn !px-2 !py-1 text-xs opacity-50 cursor-not-allowed" title="inert for an expired key — revival is the expiry edit: set a future date or clear it">Re-enable (inert — expired)</span>
+   {{else}}
+   <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>
+   {{end}}
+  </div>
+  {{end}}
+  <div class="mt-5 flex items-center gap-3 flex-wrap">
+   <button type="submit" class="btn-p">{{if .Editing}}Save key{{else}}Add key{{end}}</button>
+   {{if not .Editing}}
+   <button type="button" id="kf-check" class="btn" hx-post="/keys/check" hx-target="#key-check-verdict" hx-swap="innerHTML" hx-include="closest form" hx-disabled-elt="this">Check key</button>
+   <span id="key-check-verdict" class="text-xs"></span>
+   {{end}}
+  </div>
+  <p class="text-xs text-slate-500 mt-1">Saving never interrupts a worker — a shrink rebalances on the pool's own cadence, excess workers sleeping at the gate.</p>
+  <script>
+  /* the provider preset's fill table (BP-G): provider × wire → the
+     format-correct entry url; an undocumented pair fills nothing — the
+     wire is the operator's pick, presets never switch it. */
+  function kfPresetFill(){
+   var t = {
+    'zai-payg':    {openai: 'https://api.z.ai/api/paas/v4'},
+    'zai-plan':    {openai: 'https://api.z.ai/api/coding/paas/v4', anthropic: 'https://api.z.ai/api/anthropic/v1'},
+    'openrouter':  {openai: 'https://openrouter.ai/api/v1'},
+    'cohere':      {openai: 'https://api.cohere.ai/compatibility/v1'},
+    'anthropic':   {anthropic: 'https://api.anthropic.com'},
+    'openai':      {openai: 'https://api.openai.com/v1'}
+   };
+   var p = document.getElementById('kf-preset'), w = document.getElementById('kf-wire'), u = document.getElementById('kf-url');
+   if (!p || !w || !u || !p.value) return;
+   var url = t[p.value] && t[p.value][w.value];
+   if (url) u.value = url;
+  }
+  </script>
+  {{if not .Editing}}
+  <script>
+  /* the Check button's once-only live leg (CK-C): a 2xx live answer arms
+     a fingerprint of the fields that shape the requests; any input on the
+     form clears it (and dims a standing verdict as stale), an unchanged
+     re-click posts skip_live=1 so the server runs the quota leg only.
+     data-live rides the 2xx face alone — refusals never arm the skip. */
+  (function(){
+   var form = document.querySelector('#key-form form'), btn = document.getElementById('kf-check'), v = document.getElementById('key-check-verdict');
+   if (!form || !btn || !v) return;
+   var fields = ['wire','url','key','models','quota_format','quota_window','quota_window_anchor'], done = '';
+   var fp = function(){
+    return fields.map(function(n){ var e = form.querySelector('[name="'+n+'"]'); return e ? e.value : ''; }).join('\n');
+   };
+   var stale = function(){
+    done = '';
+    if (v.textContent.trim() && !v.dataset.stale) {
+     v.classList.add('opacity-50');
+     v.dataset.stale = '1';
+     v.textContent += ' — stale';
+    }
+   };
+   form.addEventListener('input', stale);
+   form.addEventListener('change', stale);
+   btn.addEventListener('htmx:configRequest', function(evt){
+    if (done !== '' && done === fp()) evt.detail.parameters.set('skip_live', '1');
+   });
+   v.addEventListener('htmx:afterSwap', function(){
+    if (v.querySelector('[data-live]')) {
+     done = fp();
+     v.classList.remove('opacity-50');
+     delete v.dataset.stale;
+    }
+   });
+  })();
+  </script>
+  {{end}}
+ </form>
+</div>
+{{end}}
+
+{{define "frag_seat_form"}}{{/* the seat form (D20): priority defaults to 1 and only downgrades to 2 or 3; the bound-key selector offers live keys, keeping the current binding visible when it left the eligible set. */}}
+<div id="seat-form" class="card p-5">
+ <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
+  <div class="font-medium">{{if .Editing}}Edit seat <span class="mono">{{.Name}}</span>{{else}}Add a seat{{end}}</div>
+  {{if .Editing}}<a class="btn text-xs" href="/keys">Cancel</a>{{end}}
+ </div>
+ {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
+  <form hx-post="/seats" hx-target="#seat-form" hx-swap="outerHTML">
+   <div class="grid sm:grid-cols-2 lg:grid-cols-5 gap-4">
+    <div>
+     <label class="lbl" for="sf-name">Seat name</label>
+     {{if .Editing}}<input type="hidden" name="name" value="{{.Name}}"><input id="sf-name" class="inp mono" value="{{.Name}}" disabled title="the name is the seat's endpoint identity — delete and re-add to rename">{{else}}<input id="sf-name" name="name" class="inp mono" placeholder="ci-bot" value="{{.Name}}">{{end}}
+     {{if .Errors.name}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.name}}</p>{{end}}
+    </div>
+    <div>
+     <label class="lbl" for="sf-secret">Secret <span class="font-normal">(optional Bearer)</span></label>
+     <input id="sf-secret" name="secret" type="password" class="inp mono" placeholder="{{if .HasSecret}}saved — retype to change{{else}}unset: open on loopback{{end}}" autocomplete="new-password">
+     <p class="text-xs text-slate-500 mt-1">Write-only: blank keeps the saved secret; set, the endpoint demands it.</p>
+    </div>
+    <div>
+     <label class="lbl" for="sf-bound">Bound key <span class="font-normal">(one)</span></label>
+     {{if .Options}}
+     <select id="sf-bound" name="bound_alias" class="inp mono">
+      {{range .Options}}<option value="{{.Alias}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+     </select>
+     {{else}}
+     <select id="sf-bound" name="bound_alias" class="inp mono" disabled><option>no keys enrolled — add one above</option></select>
+     {{end}}
+     <p class="text-xs text-slate-500 mt-1">The seat has no class of its own — it resolves (and redirects) within its bound key's class, so a reviewer-class key turns this seat into the reviewer seat.</p>
+     {{if .Errors.bound_alias}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.bound_alias}}</p>{{end}}
+    </div>
+   <div>
+    <label class="lbl" for="sf-priority">Priority</label>
+    <select id="sf-priority" name="priority" class="inp mono">
+     <option value="1" {{if eq .Priority 1}}selected{{end}}>1 (default)</option>
+     <option value="2" {{if eq .Priority 2}}selected{{end}}>2</option>
+     <option value="3" {{if eq .Priority 3}}selected{{end}}>3</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">1 preselected — downgradeable to 2 or 3; orders the throttle-gate hold queue.</p>
+    {{if .Errors.priority}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.priority}}</p>{{end}}
+   </div>
+   <div class="flex items-end pb-1">
+    <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" class="h-4 w-4"{{if .Enabled}} checked{{end}}> Enabled</label>
+   </div>
+  </div>
+  <div class="mt-5 flex items-center gap-3">
+   <button type="submit" class="btn-p">{{if .Editing}}Save seat{{else}}Add seat{{end}}</button>
+   <span class="text-xs text-slate-500">A seat shares nothing with the pool machinery — no assignments, no budgets, no revival FIFO; its traffic rides <span class="mono">/seat/&lt;name&gt;/&lt;wire&gt;/…</span>.</span>
+  </div>
+ </form>
+</div>
+{{end}}
+
+{{define "frag_key_test"}}{{/* the Test button's answer (D18): the probe's verdict plus the optional models listing. Diagnostic only — the standing dry state is the reprobe loop's to write. */}}
+{{if .Err}}
+<div class="card p-3 text-sm text-red-600 dark:text-red-400">probe of {{.Alias}} failed — {{.Err}}</div>
+{{else if .Live}}
+<div class="card p-3 text-sm">key accepted — status <span class="mono">{{.Status}}</span> at {{.At}}; url reachable, wire matches.
+ {{if .Models}}<div class="text-xs text-slate-500 mt-1">models listing: <span class="mono">{{range $i, $m := .Models}}{{if $i}}, {{end}}{{$m}}{{end}}</span></div>{{end}}
+ {{if .ModelsErr}}<div class="text-xs text-amber-700 dark:text-amber-400 mt-1">models listing unavailable: {{.ModelsErr}}</div>{{end}}
+</div>
+{{else}}
+<div class="card p-3 text-sm text-amber-700 dark:text-amber-400">key refused — status <span class="mono">{{.Status}}</span> at {{.At}}. Diagnostic only: the standing dry state is untouched — the reprobe loop owns it.</div>
+{{end}}
+{{end}}
+
+{{define "frag_key_check"}}{{/* the create-form Check button's inline verdict (CK-E): compact text beside the Add key submit — click and verdict in one line, never a card. Green (the ui's own emerald) on a 2xx live answer, red on a refusal, transport error, or not-wired face; the quota face rides plain beside it when a provider read ran. data-live marks the 2xx live answer alone — the page's once-only fingerprint keys off it. */}}
+{{if .Err}}<span class="text-red-600 dark:text-red-400">{{.Err}}{{if .Quota}} · {{.Quota}}{{end}} — {{.At}}</span>
+{{else if .Skipped}}<span class="text-emerald-700 dark:text-emerald-400">live verified — fields unchanged</span>
+{{else if .Live}}<span class="text-emerald-700 dark:text-emerald-400"{{if and (ge .Status 200) (le .Status 299)}} data-live="1"{{end}}>key live — status <span class="mono">{{.Status}}</span> at {{.At}}{{if .Quota}} · {{.Quota}}{{end}}</span>
+{{else if .QuotaRan}}<span class="text-emerald-700 dark:text-emerald-400">quota refreshed{{if .Quota}} — {{.Quota}}{{end}} — {{.At}}</span>
+{{else}}<span class="text-red-600 dark:text-red-400">key refused — {{if .Status}}status <span class="mono">{{.Status}}</span>{{else}}no answer{{end}} at {{.At}}{{if .Quota}} · {{.Quota}}{{end}}</span>
+{{end}}
+{{end}}
+
+{{define "frag_flash"}}
+<div class="card p-3 text-sm">{{.}}</div>
+{{end}}
+
+{{define "frag_flash_check"}}{{/* the row Check Now flash's marked variant (the check fade): the same card carrying the check-only marker the page's round-anchored fade keys off — delete, re-enable, and seat delete render the plain frag_flash and never fade. */}}
+<div class="card p-3 text-sm" data-check-flash="1">{{.}}</div>
+{{end}}
+
+{{define "frag_decision_form"}}{{/* the Decision API entry's inline form (D6/D10): url and model required — the repair layer's own on-rule — and the key write-only optional. The Probe button dials the entered endpoint once (the systemone classify contract) without persisting anything; the save rides POST /keys on the kind field (D11). */}}
+<div id="decision-form" class="card p-5">
+ <div class="font-medium mb-1">{{if .Editing}}Edit the Decision API entry{{else}}Configure the Decision API{{end}}</div>
+ <p class="text-xs text-slate-500 mb-3">Stored as the single <span class="mono">verdict_repair</span> entry (wire <span class="mono">decision</span>) beside the pool keys, sealed under the dash password — a saved entry overrides the config's <span class="mono">verdict_repair</span> section at worker boot{{if .Sealed}} only while the store is unsealed; a password-sealed store boots locked for workers (they hold no dash password), so the config's section stands{{end}}.</p>
+ {{if .Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.Err}}</div>{{end}}
+ <form hx-post="/keys" hx-target="#decision-form" hx-swap="outerHTML">
+  <input type="hidden" name="kind" value="decision">
+  <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+   <div>
+    <label class="lbl" for="df-url">URL <span class="font-normal">(required)</span></label>
+    <input id="df-url" name="url" class="inp mono" placeholder="http://127.0.0.1:11434/v1" value="{{.URL}}">
+    <p class="text-xs text-slate-500 mt-1">The <span class="mono">/v1</span> base — the repair call posts <span class="mono">/systemone</span> beside it.</p>
+    {{if .Errors.url}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.url}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="df-model">Model <span class="font-normal">(required)</span></label>
+    <input id="df-model" name="model" class="inp mono" placeholder="tev1:latest" value="{{.Model}}">
+    {{if .Errors.model}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.model}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="df-key">API key <span class="font-normal">(optional)</span></label>
+    <input id="df-key" name="key" type="password" class="inp mono" placeholder="{{if .HasKey}}saved ({{.KeyMasked}}) — retype to change{{else}}unset — a local relay needs none{{end}}" autocomplete="new-password">
+    <p class="text-xs text-slate-500 mt-1">Write-only: {{if .Editing}}blank keeps the saved key{{else}}stored once, never rendered back{{end}}; sent as the Bearer material when set.</p>
+   </div>
+  </div>
+  <div class="mt-5 flex items-center gap-3 flex-wrap">
+   <button type="submit" class="btn-p">{{if .Editing}}Save Decision API{{else}}Configure{{end}}</button>
+   <button type="button" class="btn" hx-post="/keys/decision/probe" hx-target="#decision-probe-verdict" hx-swap="innerHTML" hx-include="closest form" hx-disabled-elt="this">Probe</button>
+   <span id="decision-probe-verdict" class="text-xs"></span>
+  </div>
+ </form>
+</div>
+{{end}}
+
+{{define "frag_decision_probe"}}{{/* the Decision API form's Probe verdict (D10): compact text beside the save button — one live classify call against the entered endpoint, nothing persisted. Green on a decision-capable answer, red on a refusal, transport error, or malformed answer. */}}
+{{if .Err}}<span class="text-red-600 dark:text-red-400">probe failed — {{.Err}}{{if .Status}} (status <span class="mono">{{.Status}}</span>){{end}} at {{.At}}</span>
+{{else}}<span class="text-emerald-700 dark:text-emerald-400">endpoint live — classify answered, status <span class="mono">{{.Status}}</span> at {{.At}}</span>
 {{end}}
 {{end}}

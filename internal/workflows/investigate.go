@@ -30,9 +30,9 @@ func InvestigateWorkflow(ctx workflow.Context, input PipelineInput) (string, err
 	// same Continue framing feature-dev phase 1 uses.
 	var initialPrompt string
 	if input.BaseBranch != "" {
-		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback)
+		initialPrompt, err = template.Continue(input.Prompt, input.PriorFeedback, bugDir())
 	} else {
-		initialPrompt, err = template.Investigate(input.Prompt)
+		initialPrompt, err = template.Investigate(input.Prompt, bugDir())
 	}
 	if err != nil {
 		return "", fmt.Errorf("build investigate prompt: %w", err)
@@ -56,7 +56,7 @@ func InvestigateWorkflow(ctx workflow.Context, input PipelineInput) (string, err
 			break
 		}
 		run.logger.Info("Docs review requested changes")
-		fixPrompt, err := template.InvestigateFix(verdict.Comments + verdictNote(verdict))
+		fixPrompt, err := template.InvestigateFix(verdict.Comments + verdictNote(verdict), bugDir())
 		if err != nil {
 			return "", fmt.Errorf("build investigate-fix prompt: %w", err)
 		}

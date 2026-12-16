@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/ozzono/daedalus/internal/config"
 	"gopkg.in/yaml.v3"
@@ -288,6 +291,331 @@ func TestRunJailedAgentActivityAiderContextTokensOverride(t *testing.T) {
 			if entry.MaxInputTokens != c.wantIn || entry.MaxOutputTokens != aiderMaxOutputTokens {
 				t.Errorf("staged metadata budget = %d/%d, want %d/%d",
 					entry.MaxInputTokens, entry.MaxOutputTokens, c.wantIn, aiderMaxOutputTokens)
+			}
+		})
+	}
+}
+
+// artifactReport is the structured api-error report a hands round's
+// retriable generation artifact carries — agentAPIError's composite, which
+// apiReportError receives verbatim from runJailedRoundFolders.
+const artifactReport = "class retriable: incomplete_tool_call: the tool call arrived truncated"
+
+// TestAPIReportErrorFaces pins apiReportError's four faces plus the
+// integration wrapper beside them. The artifact face is its own label —
+// truthful about what killed the round, "generation artifact", never the
+// exhaustion wording isAPIExhaustion's workflow-side match would claim —
+// while the chain still carries the family sentinel, because the
+// in-activity provider failover and the session-resume exclusion read
+// ErrAPIExhausted membership: the same conversation handed to the other
+// provider may not produce the artifact. The exhausted face is the
+// historical wrap byte-identical, and it carries no typed face of its own
+// — the family's remediation answers apiErrorKind exhausted without one.
+// The pool-config face is the typed wrapper that joins no family — no
+// ErrAPIExhausted membership, hence no failover and no dry-hold; the kind
+// rides the typed face alone for the workflow's fast park. The unknown-kind
+// face is the refusal: no membership, no typed face, the kind named — a
+// kind this helper predates degrades to an ordinary bounded round failure
+// instead of silently stamping the hourly face. The integration face
+// (apiIntegrationError, minted by the classification sites rather than
+// apiReportError) is the pool-config pattern taken further: its own
+// sentinel on the chain, the captured output verbatim, never the
+// exhaustion text.
+func TestAPIReportErrorFaces(t *testing.T) {
+	artifact := apiReportError(APIGenerationArtifact, "hands", artifactReport)
+	want := "agent api generation artifact (retriable): hands round died on an api error: " + artifactReport
+	if artifact.Error() != want {
+		t.Errorf("artifact face = %q, want %q", artifact.Error(), want)
+	}
+	if strings.Contains(artifact.Error(), "api exhausted") {
+		t.Errorf("artifact label %q must never say \"api exhausted\" — the exhaustion wording would hand the round to the hourly crawl", artifact.Error())
+	}
+	if !strings.Contains(artifact.Error(), "generation artifact") {
+		t.Errorf("artifact label %q must name the artifact", artifact.Error())
+	}
+	if !errors.Is(artifact, ErrAPIExhausted) {
+		t.Errorf("artifact face %v must carry ErrAPIExhausted — the in-activity failover and the session-resume exclusion read family membership", artifact)
+	}
+	var ae *APIError
+	if !errors.As(artifact, &ae) || ae.Kind != APIGenerationArtifact {
+		t.Errorf("artifact face %v must carry its kind (APIGenerationArtifact) on the typed face", artifact)
+	}
+
+	exhausted := apiReportError(APIExhausted, "hands", "429 usage limit reached")
+	wantExhausted := ErrAPIExhausted.Error() + ": hands round died on an api error: 429 usage limit reached"
+	if exhausted.Error() != wantExhausted {
+		t.Errorf("exhausted face = %q, want the historical wrap %q byte-identical", exhausted.Error(), wantExhausted)
+	}
+	if !errors.Is(exhausted, ErrAPIExhausted) {
+		t.Errorf("exhausted face %v must wrap ErrAPIExhausted", exhausted)
+	}
+	var typed *APIError
+	if errors.As(exhausted, &typed) {
+		t.Errorf("exhausted face %v carries a typed face; the family's remediation answers apiErrorKind exhausted without one", exhausted)
+	}
+
+	pool := apiReportError(APIPoolConfig, "hands", "no pool entry serves the requested model")
+	if errors.Is(pool, ErrAPIExhausted) {
+		t.Errorf("pool-config face %v must wrap nothing — a config error joins no family, so no failover and no dry-hold", pool)
+	}
+	var poolTyped *APIError
+	if !errors.As(pool, &poolTyped) || poolTyped.Kind != APIPoolConfig {
+		t.Errorf("pool-config face %v must carry its kind (APIPoolConfig) on the typed face — the workflow parks on it", pool)
+	}
+	if !strings.Contains(pool.Error(), "pool config") {
+		t.Errorf("pool-config label %q must name the pool config", pool.Error())
+	}
+
+	unknown := apiReportError(APIErrorKind(99), "hands", "an unclassified api failure")
+	if errors.Is(unknown, ErrAPIExhausted) {
+		t.Errorf("unknown-kind face %v must carry no ErrAPIExhausted membership — a kind this helper predates degrades to an ordinary bounded round failure", unknown)
+	}
+	var unknownTyped *APIError
+	if errors.As(unknown, &unknownTyped) {
+		t.Errorf("unknown-kind face %v carries a typed face; the helper refuses kinds it has no truthful face for", unknown)
+	}
+	if !strings.Contains(unknown.Error(), "unknown kind 99") {
+		t.Errorf("unknown-kind label %q must name the kind", unknown.Error())
+	}
+
+	// The integration face is the pool-config pattern: a typed wrapper
+	// whose chain carries its own sentinel and nothing else — no
+	// ErrAPIExhausted membership, hence no failover, no dry-hold, no
+	// heartbeat — with the captured output carried verbatim as the
+	// diagnostic, and a label that never speaks the exhaustion wording the
+	// workflow's text match would act on.
+	integration := apiIntegrationError("codex", "rmcp: http request failed\nTransport channel closed")
+	if !errors.Is(integration, ErrAgentIntegration) {
+		t.Errorf("integration face %v must carry ErrAgentIntegration on its chain", integration)
+	}
+	if errors.Is(integration, ErrAPIExhausted) {
+		t.Errorf("integration face %v must wrap nothing else — an MCP/hook/ai-memory death joins no provider family", integration)
+	}
+	var integTyped *APIError
+	if !errors.As(integration, &integTyped) || integTyped.Kind != APIIntegrationSetup {
+		t.Errorf("integration face %v must carry its kind (APIIntegrationSetup) on the typed face — the workflow parks on it", integration)
+	}
+	for _, want := range []string{
+		"agent local integration failed",
+		"not a provider error",
+		"codex round lost a local integration",
+		"rmcp: http request failed",
+		"Transport channel closed",
+	} {
+		if !strings.Contains(integration.Error(), want) {
+			t.Errorf("integration label %q should contain %q", integration.Error(), want)
+		}
+	}
+	if strings.Contains(integration.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("integration label %q must never carry the exhaustion text — the exhaustion family's workflow-side match is a text match", integration.Error())
+	}
+
+	// The auth/config face is the pool-config pattern taken to the
+	// credential refusal: a typed wrapper that joins no family — no
+	// ErrAPIExhausted membership, hence no failover, no dry-hold, no
+	// quota heartbeat — naming the category, its non-retriability, and
+	// the next diagnostic action, with the provider's evidence preserved
+	// and any credential shape it quoted masked (the payload is
+	// provider-issued text that may echo the request's own credentials).
+	// Its label never wears the exhaustion wording the workflow's text
+	// match would act on, and never says credits: a credential refusal is
+	// not a capacity state.
+	authConfig := apiReportError(APIAuthConfig, "claude",
+		"Failed to authenticate. API Error: 401 Missing Authentication header with key sk-longfixturedeadbeef42")
+	if errors.Is(authConfig, ErrAPIExhausted) {
+		t.Errorf("auth/config face %v must wrap nothing — a credential refusal joins no provider remediation family", authConfig)
+	}
+	if errors.Is(authConfig, ErrAgentIntegration) {
+		t.Errorf("auth/config face %v must carry no ErrAgentIntegration — a provider credential refusal is not a local integration death", authConfig)
+	}
+	var authTyped *APIError
+	if !errors.As(authConfig, &authTyped) || authTyped.Kind != APIAuthConfig {
+		t.Errorf("auth/config face %v must carry its kind (APIAuthConfig) on the typed face — the workflow parks on it", authConfig)
+	}
+	for _, want := range []string{
+		"agent api authentication/configuration rejected",
+		"non-retriable",
+		"claude round was refused by the provider",
+		"fix the provider credentials/endpoint configuration",
+		"no retry, failover, or quota wait answers a credential refusal",
+		"Failed to authenticate. API Error: 401 Missing Authentication header",
+	} {
+		if !strings.Contains(authConfig.Error(), want) {
+			t.Errorf("auth/config label %q should contain %q", authConfig.Error(), want)
+		}
+	}
+	if strings.Contains(authConfig.Error(), "sk-longfixturedeadbeef42") {
+		t.Errorf("auth/config label %q must never carry a credential value — the echoed key renders masked", authConfig.Error())
+	}
+	if !strings.Contains(authConfig.Error(), "sk-***REDACTED***") {
+		t.Errorf("auth/config label %q should mask the echoed key while keeping the diagnostic", authConfig.Error())
+	}
+	// The behavior statement may name the quota wait only to refuse it;
+	// the exhaustion wording itself must never appear.
+	for _, forbidden := range []string{"exhaust", "credit balance"} {
+		if strings.Contains(authConfig.Error(), forbidden) {
+			t.Errorf("auth/config label %q must never speak the capacity vocabulary (%q) — the fix is the wire's configuration, not a wait", authConfig.Error(), forbidden)
+		}
+	}
+
+	// The integration face redacts too: the captured output is rendered
+	// into the park reason and Temporal failure, so a credential shape an
+	// agent echoed beside its transport death renders masked while the
+	// transport diagnostic survives.
+	integrationWithSecret := apiIntegrationError("codex",
+		"env dump: ANTHROPIC_API_KEY=sk-longfixturedeadbeef42\nrmcp: http request failed\nTransport channel closed")
+	if strings.Contains(integrationWithSecret.Error(), "sk-longfixturedeadbeef42") {
+		t.Errorf("integration label %q must never carry a credential value", integrationWithSecret.Error())
+	}
+	for _, want := range []string{
+		"ANTHROPIC_API_KEY=***REDACTED***",
+		"Transport channel closed",
+	} {
+		if !strings.Contains(integrationWithSecret.Error(), want) {
+			t.Errorf("integration label %q should contain %q — masked value, preserved diagnostic", integrationWithSecret.Error(), want)
+		}
+	}
+}
+
+// TestAPIErrorKindReads pins the kind reader: a kind-bearing error answers
+// through the typed face, directly or through any wrap; any other
+// ErrAPIExhausted-family error — the text-marker wraps, the
+// both-providers-dry hold, the loop kill — answers exhausted, because the
+// family's remediation is theirs; and everything outside the family
+// answers no kind at all.
+func TestAPIErrorKindReads(t *testing.T) {
+	artifact := apiReportError(APIGenerationArtifact, "hands", artifactReport)
+	cases := []struct {
+		name     string
+		err      error
+		wantKind APIErrorKind
+		wantOK   bool
+	}{
+		{"typed artifact face", artifact, APIGenerationArtifact, true},
+		{"typed artifact through a wrap", fmt.Errorf("review run: %w", artifact), APIGenerationArtifact, true},
+		{"typed integration face", apiIntegrationError("codex", "Transport channel closed"), APIIntegrationSetup, true},
+		{"typed integration through a wrap", fmt.Errorf("stage implement: %w", apiIntegrationError("codex", "Transport channel closed")), APIIntegrationSetup, true},
+		{"typed auth/config face", apiReportError(APIAuthConfig, "claude", "401 Missing Authentication header"), APIAuthConfig, true},
+		{"typed auth/config through a wrap", fmt.Errorf("review run: %w", apiReportError(APIAuthConfig, "claude", "401 Missing Authentication header")), APIAuthConfig, true},
+		{"the bare family sentinel", ErrAPIExhausted, APIExhausted, true},
+		{"family wrap without a typed face", fmt.Errorf("%w: 429 usage limit reached", ErrAPIExhausted), APIExhausted, true},
+		{"the loop kill rides the family", fmt.Errorf("%w: pi round repeated the identical tool call %d times: %w", ErrAgentLoop, toolLoopThreshold, ErrAPIExhausted), APIExhausted, true},
+		{"slots busy is no api failure", fmt.Errorf("%w: no slot freed within 5m0s", ErrAgentSlotsBusy), 0, false},
+		{"stuck kill is no api failure", fmt.Errorf("%w: hands round died on a stuck kill: class stuck: no wire events for 14m0s", ErrAgentStuck), 0, false},
+		{"signal kill is no api failure", fmt.Errorf("%w: signal: killed", ErrAgentKilled), 0, false},
+		{"ordinary failure", errors.New("agent exploded"), 0, false},
+		{"no error", nil, 0, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			kind, ok := apiErrorKind(c.err)
+			if kind != c.wantKind || ok != c.wantOK {
+				t.Errorf("apiErrorKind(%v) = (%d, %v), want (%d, %v)", c.err, kind, ok, c.wantKind, c.wantOK)
+			}
+		})
+	}
+}
+
+// TestTypedAPIErrorRidesKindDetail pins the boundary ride: an error with a
+// kind re-renders as a temporal application error whose message carries
+// verbatim (every workflow-side text match and park reason reads it
+// unchanged) with an empty error type (so Error() renders exactly that
+// message), and whose detail data carries the kind — the one typed field
+// that crosses the activity→workflow boundary as data rather than text.
+// Errors with no kind pass through untouched.
+func TestTypedAPIErrorRidesKindDetail(t *testing.T) {
+	if err := typedAPIError(nil); err != nil {
+		t.Errorf("typedAPIError(nil) = %v, want nil", err)
+	}
+
+	// A no-kind error passes through: the sentinel and the message it
+	// already carries are its whole story — no application error is
+	// minted for it.
+	plain := fmt.Errorf("%w: no slot freed within 5m0s", ErrAgentSlotsBusy)
+	passed := typedAPIError(plain)
+	if !errors.Is(passed, ErrAgentSlotsBusy) {
+		t.Errorf("no-kind passthrough %v no longer answers ErrAgentSlotsBusy", passed)
+	}
+	var passApp *temporal.ApplicationError
+	if errors.As(passed, &passApp) {
+		t.Errorf("no-kind passthrough %v re-rendered as an application error; only kind-bearing errors ride the typed channel", passed)
+	}
+
+	for _, c := range []struct {
+		name string
+		err  error
+		want APIErrorKind
+	}{
+		{"artifact face", apiReportError(APIGenerationArtifact, "hands", artifactReport), APIGenerationArtifact},
+		{"exhausted face", fmt.Errorf("%w: hands round died on an api error: 429 usage limit reached", ErrAPIExhausted), APIExhausted},
+		{"integration face", apiIntegrationError("codex", "rmcp: http request failed\nTransport channel closed"), APIIntegrationSetup},
+		{"auth/config face", apiReportError(APIAuthConfig, "claude", "Failed to authenticate. API Error: 401 Missing Authentication header"), APIAuthConfig},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			kindErr := typedAPIError(c.err)
+			var appErr *temporal.ApplicationError
+			if !errors.As(kindErr, &appErr) {
+				t.Fatalf("typedAPIError(%v) = %v, want a temporal application error", c.err, kindErr)
+			}
+			if appErr.Error() != c.err.Error() {
+				t.Errorf("message = %q, want the source message verbatim %q", appErr.Error(), c.err.Error())
+			}
+			if appErr.Type() != "" {
+				t.Errorf("error type = %q, want empty — Error() must render exactly the message", appErr.Type())
+			}
+			if !appErr.HasDetails() {
+				t.Fatalf("application error %q carries no detail data; the kind is the one typed field that crosses the boundary", appErr.Error())
+			}
+			var got APIErrorKind
+			if derr := appErr.Details(&got); derr != nil {
+				t.Fatalf("Details: %v", derr)
+			}
+			if got != c.want {
+				t.Errorf("detail kind = %d, want %d", got, c.want)
+			}
+		})
+	}
+}
+
+// TestRedactSecrets pins the credential-shape mask: key literals (sk-,
+// sk-ant-, sk-proj- bodies of 12+ characters, any casing), bearer values,
+// credential-named headers/variables/assignments through the rest of their
+// line (multi-token values included), and userinfo in endpoint URLs all
+// render masked; a short fixture word, a prose mention of a header without
+// a value, an endpoint without embedded credentials, the lines around
+// a masked line, and separators spanning a newline all render untouched —
+// the redaction is keyed to shapes, never free text, and never crosses a
+// line boundary, so it cannot mangle an ordinary diagnostic.
+func TestRedactSecrets(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"sk key literal", "bad key sk-longfixturedeadbeef42 refused", "bad key sk-***REDACTED*** refused"},
+		{"sk-ant key, mixed-case body", "sk-ant-api03-AbcDefGhiJkl123", "sk-***REDACTED***"},
+		{"sk-proj key", "sk-proj-totallysecrettoken99", "sk-***REDACTED***"},
+		{"bearer value", "auth: Bearer tokensecretabc123", "auth: bearer ***REDACTED***"},
+		{"short fixture key survives", "staged sk-test for the dry run", "staged sk-test for the dry run"},
+		{"short fixture key with prefix survives", "sk-ant alone is a prefix, not a key", "sk-ant alone is a prefix, not a key"},
+		{"short bearer token survives", "bearer short", "bearer short"},
+		{"header without a value survives", "the authorization header was missing", "the authorization header was missing"},
+		{"x-api-key header", "x-api-key: sk-longfixturedeadbeef42", "x-api-key: ***REDACTED***"},
+		{"variable-name assignment", "ANTHROPIC_API_KEY=sk-longfixturedeadbeef42", "ANTHROPIC_API_KEY=***REDACTED***"},
+		{"spaces around the assignment", "OPENAI_API_KEY = sk-longfixturedeadbeef42", "OPENAI_API_KEY = ***REDACTED***"},
+		{"end-of-line reach keeps multi-token values", "Authorization: Basic dXNlcjpwYXNzd29yZA== and trailing prose", "Authorization: ***REDACTED***"},
+		{"userinfo in endpoint url", "dial https://keylongsecret99@relay.example/v1 failed", "dial https://***REDACTED***@relay.example/v1 failed"},
+		{"endpoint without userinfo survives", "connection refused against https://relay.example/v1: dial tcp", "connection refused against https://relay.example/v1: dial tcp"},
+		{"mask stops at the line end", "ANTHROPIC_API_KEY=sk-longfixturedeadbeef42\nkept line", "ANTHROPIC_API_KEY=***REDACTED***\nkept line"},
+		{"bearer separator cannot cross a newline", "bearer\ntokensecret99", "bearer\ntokensecret99"},
+		{"header separator cannot cross a newline", "authorization\n: dXNlcjpwYXNzd29yZA==", "authorization\n: dXNlcjpwYXNzd29yZA=="},
+		{"header value on the next line still masks its key shape", "x-api-key\n: sk-longfixturedeadbeef42", "x-api-key\n: sk-***REDACTED***"},
+		{"empty string", "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := redactSecrets(c.in); got != c.want {
+				t.Errorf("redactSecrets(%q) = %q, want %q", c.in, got, c.want)
 			}
 		})
 	}
@@ -700,7 +1028,6 @@ func TestRunJailedAiderWireThinking(t *testing.T) {
 		envVal  string
 	}{
 		{"garbage value stages nothing", config.OpenAIThinkingEnv, "nope"},
-		{"the reviewer knob never arms a dev round", config.ReviewerThinkingEnv, "off"},
 		{"unset stages nothing", "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1117,6 +1444,17 @@ func TestRunJailedAgentActivityFolderGrants(t *testing.T) {
 		if !strings.HasPrefix(calls[0].Stdin, "fix the bug") {
 			t.Errorf("prompt %q does not start with the round's own prompt", calls[0].Stdin)
 		}
+		// The note fences the grant's role: the mounts are for the
+		// brief-mandated bookkeeping alone — work delivered through them
+		// never reaches the branch.
+		for _, want := range []string{
+			"These mounts exist only for the brief-mandated bookkeeping",
+			"anything else placed through these mounts never reaches the branch",
+		} {
+			if !strings.Contains(calls[0].Stdin, want) {
+				t.Errorf("prompt %q does not fence the mounts' role (%q)", calls[0].Stdin, want)
+			}
+		}
 	})
 
 	t.Run("no grants mounts nothing", func(t *testing.T) {
@@ -1378,6 +1716,216 @@ func TestOpencodeJailMounts(t *testing.T) {
 	})
 }
 
+// TestPiJailMounts pins the state-tree resolution behind the pi jail
+// mount: the mount list carries two read-write maps at their exact host
+// paths — ~/.pi first (pi resolves its whole state tree from there and
+// carries no override env; the dir is stat'd but never created, since it
+// is pi's own install tree, so a missing one is an uninstalled pi, not
+// state daedalus could seed), then the managed pi-node runtime root (pi's
+// launcher chain ends in a #!/usr/bin/env node script, resolved
+// aider-style: LookPath in the worker env, EvalSymlinks, then walk up to
+// the first ancestor holding a `current` symlink — only that managed
+// layout is supported, anything else fails with the offending path named).
+// Every failure chains ErrAgentIntegration: a broken local integration,
+// never provider exhaustion.
+func TestPiJailMounts(t *testing.T) {
+	t.Run("maps ~/.pi and the managed node runtime root", func(t *testing.T) {
+		home := piTestHome(t)
+		root := stubPiNode(t)
+		args, err := piJailMounts()
+		if err != nil {
+			t.Fatalf("piJailMounts: %v", err)
+		}
+		dir := filepath.Join(home, ".pi")
+		want := []string{"--rw-map", dir + ":" + dir, "--rw-map", root + ":" + root}
+		if !slices.Equal(args, want) {
+			t.Errorf("piJailMounts() = %v, want %v", args, want)
+		}
+	})
+
+	t.Run("node missing from PATH fails with ErrAgentIntegration", func(t *testing.T) {
+		piTestHome(t)
+		t.Setenv("PATH", t.TempDir())
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "resolve node runtime for pi") {
+			t.Fatalf("piJailMounts() err = %v, want a node resolution failure", err)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+
+	t.Run("node outside a managed pi-node root fails with the path named", func(t *testing.T) {
+		piTestHome(t)
+		bin := t.TempDir()
+		node := filepath.Join(bin, "node")
+		if err := os.WriteFile(node, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("seed stub node: %v", err)
+		}
+		t.Setenv("PATH", bin)
+		_, err := piJailMounts()
+		real, evalErr := filepath.EvalSymlinks(node)
+		if evalErr != nil {
+			t.Fatalf("EvalSymlinks(%s): %v", node, evalErr)
+		}
+		if err == nil || !strings.Contains(err.Error(), "no managed pi-node root") || !strings.Contains(err.Error(), real) {
+			t.Fatalf("piJailMounts() err = %v, want the unsupported layout named by the real binary path %s", err, real)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+
+	t.Run("colon in the node runtime root rejected", func(t *testing.T) {
+		piTestHome(t)
+		// PATH itself splits at colons, so the coloned root must stay out
+		// of the PATH entry — the only route to the guard is a clean PATH
+		// whose symlink hop lands node inside a coloned root that holds a
+		// `current` symlink of its own.
+		root := filepath.Join(t.TempDir(), "weird:root")
+		bin := filepath.Join(root, "v1", "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatalf("seed pi-node bin dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "node"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("seed stub node: %v", err)
+		}
+		if err := os.Symlink("v1", filepath.Join(root, "current")); err != nil {
+			t.Fatalf("seed pi-node current symlink: %v", err)
+		}
+		entry := t.TempDir()
+		if err := os.Symlink(filepath.Join(root, "v1"), filepath.Join(entry, "current")); err != nil {
+			t.Fatalf("seed PATH symlink hop: %v", err)
+		}
+		t.Setenv("PATH", filepath.Join(entry, "current", "bin"))
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "must not contain") || !strings.Contains(err.Error(), root) {
+			t.Errorf("piJailMounts() err = %v, want the colon-guard rejection naming %s", err, root)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+
+	t.Run("missing dir fails with the path named, creating nothing", func(t *testing.T) {
+		home := fakeHome(t)
+		dir := filepath.Join(home, ".pi")
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "unavailable") || !strings.Contains(err.Error(), dir) {
+			t.Fatalf("piJailMounts() err = %v, want the missing %s named", err, dir)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+		if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+			t.Errorf("pi state dir stat err = %v, want the resolution to create nothing", statErr)
+		}
+	})
+
+	t.Run("colon in the dir rejected", func(t *testing.T) {
+		t.Setenv("HOME", filepath.Join(t.TempDir(), "weird:home"))
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "must not contain") {
+			t.Errorf("piJailMounts() err = %v, want the colon-guard rejection", err)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+
+	t.Run("unresolvable home fails", func(t *testing.T) {
+		t.Setenv("HOME", "")
+		_, err := piJailMounts()
+		if err == nil || !strings.Contains(err.Error(), "resolve pi state dir") {
+			t.Errorf("piJailMounts() err = %v, want a resolution failure", err)
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("piJailMounts() err = %v, want ErrAgentIntegration on the chain", err)
+		}
+	})
+}
+
+// TestRunJailedPiRoundMountsStateDir pins the jail argv seam the ai-jail
+// 3.x default forced: a pi round maps its host ~/.pi tree read-write before
+// the -- terminator (the preset bridge that used to do it is off by
+// default) with the managed node runtime root riding as the second map
+// (resolved against a stub layout, never the ambient PATH), a claude round
+// — whose preset still bridges — carries no --rw-map at all, and a pi
+// round on a host without ~/.pi fails before launch on the integration
+// face instead of starting a round whose launcher dies at execve inside
+// the jail.
+func TestRunJailedPiRoundMountsStateDir(t *testing.T) {
+	runRound := func(t *testing.T, agent string) ([]stubCall, error) {
+		t.Helper()
+		log := newStubLog(t)
+		// Pre-create the log so a round that fails before spawn — never
+		// invoking ai-jail, hence never appending — parses as zero calls.
+		if err := os.WriteFile(log, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stubBin(t, "ai-jail", "exit 0")
+		t.Setenv("DAEDALUS_AGENT", agent)
+		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+		})
+		return readCalls(t, log), err
+	}
+
+	t.Run("pi round maps ~/.pi read-write before the terminator", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		home := piTestHome(t)
+		stubPiNode(t)
+		calls, err := runRound(t, "pi")
+		if err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		args := calls[0].Args
+		i := slices.Index(args, "--rw-map")
+		if i == -1 || i+1 >= len(args) {
+			t.Fatalf("args %v carry no --rw-map for pi's state dir", args)
+		}
+		dir := filepath.Join(home, ".pi")
+		want := dir + ":" + dir
+		if args[i+1] != want {
+			t.Errorf("--rw-map spec = %q, want %q (read-write at the host path pi resolves it from)", args[i+1], want)
+		}
+		if term := slices.Index(args, "--"); term == -1 || term < i {
+			t.Errorf("--rw-map at %d is not before the -- terminator in %v", i, args)
+		}
+	})
+
+	t.Run("claude round stays unmounted", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		piTestHome(t)
+		calls, err := runRound(t, "claude")
+		if err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if slices.Contains(calls[0].Args, "--rw-map") {
+			t.Errorf("claude args %v carry a --rw-map, want the agent-state preset bridging alone", calls[0].Args)
+		}
+	})
+
+	t.Run("missing ~/.pi fails the round before launch on the integration face", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		fakeHome(t)
+		calls, err := runRound(t, "pi")
+		if err == nil || !errors.Is(err, ErrAgentIntegration) {
+			t.Fatalf("RunJailedAgentActivity err = %v, want the integration face", err)
+		}
+		if len(calls) != 0 {
+			t.Errorf("ai-jail called %d times, want the round failed before launch (%v)", len(calls), calls)
+		}
+	})
+}
+
 // TestAgentResumeFlag pins the resume-capability table: claude, pi,
 // opencode, codex, and hands take an id-addressable resume (codex and
 // hands via a subcommand, so their flag is empty — agentResumeArgs
@@ -1435,7 +1983,7 @@ func TestAgentResumeArgs(t *testing.T) {
 		{"pi", "pi", "sess-2", []string{"-p"},
 			[]string{"--session", "sess-2", "-p"}},
 		{"opencode", "opencode", "oc-3", nil,
-			[]string{"run", "-s", "oc-3", "--auto", "--standalone"}},
+			[]string{"run", "-s", "oc-3", "--auto"}},
 		{"codex", "codex", "cx-4", nil,
 			[]string{"exec", "resume", "cx-4", "-", "--dangerously-bypass-approvals-and-sandbox"}},
 		{"hands", "hands", "h-5", nil,
@@ -1673,6 +2221,15 @@ func TestJailEgressHosts(t *testing.T) {
 			{"private ip gets the private-host grant", "claude", []string{"ANTHROPIC_BASE_URL=http://192.168.1.10:8000", "ANTHROPIC_API_KEY=sk"}, nil, []string{"192.168.1.10"}, nil},
 			{"cgnat address gets the private-host grant", "claude", []string{"ANTHROPIC_BASE_URL=http://100.64.1.1:8000", "ANTHROPIC_API_KEY=sk"}, nil, []string{"100.64.1.1"}, nil},
 			{"relay and gateway ports collapse", "claude", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:7778/a", "OPENAI_BASE_URL=http://localhost:7778/b", "ANTHROPIC_API_KEY=sk", "OPENAI_API_KEY=sk"}, nil, nil, []int{7778}},
+			// pi/opencode staging resolve the staged base URL through the
+			// slim tool relay AFTER this derivation's env lookups, so the
+			// staged dial targets a listener no env base URL names — the
+			// relay's own staged URL must forward its port beside whatever
+			// the env carries (the capture relay on a different loopback
+			// port here).
+			{"slim tool relay url forwards its port beside the env base url", "opencode", []string{"OPENAI_BASE_URL=http://127.0.0.1:7778/relay/daedalus/openai/api/v1", "OPENAI_API_KEY=sk", config.ToolRelayURLEnv + "=http://127.0.0.1:39429/relay/daedalus/openai/api/v1"}, nil, nil, []int{7778, 39429}},
+			{"slim tool relay url alone forwards its port", "pi", []string{"OPENAI_BASE_URL=https://selfhost.example/v1", "OPENAI_API_KEY=sk", config.ToolRelayURLEnv + "=http://127.0.0.1:39429/relay/pi/openai/v1"}, []string{"selfhost.example"}, nil, []int{39429}},
+			{"malformed slim tool relay url skips silently", "claude", []string{"ANTHROPIC_API_KEY=sk", config.ToolRelayURLEnv + "=not-a-url"}, []string{"api.anthropic.com"}, nil, nil},
 		}
 		for _, tc := range cases {
 			gotHosts, gotPrivate, gotPorts, err := jailEgressHosts(tc.env, tc.agent, "")
@@ -2184,7 +2741,8 @@ func TestRunJailedAgentActivityWindowPreflightRefusesBeforeLaunch(t *testing.T) 
 		{"window with room launches", "131072", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			fakeHome(t)
+			piTestHome(t)
+			stubPiNode(t)
 			log := newStubLog(t)
 			stubBin(t, "ai-jail", `printf '%s\n' '{"type":"session","id":"sess-ok"}' '{"type":"message_end","message":{"content":[{"type":"text","text":"done"}]}}'
 exit 0`)
@@ -2246,6 +2804,8 @@ func TestPiRoundKillsIdenticalToolLoop(t *testing.T) {
 	if !signalsPermitted() {
 		t.Skip("environment forbids signals; the watcher's group kill cannot fire here")
 	}
+	piTestHome(t)
+	stubPiNode(t)
 	newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"session","id":"sess-loop"}'
 i=0
@@ -2303,6 +2863,8 @@ exit 0`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			piTestHome(t)
+			stubPiNode(t)
 			newStubLog(t)
 			stubBin(t, "ai-jail", c.body)
 			res, err := runJailedRound(context.Background(), jailedPiRoundEnv(), "", "pi", t.TempDir(), "round prompt")
@@ -2413,4 +2975,856 @@ func TestMatchesAnyDigitBoundary(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fakeCellarInstall lays out a Homebrew-shaped ai-memory install under a
+// fresh temp dir and prepends the launcher's bin dir to PATH, the way
+// LookPath finds the real install on the host the option targets:
+// <prefix>/bin/ai-memory (symlink) -> <prefix>/Cellar/ai-memory/<version>/bin/ai-memory.
+// Layout "cellar" is that supported shape; "flat" parks the resolved
+// launcher outside any /Cellar/ component; "cellar-colon" is the supported
+// shape under a prefix whose path carries a colon (the mount-spec guard
+// must catch it at the consumer). It returns the bin dir LookPath
+// hits and the brew prefix the Cellar layout resolves under — the values
+// the ai-memory mounts compose from.
+func fakeCellarInstall(t *testing.T, layout string) (binDir, prefix string) {
+	t.Helper()
+	root := t.TempDir()
+	binDir = filepath.Join(root, "homebrew", "bin")
+	prefix = filepath.Join(root, "homebrew")
+	var real string
+	switch layout {
+	case "cellar":
+		real = filepath.Join(prefix, "Cellar", "ai-memory", "1.2.3", "bin", "ai-memory")
+	case "cellar-colon":
+		// The supported shape under a prefix whose path carries a colon.
+		// A colon splits a PATH entry on Unix, so the bin dir LookPath
+		// hits is a clean-named dir whose launcher symlink resolves into
+		// the colon prefix — the guard must fire after resolution, not
+		// die at LookPath.
+		prefix = filepath.Join(root, "home:brew")
+		binDir = filepath.Join(root, "brewbin")
+		real = filepath.Join(prefix, "Cellar", "ai-memory", "1.2.3", "bin", "ai-memory")
+	case "flat":
+		real = filepath.Join(root, "opt", "ai-memory", "current", "ai-memory")
+	default:
+		t.Fatalf("fake cellar install: unknown layout %q", layout)
+	}
+	if err := os.MkdirAll(filepath.Dir(real), 0o755); err != nil {
+		t.Fatalf("fake ai-memory install: %v", err)
+	}
+	if err := os.WriteFile(real, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("fake ai-memory install: %v", err)
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("fake ai-memory install: %v", err)
+	}
+	if err := os.Symlink(real, filepath.Join(binDir, "ai-memory")); err != nil {
+		t.Fatalf("fake ai-memory install: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return binDir, prefix
+}
+
+// TestCodexMCPPorts pins the config-derived MCP forwarding derivation: the
+// mounted codex config's [mcp_servers.<name>] url entries yield a port
+// only when they name a bridgeable host loopback listener — 127.0.0.1 or
+// localhost, an explicit port or the scheme default — while other loopback
+// addresses (no --forward-port can bridge them), remote hosts, portless
+// non-http schemes, and stdio servers (a command, no url) yield nothing;
+// repeated ports dedupe; a config naming no MCP server — a fresh host's
+// absent config.toml included — yields no ports and no error; and an
+// unreadable config fails with the path named rather than launch a round
+// whose servers would die silently.
+func TestCodexMCPPorts(t *testing.T) {
+	t.Run("derivation table", func(t *testing.T) {
+		for _, c := range []struct {
+			name      string
+			config    string
+			wantPorts []int
+		}{
+			{
+				"loopback explicit port",
+				"[mcp_servers.ai-memory]\nurl = \"http://127.0.0.1:45921/mcp\"\n",
+				[]int{45921},
+			},
+			{
+				"localhost spelling",
+				"[mcp_servers.gateway]\nurl = 'http://localhost:45922/sse'\n",
+				[]int{45922},
+			},
+			{
+				"portless http and https derive the scheme defaults",
+				"[mcp_servers.a]\nurl = \"http://127.0.0.1/v1\"\n[mcp_servers.b]\nurl = \"https://localhost/mcp\"\n",
+				[]int{80, 443},
+			},
+			{
+				"remote host never forwards",
+				"[mcp_servers.remote]\nurl = \"https://selfhost.example:9999/mcp\"\n",
+				nil,
+			},
+			{
+				"unbridgeable loopback address never forwards",
+				"[mcp_servers.odd]\nurl = \"http://127.0.0.2:7777/mcp\"\n",
+				nil,
+			},
+			{
+				"stdio server (a command, no url) yields nothing",
+				"[mcp_servers.local]\ncommand = \"/opt/tools/serve\"\nargs = [\"--port\", \"8080\"]\n",
+				nil,
+			},
+			{
+				"url outside an mcp_servers table is not an MCP server",
+				"[profile.default]\nmodel = \"glm\"\nurl = \"http://127.0.0.1:45921/v1\"\n",
+				nil,
+			},
+			{
+				"a table after the servers closes the listening window",
+				"[mcp_servers.a]\nurl = \"http://127.0.0.1:45921/mcp\"\n[profile.default]\nurl = \"http://127.0.0.1:45999/v1\"\n",
+				[]int{45921},
+			},
+			{
+				"comments and blank lines are skipped",
+				"# the memory integration\n\n[mcp_servers.ai-memory]\n# unreachable from the sandbox without the forward\nurl = \"http://127.0.0.1:45921/mcp\"\n",
+				[]int{45921},
+			},
+			{
+				"a trailing comment after the closing quote is cut, a # inside the value stays",
+				"[mcp_servers.a]\nurl = \"http://127.0.0.1:45921/mcp\" # the memory integration\n[mcp_servers.b]\nurl = \"http://127.0.0.1:45923/mcp#frag\"\n",
+				[]int{45921, 45923},
+			},
+			{
+				"two servers on one port dedupe to one forward",
+				"[mcp_servers.a]\nurl = \"http://127.0.0.1:45921/a\"\n[mcp_servers.b]\nurl = \"http://localhost:45921/b\"\n",
+				[]int{45921},
+			},
+			{
+				"two servers on distinct ports keep both, in file order",
+				"[mcp_servers.a]\nurl = \"http://127.0.0.1:45921/a\"\n[mcp_servers.b]\nurl = \"http://127.0.0.1:45922/b\"\n",
+				[]int{45921, 45922},
+			},
+			{
+				"unparseable url skips silently",
+				"[mcp_servers.a]\nurl = \"://not a url\"\n",
+				nil,
+			},
+			{
+				"an invalid explicit port is a parse failure: the url skips silently",
+				"[mcp_servers.a]\nurl = \"http://127.0.0.1:notaport/mcp\"\n",
+				nil,
+			},
+			{
+				"portless unknown scheme yields nothing",
+				"[mcp_servers.a]\nurl = \"ssh://127.0.0.1\"\n",
+				nil,
+			},
+			{
+				"an empty config yields no ports",
+				"# codex config with no servers\nmodel = \"glm\"\n",
+				nil,
+			},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				dir := t.TempDir()
+				t.Setenv("CODEX_HOME", dir)
+				if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(c.config), 0o644); err != nil {
+					t.Fatalf("write config.toml: %v", err)
+				}
+				ports, err := codexMCPPorts()
+				if err != nil {
+					t.Fatalf("codexMCPPorts: %v", err)
+				}
+				if !slices.Equal(ports, c.wantPorts) {
+					t.Errorf("codexMCPPorts() = %v, want %v", ports, c.wantPorts)
+				}
+			})
+		}
+	})
+
+	t.Run("absent config yields no ports and no error", func(t *testing.T) {
+		t.Setenv("CODEX_HOME", t.TempDir())
+		ports, err := codexMCPPorts()
+		if err != nil {
+			t.Fatalf("codexMCPPorts: %v", err)
+		}
+		if len(ports) != 0 {
+			t.Errorf("codexMCPPorts() = %v, want none on a fresh host", ports)
+		}
+	})
+
+	t.Run("unreadable config fails with the path named", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("CODEX_HOME", dir)
+		// A directory named config.toml is unreadable as a file — the
+		// round must fail before launch, never run without its forwards.
+		if err := os.MkdirAll(filepath.Join(dir, "config.toml"), 0o755); err != nil {
+			t.Fatalf("mkdir config.toml: %v", err)
+		}
+		_, err := codexMCPPorts()
+		if err == nil || !strings.Contains(err.Error(), "read codex config") || !strings.Contains(err.Error(), "config.toml") {
+			t.Errorf("codexMCPPorts() err = %v, want the read failure naming the config path", err)
+		}
+	})
+}
+
+// TestCodexMCPPortsFromEnv pins the jailed-round builder's env-carried
+// half of the MCP-forward policy: unset and empty mean the worker derived
+// no ports — no forwards and no error, the load-bearing absence the
+// symmetric unset and the daemon-spawn scrub keep true — while any
+// malformed or non-positive part fails with the var named. The only
+// legitimate writer is the worker's own export, so garbage names a bug or
+// tampering and must fail the round rather than degrade into a silently
+// forward-less one; a bad part fails the whole set past a valid port for
+// the same reason. The happy path is pinned end to end through
+// stageCodexMCPPortsEnv by TestCodexRoundForwardsConfiguredMCPPorts.
+func TestCodexMCPPortsFromEnv(t *testing.T) {
+	t.Run("unset and empty mean no ports and no error", func(t *testing.T) {
+		old, had := os.LookupEnv(config.CodexMCPPortsEnv)
+		t.Cleanup(func() {
+			if had {
+				os.Setenv(config.CodexMCPPortsEnv, old)
+			} else {
+				os.Unsetenv(config.CodexMCPPortsEnv)
+			}
+		})
+		os.Unsetenv(config.CodexMCPPortsEnv)
+		ports, err := codexMCPPortsFromEnv()
+		if err != nil || len(ports) != 0 {
+			t.Errorf("codexMCPPortsFromEnv() with the var unset = (%v, %v), want no ports and no error", ports, err)
+		}
+		t.Setenv(config.CodexMCPPortsEnv, "")
+		ports, err = codexMCPPortsFromEnv()
+		if err != nil || len(ports) != 0 {
+			t.Errorf("codexMCPPortsFromEnv() with the var empty = (%v, %v), want no ports and no error", ports, err)
+		}
+	})
+
+	t.Run("a malformed or non-positive part fails with the var named", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			env  string
+		}{
+			{"garbage", "garbage"},
+			{"a bad part fails the whole set past a valid port", "45921,x"},
+			{"zero is not a port", "0"},
+			{"negative is not a port", "-5"},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				t.Setenv(config.CodexMCPPortsEnv, c.env)
+				ports, err := codexMCPPortsFromEnv()
+				if err == nil || !strings.Contains(err.Error(), config.CodexMCPPortsEnv) {
+					t.Errorf("codexMCPPortsFromEnv(%s=%q) = (%v, %v), want a failure naming %s", config.CodexMCPPortsEnv, c.env, ports, err, config.CodexMCPPortsEnv)
+				}
+			})
+		}
+	})
+}
+
+// forwardPortArgs collects the values of every --forward-port pair in an
+// ai-jail argv, in order — the shape the MCP-forward and dedupe pins
+// assert on.
+func forwardPortArgs(args []string) []string {
+	var ports []string
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--forward-port" {
+			ports = append(ports, args[i+1])
+		}
+	}
+	return ports
+}
+
+// stageCodexMCPPortsEnv derives the staged CODEX_HOME config's MCP ports
+// through the exported resolution and exports them the way runWorker does
+// at worker start (comma-joined on the env var) — the only channel the
+// jailed-round builder reads: the derivation is worker-side by design
+// (the mounted config.toml is round-writable), so a round-level test
+// without the export leaves the config-derived half of the forwarding
+// policy dead.
+func stageCodexMCPPortsEnv(t *testing.T) {
+	t.Helper()
+	ports, err := CodexMCPPorts()
+	if err != nil {
+		t.Fatalf("CodexMCPPorts: %v", err)
+	}
+	parts := make([]string, len(ports))
+	for i, p := range ports {
+		parts[i] = strconv.Itoa(p)
+	}
+	t.Setenv(config.CodexMCPPortsEnv, strings.Join(parts, ","))
+}
+
+// TestCodexRoundForwardsConfiguredMCPPorts pins the jailed codex round's
+// MCP policy end to end: the loopback ports the mounted config.toml
+// declares are the only MCP forwards the argv carries — derived, never a
+// hardcoded or ambient port — a port a staged provider URL already
+// forwards is not granted twice, and a config naming no server adds no
+// forward while the ~/.codex state mount itself stays present (auth and
+// rollout tracking ride it regardless).
+func TestCodexRoundForwardsConfiguredMCPPorts(t *testing.T) {
+	t.Run("config-declared loopback ports ride the argv", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		home := t.TempDir()
+		t.Setenv("CODEX_HOME", home)
+		cfg := "# the host's memory integration\n\n[mcp_servers.ai-memory]\nurl = \"http://127.0.0.1:45921/mcp\"\n\n[mcp_servers.gateway]\nurl = \"http://localhost:45922/sse\"\n\n[profile.default]\nmodel = \"glm\"\nurl = \"https://not-a-listener.example\"\n"
+		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0o644); err != nil {
+			t.Fatalf("write config.toml: %v", err)
+		}
+		stageCodexMCPPortsEnv(t)
+		t.Setenv("DAEDALUS_AGENT", "codex")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if got := forwardPortArgs(calls[0].Args); !slices.Equal(got, []string{"45921", "45922"}) {
+			t.Errorf("forward ports = %v, want exactly the two config-derived ones", got)
+		}
+		if !argvCarriesPair(calls[0].Args, "--rw-map", home+":"+home) {
+			t.Errorf("argv %v must keep the codex state mount", calls[0].Args)
+		}
+	})
+
+	t.Run("a staged provider port is not forwarded twice", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		codexTestEnv(t)
+		dir, err := codexStateDir()
+		if err != nil {
+			t.Fatalf("codexStateDir: %v", err)
+		}
+		cfg := "[mcp_servers.ai-memory]\nurl = \"http://127.0.0.1:45923/mcp\"\n[mcp_servers.other]\nurl = \"http://127.0.0.1:45924/mcp\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0o644); err != nil {
+			t.Fatalf("write config.toml: %v", err)
+		}
+		stageCodexMCPPortsEnv(t)
+		t.Setenv("DAEDALUS_AGENT", "codex")
+		t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:45923/v1")
+		t.Setenv("OPENAI_API_KEY", "sk-local")
+		t.Setenv("OPENAI_MODEL", "glm-selfhost")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		// 45923 is already forwarded by the staged provider URL's grant;
+		// the config-declared server on the same listener must not mint a
+		// second one. 45924 rides only because the config declares it.
+		if got := forwardPortArgs(calls[0].Args); !slices.Equal(got, []string{"45923", "45924"}) {
+			t.Errorf("forward ports = %v, want 45923 once (staged) plus 45924 (config-declared)", got)
+		}
+	})
+
+	t.Run("no declaration adds no forward, state mount stays", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		// Off-shape hygiene: a stale worker export on the host would mint
+		// forwards the un-declaring config never named, and an armed
+		// ai-memory export would break the exact argv — empty means off.
+		t.Setenv(config.CodexMCPPortsEnv, "")
+		t.Setenv(config.AIMemoryStateEnv, "")
+		cxMount := codexTestEnv(t)
+		t.Setenv("DAEDALUS_AGENT", "codex")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if got := forwardPortArgs(calls[0].Args); len(got) != 0 {
+			t.Errorf("forward ports = %v, want none — a config naming no MCP server grants nothing", got)
+		}
+		assertArgs(t, calls[0].Args, slices.Concat(
+			[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
+			roundEnvRiders(calls[0].Env),
+			[]string{"--mask",
+				".claude/settings.json",
+				"--mask",
+				".claude/settings.local.json",
+				"--mask",
+				homeClaudeMask(t)},
+			cxMount,
+			[]string{"--", "codex", "exec", "--dangerously-bypass-approvals-and-sandbox"},
+		), "ai-jail")
+	})
+}
+
+// TestAIMemoryJailMounts pins the jailed ai-memory option's mount
+// resolution: the installed command resolves through LookPath and its
+// symlinks, a Homebrew Cellar install is recognized by its /Cellar/ marker
+// and maps the whole brew prefix read-only at its host path (the launcher
+// is a symlink into Cellar, and the Cellar tool may need the prefix's own
+// interpreters), the state dir maps read-write at its host path and is
+// created before spawn (the mount needs a real target), and every other
+// layout — and a colon in either path — fails with the offending path
+// named rather than launch a round known to be missing the command.
+func TestAIMemoryJailMounts(t *testing.T) {
+	t.Run("cellar install maps the prefix and the state dir", func(t *testing.T) {
+		_, prefix := fakeCellarInstall(t, "cellar")
+		stateDir := filepath.Join(t.TempDir(), "ai-memory-store")
+		args, err := aiMemoryJailMounts(stateDir)
+		if err != nil {
+			t.Fatalf("aiMemoryJailMounts: %v", err)
+		}
+		want := []string{"--map", prefix + ":" + prefix, "--rw-map", stateDir + ":" + stateDir}
+		if !slices.Equal(args, want) {
+			t.Errorf("aiMemoryJailMounts() = %v, want %v", args, want)
+		}
+		if info, err := os.Stat(stateDir); err != nil || !info.IsDir() {
+			t.Errorf("ai-memory state dir stat err = %v, want the dir created before spawn", err)
+		}
+	})
+
+	t.Run("non-cellar layout rejected", func(t *testing.T) {
+		fakeCellarInstall(t, "flat")
+		if _, err := aiMemoryJailMounts(filepath.Join(t.TempDir(), "store")); err == nil ||
+			!strings.Contains(err.Error(), "does not match") || !strings.Contains(err.Error(), "Cellar") {
+			t.Errorf("aiMemoryJailMounts() err = %v, want a layout rejection naming the supported shape", err)
+		}
+	})
+
+	t.Run("missing command rejected", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		if _, err := aiMemoryJailMounts(filepath.Join(t.TempDir(), "store")); err == nil ||
+			!strings.Contains(err.Error(), "resolve ai-memory on PATH") {
+			t.Errorf("aiMemoryJailMounts() err = %v, want a PATH resolution failure", err)
+		}
+	})
+
+	t.Run("colon in the state dir rejected", func(t *testing.T) {
+		fakeCellarInstall(t, "cellar")
+		stateDir := filepath.Join(t.TempDir(), "weird:store")
+		if _, err := aiMemoryJailMounts(stateDir); err == nil || !strings.Contains(err.Error(), "must not contain") {
+			t.Errorf("aiMemoryJailMounts() err = %v, want the colon-guard rejection (the config load rejects it too; this is the consumer's defense in depth)", err)
+		}
+	})
+
+	t.Run("colon in the brew prefix rejected", func(t *testing.T) {
+		fakeCellarInstall(t, "cellar-colon")
+		if _, err := aiMemoryJailMounts(filepath.Join(t.TempDir(), "store")); err == nil ||
+			!strings.Contains(err.Error(), "ai-memory prefix") || !strings.Contains(err.Error(), "must not contain") {
+			t.Errorf("aiMemoryJailMounts() err = %v, want the prefix's colon-guard rejection (the --map spec composes from it)", err)
+		}
+	})
+}
+
+// TestRunJailedAIMemoryOption pins the option's arming at the round level:
+// an armed round (DAEDALUS_AI_MEMORY_STATE exported, the worker's
+// config-driven channel) mounts the command and its store for any agent —
+// memory is a capability of the shared launcher, not an agent branch — a
+// round whose option is armed but whose command cannot resolve fails
+// before launch (an armed option never degrades into a silently
+// memory-less round), and an unarmed round's argv carries no program map
+// at all (the absence is load-bearing; every pre-existing exact-argv pin
+// runs with the var scrubbed and pins the off shape byte for byte). No
+// test here or elsewhere invokes ai-memory: the stubs stand in for the
+// jail and the agent, and the command is never executed.
+func TestRunJailedAIMemoryOption(t *testing.T) {
+	t.Run("armed round mounts the command for claude and codex", func(t *testing.T) {
+		for _, agent := range []string{"claude", "codex"} {
+			t.Run(agent, func(t *testing.T) {
+				scrubBugFilingEnv(t)
+				if agent == "codex" {
+					codexTestEnv(t)
+				}
+				_, prefix := fakeCellarInstall(t, "cellar")
+				stateDir := filepath.Join(t.TempDir(), "ai-memory-store")
+				t.Setenv(config.AIMemoryStateEnv, stateDir)
+				t.Setenv("DAEDALUS_AGENT", agent)
+				log := newStubLog(t)
+				stubBin(t, "ai-jail", "exit 0")
+
+				if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+					WorktreePath: t.TempDir(),
+					Prompt:       "fix the bug",
+				}); err != nil {
+					t.Fatalf("RunJailedAgentActivity: %v", err)
+				}
+
+				calls := readCalls(t, log)
+				if len(calls) != 1 {
+					t.Fatalf("ai-jail called %d times, want 1", len(calls))
+				}
+				if !argvCarriesPair(calls[0].Args, "--map", prefix+":"+prefix) {
+					t.Errorf("%s argv %v must map the brew prefix read-only", agent, calls[0].Args)
+				}
+				if !argvCarriesPair(calls[0].Args, "--rw-map", stateDir+":"+stateDir) {
+					t.Errorf("%s argv %v must map the state dir read-write", agent, calls[0].Args)
+				}
+				if len(forwardPortArgs(calls[0].Args)) != 0 {
+					t.Errorf("%s argv %v forwards ports; the armed option rides the command interface only — never a port for ai-memory", agent, calls[0].Args)
+				}
+			})
+		}
+	})
+
+	t.Run("armed but unresolvable fails before launch", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv(config.AIMemoryStateEnv, filepath.Join(t.TempDir(), "ai-memory-store"))
+		t.Setenv("DAEDALUS_AGENT", "claude")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+		})
+		if err == nil || !strings.Contains(err.Error(), "resolve ai-memory on PATH") {
+			t.Fatalf("RunJailedAgentActivity error = %v, want the armed option's resolution failure", err)
+		}
+		if _, statErr := os.Stat(log); !os.IsNotExist(statErr) {
+			calls := readCalls(t, log)
+			t.Errorf("ai-jail called %d times, want the round failed before launch (%v)", len(calls), calls)
+		}
+	})
+
+	t.Run("unarmed round maps no program", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		// Off-shape hygiene, same as the exact-argv MCP pin: empty means
+		// off for both worker exports.
+		t.Setenv(config.CodexMCPPortsEnv, "")
+		t.Setenv(config.AIMemoryStateEnv, "")
+		t.Setenv("DAEDALUS_AGENT", "claude")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if slices.Contains(calls[0].Args, "--map") {
+			t.Errorf("unarmed argv %v carries a program map; off must stay byte-identical to the historical shape", calls[0].Args)
+		}
+	})
+}
+
+// TestFinalOutputLine pins the exit-0 classifier's line selection: the
+// last NON-EMPTY line of the captured output, trimmed — blank and
+// whitespace-only trailing lines never mask the real final line, and a
+// stream of nothing answers empty.
+func TestFinalOutputLine(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		out  string
+		want string
+	}{
+		{"single line with its newline", "work done\n", "work done"},
+		{"single line without its newline", "work done", "work done"},
+		{"the last of several lines", "noise\nrmcp: transport died\nwork finished\n", "work finished"},
+		{"trailing blank lines never mask the final line", "work finished\n\n\n", "work finished"},
+		{"whitespace-only trailing line skipped", "work finished\n   \n", "work finished"},
+		{"the final line is trimmed", "earlier\n\tlast words  \n", "last words"},
+		{"carriage returns trim with the whitespace", "work done\r\n", "work done"},
+		{"empty output", "", ""},
+		{"newlines only", "\n\n", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := finalOutputLine(c.out); got != c.want {
+				t.Errorf("finalOutputLine(%q) = %q, want %q", c.out, got, c.want)
+			}
+		})
+	}
+}
+
+// TestFailureTail pins the rendered-failure trimming: output under the cap
+// rides verbatim; output over the cap answers the last maxFailureTailBytes
+// bytes advanced to the first newline so the first kept line is whole — the
+// multi-KB ai-jail access-report banner is head noise and never masks the
+// exit-time error line at the tail.
+func TestFailureTail(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		out  string
+		want string
+	}{
+		{"short output rides verbatim", "tiny", "tiny"},
+		{"empty output", "", ""},
+		{"exactly at the cap is unchanged", strings.Repeat("a", maxFailureTailBytes), strings.Repeat("a", maxFailureTailBytes)},
+		{"over the cap cut mid-line keeps the whole first kept line", strings.Repeat("z", maxFailureTailBytes) + "alpha\nbeta\n", "beta\n"},
+		{"over the cap with no newline returns the whole tail", strings.Repeat("w", maxFailureTailBytes+5), strings.Repeat("w", maxFailureTailBytes)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := failureTail(c.out); got != c.want {
+				t.Errorf("failureTail(%q) = %q, want %q", c.out, got, c.want)
+			}
+		})
+	}
+}
+
+// TestCodexRoundIntegrationClassification pins the local-integration face
+// of the plain-text classification: a round that ENDS on its MCP transport
+// death is ErrAgentIntegration — its own sentinel, no ErrAPIExhausted
+// membership, so no failover, no dry-hold, no quota heartbeat — with the
+// captured output carried verbatim and the integration kind on the typed
+// face; mid-stream integration noise beside completed work stays a healthy
+// round (the recorded 2026-11-15 shape: codex reported the transport
+// failure and finished anyway); a genuine provider error still ending on
+// its marker stays ErrAPIExhausted byte-identically; and on the failed
+// (nonzero-exit) path the integration markers outrank the exhaustion text
+// scan only when they own the final line — mid-output integration noise
+// beside a provider death stays exhaustion, the recorded provider shape.
+func TestCodexRoundIntegrationClassification(t *testing.T) {
+	stage := func(t *testing.T, body string) (jailResult, error) {
+		t.Helper()
+		scrubBugFilingEnv(t)
+		codexTestEnv(t)
+		t.Setenv("DAEDALUS_AGENT", "codex")
+		newStubLog(t)
+		stubBin(t, "ai-jail", body)
+		return runJailed(context.Background(), "codex", t.TempDir(), "do things")
+	}
+
+	t.Run("clean exit ending on the transport death is the integration face", func(t *testing.T) {
+		res, err := stage(t, "printf 'worked on the task\nrmcp: http request failed for http://127.0.0.1:45921/mcp\nTransport channel closed\n'; exit 0")
+		if err == nil {
+			t.Fatal("runJailed = nil error, want the integration face")
+		}
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("error = %v, want ErrAgentIntegration on the chain", err)
+		}
+		if errors.Is(err, ErrAPIExhausted) {
+			t.Errorf("error = %v must carry no ErrAPIExhausted membership — an MCP transport death joins no provider remediation family", err)
+		}
+		if kind, ok := apiErrorKind(err); !ok || kind != APIIntegrationSetup {
+			t.Errorf("apiErrorKind = (%d, %v), want (APIIntegrationSetup, true)", kind, ok)
+		}
+		for _, want := range []string{
+			"not a provider error",
+			"codex round lost a local integration",
+			"http request failed",
+			"Transport channel closed",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q should contain %q — the captured diagnostic rides the face", err, want)
+			}
+		}
+		if !strings.Contains(res.Stdout, "worked on the task") {
+			t.Errorf("result stdout = %q, want the round's output returned beside the error", res.Stdout)
+		}
+	})
+
+	t.Run("mid-stream integration noise beside completed work stays healthy", func(t *testing.T) {
+		res, err := stage(t, "printf 'rmcp: transport channel closed against http://127.0.0.1:45921/mcp\nThe task is complete.\n'; exit 0")
+		if err != nil {
+			t.Fatalf("runJailed error = %v, want the recorded healthy shape (the round reported the failure and finished)", err)
+		}
+		if !strings.Contains(res.Stdout, "The task is complete.") {
+			t.Errorf("result stdout = %q, want the full output preserved", res.Stdout)
+		}
+	})
+
+	t.Run("a provider marker quoted mid-output never mints exhaustion", func(t *testing.T) {
+		// The forge in miniature: an agent-authored diff or review prose
+		// quoting a litellm line is output the round carried, not a face it
+		// ended on — the whole-output match would have classified exactly
+		// this as a dead provider.
+		res, err := stage(t, "printf 'the fix removes the retry loop\n- litellm.ratelimiterror: 429 handling\n+ a single backoff helper\nDone.\n'; exit 0")
+		if err != nil {
+			t.Fatalf("runJailed error = %v, want a healthy round — a quoted marker line is not a failure face", err)
+		}
+		if !strings.Contains(res.Stdout, "Done.") {
+			t.Errorf("result stdout = %q, want the full output preserved", res.Stdout)
+		}
+	})
+
+	t.Run("a provider error ending on its marker stays exhaustion", func(t *testing.T) {
+		_, err := stage(t, "printf 'half the work done\nlitellm.ratelimiterror: 429\n'; exit 0")
+		if !errors.Is(err, ErrAPIExhausted) {
+			t.Fatalf("error = %v, want ErrAPIExhausted — the narrowing must not soften a genuine provider failure", err)
+		}
+		if errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("error = %v must carry no ErrAgentIntegration membership", err)
+		}
+		if !strings.Contains(err.Error(), "codex round reported an api error and exited clean") {
+			t.Errorf("error = %q, want the historical clean-exit classification", err)
+		}
+	})
+
+	t.Run("integration outranks exhaustion on the same final line", func(t *testing.T) {
+		_, err := stage(t, "printf 'litellm.ratelimiterror: 429 mid-round\nrmcp transport died: litellm.internalservererror\n'; exit 0")
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Fatalf("error = %v, want the integration face — a final line in both marker sets is the integration's", err)
+		}
+		if errors.Is(err, ErrAPIExhausted) {
+			t.Errorf("error = %v must carry no ErrAPIExhausted membership", err)
+		}
+	})
+
+	t.Run("failed round ending on the transport death is the integration face", func(t *testing.T) {
+		_, err := stage(t, "printf 'rmcp: http request failed\nTransport channel closed\n'; exit 3")
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Fatalf("error = %v, want ErrAgentIntegration — the failed path holds the same final-line rule", err)
+		}
+		if errors.Is(err, ErrAPIExhausted) {
+			t.Errorf("error = %v must carry no ErrAPIExhausted membership", err)
+		}
+	})
+
+	t.Run("mid-output integration noise beside a provider death stays exhaustion", func(t *testing.T) {
+		_, err := stage(t, "printf 'rmcp: transport channel closed mid-round\n' >&2; printf 'litellm.ratelimiterror: 429\n' >&2; exit 7")
+		if !errors.Is(err, ErrAPIExhausted) {
+			t.Fatalf("error = %v, want ErrAPIExhausted — a provider death owns its round even with integration noise earlier in the stream", err)
+		}
+		if errors.Is(err, ErrAgentIntegration) {
+			t.Errorf("error = %v must carry no ErrAgentIntegration membership — the final line names the provider, not the integration", err)
+		}
+	})
+
+	t.Run("captured integration diagnostics render redacted", func(t *testing.T) {
+		_, err := stage(t, "printf 'env dump: ANTHROPIC_API_KEY=sk-longfixturedeadbeef42\nworked on the task\nrmcp: http request failed\nTransport channel closed\n'; exit 0")
+		if !errors.Is(err, ErrAgentIntegration) {
+			t.Fatalf("error = %v, want ErrAgentIntegration", err)
+		}
+		if strings.Contains(err.Error(), "sk-longfixturedeadbeef42") {
+			t.Errorf("rendered integration face carries a credential value: %q", err.Error())
+		}
+		for _, want := range []string{
+			"ANTHROPIC_API_KEY=***REDACTED***",
+			"Transport channel closed",
+			"worked on the task",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("rendered integration face %q should contain %q — credential masked, diagnostics preserved", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("a plain-text 401 rejection classifies nothing", func(t *testing.T) {
+		// The auth/config category is a structured-report verdict: the
+		// recorded 401 rode a claude result event. Plain output that merely
+		// quotes a rejection line has no structured report behind it, so
+		// like every unstructured text it mints no category — the round
+		// stays the ordinary bounded failure it was, its evidence carried
+		// verbatim (credentials masked). No exhaustion: a credential
+		// refusal is not a capacity state, and "401" is in no marker set.
+		_, err := stage(t, "printf 'Failed to authenticate. API Error: 401 Missing Authentication header\n'; exit 4")
+		if err == nil {
+			t.Fatal("runJailed = nil error, want the ordinary failure")
+		}
+		for _, family := range []error{ErrAPIExhausted, ErrAgentIntegration} {
+			if errors.Is(err, family) {
+				t.Errorf("error = %v must carry no %v membership — a quoted rejection line classifies nothing on the plain-text path", err, family)
+			}
+		}
+		if kind, ok := apiErrorKind(err); ok {
+			t.Errorf("apiErrorKind = (%d, true), want no kind — ambiguous text never mints a category", kind)
+		}
+		if !strings.Contains(err.Error(), "401 Missing Authentication header") {
+			t.Errorf("error %q should keep the evidence verbatim", err)
+		}
+	})
+}
+
+// TestPlainHTTPEgressWarns pins the Q1→B staging warn: a plain-http
+// provider base URL granted through the filtered proxy's allow-host
+// channel is the 405 wall's own staging shape — the CONNECT-only proxy
+// answers a plain-http dial to an allowed host 405 before any provider
+// code runs — so staging warns (never refuses; egress enforcement stays
+// single-sourced in ai-jail) naming the scheme, the host, and the
+// limitation. A loopback target stages as a --forward-port TCP bridge,
+// method-agnostic, and never warns; nor does an https URL, a host the
+// derivation never granted, or a URL value already warned (the
+// OPENAI_BASE_URL/OPENAI_API_BASE pair a stage keeps in lockstep warns
+// once).
+func TestPlainHTTPEgressWarns(t *testing.T) {
+	// The composed face — grants derived from the env exactly as the
+	// staging call site does (jailEgressHosts then plainHTTPEgressWarns).
+	t.Run("a plain-http url on a granted host warns once", func(t *testing.T) {
+		env := []string{"OPENAI_BASE_URL=http://maestro.example:8090/v1", "OPENAI_API_KEY=sk", "OPENAI_MODEL=qwen4"}
+		hosts, private, ports, err := jailEgressHosts(env, "codex", "")
+		if err != nil {
+			t.Fatalf("jailEgressHosts: %v", err)
+		}
+		if !slices.Equal(hosts, []string{"maestro.example"}) || len(private) != 0 || len(ports) != 0 {
+			t.Fatalf("jailEgressHosts = (%v, %v, %v), want the host grant the warn rides", hosts, private, ports)
+		}
+		warns := plainHTTPEgressWarns(env, hosts, private)
+		if len(warns) != 1 {
+			t.Fatalf("plainHTTPEgressWarns = %v, want exactly one line", warns)
+		}
+		for _, want := range []string{"OPENAI_BASE_URL", "http://maestro.example:8090/v1", "405", "CONNECT-only"} {
+			if !strings.Contains(warns[0], want) {
+				t.Errorf("warning %q lacks %q — the line must name the var, the URL, and the proxy's method wall", warns[0], want)
+			}
+		}
+	})
+
+	t.Run("a loopback target never warns", func(t *testing.T) {
+		env := []string{"OPENAI_BASE_URL=http://127.0.0.1:7778/v1", "OPENAI_API_KEY=sk"}
+		hosts, private, ports, err := jailEgressHosts(env, "codex", "")
+		if err != nil {
+			t.Fatalf("jailEgressHosts: %v", err)
+		}
+		if len(hosts) != 0 || len(private) != 0 || !slices.Equal(ports, []int{7778}) {
+			t.Fatalf("jailEgressHosts = (%v, %v, %v), want the forward-port channel alone", hosts, private, ports)
+		}
+		if warns := plainHTTPEgressWarns(env, hosts, private); len(warns) != 0 {
+			t.Errorf("plainHTTPEgressWarns = %v, want none — the TCP bridge is method-agnostic", warns)
+		}
+	})
+
+	t.Run("an anthropic url warns naming its var", func(t *testing.T) {
+		env := []string{"ANTHROPIC_BASE_URL=http://relay.example/v1", "ANTHROPIC_API_KEY=sk"}
+		hosts, private, _, err := jailEgressHosts(env, "claude", "")
+		if err != nil {
+			t.Fatalf("jailEgressHosts: %v", err)
+		}
+		warns := plainHTTPEgressWarns(env, hosts, private)
+		if len(warns) != 1 || !strings.Contains(warns[0], "ANTHROPIC_BASE_URL") || !strings.Contains(warns[0], "http://relay.example/v1") {
+			t.Errorf("plainHTTPEgressWarns = %v, want one line naming ANTHROPIC_BASE_URL and the URL", warns)
+		}
+	})
+
+	// The direct face — the warn's own gates, no derivation involved.
+	t.Run("the warn gates", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			env   []string
+			hosts []string
+			want  int
+		}{
+			{"an https url never warns", []string{"OPENAI_BASE_URL=https://selfhost.example/v1"}, []string{"selfhost.example"}, 0},
+			{"a host the derivation never granted stays silent", []string{"OPENAI_BASE_URL=http://other.example/v1"}, []string{"api.openai.com"}, 0},
+			{"no staged provider url warns nothing", []string{"OPENAI_API_KEY=sk"}, []string{"api.openai.com"}, 0},
+			{"the lockstep base/api-base pair warns once", []string{"OPENAI_BASE_URL=http://same.example/v1", "OPENAI_API_BASE=http://same.example/v1"}, []string{"same.example"}, 1},
+			{"distinct url values warn each", []string{"OPENAI_BASE_URL=http://one.example/v1", "OPENAI_API_BASE=http://two.example/v1"}, []string{"one.example", "two.example"}, 2},
+		}
+		for _, tc := range cases {
+			warns := plainHTTPEgressWarns(tc.env, tc.hosts, nil)
+			if len(warns) != tc.want {
+				t.Errorf("%s: plainHTTPEgressWarns = %v, want %d lines", tc.name, warns, tc.want)
+			}
+		}
+	})
 }
