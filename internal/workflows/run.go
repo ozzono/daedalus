@@ -1206,7 +1206,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// reviews are excluded: their rounds iterate on the plan text,
 			// which never touches the worktree, so an unchanged tree is
 			// their normal state.
-			if !opts.planReview {
+			if !opts.planReview && reviewerStampEnabled(r.ctx) {
 				r.lastEdit = workflow.Now(r.ctx)
 			}
 			// The previous round's digest is read before this round's

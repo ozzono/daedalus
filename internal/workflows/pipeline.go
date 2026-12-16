@@ -532,6 +532,23 @@ func suiteFreshnessEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, suiteFreshnessChangeID, workflow.DefaultVersion, 1) == 1
 }
 
+// reviewerStampChangeID gates the reviewer-completion lastEdit stamp
+// behind its own version marker, for the same replay reason as the
+// markers above: the stamp feeds suiteStale, so a stamp appearing in the
+// replay of a history recorded without it flips the recorded branch at
+// the terminal approval and park gates — a test-phase re-entry or forced
+// suite run where history holds the finalize — wedging the run with a
+// nondeterminism failure at the next worker upgrade. Its own marker, not
+// the terminal gate's (suiteFreshnessChangeID): gate-era histories
+// already carry that marker at 1, and stamping in their replays would
+// re-create the wedge this marker prevents. Pre-marker replays stamp
+// nothing, exactly as their history recorded them.
+const reviewerStampChangeID = "reviewer-completion-lastedit-stamp"
+
+func reviewerStampEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, reviewerStampChangeID, workflow.DefaultVersion, 1) == 1
+}
+
 func setRunStatus(ctx workflow.Context, s RunStatus) {
 	workflow.UpsertSearchAttributes(ctx, map[string]interface{}{DaedalusStatusAttr: string(s)})
 }
