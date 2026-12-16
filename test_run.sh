@@ -1,2 +1,0 @@
-#!/bin/bash
-go test -run "TestReviewerCompletionStampsSuiteGate|TestFeatureDevWorkflowReviewerGenerationArtifactRetries|TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers|TestFeatureDevWorkflowReviewerSlotWaitRetries|TestPlanReviewDoesNotStaleSuiteGate" ./internal/workflows/... -v 2>&1 | head -200
