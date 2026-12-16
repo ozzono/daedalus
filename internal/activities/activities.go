@@ -44,9 +44,10 @@ type AgentRunInput struct {
 	// prompt cache. Empty starts a fresh session; agents without an
 	// id-addressable session (aider) ignores it.
 	SessionID string
-	// Role scopes the recorded-session fallback to one of the run's four
-	// chained conversations (RoleDev, RoleTest, RoleDevReview,
-	// RoleTestReview): when SessionID is empty on a genuine retry
+	// Role scopes the recorded-session fallback to one of the run's
+	// chained conversations (RoleDev, RolePlanner, RoleTest,
+	// RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage): when
+	// SessionID is empty on a genuine retry
 	// (RetryAttempt) — the continuation of a round whose earlier attempt
 	// was killed at its ceiling — the round resumes the conversation the
 	// session watcher recorded for this role, if any. Empty role (one-shot
@@ -83,13 +84,24 @@ type AgentRunInput struct {
 	// the conversation the killed attempt recorded, continuing its progress
 	// instead of restarting from zero. A first attempt never sets it, so a
 	// fresh round can never inherit another phase's conversation — the
-	// same-run same-role leak where the slim parse round (RoleDev like the
-	// planner) opened on the planner's whole exploration. recordedSession's
+	// same-run same-role leak where the slim parse round (RoleDev like
+	// every coding round) opened on an earlier phase's recorded
+	// conversation. recordedSession's
 	// doc has always scoped the fallback to retries; this flag is the
 	// workflow-side license that makes the code match (the activity-level
 	// Attempt counter cannot: every agent-round schedule carries a
 	// single-attempt retry policy, so the counter never leaves 1).
 	RetryAttempt bool
+	// ExtraArgs are per-round argv flags appended behind the headless set
+	// of the resolved CLI when that CLI is hands (runJailedRoundFolders —
+	// the resolved agent is known there, DAEDALUS_AGENT included). Any
+	// other CLI drops them: the flags are hands's own (`--skip-tool-check`),
+	// and an unknown flag would fail the round at launch. Resumed rounds
+	// never carry them — the precomposed `hands resume` argv is a different
+	// flag surface, so a resume keeps its existing composition byte for
+	// byte. ExtraArgs are per-activity and set by the flow that needs them;
+	// the default zero value means no extra flags.
+	ExtraArgs []string
 }
 
 // AgentRunResult carries the agent's visible text and chain of thought into
@@ -148,9 +160,12 @@ type ReviewInput struct {
 	SessionID string
 	// Role scopes the recorded-session fallback to one of the run's chained
 	// conversations (RoleDev, RoleTest, RoleDevReview, RoleTestReview,
-	// RoleFinalReview), exactly like AgentRunInput.Role: when SessionID is
-	// empty, the round resumes the conversation the session watcher
-	// recorded for this role, if any. The role also selects the round's
+	// RoleFinalReview, RoleTriage), exactly like AgentRunInput.Role: when
+	// SessionID is empty, the round resumes the conversation the session
+	// watcher recorded for this role, if any — triage rounds excepted,
+	// which always start fresh (their prompt is self-contained, and no
+	// classification conversation survives the dev-loop restart that
+	// re-armed their gate). The role also selects the round's
 	// provider staging (reviewerEnv: the reviewer chain, with the
 	// final_reviewer fields winning on RoleFinalReview) and the wire-level
 	// thinking knob (wireThinkingEnv). Empty role skips the fallback.
@@ -191,6 +206,15 @@ type ReviewInput struct {
 	// contract (template.Claim); without it every hand-off confirmation
 	// would park the run as a failed collection.
 	ClaimReview bool
+	// PlanReview marks the slim flow's plan-review round: the review
+	// target is the plan carried in Focus (task plus plan text), written
+	// before any implementation exists, so the diff is empty by the
+	// pipeline's phase order. The reviewer prompt swaps the NO-DIFF
+	// paragraph — which would route every plan round to NEEDS_MAINTAINER —
+	// for the plan-verification contract (template.Plan), stating the
+	// phase's own rule: judge the plan, write no code. Without it the
+	// stock contract reads the empty diff as a failed collection.
+	PlanReview bool
 	// BaseHead is the sha the worktree's branch started from, recorded at
 	// creation (WorktreeOutput.BaseHead). It is the empty-diff detector's
 	// anchor: a review whose collected diff is empty is blind — never
@@ -204,12 +228,29 @@ type ReviewInput struct {
 	// review, never a false halt.
 	BaseHead string
 	// FreshRetry marks the retry after a review round died on a provider
-	// api error (the workflow's quota-heartbeat retry): same semantics as
-	// AgentRunInput.FreshRetry. A pi reviewer round starts a NEW session —
-	// the review prompt is self-contained (focus, diff, and logs ride in
-	// it), so no hand-off seed is needed; the fresh session re-derives the
-	// review from the prompt. Every other agent ignores the flag.
+	// api error (the workflow's quota-heartbeat retry). Claude and pi
+	// reviewer rounds start a NEW session — the review prompt is
+	// self-contained (focus, diff, and logs ride in it), so no hand-off
+	// seed is needed; the fresh session re-derives the review from the
+	// prompt. Other agents ignore the flag.
 	FreshRetry bool
+	// Triage marks the test-phase entry classification: instead of the
+	// review prompt, the round renders the triage prompt (template.Triage)
+	// — the failing suite output, the change's diff, and the handoff in,
+	// one routing verdict out (REBUILD / CHANGES_REQUESTED /
+	// NEEDS_MAINTAINER; APPROVED does not exist in this framing). The
+	// round is read-only by contract and runs as RoleTriage: the same
+	// reviewer machinery (session tracking, verdict parsing, provider
+	// chain staging) with its own conversation and role — a conversation
+	// that is never resumed (see Role): every classification starts
+	// fresh.
+	Triage bool
+	// Baseline is the preflight gate's suite face ("green" or "red"),
+	// threaded to the triage prompt as the regressive/additive anchor's
+	// baseline evidence. Empty — never run, a validated-baseline skip, or
+	// a timed-out baseline — means unavailable, and the prompt's baseline
+	// section drops out.
+	Baseline string
 }
 
 // ReviewResult is a reviewer verdict. Comments holds everything the reviewer
@@ -262,6 +303,16 @@ type ReviewResult struct {
 	LikelyVerdict string
 	// See LikelyVerdict.
 	LikelyConfidence float64
+	// RepairState names why a marker-less round carries no classification:
+	// "off" — the repair layer was not armed at this worker's boot
+	// (verdict_repair absent from the config, or overridden unset by the
+	// dash's Decision API entry), so no classifier ran; "failed" — armed,
+	// but the classify produced no classification (unreachable, timed out,
+	// malformed, or budget-starved). Empty when the round parsed a marker
+	// before the repair call, and when the repair classified (LikelyVerdict
+	// carries the outcome). Observability only — it never routes; the
+	// repair's per-outcome logging is unchanged.
+	RepairState string
 	// DiffDigest is the sha256 of the review diff this round collected,
 	// gathered exactly as stagedDiff gathers it (intent-to-add staging,
 	// `git diff HEAD`, index restored) so the workflow can compare one
@@ -417,8 +468,22 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 	if steer {
 		prompt = piEditSteer + "\n\n" + prompt
 	}
+	// Ownership claim, seeded before launch with the session id this round
+	// already knows it will run in: a resumed round attributes its
+	// transcript from the first write (the staging claim inside the round
+	// runner keeps the seed and refreshes the window per launch attempt; a
+	// fresh round correlates later — see RoundAttribution).
+	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
+	// Per-round argv extras ride fresh launches only: a resumed round's
+	// precomposed argv is a different flag surface (agentResumeArgs), and
+	// the extras' pinned contract was verified on the fresh shape — the
+	// broken-resume retry below launches fresh, so it restores them.
+	extras := input.ExtraArgs
+	if resume != "" && canResume {
+		extras = nil
+	}
 	start := time.Now()
-	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, runArgs...)
+	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, extras, resume, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
 		// The resumed session died anyway — a missing, pruned, or corrupt
 		// transcript the pre-flight check missed, or a conversation claude
@@ -430,10 +495,12 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 		activityLogger(ctx).Warn("Resumed agent session is broken; retrying the round with a fresh session", "SessionID", resume, "Error", err)
 		// The retry launches fresh (no resume flag), so it needs the mounts
 		// note the resumed first launch skipped.
-		res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+foldersNote, input.Folders, agentArgs...)
+		res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+foldersNote, input.Folders, input.ExtraArgs, "", agentArgs...)
 	}
 	if err != nil {
-		return AgentRunResult{}, err
+		// The taxonomy kind rides as typed detail data (see typedAPIError):
+		// the workflow's backoff dispatches on it, message text unchanged.
+		return AgentRunResult{}, typedAPIError(err)
 	}
 	// Raw figures per the maintainer decision: the CLI's own duration
 	// figure when it reported one, the measured wall time otherwise (a CLI
@@ -519,6 +586,18 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		return ReviewResult{}, err
 	}
 	prompt, err := func() (string, error) {
+		// The triage framing swaps the whole review prompt for the entry
+		// classification's: the verdict vocabulary is the same (the same
+		// parser consumes it), but the contract is classification, not
+		// review — no jail audit, no skill layer. It still carries the
+		// bug policy (scoped to the read-only round): the seat reads the
+		// repo and test logs, so out-of-scope bugs it notices need the
+		// same outlet as every other armed seat. The oversized-diff
+		// handoff rides exactly as a review's.
+		if input.Triage {
+			return template.Triage(input.Focus, input.AgentReply, input.Baseline, input.TestLogs, diff,
+				os.Getenv(config.BugDirEnv), handoff)
+		}
 		// The configured out-of-scope-bug filing folder, exported at worker
 		// startup iff bug_filing is enabled; empty drops the file-filing
 		// instruction from the reviewer's bug policy.
@@ -549,6 +628,9 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		}
 		if input.ClaimReview {
 			extras = append(extras, template.Claim{})
+		}
+		if input.PlanReview {
+			extras = append(extras, template.Plan{})
 		}
 		if handoff != nil {
 			extras = append(extras, handoff)
@@ -583,19 +665,20 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// a retry with no workflow-provided id resumes the conversation
 	// recorded from a cut-off attempt's transcript — the exact incident
 	// this replaces: a long review killed at its ceiling used to restart
-	// from zero and never deliver a verdict.
+	// from zero and never deliver a verdict. Triage rounds skip the
+	// fallback: the classification prompt is self-contained, and no
+	// classification conversation survives the dev-loop restart that
+	// re-arms its gate (ReviewInput.Triage).
 	_, canResume := agentResumeFlag(agent)
 	resume := input.SessionID
-	// Same api-error fresh-start as the agent rounds, pi only (see
-	// AgentRunInput.FreshRetry): the retried review must not re-enter the
-	// conversation the exhausted attempt died in. The review prompt is
-	// self-contained, so the fresh session needs no hand-off seed. Non-pi
-	// agents and non-retry rounds keep today's resume behavior untouched.
-	if input.FreshRetry && agent == "pi" {
+	// A retried Claude or pi review must not re-enter the conversation the
+	// exhausted attempt died in. The review prompt is self-contained, so
+	// the fresh session needs no hand-off seed.
+	if input.FreshRetry && (agent == "claude" || agent == "pi") {
 		resume = ""
-		activityLogger(ctx).Info("api-error retry: starting a fresh pi reviewer session instead of resuming",
+		activityLogger(ctx).Info("api-error retry: starting a fresh reviewer session instead of resuming",
 			"Role", string(input.Role))
-	} else if resume == "" && canResume && !input.FreshReview {
+	} else if resume == "" && canResume && !input.FreshReview && !input.Triage {
 		logger := activityLogger(ctx)
 		id, stale := recordedAgentSession(ctx, agent, input.WorktreePath, input.Role)
 		if stale {
@@ -621,17 +704,57 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	if resume != "" && canResume {
 		runArgs = agentResumeArgs(agent, resume, agentArgs)
 	}
+	// Ownership claim, seeded with the resumed session id — same shape and
+	// reasoning as the implementing agent's rounds (see RoundAttribution).
+	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
 	start := time.Now()
-	res, err := runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, runArgs...)
+	res, err := runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, resume, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
 		// Same broken-resume fallback as the agent rounds: one fresh start
 		// instead of failing the review; the record is left for the fresh
 		// round's own transcript to overwrite.
 		activityLogger(ctx).Warn("Resumed reviewer session is broken; retrying the review with a fresh session", "SessionID", resume, "Error", err)
-		res, err = runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, agentArgs...)
+		res, err = runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, "", agentArgs...)
 	}
 	if err != nil {
-		return ReviewResult{}, fmt.Errorf("review run: %w", err)
+		// A no-delivery kill with a salvageable capture is judged, not
+		// discarded: the stranded prose the kill wrapped (the salvage
+		// envelope, NoDeliveryCapturedText) is a complete review the
+		// deliver contract merely refused to route, so it rides the exact
+		// pipeline a completed marker-less round gets — parseReviewVerdict
+		// first (a capture whose last non-empty line is a marker parses
+		// with no endpoint call), then repairReviewVerdict on a NoVerdict
+		// parse (same classify-only call, same promotion rule, same
+		// annotation fields). The synthetic result keeps SessionID, Usage,
+		// Thinking, and DiffDigest zero: no round ran to completion, slim
+		// plan review never resumes reviewer sessions, and no-delivery
+		// rounds are already excluded from resume (brokenResume). The
+		// NoVerdict flag rides into the workflow untouched, so a
+		// repair-classified salvage counts against the verdictless strike
+		// budget exactly like a completed marker-less round — the bound
+		// that keeps a prose-never-parses reviewer from looping forever.
+		// Fail-open preserved verbatim: an empty or marker-colliding
+		// capture, an unconfigured or failing classify endpoint, or a
+		// budget-starved one all fall through to the wrap below — the
+		// park keeps the envelope, and with it the stranded prose, for
+		// the maintainer.
+		if errors.Is(err, ErrAgentNoDelivery) {
+			if text := NoDeliveryCapturedText(err); text != "" {
+				verdict := parseReviewVerdict(text)
+				if verdict.NoVerdict {
+					verdict = repairReviewVerdict(ctx, verdict)
+				}
+				if !verdict.NoVerdict || verdict.LikelyVerdict != "" {
+					activityLogger(ctx).Warn("Reviewer round killed on the deliver contract; salvaging the captured review prose",
+						"Chars", len(text), "NoVerdict", verdict.NoVerdict,
+						"Approved", verdict.Approved, "LikelyVerdict", verdict.LikelyVerdict)
+					return verdict, nil
+				}
+			}
+		}
+		// Same typed-kind ride as the agent rounds (see typedAPIError);
+		// the message text keeps its "review run: " prefix verbatim.
+		return ReviewResult{}, typedAPIError(fmt.Errorf("review run: %w", err))
 	}
 	logger := activityLogger(ctx)
 	logger.Info("Reviewer run completed", "Duration", time.Since(start).Round(time.Second))

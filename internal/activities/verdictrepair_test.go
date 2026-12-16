@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -224,6 +225,11 @@ func TestRepairReviewVerdictPromotes(t *testing.T) {
 			if out.Approved != tc.wantApproved {
 				t.Errorf("Approved = %v, want %v (confidence %v vs the 0.9 promotion threshold)", out.Approved, tc.wantApproved, tc.wantConf)
 			}
+			// A classified round carries no repair state: the field names
+			// only the rounds the repair could not classify.
+			if out.RepairState != "" {
+				t.Errorf("RepairState = %q, want empty on a classified round", out.RepairState)
+			}
 		})
 	}
 
@@ -246,10 +252,13 @@ func TestRepairReviewVerdictPromotes(t *testing.T) {
 
 // TestRepairReviewVerdictFailOpen pins the layer's contract on every
 // failure: an unconfigured, budget-starved, unreachable, erroring,
-// garbage-answering endpoint returns the result untouched — the
-// pre-repair behavior byte for byte (changes-requested, no annotation),
-// so the marker-less strike budget stays the layer's only retry policy.
-// On the systemone wire the answer is a scored choice, so garbage is any
+// garbage-answering endpoint returns the result with its routing untouched
+// — the pre-repair behavior byte for byte (changes-requested, no
+// annotation), so the marker-less strike budget stays the layer's only
+// retry policy — plus exactly one observability field: the typed
+// RepairState naming why no classification exists, "off" when the layer
+// was never armed and "failed" when it was armed but failed open. On the
+// systemone wire the answer is a scored choice, so garbage is any
 // body the answers decode cannot stomach, a missing or unknown choice
 // (the choice is exact-matched against the parser's marker set — never
 // normalized), or a confidence off the [0,1] scale.
@@ -277,8 +286,12 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 
 			out := repairReviewVerdict(context.Background(), in)
 
-			if out != in {
-				t.Errorf("result = %+v, want it untouched by the failed repair", out)
+			// Armed but failed open: the routing stays the pre-repair
+			// behavior, and the state names the failure.
+			want := in
+			want.RepairState = "failed"
+			if out != want {
+				t.Errorf("result = %+v, want it untouched by the failed repair but carrying RepairState %q", out, want.RepairState)
 			}
 			if cs.count() != 1 {
 				t.Fatalf("decision endpoint dialed %d times, want exactly one classify attempt", cs.count())
@@ -291,8 +304,11 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		t.Setenv(config.VerdictRepairModelEnv, "")
 		t.Setenv(config.VerdictRepairKeyEnv, "")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched with the layer off", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "off"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched with the layer off but carrying RepairState %q", out, want.RepairState)
 		}
 	})
 
@@ -300,8 +316,11 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		t.Setenv(config.VerdictRepairURLEnv, "http://127.0.0.1:1/v1")
 		t.Setenv(config.VerdictRepairModelEnv, "")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched with the model unset", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "off"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched with the model unset but carrying RepairState %q", out, want.RepairState)
 		}
 	})
 
@@ -311,8 +330,11 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		t.Setenv(config.VerdictRepairURLEnv, dead.URL)
 		t.Setenv(config.VerdictRepairModelEnv, "tev1:latest")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched when the endpoint is unreachable", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "failed"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched when the endpoint is unreachable but carrying RepairState %q", out, want.RepairState)
 		}
 	})
 
@@ -321,8 +343,11 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		cs.status = http.StatusInternalServerError
 		armVerdictRepair(t, cs, "")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched on a non-200", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "failed"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched on a non-200 but carrying RepairState %q", out, want.RepairState)
 		}
 	})
 
@@ -331,8 +356,30 @@ func TestRepairReviewVerdictFailOpen(t *testing.T) {
 		cs.rawBody = "<html>gateway garbage</html>"
 		armVerdictRepair(t, cs, "")
 		in := ReviewResult{NoVerdict: true, Comments: "folded"}
-		if out := repairReviewVerdict(context.Background(), in); out != in {
-			t.Errorf("result = %+v, want it untouched on an unparseable body", out)
+		out := repairReviewVerdict(context.Background(), in)
+		want := in
+		want.RepairState = "failed"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched on an unparseable body but carrying RepairState %q", out, want.RepairState)
+		}
+	})
+
+	// A budget-starved round skips the dial entirely and still names the
+	// failure — the headroom check is a fail-open outcome like any other.
+	t.Run("a budget-starved round fails open without dialing", func(t *testing.T) {
+		cs := newClassifyServer(t, "APPROVED", 1)
+		armVerdictRepair(t, cs, "")
+		ctx, cancel := context.WithTimeout(context.Background(), repairTimeout-time.Second)
+		defer cancel()
+		in := ReviewResult{NoVerdict: true, Comments: "folded"}
+		out := repairReviewVerdict(ctx, in)
+		want := in
+		want.RepairState = "failed"
+		if out != want {
+			t.Errorf("result = %+v, want it untouched on the skipped dial but carrying RepairState %q", out, want.RepairState)
+		}
+		if n := cs.count(); n != 0 {
+			t.Errorf("decision endpoint dialed %d times, want the dial skipped entirely", n)
 		}
 	})
 }
@@ -387,6 +434,141 @@ func TestClassifyReviewVerdictHeadroom(t *testing.T) {
 		}
 		if n := cs.count(); n != 2 {
 			t.Errorf("endpoint dialed %d times total, want 2", n)
+		}
+	})
+}
+
+// TestRepairReviewVerdictWireFaces pins the decision response's two wire
+// faces and the request URL's tri-state. The legacy face answers with a
+// top-level answers map (POST <url>/systemone — the ollama tev1 face);
+// Cloudflare Workers AI answers with the same answers wrapped in a result
+// envelope (the clef run-route face), the top-level field wins when a body
+// carries both, and a body carrying neither face fails open like any other
+// garbage — as does an out-of-range confidence in either face. The request
+// URL resolves from DAEDALUS_VERDICT_REPAIR_PATH by presence, not value:
+// absent appends the legacy /systemone (byte-identical to the pre-path
+// behavior), explicitly empty dials the bare endpoint verbatim (the
+// Cloudflare run route serves no suffix), and a set value appends literally.
+func TestRepairReviewVerdictWireFaces(t *testing.T) {
+	// The recorded Cloudflare run-route body (clef-flash), envelope and
+	// sibling fields verbatim — the decode must stomach the whole envelope.
+	clefFlashBody := `{"result":{"model":"clef-flash","answers":{"verdict":{"type":"choice","choice":"APPROVED","probabilities":{"APPROVED":0.6364,"CHANGES_REQUESTED":0.0811,"NEEDS_MAINTAINER":0.1396,"REBUILD":0.1429},"confidence":0.2687}},"usage":{"input_tokens":222,"output_tokens":0}},"success":true,"errors":[],"messages":[]}`
+
+	t.Run("both faces classify", func(t *testing.T) {
+		cases := []struct {
+			label       string
+			rawBody     string
+			wantVerdict string
+			wantConf    float64
+		}{
+			{"legacy top-level answers", `{"answers":{"verdict":{"type":"choice","choice":"CHANGES_REQUESTED","probabilities":{"CHANGES_REQUESTED":0.5},"confidence":0.5}}}`, "CHANGES_REQUESTED", 0.5},
+			{"Cloudflare result envelope", clefFlashBody, "APPROVED", 0.2687},
+		}
+		for _, tc := range cases {
+			t.Run(tc.label, func(t *testing.T) {
+				cs := newClassifyServer(t, "", 0)
+				cs.rawBody = tc.rawBody
+				armVerdictRepair(t, cs, "")
+				in := ReviewResult{NoVerdict: true, Comments: "marker-less"}
+
+				out := repairReviewVerdict(context.Background(), in)
+
+				if cs.count() != 1 {
+					t.Fatalf("decision endpoint dialed %d times, want exactly one classify call", cs.count())
+				}
+				if out.LikelyVerdict != tc.wantVerdict || out.LikelyConfidence != tc.wantConf {
+					t.Errorf("annotation = %q/%v, want %q/%v", out.LikelyVerdict, out.LikelyConfidence, tc.wantVerdict, tc.wantConf)
+				}
+				if out.RepairState != "" {
+					t.Errorf("RepairState = %q, want empty on a classified round", out.RepairState)
+				}
+			})
+		}
+	})
+
+	t.Run("the top-level face wins over the envelope", func(t *testing.T) {
+		cs := newClassifyServer(t, "", 0)
+		cs.rawBody = `{"answers":{"verdict":{"type":"choice","choice":"CHANGES_REQUESTED","confidence":0.4}},"result":{"answers":{"verdict":{"type":"choice","choice":"APPROVED","confidence":0.9}}},"success":true}`
+		armVerdictRepair(t, cs, "")
+		out := repairReviewVerdict(context.Background(), ReviewResult{NoVerdict: true, Comments: "marker-less"})
+		if out.LikelyVerdict != "CHANGES_REQUESTED" || out.LikelyConfidence != 0.4 {
+			t.Errorf("annotation = %q/%v, want the top-level CHANGES_REQUESTED/0.4, never the envelope's APPROVED", out.LikelyVerdict, out.LikelyConfidence)
+		}
+	})
+
+	t.Run("a body with neither face fails open", func(t *testing.T) {
+		cases := []struct {
+			label   string
+			rawBody string
+		}{
+			{"a json object with unrelated keys", `{"success":true,"errors":[],"messages":[]}`},
+			{"an envelope without answers", `{"result":{"model":"clef-flash","usage":{"input_tokens":222,"output_tokens":0}},"success":true,"errors":[],"messages":[]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.label, func(t *testing.T) {
+				cs := newClassifyServer(t, "", 0)
+				cs.rawBody = tc.rawBody
+				armVerdictRepair(t, cs, "")
+				in := ReviewResult{NoVerdict: true, Comments: "marker-less"}
+
+				out := repairReviewVerdict(context.Background(), in)
+
+				want := in
+				want.RepairState = "failed"
+				if out != want {
+					t.Errorf("result = %+v, want it untouched by the failed repair but carrying RepairState %q", out, want.RepairState)
+				}
+			})
+		}
+	})
+
+	t.Run("an out-of-range confidence in the envelope fails open", func(t *testing.T) {
+		cs := newClassifyServer(t, "", 0)
+		cs.rawBody = `{"result":{"answers":{"verdict":{"type":"choice","choice":"APPROVED","confidence":90}}},"success":true}`
+		armVerdictRepair(t, cs, "")
+		out := repairReviewVerdict(context.Background(), ReviewResult{NoVerdict: true, Comments: "marker-less"})
+		want := ReviewResult{NoVerdict: true, Comments: "marker-less", RepairState: "failed"}
+		if out != want {
+			t.Errorf("result = %+v, want the rescaled confidence refused with RepairState %q", out, want.RepairState)
+		}
+	})
+
+	t.Run("the request URL tri-state", func(t *testing.T) {
+		// absent var → the legacy /systemone append. Setenv registers the
+		// original (absent) state for restoration; the Unsetenv makes the
+		// var truly absent for the call.
+		t.Setenv(config.VerdictRepairPathEnv, "sentinel")
+		os.Unsetenv(config.VerdictRepairPathEnv)
+		if got, want := decisionRequestURL("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434/v1/systemone"; got != want {
+			t.Errorf("decisionRequestURL = %q, want %q (an absent path keeps the legacy append)", got, want)
+		}
+		// explicitly empty → the bare endpoint verbatim (the Cloudflare
+		// run route serves the systemone contract with no suffix).
+		t.Setenv(config.VerdictRepairPathEnv, "")
+		if got, want := decisionRequestURL("https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef-flash"), "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef-flash"; got != want {
+			t.Errorf("decisionRequestURL = %q, want %q (an empty path dials the bare endpoint)", got, want)
+		}
+		// a set suffix → appended literally.
+		t.Setenv(config.VerdictRepairPathEnv, "/x")
+		if got, want := decisionRequestURL("http://ep.example/v1"), "http://ep.example/v1/x"; got != want {
+			t.Errorf("decisionRequestURL = %q, want %q (a set path is the literal suffix)", got, want)
+		}
+	})
+
+	t.Run("the Cloudflare face dials the bare url end to end", func(t *testing.T) {
+		cs := newClassifyServer(t, "", 0)
+		cs.rawBody = clefFlashBody
+		armVerdictRepair(t, cs, "")
+		t.Setenv(config.VerdictRepairPathEnv, "")
+		out := repairReviewVerdict(context.Background(), ReviewResult{NoVerdict: true, Comments: "marker-less"})
+		if cs.count() != 1 {
+			t.Fatalf("decision endpoint dialed %d times, want exactly one classify call", cs.count())
+		}
+		if req := cs.last(); req.path != "/" {
+			t.Errorf("request path = %q, want / (the empty path dials the bare url, no suffix)", req.path)
+		}
+		if out.LikelyVerdict != "APPROVED" {
+			t.Errorf("verdict = %q, want the envelope's answer through the bare-url dial", out.LikelyVerdict)
 		}
 	})
 }

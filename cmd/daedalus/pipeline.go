@@ -267,7 +267,7 @@ func issueIDGate(issueID string) error {
 // -cli/--cli, overrides the config's jailed agent for this run. Unless
 // detach is set, it then blocks until the pipeline finishes.
 func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt string, detach bool, branchPrefix, agent string) error {
-	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", detach, false, branchPrefix, agent, nil, "")
+	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", detach, false, false, branchPrefix, agent, nil, "")
 }
 
 // startPipelineFolders is startPipeline with the run's validated folder
@@ -283,7 +283,7 @@ func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueI
 // run instead of dead-ending on the seam's refusal — and the worker
 // daemon auto-start, in the same order the preflights always ran — repo
 // confirm before anything touches a daemon file.
-func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile string, detach, skipPreflight bool, branchPrefix, agent string, folders []string, depends string) error {
+func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile string, detach, skipPreflight, depForce bool, branchPrefix, agent string, folders []string, depends string) error {
 	// The cheap submit gates first, exactly where they always ran: a bad
 	// issue id or wire conflict must not cost a repo prompt or spawn a
 	// worker daemon.
@@ -299,6 +299,7 @@ func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath,
 		Depends:       depends,
 		Warn:          os.Stdout,
 		SkipPreflight: skipPreflight,
+		DepForce:      depForce,
 	}
 	if err := runstart.Validate(cfg, req); err != nil {
 		return err
@@ -371,7 +372,7 @@ func verifyBranchExists(repoPath, branch string) error {
 // usage error answered with the usage screen, exactly as the pre-extraction
 // gate answered it.
 func preflightDependency(c client.Client, cfg config.Config, workflowID, depID string) error {
-	err := runstart.PreflightDependency(c, cfg, workflowID, depID)
+	err := runstart.PreflightDependency(c, cfg, workflowID, depID, false)
 	if errors.Is(err, runstart.ErrDependencyNotFound) {
 		usageFail("%s", err)
 	}
@@ -751,9 +752,16 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool)
 		AgentRunTimeout: *cfg.AgentRunTimeout,
 		ReviewTimeout:   *cfg.ReviewTimeout,
 		CleanupTimeout:  *cfg.CleanupTimeout,
-		SharedTestQueue: sharedTestQueueInput(cfg),
-		TestOutputDir:   cfg.TestOutputDir(),
-		BaseBranch:      base,
+		// The slim parse salvage's ceiling, resolved like the round
+		// timeouts above.
+		SlimParseSalvageTimeout: cfg.Slim.SlimParseSalvageTimeoutOrDefault(),
+		// The continued run keeps the aborted attempt's plan-review policy,
+		// frozen at start like the fields above; a pre-field attempt's nil
+		// keeps the review.
+		DisablePlanReview: prev.DisablePlanReview,
+		SharedTestQueue:   sharedTestQueueInput(cfg),
+		TestOutputDir:     cfg.TestOutputDir(),
+		BaseBranch:        base,
 		// The skip-key, threaded down the chain: this attempt's own green
 		// native-suite evidence (the preflight pass, or a green round
 		// after it), or the recorded flag of an earlier link — the skip

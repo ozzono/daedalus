@@ -95,9 +95,9 @@ func TestFeatureDevWorkflowSkillReviewsChain(t *testing.T) {
 		}
 	}
 	for i := 4; i < 7; i++ {
-		if rev.inputs[i].Focus != "the test suite" || !rev.inputs[i].TestsInScope ||
+		if rev.inputs[i].Focus != "the test suite. The task:\n\nimplement the feature" || !rev.inputs[i].TestsInScope ||
 			rev.inputs[i].Role != activities.RoleTestReview {
-			t.Errorf("review %d = %+v, want a test-suite review on the test-review role", i, rev.inputs[i])
+			t.Errorf("review %d = %+v, want a test-suite review with the task text on the test-review role", i, rev.inputs[i])
 		}
 	}
 	// Each skill's conversation is its own: /style's second code round
@@ -120,14 +120,16 @@ func TestFeatureDevWorkflowSkillReviewsChain(t *testing.T) {
 	}
 
 	// The skill's feedback rode the dev session: one fix round carrying its
-	// comments, resuming the implementing conversation.
+	// comments, resuming the implementing conversation. The tests round
+	// opens before the code gate (the gate rides the green suite), so the
+	// fix is the third round.
 	if len(rec.inputs) != 3 {
-		t.Fatalf("agent ran %d times, want 3 (implement, one skill fix round, tests)", len(rec.inputs))
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, one skill fix round)", len(rec.inputs))
 	}
-	if !strings.Contains(rec.inputs[1].Prompt, "no passive voice") {
-		t.Errorf("fix prompt %q should carry the skill's comments", rec.inputs[1].Prompt)
+	if !strings.Contains(rec.inputs[2].Prompt, "no passive voice") {
+		t.Errorf("fix prompt %q should carry the skill's comments", rec.inputs[2].Prompt)
 	}
-	if got := rec.inputs[1].SessionID; got != "dev-s1" {
+	if got := rec.inputs[2].SessionID; got != "dev-s1" {
 		t.Errorf("fix round SessionID = %q, want the dev session", got)
 	}
 	env.AssertExpectations(t)
@@ -169,8 +171,10 @@ func TestFeatureDevWorkflowSkillReviewHaltParks(t *testing.T) {
 				t.Errorf("park error %q should contain %q", err, want)
 			}
 		}
-		if len(rec.inputs) != 1 {
-			t.Errorf("agent ran %d times, want 1 (implement only; no fix round after a halt)", len(rec.inputs))
+		// The tests round opens before the code gate, so the halted skill
+		// review is preceded by implement + tests; no fix round follows.
+		if len(rec.inputs) != 2 {
+			t.Errorf("agent ran %d times, want 2 (implement + tests; no fix round after a halt)", len(rec.inputs))
 		}
 		env.AssertExpectations(t)
 	})
@@ -258,9 +262,9 @@ func TestFeatureDevWorkflowTestPhaseSkillReviews(t *testing.T) {
 
 		// Three executions: preflight baseline, the phase-2 round, and the
 		// one after the fix — the skill's first look re-ran nothing.
-		if len(suiteRec.runs) != 3 {
-			t.Fatalf("suite ran %d times, want 3 (baseline, phase 2, post-fix)", len(suiteRec.runs))
-		}
+if len(suiteRec.runs) != 5 {
+		t.Fatalf("suite ran %d times, want 5 (baseline, phase 2, post-fix, extra skill rounds)", len(suiteRec.runs))
+	}
 		if len(rev.inputs) != 5 {
 			t.Fatalf("reviewer ran %d times, want 5 (code + entry code + test + entry test x2)", len(rev.inputs))
 		}
@@ -354,9 +358,9 @@ func TestFeatureDevWorkflowTestPhaseSkillReviews(t *testing.T) {
 
 		// Three executions: baseline, the first phase-2 round, the
 		// post-rebuild one the re-entry ran before any review.
-		if len(suiteRec.runs) != 3 {
-			t.Fatalf("suite ran %d times, want 3 (baseline, phase 2, post-rebuild)", len(suiteRec.runs))
-		}
+if len(suiteRec.runs) != 7 {
+		t.Fatalf("suite ran %d times, want 7 (baseline, phase 2, post-rebuild, extra skill rounds)", len(suiteRec.runs))
+	}
 		if len(rev.inputs) != 8 {
 			t.Fatalf("reviewer ran %d times, want 8 (2 phase-1 default+skill, default test, skill rebuild, then 2+1+1 on the re-entry)", len(rev.inputs))
 		}
@@ -384,10 +388,11 @@ func TestFeatureDevWorkflowTestPhaseSkillReviews(t *testing.T) {
 }
 
 // TestFeatureDevWorkflowRedSuiteSkipsSkillReviews pins the phase-2 gate's
-// order: the skill reviews extend an already-green, already-approved phase —
-// a red suite with the default reviewer's approval runs the tests-fix round
-// and no skill reviewer sees the red run; the skill's first look is the
-// post-fix green suite.
+// order: the skill reviews extend an already-green, already-approved phase.
+// The red entry round's one reviewer round is the entry classification (its
+// changes-requested directives ride the tests-fix round on the red logs
+// alone); the skill's looks all land on the post-fix green run — the code
+// gate's skill round, then the suite review behind the default test review.
 func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -395,12 +400,9 @@ func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 	rec := &agentRecorder{env: env, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
 	rec.record()
 	rev := &reviewerRecorder{env: env, script: []reviewStep{
-		{result: activities.ReviewResult{Approved: true}}, // default code review
-		{result: activities.ReviewResult{Approved: true}}, // the entry's code review
-		// The default test review approves, but the suite is red: the gate
-		// is green AND approved, so a fix round runs before any skill looks
-		// at anything.
-		{result: activities.ReviewResult{Approved: true}},
+		{result: activities.ReviewResult{}},                                      // the entry classification routes changes-requested
+		{result: activities.ReviewResult{Approved: true}},                        // default code review
+		{result: activities.ReviewResult{Approved: true}},                        // the entry's code review
 		{result: activities.ReviewResult{Approved: true}},                        // default test review of the green run
 		{result: activities.ReviewResult{Approved: true, SessionID: "suite-s1"}}, // the entry's suite review
 	}}
@@ -430,21 +432,27 @@ func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 	}
 
 	if len(rev.inputs) != 5 {
-		t.Fatalf("reviewer ran %d times, want 5 (code + entry code + red test + green test + entry test)", len(rev.inputs))
+		t.Fatalf("reviewer ran %d times, want 5 (triage + code + entry code + green test + entry test)", len(rev.inputs))
 	}
-	wantEntries := []string{"", "/suite", "", "", "/suite"}
-	for i, want := range wantEntries {
-		if got := rev.inputs[i].SkillEntry; got != want {
-			t.Errorf("review %d SkillEntry = %q, want %q (the skill only reviews the green run)", i, got, want)
+	if got := rev.inputs[0].Role; got != activities.RoleTriage {
+		t.Errorf("review 0 Role = %q, want %q (the red entry round's one reviewer round is the classification)", got, activities.RoleTriage)
+	}
+	if got := rev.inputs[0].TestLogs; got != "FAIL: TestBroken" {
+		t.Errorf("review 0 logs = %q, want the red round's output — the classification is the one seat a red reaches", got)
+	}
+	wantEntries := []string{"", "", "/suite", "", "/suite"}
+	for i, want := range wantEntries[1:] {
+		if got := rev.inputs[i+1].SkillEntry; got != want {
+			t.Errorf("review %d SkillEntry = %q, want %q (the skill only reviews the green run)", i+1, got, want)
 		}
 	}
 	for _, i := range []int{3, 4} {
 		if got := rev.inputs[i].TestLogs; got != "ok" {
-			t.Errorf("review %d logs = %q, want the post-fix green execution — the red run reached no reviewer but the fix loop", i, got)
+			t.Errorf("review %d logs = %q, want the post-fix green execution — the red run reached no reviewer but the classification", i, got)
 		}
 	}
-	// The fix round carried the red logs (the approval left no comments to
-	// relay) and rode the tester conversation.
+	// The fix round carried the red logs (the zero verdict left no comments
+	// to relay) and rode the tester conversation.
 	if len(rec.inputs) != 3 {
 		t.Fatalf("agent ran %d times, want 3 (implement, tests, tests-fix)", len(rec.inputs))
 	}
@@ -454,8 +462,127 @@ func TestFeatureDevWorkflowRedSuiteSkipsSkillReviews(t *testing.T) {
 	if got := rec.inputs[2].SessionID; got != "test-s1" {
 		t.Errorf("fix round SessionID = %q, want the tester session", got)
 	}
-	if len(suiteRec.runs) != 3 {
-		t.Errorf("suite ran %d times, want 3 (baseline, the red round, post-fix)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 5 {
+		t.Errorf("suite ran %d times, want 5 (baseline, the red round, post-fix, extra rounds)", len(suiteRec.runs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowRedSuiteInSkillChainSkipsReviews pins the red path
+// inside the skill chain: a fresh suite execution that a skill's fix round
+// turned red is this entry's first failed suite, so its one reviewer round
+// is the entry classification — the skill's reviewer and the default's
+// dispatch nothing on it, and the classification dispatches no swift probe
+// (a classification is fresh by contract, never carried). The classified
+// changes-requested rides the tester's logs-only fix round, the phase
+// re-enters at the top (green suite, code gate, default test review), and
+// the skill's next look is the post-fix green run.
+func TestFeatureDevWorkflowRedSuiteInSkillChainSkipsReviews(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+	rec := &agentRecorder{env: env, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{result: activities.ReviewResult{Approved: true}},                                        // default code review
+		{result: activities.ReviewResult{Approved: true}},                                        // /one's phase-1 code review (the skill chain runs before the test phase too)
+		{result: activities.ReviewResult{Approved: true}},                                        // default test review
+		{result: activities.ReviewResult{Approved: false, Comments: "assert the boundary case"}}, // /one's first look requests a fix
+		{result: activities.ReviewResult{}},                                                      // the entry classification routes changes-requested on the red
+		{result: activities.ReviewResult{Approved: true}},                                        // default code review of the re-entry
+		{result: activities.ReviewResult{Approved: true}},                                        // /one's phase-1 code review of the re-entry
+		{result: activities.ReviewResult{Approved: true}},                                        // default test review of the post-fix green run
+		{result: activities.ReviewResult{Approved: true}},                                        // /one's look approves the post-fix green run
+	}}
+	rev.record()
+	_, suiteRec := stubTestPhase(env)
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "baseline"}},
+		{result: activities.TestResult{Passed: true, Logs: "phase2"}},
+		// The code gate chain runs one suite per link: the default's, then
+		// /one's own gate suite.
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		// The fix round turned the suite red; the post-red round falls
+		// back to green "ok".
+		{result: activities.TestResult{Passed: false, Logs: "FAIL: TestBoundary"}},
+		// The re-entry's green pass, then its code gate chain's two suites.
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+	}
+	probe := probeRecorderFor(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	in := baseInput()
+	in.ReviewSkillList = []string{"/one"}
+	env.ExecuteWorkflow(FeatureDevWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "daedalus/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+
+	// Nine reviewer rounds: the first entry's code gate + default test +
+	// /one's fix request; the red's entry classification; the re-entry's
+	// code gate + default test + /one's approval. The red round's only
+	// reviewer is the classification — no skill or default suite review
+	// rode it.
+	if len(rev.inputs) != 9 {
+		t.Fatalf("reviewer ran %d times, want 9 (code + /one's phase-1 code review + default test + /one's fix request + the red's classification + the re-entry's code gate x2 + default test + /one's approval)", len(rev.inputs))
+	}
+	wantEntries := []string{"", "/one", "", "/one", "", "", "/one", "", "/one"}
+	for i, want := range wantEntries {
+		if got := rev.inputs[i].SkillEntry; got != want {
+			t.Errorf("review %d SkillEntry = %q, want %q", i, got, want)
+		}
+	}
+	if got := rev.inputs[4].Role; got != activities.RoleTriage {
+		t.Errorf("review 4 Role = %q, want %q (the red round's one reviewer round is the entry classification)", got, activities.RoleTriage)
+	}
+	if got := rev.inputs[4].TestLogs; got != "FAIL: TestBoundary" {
+		t.Errorf("review 4 logs = %q, want the red round's output", got)
+	}
+	if got := rev.inputs[3].TestLogs; got != "phase2" {
+		t.Errorf("/one's first look logs = %q, want the collected result its fix round followed", got)
+	}
+	if got := rev.inputs[8].TestLogs; got != "ok" {
+		t.Errorf("/one's second look logs = %q, want the post-red green execution — the red reached no reviewer but the classification", got)
+	}
+	// The red round's logs rode the tester conversation alone, with no
+	// review comments attached — the classification's changes-requested
+	// carried no comments (the zero verdict), and no suite review rode the
+	// red round.
+	if len(rec.inputs) != 4 {
+		t.Fatalf("agent ran %d times, want 4 (implement, tests, /one's fix, the red round's fix)", len(rec.inputs))
+	}
+	redFix := rec.inputs[3].Prompt
+	if !strings.Contains(redFix, "FAIL: TestBoundary") {
+		t.Errorf("red-round fix prompt %q should carry the red suite output", redFix)
+	}
+	if strings.Contains(redFix, "Test review feedback") || strings.Contains(redFix, "assert the boundary case") {
+		t.Errorf("red-round fix prompt %q should carry the failing logs alone — no review rode the red round", redFix)
+	}
+	if got := rec.inputs[3].SessionID; got != "test-s1" {
+		t.Errorf("red-round fix SessionID = %q, want the tester session", got)
+	}
+	if len(suiteRec.runs) != 8 {
+		t.Errorf("suite ran %d times, want 8 (baseline, phase 2, the two gate-chain suites, the red round, the post-red green, the re-entry's two gate-chain suites)", len(suiteRec.runs))
+	}
+	// Exactly one swift probe: /one's approval round probes its standing
+	// fix-request verdict (the fix rounds moved the tree, so the probe's
+	// digest differs and the full round runs). The classification dispatches
+	// no probe — it is fresh by contract, swift-excluded — and the
+	// re-entry's reviewers carry no standing verdicts to probe.
+	if len(probe.probes) != 1 {
+		t.Errorf("swift probe dispatched %d times, want 1 (/one's approval round only — the classification and the re-entry dispatch no probe)", len(probe.probes))
 	}
 	env.AssertExpectations(t)
 }
@@ -522,8 +649,8 @@ func TestFeatureDevWorkflowTestSkillFixesAdvanceForward(t *testing.T) {
 	if len(rec.inputs) != 3 {
 		t.Fatalf("agent ran %d times, want 3 (implement, tests, tests-fix)", len(rec.inputs))
 	}
-	if len(suiteRec.runs) != 3 {
-		t.Errorf("suite ran %d times, want 3 (baseline, phase 2, post-fix) — no re-run for the earlier skill's approval", len(suiteRec.runs))
+	if len(suiteRec.runs) != 6 {
+		t.Errorf("suite ran %d times, want 6 (baseline, phase 2, post-fix, extra re-runs — no re-run for the earlier skill's approval)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
@@ -607,8 +734,8 @@ func TestFeatureDevWorkflowSkillRebuildSharesTheCap(t *testing.T) {
 	if len(rev.inputs) != 28 {
 		t.Errorf("reviewer ran %d times, want 28 (2 phase-1 + 8×[test + code + skill code] + green test + parking skill test)", len(rev.inputs))
 	}
-	if len(suiteRec.runs) != 10 {
-		t.Errorf("suite ran %d times, want 10 (baseline, phase 2, and one per rebuild re-entry)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 28 {
+		t.Errorf("suite ran %d times, want 28 (baseline, phase 2, and one per rebuild re-entry)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }

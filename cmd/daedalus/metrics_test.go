@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -694,6 +695,53 @@ func TestMetricsRegisterBootRetry(t *testing.T) {
 			t.Errorf("boot output %q must not announce a retry it never makes", out)
 		}
 	})
+
+	// The unreachable-relay belt (the 405 issue's boot fix): a relay that
+	// is down or restarting when its worker boots no longer kills the boot
+	// on the first refused dial — the boot retries a bounded handful of
+	// tries before failing. A 5xx is the live-daemon-unable-to-serve face
+	// of that class, so the stub answers 503 until it "comes back up".
+	t.Run("the boot retries an unreachable relay to success", func(t *testing.T) {
+		attempts := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts++
+			if attempts <= 2 {
+				http.Error(w, "metricsrelay: restart in progress", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+		captureStdout(t, func() {
+			if err := metricsRegisterBootRetry(config.Config{WorkerID: "w1"}, srv.URL, "worker-minted-tok"); err != nil {
+				t.Errorf("metricsRegisterBootRetry: %v", err)
+			}
+		})
+		if attempts != 3 {
+			t.Errorf("boot made %d attempts, want the two unavailable relays retried then the success", attempts)
+		}
+	})
+
+	t.Run("a relay that never answers fails naming the url and the attempts", func(t *testing.T) {
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		dead.Close() // every dial to the abandoned port refuses from here on
+		var err error
+		captureStdout(t, func() {
+			err = metricsRegisterBootRetry(config.Config{WorkerID: "w1"}, dead.URL, "worker-minted-tok")
+		})
+		if err == nil {
+			t.Fatal("metricsRegisterBootRetry against a dead relay: nil, want the boot failure")
+		}
+		if want := fmt.Sprintf("stayed unreachable across %d boot registration attempts", metricsBootRelayAttempts); !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must name the attempts made (%q)", err, want)
+		}
+		if !strings.Contains(err.Error(), dead.URL) {
+			t.Errorf("error %q must name the relay URL", err)
+		}
+		if !errors.Is(err, errRelayUnavailable) {
+			t.Errorf("error %v must carry the retryable class", err)
+		}
+	})
 }
 
 // TestRunMetricsList pins the CLI's ledger read: the endpoint comes from
@@ -950,13 +998,18 @@ func TestCompleteMetricsActions(t *testing.T) {
 func TestMetricsStartReexecArgv(t *testing.T) {
 	useDaemonDir(t)
 	t.Setenv(reexecDumpArgsEnv, "1")
-	cfgPath := writeQueueConfig(t, "daedalus")
+	dbPath := filepath.Join(t.TempDir(), "metrics.db")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	raw := "agent: claude\nmetrics:\n  enabled: false\n  storage_path: " + dbPath + "\ntemporal:\n  task_queue: daedalus\n"
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := captureStdout(t, func() {
-		if err := metricsStart(cfg, cfgPath); err != nil {
+		if err := metricsStart(cfg, cfgPath, false, false); err != nil {
 			t.Errorf("metricsStart: %v", err)
 		}
 	})
@@ -1223,8 +1276,8 @@ func TestRunWorkerMetricsEnvExports(t *testing.T) {
 	if err := runWorker(config.Config{
 		WorkerID: "w-metrics",
 		Metrics:  config.MetricsConfig{Enabled: boolPtr(true), RelayPort: port},
-		Slim:     config.SlimConfig{Enabled: true, ParserModel: "qwen2.5-coder:3b-parser"},
-		OpenAI:   config.OpenAIConfig{URL: "https://o.example/v1"},
+		Slim:     config.SlimConfig{Enabled: true, Parser: config.SlimParserConfig{Model: "qwen2.5-coder:3b-parser"}},
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, URL: "https://o.example/v1"},
 	}, ""); err == nil {
 		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 	}
@@ -1293,5 +1346,220 @@ func TestLedgerMaxAgeResolution(t *testing.T) {
 	cfg.Metrics.LedgerMaxAge = &hour
 	if got := ledgerMaxAge(cfg); got != time.Hour {
 		t.Errorf("ledgerMaxAge(1h) = %s, want 1h through", got)
+	}
+}
+
+// TestMetricsRegisterManagedEnrollment pins the pool extension of the
+// registration: an enrolled wire's upstream rides the relay root itself (a
+// managed section configures no base URL, and the ambient environment must
+// not leak one — or a real key — past the enrollment), its key entry is
+// dropped even when the ambient environment carries one, and the body names
+// the wire's marker and this deployment's consumer priority. A worker that
+// enrolls nothing marshals the exact pre-pool shape — no managed, no
+// priority key — byte for byte.
+func TestMetricsRegisterManagedEnrollment(t *testing.T) {
+	for _, k := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY"} {
+		t.Setenv(k, "") // restoreProcessEnv-style scrub: no ambient provider env on the host leaks in
+	}
+	decode := func(t *testing.T) (func() map[string]any, *httptest.Server) {
+		t.Helper()
+		var gotBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				t.Errorf("decode registration body: %v", err)
+			}
+			// 204, no body: the secret is the worker's own.
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(srv.Close)
+		return func() map[string]any { return gotBody }, srv
+	}
+
+	t.Run("a pooled wire registers the root upstream and no key", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_BASE_URL", "https://ambient.example")
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ambient")
+		t.Setenv(config.MetricsRelayTokenEnv, "sentinel")
+		body, srv := decode(t)
+
+		cfg := config.Config{
+			WorkerID: "w-pool",
+			Temporal: config.TemporalConfig{TaskQueue: "q7"},
+			Provider: &config.ProviderConfig{Type: "anthropic", ManagedKey: "pool"},
+		}
+		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
+			t.Fatalf("metricsRegister: %v", err)
+		}
+		got := body()
+		upstreams, _ := got["upstreams"].(map[string]any)
+		if got := upstreams["anthropic"]; got != srv.URL {
+			t.Errorf("registration upstream anthropic = %v, want the relay root %q itself", got, srv.URL)
+		}
+		keys, _ := got["keys"].(map[string]any)
+		if _, ok := keys["anthropic"]; ok {
+			t.Errorf("registration keys carry anthropic %v — the ambient key leaked past the enrollment", keys)
+		}
+		managed, ok := got["managed"].(map[string]any)
+		if !ok || managed["anthropic"] != "pool" {
+			t.Errorf("registration managed = %v, want the wire's pool marker", got["managed"])
+		}
+		if got := got["priority"]; got != float64(3) {
+			t.Errorf("registration priority = %v, want the default 3", got)
+		}
+	})
+
+	t.Run("an explicit priority and the final-review gate ride the body", func(t *testing.T) {
+		t.Setenv("OPENAI_BASE_URL", "https://o.example/v1")
+		t.Setenv("OPENAI_API_KEY", "sk-o")
+		t.Setenv(config.MetricsRelayTokenEnv, "sentinel")
+		body, srv := decode(t)
+
+		cfg := config.Config{
+			WorkerID: "w-pool",
+			Temporal: config.TemporalConfig{TaskQueue: "q7"},
+			Provider: &config.ProviderConfig{Type: config.FallbackTypeOpenAI, ManagedKey: "pool"},
+			Priority: 1,
+			Slim:     config.SlimConfig{FinalReview: boolPtr(false)},
+		}
+		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
+			t.Fatalf("metricsRegister: %v", err)
+		}
+		got := body()
+		upstreams, _ := got["upstreams"].(map[string]any)
+		if got := upstreams["openai"]; got != srv.URL {
+			t.Errorf("registration upstream openai = %v, want the relay root itself", got)
+		}
+		keys, _ := got["keys"].(map[string]any)
+		if _, ok := keys["openai"]; ok {
+			t.Errorf("registration keys carry openai %v — the ambient key leaked past the enrollment", keys)
+		}
+		managed, ok := got["managed"].(map[string]any)
+		if !ok || managed["openai"] != "pool" {
+			t.Errorf("registration managed = %v, want the wire's pool marker", got["managed"])
+		}
+		if got := got["priority"]; got != float64(1) {
+			t.Errorf("registration priority = %v, want the config's 1", got)
+		}
+		if got := got["final_review"]; got != false {
+			t.Errorf("registration final_review = %v, want the config's closed gate", got)
+		}
+
+		// The unset gate resolves open: nil rides true (the worker-side
+		// default the relay's final-review routing reads).
+		cfg.Slim.FinalReview = nil
+		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
+			t.Fatalf("metricsRegister (nil gate): %v", err)
+		}
+		if got := body()["final_review"]; got != true {
+			t.Errorf("registration final_review = %v, want the unset gate resolved open", got)
+		}
+	})
+
+	t.Run("a managed-only worker registers despite carrying no ambient base URL", func(t *testing.T) {
+		t.Setenv(config.MetricsRelayTokenEnv, "sentinel")
+		body, srv := decode(t)
+
+		cfg := config.Config{
+			WorkerID: "w-pool",
+			Provider: &config.ProviderConfig{Type: "anthropic", ManagedKey: "pool"},
+		}
+		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
+			t.Fatalf("metricsRegister: %v", err)
+		}
+		got := body()
+		upstreams, _ := got["upstreams"].(map[string]any)
+		if got := upstreams["anthropic"]; got != srv.URL {
+			t.Errorf("registration upstream anthropic = %v, want the root (without the override the managed worker would register nothing)", got)
+		}
+	})
+
+	t.Run("a config that enrolls nothing marshals the legacy shape", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_BASE_URL", "https://a.example")
+		t.Setenv("ANTHROPIC_API_KEY", "sk-a")
+		t.Setenv("OPENAI_BASE_URL", "https://o.example/v1")
+		t.Setenv("OPENAI_API_KEY", "sk-o")
+		t.Setenv(config.MetricsRelayTokenEnv, "sentinel")
+		body, srv := decode(t)
+
+		cfg := config.Config{
+			WorkerID: "w1",
+			Temporal: config.TemporalConfig{TaskQueue: "q7"},
+		}
+		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
+			t.Fatalf("metricsRegister: %v", err)
+		}
+		got := body()
+		if _, ok := got["managed"]; ok {
+			t.Errorf("an unmanaged registration carries a managed key: %v", got)
+		}
+		if _, ok := got["priority"]; ok {
+			t.Errorf("an unmanaged registration carries a priority key: %v", got)
+		}
+		if _, ok := got["final_review"]; ok {
+			t.Errorf("an unmanaged registration carries a final_review key: %v", got)
+		}
+		upstreams, _ := got["upstreams"].(map[string]any)
+		if len(upstreams) != 2 || upstreams["anthropic"] != "https://a.example" || upstreams["openai"] != "https://o.example/v1" {
+			t.Errorf("registration upstreams = %v, want the legacy ambient mapping untouched", upstreams)
+		}
+		keys, _ := got["keys"].(map[string]any)
+		if len(keys) != 2 || keys["anthropic"] != "sk-a" || keys["openai"] != "sk-o" {
+			t.Errorf("registration keys = %v, want the legacy ambient keys untouched", keys)
+		}
+	})
+}
+
+// TestRunWorkerManagedWiresEnv pins the enrollment export at worker boot:
+// a config that enrolls wires in the managed key pool exports the wire list
+// in the fixed wire order for the per-round staging; a config that enrolls
+// nothing unsets it over a stale export — an export can never enroll a
+// config that says nothing; and a metrics-off boot clears it with the relay
+// roots. runWorker is driven to its first failure (an empty task queue
+// fails worktree preflight) purely to observe the exports.
+func TestRunWorkerManagedWiresEnv(t *testing.T) {
+	restoreProcessEnv(t, "DAEDALUS_SLIM", "DAEDALUS_THINKING", "DAEDALUS_STREAM", "DAEDALUS_AGENT",
+		"DAEDALUS_MAX_CONCURRENT_AGENT_RUNS", "DAEDALUS_MAX_CONCURRENT_TESTS", "DAEDALUS_WORKER_NAME",
+		"API_TIMEOUT_MS", config.ToolRelayURLEnv, config.BugDirEnv,
+		config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv,
+		config.MetricsOtelEndpointEnv, config.ManagedWiresEnv,
+		"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY",
+		"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "OPENAI_MODEL")
+
+	// A stale export must not outlive a config that says off.
+	t.Setenv(config.ManagedWiresEnv, "anthropic")
+	if err := runWorker(config.Config{Metrics: config.MetricsConfig{Enabled: boolPtr(false)}}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.ManagedWiresEnv); got != "" {
+		t.Errorf("%s = %q after a metrics-off config, want the stale export cleared", config.ManagedWiresEnv, got)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent) // the registration is accepted; nothing is read back
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+
+	// The enrolled wire exports in the fixed wire order.
+	if err := runWorker(config.Config{
+		WorkerID: "w-managed",
+		Provider: &config.ProviderConfig{Type: config.FallbackTypeAnthropic, ManagedKey: "pool"},
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(true), RelayPort: port},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got, want := os.Getenv(config.ManagedWiresEnv), "anthropic"; got != want {
+		t.Errorf("%s = %q, want %q (the enrolled wire)", config.ManagedWiresEnv, got, want)
+	}
+
+	// A config that enrolls nothing unsets it over a stale export.
+	t.Setenv(config.ManagedWiresEnv, "anthropic")
+	if err := runWorker(config.Config{
+		WorkerID: "w-managed",
+		Metrics:  config.MetricsConfig{Enabled: boolPtr(true), RelayPort: port},
+	}, ""); err == nil {
+		t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
+	}
+	if got := os.Getenv(config.ManagedWiresEnv); got != "" {
+		t.Errorf("%s = %q after an unmanaged config, want the stale export cleared", config.ManagedWiresEnv, got)
 	}
 }

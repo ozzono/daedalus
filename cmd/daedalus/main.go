@@ -158,6 +158,20 @@ func main() {
 		if err := listPipelines(cfg, max); err != nil {
 			fail("list", err)
 		}
+	case "status":
+		// daedalus status [-v] — the at-a-glance liveness read for this
+		// config's task queue: active runs (running + queued, with the
+		// queued count broken out) and live workers, or one idle line.
+		// Observational: unlike `worker status`, no recapture side
+		// effect. -v/--verbose adds the detailed faces (context line,
+		// per-worker rows, runs by id, sleeping runs, the keys block).
+		if len(args) != 1 {
+			usageFail("status takes no arguments")
+		}
+		cfg := loadConfig(configPath.configPath)
+		if err := runStatus(cfg, configPath.configPath, configPath.verbose); err != nil {
+			fail("status", err)
+		}
 	case "worker":
 		// daedalus worker [start|stop|status|restart|foreground|wakeup] —
 		// default start runs the worker as a detached daemon. `restart`
@@ -315,7 +329,7 @@ func main() {
 				}
 			}
 			err = startPipelineFolders(cfg, configPath.configPath, workflowName, args[1], args[2], prompt, configPath.taskFile, configPath.detach,
-				configPath.skipPreflight, resolveBranchPrefix(configPath.branchPrefix, cfg.BranchPrefix), configPath.agentCLI, folders, configPath.depends)
+				configPath.skipPreflight, configPath.depForce, resolveBranchPrefix(configPath.branchPrefix, cfg.BranchPrefix), configPath.agentCLI, folders, configPath.depends)
 			if err != nil {
 				fail("run", err)
 			}
@@ -392,9 +406,40 @@ func main() {
 		if len(args) >= 2 {
 			action = args[1]
 		}
-		// list parses its own flags below; every other action takes none,
-		// and an extra word is a typo to fail on, not something to drop.
-		if action != "list" && len(args) > 2 {
+		// list parses its own flags below; every other action takes no
+		// positionals, and an extra word is a typo to fail on, not
+		// something to drop. start and restart take --no-auth (the skip
+		// that boots the store locked) or --reset-pw (prompt a new
+		// password twice, wipe the managed keys, seal fresh) — the two
+		// are contradictory and cannot be combined.
+		noAuth := false
+		resetPw := false
+		// --rotate-keys (parsed above, dash-scoped) is a daemon-boot flag:
+		// start/restart hand it to the detached child's argv so the
+		// flag survives the re-exec, and foreground passes it straight
+		// through — anywhere else it would silently no-op.
+		var childFlags []string
+		if configPath.rotateKeys {
+			childFlags = append(childFlags, "--rotate-keys")
+		}
+		if action == "start" || action == "restart" {
+			for _, a := range args[min(2, len(args)):] {
+				switch a {
+				case "--no-auth":
+					if resetPw {
+						usageFail("dash %s: --no-auth and --reset-pw are contradictory — pick one", action)
+					}
+					noAuth = true
+				case "--reset-pw":
+					if noAuth {
+						usageFail("dash %s: --no-auth and --reset-pw are contradictory — pick one", action)
+					}
+					resetPw = true
+				default:
+					usageFail("dash %s takes no arguments beyond --no-auth|--reset-pw", action)
+				}
+			}
+		} else if action != "list" && len(args) > 2 {
 			usageFail("dash %s takes no arguments", action)
 		}
 		var cfg config.Config
@@ -403,7 +448,7 @@ func main() {
 		}
 		switch action {
 		case "start":
-			if err := metricsStart(cfg, configPath.configPath); err != nil {
+			if err := metricsStart(cfg, configPath.configPath, noAuth, resetPw, childFlags...); err != nil {
 				fail("dash start", err)
 			}
 		case "stop":
@@ -411,7 +456,7 @@ func main() {
 				fail("dash stop", err)
 			}
 		case "restart":
-			if err := metricsRestart(cfg, configPath.configPath); err != nil {
+			if err := metricsRestart(cfg, configPath.configPath, noAuth, resetPw, childFlags...); err != nil {
 				fail("dash restart", err)
 			}
 		case "status":
@@ -425,7 +470,7 @@ func main() {
 		case "foreground":
 			// Run attached to this terminal — the daemon child's mode, and
 			// the way to debug a daemon that will not start.
-			if err := runMetricsDaemon(cfg); err != nil {
+			if err := runMetricsDaemon(cfg, configPath.rotateKeys); err != nil {
 				fail("dash", err)
 			}
 			if os.Getenv(daemonEnv) == "1" {

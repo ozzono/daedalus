@@ -25,8 +25,9 @@ import (
 // reported via Passed=false (not a system error) so the workflow can feed the
 // logs back to the agent. The complete output always reaches the run's task
 // log on the worker host before anything is bounded; Logs carries it complete
-// when it fits the transport, otherwise the tail plus a marker naming the
-// total size and the task-log path (the no-truncation contract governs
+// when it fits the transport, otherwise both ends plus a marker naming the
+// total size and the path of the complete record (the no-truncation contract
+// governs
 // daedalus's channels — Temporal caps its payloads regardless of what we
 // send, and an over-limit payload fails its own upload, TMPRL1103).
 // Command records the entrypoint that ran — declared, detected, or
@@ -41,11 +42,13 @@ type TestResult struct {
 	// against the previous round) to the reviewer.
 	Coverage string
 	// DumpPath is the worktree-relative path of the file holding the
-	// suite's complete combined output (test_output dumping enabled and
-	// the write succeeded); empty otherwise — dumping off or the
-	// best-effort write failed, in which case the task log alone holds the
-	// complete record, exactly as before. Inside the run's worktree, so a
-	// jailed tester or reviewer can read it.
+	// suite's complete combined output (every suite round dumps —
+	// test_output-enabled rounds to the configured dir, dumping-off
+	// rounds to the default dir — when the write succeeded); empty
+	// otherwise — the best-effort write failed, in which case the task
+	// log alone holds the complete record, exactly as before. Inside the
+	// run's worktree, so a jailed tester, reviewer, or classifier can
+	// read it.
 	DumpPath string
 	// TimedOut marks a verdict-less round: the suite executed but never
 	// finished within its ceiling, so nothing here is a verdict — Passed
@@ -152,9 +155,11 @@ type TestRunInput struct {
 	// scheduling deployment and carried through the pipeline input — never
 	// worker env, since a shared test queue can land the suite on a
 	// foreign deployment's worker whose env would name the wrong dir).
-	// Empty means dumping is off; nothing is written and the result is
-	// byte-identical to before. It rides the same config→pipeline-input
-	// route as shared_test_queue (one config drives the scheduling end).
+	// Empty means dumping is off: the round still dumps to
+	// config.DefaultTestOutputDir — a round whose complete record no
+	// jailed round can read starves triage (see RunTestSuiteActivity). It
+	// rides the same config→pipeline-input route as shared_test_queue (one
+	// config drives the scheduling end).
 	OutputDir string
 }
 
@@ -241,27 +246,42 @@ func RunTestSuiteActivity(ctx context.Context, input TestRunInput) (TestResult, 
 	// point. The path feeds the transport-bound copies below.
 	logPath := appendTaskLog(ctx, fmt.Sprintf("test suite exited after %s: %s",
 		time.Since(start).Round(time.Second), command), out.String())
-	// Suite-output dump (test_output enabled): the complete record also
-	// lands in the worktree, where the jailed tester and reviewer can read
-	// it. Best-effort — a failed dump leaves DumpPath empty and the task
-	// log holding the complete record, and never changes the verdict.
+	// Suite-output dump: the complete record also lands in the worktree,
+	// where the jailed tester, reviewer, and classifier can read it —
+	// every round, green included and dumping-off included (default dir
+	// when the config keeps dumping off): a round whose complete record
+	// no jailed round can read starves the entry classification into
+	// parking instead of routing. Best-effort as ever — a failed dump
+	// leaves DumpPath empty and the task log holding the complete record,
+	// and never changes the verdict.
 	fullLogPath := logPath
-	if input.OutputDir != "" {
-		if dumpPath := dumpSuiteOutput(ctx, input.WorktreePath, input.OutputDir, out.String()); dumpPath != "" {
+	red := false
+	if err != nil && !isWaitDelay(err) {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			return TestResult{}, fmt.Errorf("run tests (%s): %w: %s",
+				res.Command, err, boundedOutput(fullLogPath, out.String()))
+		}
+		red = true
+	}
+	dumpDir := input.OutputDir
+	if dumpDir == "" {
+		dumpDir = config.DefaultTestOutputDir
+	}
+	if dumpDir != "" {
+		if dumpPath := dumpSuiteOutput(ctx, input.WorktreePath, dumpDir, out.String()); dumpPath != "" {
 			res.DumpPath = dumpPath
 			fullLogPath = dumpPath
 		}
 		// Post-dump mirror (test_output.mirror), the same best-effort
 		// contract as the dump itself: a mirror failure leaves the task
 		// log and the worktree dump holding the complete record and never
-		// changes the verdict.
-		mirrorToHost(ctx, input.WorktreePath, input.OutputDir, os.Getenv(config.TestOutputMirrorEnv))
-	}
-	if err != nil && !isWaitDelay(err) {
-		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
-			return TestResult{}, fmt.Errorf("run tests (%s): %w: %s",
-				res.Command, err, boundedOutput(fullLogPath, out.String()))
+		// changes the verdict. The config-off dump mirrors nothing —
+		// the mirror env is only exported when test_output is on.
+		if input.OutputDir != "" {
+			mirrorToHost(ctx, input.WorktreePath, input.OutputDir, os.Getenv(config.TestOutputMirrorEnv))
 		}
+	}
+	if red {
 		// A failing suite is a red round, not a system error — and the
 		// output captured before the failure is the point: the fix loop
 		// digests it.
@@ -371,15 +391,19 @@ func excludeSuiteDirFromStatus(ctx context.Context, worktreePath, dir string) {
 const testOutputTailLimit = 512 << 10 // 512 KiB
 
 // boundedOutput passes out through byte-identical when it fits the
-// transport limit; larger output becomes a marker line — total size, the
-// fact of the cut, and the path holding the complete record — followed by
-// the final testOutputTailLimit bytes (a tail: the end of a run is where
-// failures live). fullPath may be empty (no full record exists); the
-// marker then names the cut only. It is the worktree dump path when a
-// dump was written (readable by a jailed agent), else the task-log path.
-// The complete output always reaches the task log before anything is
-// bounded, so the no-truncation contract holds — only what fits
-// Temporal's payload cap changes.
+// transport limit; larger output keeps both ends — the first and last
+// testOutputTailLimit bytes with a marker line between them naming the
+// total size, the cut, and the path holding the complete record. A
+// tail-only keep lost the head, where a multi-package suite's failure
+// blocks live (packages complete before later packages' chatter, and the
+// summary trails last), starving every downstream round of the failure
+// inventory. Both ends still fit the budget: 2×testOutputTailLimit plus
+// the marker stays well under Temporal's payload cap. fullPath may be
+// empty (no full record exists); the marker then names the cut only. It
+// is the worktree dump path when a dump was written (readable by a
+// jailed agent), else the task-log path. The complete output always
+// reaches the task log before anything is bounded, so the no-truncation
+// contract holds — only what fits Temporal's payload cap changes.
 func boundedOutput(fullPath, out string) string {
 	if len(out) <= testOutputTailLimit {
 		return out
@@ -388,9 +412,9 @@ func boundedOutput(fullPath, out string) string {
 	if fullPath != "" {
 		loc = "; full output: " + fullPath
 	}
-	marker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; last %d bytes follow%s]\n",
+	marker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow%s]\n",
 		len(out), testOutputTailLimit, loc)
-	return marker + out[len(out)-testOutputTailLimit:]
+	return out[:testOutputTailLimit] + marker + out[len(out)-testOutputTailLimit:]
 }
 
 // goTotalCoverage reads the total statement coverage from a Go coverage
@@ -430,7 +454,10 @@ func goTotalCoverage(ctx context.Context, profile string) string {
 func ResolveTestCommandActivity(ctx context.Context, worktreePath, agent string) (string, error) {
 	argv, err := nativeTestCommand(ctx, worktreePath, agent)
 	if err != nil {
-		return "", err
+		// The AI discovery round is a jailed agent round; its taxonomy kind
+		// rides as typed detail data like every jailed round's (see
+		// typedAPIError). Non-kind failures pass through untouched.
+		return "", typedAPIError(err)
 	}
 	// Quote element-wise. nativeTestCommand wraps declared and discovered
 	// commands as ["sh", "-c", cmd], and a bare join would let the outer

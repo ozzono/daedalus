@@ -45,6 +45,27 @@ func wantsPipelineWorker(workerType string) bool { return workerType != workerTy
 // every type except dev-only.
 func wantsTestWorker(workerType string) bool { return workerType != workerTypeDev }
 
+// probeVerdictRepairBoot is the boot-time verdict_repair probe (Q3→A):
+// when the layer is armed (url and model staged, the repairConfigured
+// rule), it dials the configured endpoint once with the existing
+// ProbeDecisionEndpoint face and logs a warning on a non-live result —
+// naming what failed, key never on the line — and the boot proceeds
+// regardless; an unconfigured layer dials nothing. ponytail: the outcome
+// rides the warning log line only — worker status carries live slot
+// state, and a boot-once probe fact would need a new permanent field
+// there to surface, which the ruling declines; the worst-case cost is the
+// probe's own 15s budget on a hung endpoint.
+func probeVerdictRepairBoot() {
+	url, model := os.Getenv(config.VerdictRepairURLEnv), os.Getenv(config.VerdictRepairModelEnv)
+	if url == "" || model == "" {
+		return
+	}
+	if probe := activities.ProbeDecisionEndpoint(context.Background(), url, model, os.Getenv(config.VerdictRepairKeyEnv)); !probe.Live {
+		fmt.Printf("worker boot: WARNING — the verdict repair endpoint probe failed (url %s, model %s, status %d): %s — the repair layer stays fail-open and marker-less rounds keep the pre-repair behavior\n",
+			url, model, probe.Status, probe.Err)
+	}
+}
+
 // runWorker registers and runs the pollers the daemon's run type selects
 // (workerType: dev, test, or empty for both) and blocks running them. Any
 // prompt overrides were resolved and validated by the caller (the one
@@ -119,22 +140,58 @@ func runWorker(cfg config.Config, workerType string) error {
 			}
 		}
 	}
-	// The reviewer section's model override rides the same channel as the
-	// endpoint override above, but as literal Setenv sites here rather
-	// than an AgentEnv key family: AgentEnv's key-site scan is a pinned
-	// exact count, so a new family would fail it. Set only when configured
-	// — absent means reviewers request the serving section's model — and
-	// unset symmetrically (the thinking toggles' shape below), so a stale
-	// shell export cannot retarget a config that says nothing even on the
-	// foreground path, where no daemon spawn scrub
-	// (config.ProviderEnvVars) runs.
-	if m := cfg.Reviewer.Model; m != "" {
-		if err := os.Setenv("DAEDALUS_REVIEWER_MODEL", m); err != nil {
-			return fmt.Errorf("set DAEDALUS_REVIEWER_MODEL: %w", err)
+	// The dash-managed Decision API entry overrides the config's
+	// verdict_repair section at boot (D7/D8): the stored row is the whole
+	// config — url, model, and the optional Bearer key re-export from it,
+	// an absent field unset, so a config value can never survive beside a
+	// saved entry. The names ride the literals, not the config constants —
+	// this package's export sites name scrub-list members by literal
+	// value (the managed-wires export's convention); the scrub-list scan
+	// resolves them against config.AllWorkerEnvVars.
+	dashDecisionOff := false
+	if vr, ok := decisionManagedOverride(cfg); ok {
+		dashDecisionOff = vr.URL == "" || vr.Model == ""
+		if vr.URL != "" {
+			if err := os.Setenv("DAEDALUS_VERDICT_REPAIR_URL", vr.URL); err != nil {
+				return fmt.Errorf("set %s: %w", config.VerdictRepairURLEnv, err)
+			}
+		} else if err := os.Unsetenv(config.VerdictRepairURLEnv); err != nil {
+			return fmt.Errorf("unset %s: %w", config.VerdictRepairURLEnv, err)
 		}
-	} else if err := os.Unsetenv("DAEDALUS_REVIEWER_MODEL"); err != nil {
-		return fmt.Errorf("unset DAEDALUS_REVIEWER_MODEL: %w", err)
+		if vr.Model != "" {
+			if err := os.Setenv("DAEDALUS_VERDICT_REPAIR_MODEL", vr.Model); err != nil {
+				return fmt.Errorf("set %s: %w", config.VerdictRepairModelEnv, err)
+			}
+		} else if err := os.Unsetenv(config.VerdictRepairModelEnv); err != nil {
+			return fmt.Errorf("unset %s: %w", config.VerdictRepairModelEnv, err)
+		}
+		if vr.Key != "" {
+			if err := os.Setenv("DAEDALUS_VERDICT_REPAIR_KEY", vr.Key); err != nil {
+				return fmt.Errorf("set %s: %w", config.VerdictRepairKeyEnv, err)
+			}
+		} else if err := os.Unsetenv(config.VerdictRepairKeyEnv); err != nil {
+			return fmt.Errorf("unset %s: %w", config.VerdictRepairKeyEnv, err)
+		}
 	}
+	// The verdict-repair layer's armed state, stated once at boot: the env
+	// above is exported here and never re-read — no hot-reload — so a
+	// config edit after this process started is invisible until restart.
+	// The line is what makes that state (and the reason it stayed off)
+	// diagnosable in the worker log instead of surfacing as an
+	// undiagnosable marker-less park. Values only — the key never rides a
+	// log line, the same scrub contract the exports above answer to.
+	if url, model := os.Getenv(config.VerdictRepairURLEnv), os.Getenv(config.VerdictRepairModelEnv); url != "" && model != "" {
+		fmt.Printf("worker boot: verdict repair armed (url %s, model %s)\n", url, model)
+	} else if dashDecisionOff {
+		fmt.Printf("worker boot: verdict repair off — overridden unset by the dash Decision API entry\n")
+	} else {
+		fmt.Printf("worker boot: verdict repair off — not configured in config\n")
+	}
+	// Q3→A: the armed layer's endpoint is probed once, here at boot and
+	// nowhere else — no per-round staging gate (the repair contract is
+	// fail-open, so a dead endpoint degrades rounds to the pre-repair
+	// behavior instead of dooming them).
+	probeVerdictRepairBoot()
 	// The jailed agent selection travels the same channel: activities read
 	// DAEDALUS_AGENT when building the ai-jail command line.
 	if err := os.Setenv("DAEDALUS_AGENT", cfg.Agent); err != nil {
@@ -167,20 +224,70 @@ func runWorker(cfg config.Config, workerType string) error {
 		return fmt.Errorf("unset DAEDALUS_SLIM: %w", err)
 	}
 	// The slim parser seat rides the same channel: the parse-salvage
-	// activity reads DAEDALUS_SLIM_PARSER_MODEL when it transcribes a
-	// no-delivery parse round's captured prose (slim.parser_model; the dial
-	// goes to the openai channel's upstream, already exported by AgentEnv
-	// above). Set only when configured — absent means the salvage layer
-	// never fires and a no-delivery parse kill parks as before — and unset
-	// symmetrically (both in the daemon spawn scrub,
-	// config.WorkerEnvVars), so a stale shell export cannot arm a config
-	// that says nothing, on the foreground path too.
-	if cfg.Slim.ParserModel != "" {
-		if err := os.Setenv(config.SlimParserModelEnv, cfg.Slim.ParserModel); err != nil {
+	// activity reads DAEDALUS_SLIM_PARSER_URL/KEY/MODEL when it
+	// transcribes a no-delivery parse round's captured prose (slim.parser;
+	// url/key fall back to provider's serving url/key, the model falls
+	// back to DAEDALUS_SLIM_PARSER_MODEL as today). Set only when
+	// configured — absent means the salvage layer never fires and a
+	// no-delivery parse kill parks as before — and unset symmetrically
+	// (both in the daemon spawn scrub, config.WorkerEnvVars), so a stale
+	// shell export cannot arm a config that says nothing, on the foreground
+	// path too.
+	if cfg.Slim.Parser.URL != "" {
+		if err := os.Setenv(config.SlimParserURLEnv, cfg.Slim.Parser.URL); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimParserURLEnv, err)
+		}
+	} else if err := os.Unsetenv(config.SlimParserURLEnv); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimParserURLEnv, err)
+	}
+	if cfg.Slim.Parser.Key != "" {
+		if err := os.Setenv(config.SlimParserKeyEnv, cfg.Slim.Parser.Key); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimParserKeyEnv, err)
+		}
+	} else if err := os.Unsetenv(config.SlimParserKeyEnv); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimParserKeyEnv, err)
+	}
+	if cfg.Slim.Parser.Model != "" {
+		if err := os.Setenv(config.SlimParserModelEnv, cfg.Slim.Parser.Model); err != nil {
 			return fmt.Errorf("set %s: %w", config.SlimParserModelEnv, err)
 		}
 	} else if err := os.Unsetenv(config.SlimParserModelEnv); err != nil {
 		return fmt.Errorf("unset %s: %w", config.SlimParserModelEnv, err)
+	}
+	// The slim planner stage rides the same channel: the jailed-round
+	// builder resolves DAEDALUS_SLIM_PLANNER_* onto the plan and re-plan
+	// rounds' env (plannerEnv — the slim.planner → serving chain; the
+	// planner is its own role and its own conversation now, so this
+	// export is what decides whether the configured planner model is
+	// invoked at all). Set only when configured — absent means the
+	// planner stage inherits the serving provider's values, exactly the
+	// planner/coder collapse an unset export must not fake its way out of
+	// — and unset symmetrically (both in the daemon spawn scrub,
+	// config.ProviderEnvVars), so a stale shell export cannot retarget a
+	// config that says nothing, on the foreground path too. The names
+	// ride the literals, not the config constants — this package's export
+	// sites name scrub-list members by literal value (the managed-wires
+	// export's convention).
+	if cfg.Slim.Planner.URL != "" {
+		if err := os.Setenv("DAEDALUS_SLIM_PLANNER_BASE_URL", cfg.Slim.Planner.URL); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimPlannerURLEnv, err)
+		}
+	} else if err := os.Unsetenv("DAEDALUS_SLIM_PLANNER_BASE_URL"); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimPlannerURLEnv, err)
+	}
+	if cfg.Slim.Planner.Key != "" {
+		if err := os.Setenv("DAEDALUS_SLIM_PLANNER_API_KEY", cfg.Slim.Planner.Key); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimPlannerKeyEnv, err)
+		}
+	} else if err := os.Unsetenv("DAEDALUS_SLIM_PLANNER_API_KEY"); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimPlannerKeyEnv, err)
+	}
+	if cfg.Slim.Planner.Model != "" {
+		if err := os.Setenv("DAEDALUS_SLIM_PLANNER_MODEL", cfg.Slim.Planner.Model); err != nil {
+			return fmt.Errorf("set %s: %w", config.SlimPlannerModelEnv, err)
+		}
+	} else if err := os.Unsetenv("DAEDALUS_SLIM_PLANNER_MODEL"); err != nil {
+		return fmt.Errorf("unset %s: %w", config.SlimPlannerModelEnv, err)
 	}
 	// The slim sampler knobs install as typed worker state, not an env
 	// channel: the jailed-round builder renders this resolved set — the
@@ -238,6 +345,49 @@ func runWorker(cfg config.Config, workerType string) error {
 		// this var's presence.
 		if err := os.Setenv(config.MetricsOtelEndpointEnv, metricsRoot+"/v1/metrics"); err != nil {
 			return fmt.Errorf("set %s: %w", config.MetricsOtelEndpointEnv, err)
+		}
+		// The managed key pool's enrollment (config managed_key on the
+		// serving sections): the per-round staging reads this wire list to
+		// point the enrolled wires' rounds at the relay path and install
+		// the synthetic attribution key even into an empty credential slot
+		// — a managed wire registers no local real key, and the relay
+		// refuses an unkeyed managed round rather than spend a pool
+		// credential ungated. Exported only when metrics is on and at
+		// least one wire enrolls; absent means no wire is managed and
+		// staging behaves exactly as before. Unset symmetrically (and
+		// covered by the daemon-spawn scrub via config.ProviderEnvVars) so
+		// a stale export can never enroll a config that says nothing. The
+		// name is the literal, not the config constant: config's
+		// ManagedWiresEnv mirrors it — this package's export sites name
+		// scrub-list members by literal value.
+		wires := managedWireList(cfg)
+		if len(wires) > 0 {
+			if err := os.Setenv("DAEDALUS_MANAGED_WIRES", strings.Join(wires, ",")); err != nil {
+				return fmt.Errorf("set %s: %w", config.ManagedWiresEnv, err)
+			}
+		} else if err := os.Unsetenv(config.ManagedWiresEnv); err != nil {
+			return fmt.Errorf("unset %s: %w", config.ManagedWiresEnv, err)
+		}
+		// Q6: on a managed deployment the dash pool owns reviewer routing
+		// — config.yaml's provider.reviewer url/key loads fine but never
+		// takes effect on the managed wire. The boot omits the url/key
+		// exports (AgentEnv set them above; the _MODEL export rides — a
+		// model-only override keeps the relay path, and the round-staged
+		// model matches reviewer entries' models) and alerts loudly,
+		// naming the shadowed config and the reviewer-pool state.
+		// ponytail: the enrolled-reviewer count needs a store read only
+		// the daemon holds; the alert names the fallback rule conditionally
+		// instead of querying /keys, which could stall the boot on a down
+		// relay.
+		if len(wires) > 0 && cfg.Provider != nil &&
+			(cfg.Provider.Reviewer.URL != "" || cfg.Provider.Reviewer.Key != "") {
+			fmt.Printf("worker boot: ALERT — config sets provider.reviewer.url/key but the managed key pool owns reviewer routing on wires %s: DAEDALUS_PROVIDER_REVIEWER_BASE_URL/_API_KEY are omitted from this worker's env and the config values are shadowed (reviewer rounds ride reviewer keys enrolled in the dash pool; with none enrolled, dev-class keys serve review rounds)\n",
+				strings.Join(wires, ","))
+			for _, name := range []string{config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv} {
+				if err := os.Unsetenv(name); err != nil {
+					return fmt.Errorf("unset %s: %w", name, err)
+				}
+			}
 		}
 		// Boot retries a name conflict instead of exiting: a restart inside
 		// the registration TTL hits the relay's refusal while the dead
@@ -306,32 +456,36 @@ func runWorker(cfg config.Config, workerType string) error {
 			}
 		}()
 	} else {
-		for _, name := range []string{config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv, config.MetricsOtelEndpointEnv} {
+		for _, name := range []string{config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv, config.MetricsOtelEndpointEnv, config.ManagedWiresEnv} {
 			if err := os.Unsetenv(name); err != nil {
 				return fmt.Errorf("unset %s: %w", name, err)
 			}
 		}
 	}
 	// The worker's provider relay: a loopback reverse proxy between jailed
-	// pi rounds and the openai channel's upstream (internal/toolrelay). It
-	// starts for either of two jobs — never both required at once: lifting
+	// rounds and the openai channel's upstream (internal/toolrelay). It
+	// starts whenever an openai channel resolves — the provider section's
+	// url when its type is openai, else the legacy openai section's —
+	// because its request-side hygiene (the oversized tool-result cap and
+	// the empty-assistant sanitize) is default-on for every round it
+	// serves: marker-filling a reasoning-only empty assistant turn is the
+	// only client-side lever against a strict provider's message
+	// validation, and opencode has none of its own. On top of the hygiene
+	// it carries two optional jobs — never both required at once: lifting
 	// pi's text-encoded tool calls into the native tool_calls wire (slim
 	// enabled with a parser model), or pacing the upstream's completions
 	// traffic to max_requests_per_minute (a request-counted API tier; the
 	// window is shared by agent and reviewer rounds alike, the accounting
-	// the tier actually enforces). Both gate on an openai-channel upstream
-	// — the provider section's url when its type is openai, else the
-	// legacy openai section's — and absent every trigger the relay never
-	// starts and the env var below stays unset, byte-identical to the
-	// pre-relay behavior. The staged URL (relay address plus the upstream's
-	// path prefix) travels the env channel like every other knob; unset
-	// symmetrically, and scrubbed from the daemon spawn via
+	// the tier actually enforces). Without an openai-channel upstream the
+	// relay never starts and the env var below stays unset, byte-identical
+	// to the pre-relay behavior. The staged URL (relay address plus the
+	// upstream's path prefix) travels the env channel like every other
+	// knob; unset symmetrically, and scrubbed from the daemon spawn via
 	// config.AllWorkerEnvVars, so a stale export can never point a new worker's
 	// rounds at a dead relay.
 	var relayURL string
 	_, open := cfg.ProviderChannels()
-	relayParser := cfg.Slim.Enabled && cfg.Slim.ParserModel != ""
-	if open.URL != "" && (relayParser || cfg.MaxRequestsPerMinute > 0) {
+	if open.URL != "" {
 		// With metrics on, the relay forwards into the metrics relay's
 		// staged openai path — pi → relay → metrics relay → upstream —
 		// so the round's calls land in the ledger attributed to the
@@ -343,7 +497,7 @@ func runWorker(cfg config.Config, workerType string) error {
 				upstream = staged
 			}
 		}
-		r, err := toolrelay.Start(upstream, cfg.Slim.ParserModel, cfg.MaxRequestsPerMinute)
+		r, err := toolrelay.Start(upstream, cfg.Slim.Parser.URL, cfg.Slim.Parser.Key, cfg.Slim.Parser.Model, cfg.MaxRequestsPerMinute)
 		if err != nil {
 			return fmt.Errorf("start tool relay: %w", err)
 		}
@@ -362,8 +516,8 @@ func runWorker(cfg config.Config, workerType string) error {
 	// translated per agent to pi/aider/claude's own off lever); unset or
 	// true means no agent gets any thinking signal and each follows its
 	// own default. The wire-level per-role signals below
-	// (DAEDALUS_OPENAI_THINKING / DAEDALUS_REVIEWER_THINKING, from the
-	// openai and reviewer sections' disable_thinking) are the staged-onto-
+	// (DAEDALUS_OPENAI_THINKING, from the provider section's
+	// disable_thinking) are the staged-onto-
 	// the-request counterpart. Unset symmetrically, for the same
 	// stale-export reason as DAEDALUS_SLIM above.
 	if cfg.ThinkingDisabled() {
@@ -390,21 +544,14 @@ func runWorker(cfg config.Config, workerType string) error {
 	} else if err := os.Unsetenv("DAEDALUS_OPENAI_THINKING"); err != nil {
 		return fmt.Errorf("unset DAEDALUS_OPENAI_THINKING: %w", err)
 	}
-	if cfg.Reviewer.DisableThinking {
-		if err := os.Setenv("DAEDALUS_REVIEWER_THINKING", "off"); err != nil {
-			return fmt.Errorf("set DAEDALUS_REVIEWER_THINKING: %w", err)
-		}
-	} else if err := os.Unsetenv("DAEDALUS_REVIEWER_THINKING"); err != nil {
-		return fmt.Errorf("unset DAEDALUS_REVIEWER_THINKING: %w", err)
-	}
-	// The per-role provider overrides (the dev and final_reviewer sections,
-	// plus the reviewer section's context window) ride the same env-only
+	// The per-role provider overrides (the dev section, plus the
+	// reviewer endpoint chain resolved per round) ride the same env-only
 	// channel, one loop for the whole family — a literal site per var would
 	// only restate config.RoleOverrideEnvVars. Every var is exported only
 	// when its field is set (the unset case is as load-bearing as the set
 	// one: absent means that role's rounds resolve down the fallback chain
-	// — final reviewer → reviewer → serving — exactly as before), and unset
-	// symmetrically with the rest of the scrub set, so a stale shell export
+	// — reviewer → serving — exactly as before), and unset symmetrically
+	// with the rest of the scrub set, so a stale shell export
 	// can never retarget a config that says nothing. The jailed-round
 	// builder resolves per round (activities.reviewerEnv / devEnv /
 	// wireThinkingEnv).
@@ -496,6 +643,62 @@ func runWorker(cfg config.Config, workerType string) error {
 		}
 	} else if err := os.Unsetenv(config.TestOutputMirrorEnv); err != nil {
 		return fmt.Errorf("unset %s: %w", config.TestOutputMirrorEnv, err)
+	}
+	// The jailed ai-memory option (config ai_memory): the resolved host
+	// state dir (AIMemoryStateDir — ai_memory.state_dir, or the
+	// ~/.ai-memory default) is exported only when the section is enabled —
+	// absent means the option is off and the jailed-round builder mounts
+	// nothing, the same load-bearing absence as DAEDALUS_BUG_MIRROR, with
+	// the same symmetric unset and daemon-spawn scrub
+	// (config.AllWorkerEnvVars) so a stale shell export cannot arm a
+	// config that says off. The jailed-round builder resolves the
+	// ai-memory command itself per round (activities aiMemoryJailMounts);
+	// only the state dir needs the config-resolved value, and it is a host
+	// path, so it rides worker env like the mirrors.
+	stateDir, err := cfg.AIMemoryStateDir()
+	if err != nil {
+		return fmt.Errorf("resolve ai_memory.state_dir: %w", err)
+	}
+	if stateDir != "" {
+		if err := os.Setenv(config.AIMemoryStateEnv, stateDir); err != nil {
+			return fmt.Errorf("set %s: %w", config.AIMemoryStateEnv, err)
+		}
+	} else if err := os.Unsetenv(config.AIMemoryStateEnv); err != nil {
+		return fmt.Errorf("unset %s: %w", config.AIMemoryStateEnv, err)
+	}
+	// The jailed codex rounds' MCP forwards: the loopback ports the codex
+	// config declares for its [mcp_servers.*] servers, resolved HERE —
+	// once per worker process, through activities.CodexMCPPorts — and
+	// exported comma-separated for the jailed-round builder
+	// (activities codexMCPPortsFromEnv). The resolution must not happen per
+	// round: the config file the ports are read from is mounted read-write
+	// into every jailed codex round (activities codexJailMounts, for auth
+	// and session tracking), so a per-round derivation would let one
+	// compromised round arm its own host-loopback forwards for every later
+	// round — durably, the file outliving the run — by writing one url
+	// line into it; resolved at worker start, the set is worker state a
+	// round cannot mutate. Exported only when the derivation yields ports
+	// — absent means no forwards, the same load-bearing absence as
+	// DAEDALUS_AI_MEMORY_STATE, with the same symmetric unset and
+	// daemon-spawn scrub (config.AllWorkerEnvVars) so a stale shell export
+	// cannot arm forwards the resolution did not name. A resolution
+	// failure fails the worker before it ever launches a round: a codex
+	// round whose MCP servers would die silently is the gap the forwarding
+	// exists to close.
+	codexPorts, err := activities.CodexMCPPorts()
+	if err != nil {
+		return fmt.Errorf("resolve codex MCP ports: %w", err)
+	}
+	if len(codexPorts) > 0 {
+		parts := make([]string, len(codexPorts))
+		for i, p := range codexPorts {
+			parts[i] = strconv.Itoa(p)
+		}
+		if err := os.Setenv(config.CodexMCPPortsEnv, strings.Join(parts, ",")); err != nil {
+			return fmt.Errorf("set %s: %w", config.CodexMCPPortsEnv, err)
+		}
+	} else if err := os.Unsetenv(config.CodexMCPPortsEnv); err != nil {
+		return fmt.Errorf("unset %s: %w", config.CodexMCPPortsEnv, err)
 	}
 	// The worker's name is stamped into every round's captured Usage (so
 	// `daedalus worker report` aggregates per worker) and keys the status
@@ -599,6 +802,7 @@ func runWorker(cfg config.Config, workerType string) error {
 		// eras still resolve to the same implementation.
 		w.RegisterActivity(activities.RunJailedClaudeActivity)
 		w.RegisterActivity(activities.RunJailedReviewerActivity)
+		w.RegisterActivity(activities.RelayPoolLivenessActivity)
 		w.RegisterActivity(activities.DiffDigestActivity)
 		w.RegisterActivity(activities.RunNativeTestsActivity)
 		w.RegisterActivity(activities.ResolveTestCommandActivity)

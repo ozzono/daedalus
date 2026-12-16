@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -39,19 +40,29 @@ import (
 // ErrAgentKilled wrap note in runJailedRound). The record is keyed to the
 // worktree path, the workflow run id, and the role, so it can never resume
 // into another tree, another run (sessions do not cross runs), or the
-// wrong one of the run's four conversations.
+// wrong one of the run's six conversations.
 
 // SessionRole names which of a run's chained conversations a jailed round
-// belongs to. The dev agent, the test agent, and the two reviewers run
-// four separate conversations in the same worktree (see FeatureDevWorkflow),
-// so one role's id must never resume another's. The workflow stamps the
-// role into the activity input; an empty role (one-shot rounds like
-// test-command discovery, which never chain) skips session tracking.
+// belongs to. The dev agent, the test agent, the two reviewers, the
+// triage classifier, and the slim flow's planner run separate
+// conversations in the same worktree (see FeatureDevWorkflow and
+// SlimWorkflow), so one role's id must never resume another's. The
+// workflow stamps the role into the activity input; an empty role
+// (one-shot rounds like test-command discovery, which never chain) skips
+// session tracking.
 type SessionRole string
 
 const (
-	// RoleDev scopes the implementation, fix, and rebuild rounds.
+	// RoleDev scopes the implementation, fix, and rebuild rounds — the
+	// coding model's conversation.
 	RoleDev SessionRole = "dev"
+	// RolePlanner scopes the slim flow's planner stage — the plan (and
+	// re-plan) rounds that run on the configured slim.planner model in
+	// their own conversation, before the coding model writes anything.
+	// The planner's output reaches the coding rounds only as prompt text
+	// (the approved plan rides the first slim-step prompt), never as
+	// shared session state — the coding model does no planner work.
+	RolePlanner SessionRole = "planner"
 	// RoleTest scopes the tests and test-fix rounds.
 	RoleTest SessionRole = "test"
 	// RoleDevReview scopes the code reviews.
@@ -65,53 +76,245 @@ const (
 	// every earlier sub-task's reviews resolve as the plain reviewer. Only
 	// the slim flow produces it, always fresh-review (never resumed).
 	RoleFinalReview SessionRole = "final-review"
+	// RoleTriage scopes the test-phase entry classification — the
+	// read-only round that judges a red suite's failures before the
+	// tester loop begins (allowed-to-fail / move-forward-green, or
+	// REBUILD back to dev). It stages from the reviewer chain like the
+	// review conversations (reviewRole) and never edits.
+	RoleTriage SessionRole = "triage"
 )
 
-// sessionState is the persisted record: one file per worktree, holding the
-// workflow run's conversation ids per role. Best-effort state — a lost or
-// corrupt file only costs a fresh start, never a failed round.
+// sessionState is the persisted per-worktree record, re-keyed per workflow
+// run id: Runs maps a workflow run id to that run's role slots. A record
+// from another run never resumes here (sessions do not cross runs), and a
+// lost or corrupt file only costs a fresh start, never a failed round.
 type sessionState struct {
-	Worktree    string `json:"worktree"`
-	RunID       string `json:"run_id"`
-	Dev         string `json:"dev,omitempty"`
-	Test        string `json:"test,omitempty"`
-	DevReview   string `json:"dev_review,omitempty"`
-	TestReview  string `json:"test_review,omitempty"`
-	FinalReview string `json:"final_review,omitempty"`
+	Worktree string               `json:"worktree"`
+	Runs     map[string]runRecord `json:"runs,omitempty"`
 }
 
-func (s *sessionState) role(role SessionRole) string {
-	switch role {
-	case RoleTest:
-		return s.Test
-	case RoleDevReview:
-		return s.DevReview
-	case RoleTestReview:
-		return s.TestReview
-	case RoleFinalReview:
-		return s.FinalReview
-	default:
-		return s.Dev
+// runRecord holds one workflow run's conversation ids per role within a
+// worktree, plus that run's round claims.
+type runRecord struct {
+	Dev         string             `json:"dev,omitempty"`
+	Planner     string             `json:"planner,omitempty"`
+	Test        string             `json:"test,omitempty"`
+	DevReview   string             `json:"dev_review,omitempty"`
+	TestReview  string             `json:"test_review,omitempty"`
+	FinalReview string             `json:"final_review,omitempty"`
+	Triage      string             `json:"triage,omitempty"`
+	Rounds      []RoundAttribution `json:"rounds,omitempty"`
+}
+
+// legacySessionState is the pre-fix single-run record shape: one RunID with
+// the role slots at the top level. readSessionState folds such records into
+// the per-run map keyed by run id, so a resume against an old binary's record
+// degrades to a fresh start for this run, never a failed round.
+type legacySessionState struct {
+	Worktree    string             `json:"worktree"`
+	RunID       string             `json:"run_id"`
+	Dev         string             `json:"dev,omitempty"`
+	Planner     string             `json:"planner,omitempty"`
+	Test        string             `json:"test,omitempty"`
+	DevReview   string             `json:"dev_review,omitempty"`
+	TestReview  string             `json:"test_review,omitempty"`
+	FinalReview string             `json:"final_review,omitempty"`
+	Triage      string             `json:"triage,omitempty"`
+	Rounds      []RoundAttribution `json:"rounds,omitempty"`
+}
+
+// RoundAttribution is one accepted round's persisted ownership: the unique
+// round id (the scheduled activity's own id — stable across retries, unique
+// per round), the workflow execution that scheduled it, the agent and role
+// it ran as, the launch instant that bounds its transcript window, and —
+// once correlated — the native session id the round's conversation lives
+// in. It is what lets every freshness face tell this run's transcript from
+// another session's in the same directories: a transcript renders a live
+// CoT or advances LastActivityAt only when it is the claimed session's, or
+// the single transcript written since the claim's start (the bounded
+// window). Best-effort state like the session record it rides: a lost
+// claim degrades the faces to the in-flight status line, never
+// misattributes.
+type RoundAttribution struct {
+	ActivityID string    `json:"activity_id"`
+	Workflow   string    `json:"workflow,omitempty"`
+	RunID      string    `json:"run_id,omitempty"`
+	Agent      string    `json:"agent,omitempty"`
+	Role       string    `json:"role,omitempty"`
+	Started    time.Time `json:"started,omitempty"`
+	SessionID  string    `json:"session_id,omitempty"`
+}
+
+// roundClaimCap bounds the claims one record keeps; past it the oldest
+// claim (by start) is dropped. Every face matches the round in flight or
+// the loop's own round, so stale claims serve nothing.
+const roundClaimCap = 16
+
+// readSessionState loads the worktree's session record, arbitrating the
+// file-name collision the path slug can produce (recordSession's rule: the
+// stored path arbitrates, and a collision restarts the record). Records
+// written by the old single-RunID binary are folded into the per-run map
+// keyed by their run id — a lost resume degrades to a fresh start for this
+// run, never a failed round.
+func readSessionState(worktree string) (sessionState, string) {
+	path, err := sessionStatePath(worktree)
+	if err != nil {
+		return sessionState{}, ""
+	}
+	data, err := os.ReadFile(path)
+	st := sessionState{Worktree: worktree}
+	if err != nil {
+		return st, path
+	}
+	if json.Unmarshal(data, &st) != nil {
+		st = sessionState{Worktree: worktree}
+	}
+	if st.Runs != nil {
+		// new per-run format
+		if st.Worktree != "" && st.Worktree != worktree {
+			st = sessionState{Worktree: worktree}
+		}
+		st.Worktree = worktree
+		return st, path
+	}
+	// compat: old single-run record (run_id + role slots at top level).
+	var legacy legacySessionState
+	if json.Unmarshal(data, &legacy) == nil && legacy.RunID != "" && legacy.Worktree == worktree {
+		st.Runs = map[string]runRecord{legacy.RunID: recordFromLegacy(legacy)}
+	}
+	if st.Runs == nil && json.Unmarshal(data, &legacy) == nil && legacy.Worktree == worktree && len(legacy.Rounds) > 0 {
+		// A flat single-run record with no run id: key each claim by its own
+		// run id so the per-run lookups find it as one run's claims.
+		st.Runs = map[string]runRecord{}
+		for _, r := range legacy.Rounds {
+			rec := st.Runs[r.RunID]
+			rec.Rounds = append(rec.Rounds, r)
+			st.Runs[r.RunID] = rec
+		}
+	}
+	st.Worktree = worktree
+	return st, path
+}
+
+// writeSessionState persists the record atomically: marshal to a temp file
+// in the same directory, then rename over the path (atomic on POSIX). The
+// read-modify-write cycle that feeds it is guarded by sessionLock, so
+// concurrent writers cannot drop each other's claims or entries.
+// Best-effort like every writer of this file — a failed write costs
+// attribution, never a round.
+func writeSessionState(path string, st sessionState) {
+	if path == "" {
+		return
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+// sessionLockPath returns the lock file guarding one worktree's session
+// record next to the record itself.
+func sessionLockPath(path string) string {
+	return path + ".lock"
+}
+
+// lockSession takes an exclusive (blocking) flock on the worktree's record
+// lock file and returns the file to release it with. The flock is released
+// when the file is closed — also on process death, so a crashed holder
+// cannot wedge the record.
+func lockSession(path string) (*os.File, error) {
+	f, err := os.OpenFile(sessionLockPath(path), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func unlockSession(f *os.File) {
+	if f != nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
 	}
 }
 
-func (s *sessionState) set(role SessionRole, id string) {
+// mutateSessionState serializes concurrent read-modify-write cycles on one
+// worktree's session record: lock, read, apply fn, write atomically, unlock.
+// So a concurrent writer cannot drop another writer's claims or entries.
+func mutateSessionState(worktree string, fn func(sessionState) sessionState) {
+	path, err := sessionStatePath(worktree)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	lf, err := lockSession(path)
+	if err != nil {
+		return
+	}
+	defer unlockSession(lf)
+	st, _ := readSessionState(worktree)
+	if st.Runs == nil {
+		st.Runs = map[string]runRecord{}
+	}
+	st = fn(st)
+	writeSessionState(path, st)
+}
+
+func (r *runRecord) role(role SessionRole) string {
 	switch role {
+	case RolePlanner:
+		return r.Planner
 	case RoleTest:
-		s.Test = id
+		return r.Test
 	case RoleDevReview:
-		s.DevReview = id
+		return r.DevReview
 	case RoleTestReview:
-		s.TestReview = id
+		return r.TestReview
 	case RoleFinalReview:
-		// The slim flow never resumes a final review (fresh-review mode),
-		// but the transcript watcher records any tracked round: a slot of
-		// its own keeps the id out of the dev conversation's record — a
-		// dev retry resuming a reviewer's transcript would be a
-		// cross-role session leak.
-		s.FinalReview = id
+		return r.FinalReview
+	case RoleTriage:
+		return r.Triage
 	default:
-		s.Dev = id
+		return r.Dev
+	}
+}
+
+func (r *runRecord) set(role SessionRole, id string) {
+	switch role {
+	case RolePlanner:
+		r.Planner = id
+	case RoleTest:
+		r.Test = id
+	case RoleDevReview:
+		r.DevReview = id
+	case RoleTestReview:
+		r.TestReview = id
+	case RoleFinalReview:
+		r.FinalReview = id
+	case RoleTriage:
+		r.Triage = id
+	default:
+		r.Dev = id
+	}
+}
+
+// recordFromLegacy converts a pre-fix single-run record into a runRecord.
+func recordFromLegacy(l legacySessionState) runRecord {
+	return runRecord{
+		Dev: l.Dev, Planner: l.Planner, Test: l.Test, DevReview: l.DevReview,
+		TestReview: l.TestReview, FinalReview: l.FinalReview,
+		Triage: l.Triage, Rounds: l.Rounds,
 	}
 }
 
@@ -179,8 +382,10 @@ func SessionStatePath(worktree string) (string, error) {
 // ':' each replaced with '-', wrapped in leading/trailing dashes
 // (pi.dev/docs/latest/session-format) — and each file is named
 // <timestamp>_<session-id>.jsonl. The host sees these because the jail
-// bridges the home: ai-jail's pi preset mounts ~/.pi read-write
-// (probe-verified; see jailedAgentCLI), like claude's ~/.claude.
+// bridges the home: the explicit piJailMounts --rw-map mounts ~/.pi
+// read-write (ai-jail 3.x defaults agent-state mounting off, so the pi
+// preset's old bridge no longer does; see runJailedRoundFolders), like
+// claude's ~/.claude.
 func piSessionsDir(worktree string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -207,32 +412,293 @@ func workflowRunID(ctx context.Context) (runID string) {
 }
 
 // recordSession stores the conversation id for this worktree, run, and
-// role. Best-effort: every failure is swallowed — a lost record costs a
-// fresh start on some future retry, never a failed round.
+// role — only the calling run's slots are touched, so a concurrent run's
+// record is never clobbered. Best-effort: every failure is swallowed — a
+// lost record costs a fresh start on some future retry, never a failed round.
 func recordSession(ctx context.Context, worktree string, role SessionRole, id string) {
-	path, err := sessionStatePath(worktree)
-	if err != nil {
+	mutateSessionState(worktree, func(st sessionState) sessionState {
+		runID := workflowRunID(ctx)
+		run := st.Runs[runID]
+		run.set(role, id)
+		st.Runs[runID] = run
+		return st
+	})
+}
+
+// claimRound persists (or refreshes) the calling round's ownership claim
+// before the agent launches: the unique round id, the run that scheduled
+// it, the agent and role, and the launch instant bounding its transcript
+// window. It rides the same per-run record as recordSession: a resumed round
+// seeds its already-known session id so the freshness faces can attribute the
+// resumed conversation's transcript from its first write; a fresh round
+// claims ownership alone — its session id is correlated later, when the
+// transcript watcher sees the session state the CLI creates (recordClaimSession).
+// A re-claim of the same round (a retry re-enters the staging) refreshes the
+// window and keeps a correlated id. The read-modify write is serialized by
+// sessionLock, so concurrent runs staging rounds in one worktree cannot lose
+// each other's claims.
+func claimRound(ctx context.Context, worktree, agent string, role SessionRole, sessionID string) {
+	mutateSessionState(worktree, func(st sessionState) sessionState {
+		workflowID, runID := taskLogIdentity(ctx)
+		activityID := metricsActivityID(ctx)
+		run := st.Runs[runID]
+		for i := range run.Rounds {
+			r := &run.Rounds[i]
+			if r.ActivityID == activityID && activityID != "" &&
+				(workflowID == "" || r.Workflow == workflowID) && (runID == "" || r.RunID == runID) {
+				r.Agent, r.Role, r.Started = agent, string(role), time.Now()
+				if sessionID != "" {
+					r.SessionID = sessionID
+				}
+				st.Runs[runID] = run
+				return st
+			}
+		}
+		run.Rounds = append(run.Rounds, RoundAttribution{
+			ActivityID: activityID,
+			Workflow:   workflowID,
+			RunID:      runID,
+			Agent:      agent,
+			Role:       string(role),
+			Started:    time.Now(),
+			SessionID:  sessionID,
+		})
+		if len(run.Rounds) > roundClaimCap {
+			oldest := 0
+			for i, r := range run.Rounds {
+				if r.Started.Before(run.Rounds[oldest].Started) {
+					oldest = i
+				}
+			}
+			run.Rounds = append(run.Rounds[:oldest], run.Rounds[oldest+1:]...)
+		}
+		st.Runs[runID] = run
+		return st
+	})
+}
+
+// recordClaimSession correlates a round's native session id into its
+// claim: the transcript watcher's "the round's session state appeared"
+// event and hands's stream id both land here, so the freshness faces can
+// attribute the round's transcript. Claims only — the per-role resume
+// record stays recordSession's business. Best-effort; the round's own
+// latest correlation wins (a broken-resume fresh retry's new session must
+// replace the seeded dead one).
+func recordClaimSession(ctx context.Context, worktree, id string) {
+	if id == "" {
 		return
 	}
-	var st sessionState
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &st)
+	mutateSessionState(worktree, func(st sessionState) sessionState {
+		workflowID, runID := taskLogIdentity(ctx)
+		activityID := metricsActivityID(ctx)
+		if activityID == "" {
+			return st
+		}
+		run := st.Runs[runID]
+		for i := range run.Rounds {
+			r := &run.Rounds[i]
+			if r.ActivityID == activityID &&
+				(workflowID == "" || r.Workflow == workflowID) && (runID == "" || r.RunID == runID) {
+				r.SessionID = id
+				st.Runs[runID] = run
+				return st
+			}
+		}
+		return st
+	})
+}
+
+// RoundAttributionFor returns the ownership claim matching a run's round in
+// flight — the task log's run-id prefix, the jailed agent's name, and the
+// round's stage select it — so the CLI's freshness faces (`log <id> -cot`'s
+// live section, `--status`) can tell this run's transcript from another
+// session's in the same directories. The newest-started matching claim
+// wins: the round in flight is the one most recently started. The role
+// matches exactly when named; a one-shot round's empty stage matches
+// whatever the run prefix and agent select. ok is false when no claim
+// matches — an old run, a lost record, a foreign worktree — and the caller
+// degrades to its unattributed face.
+func RoundAttributionFor(worktree, runPrefix, agent, role string) (RoundAttribution, bool) {
+	st, _ := readSessionState(worktree)
+	var best RoundAttribution
+	found := false
+	for _, run := range st.Runs {
+		for _, r := range run.Rounds {
+			if agent != "" && r.Agent != agent {
+				continue
+			}
+			if runPrefix != "" && !strings.HasPrefix(r.RunID, runPrefix) {
+				continue
+			}
+			if role != "" && r.Role != role {
+				continue
+			}
+			if !found || r.Started.After(best.Started) {
+				best, found = r, true
+			}
+		}
 	}
-	// The file name is a slug of the worktree path, which is not injective
-	// — the stored path arbitrates, so a collision restarts the record
-	// rather than mixing two trees' sessions.
-	if st.Worktree != "" && st.Worktree != worktree {
-		st = sessionState{}
+	return best, found
+}
+
+// roundAttributionByID is the loop-side claim lookup: the exact round the
+// activity context names — workflow, execution, and scheduled activity id
+// all matching — so a concurrent run's claim can never be mistaken for
+// this round's.
+func roundAttributionByID(ctx context.Context, worktree string) (RoundAttribution, bool) {
+	workflowID, runID := taskLogIdentity(ctx)
+	activityID := metricsActivityID(ctx)
+	if activityID == "" {
+		return RoundAttribution{}, false
 	}
-	st.Worktree = worktree
-	st.RunID = workflowRunID(ctx)
-	st.set(role, id)
-	data, err := json.Marshal(st)
+	st, _ := readSessionState(worktree)
+	run := st.Runs[runID]
+	for _, r := range run.Rounds {
+		if r.ActivityID == activityID &&
+			(workflowID == "" || r.Workflow == workflowID) && (runID == "" || r.RunID == runID) {
+			return r, true
+		}
+	}
+	return RoundAttribution{}, false
+}
+
+// SessionTranscriptFor locates one session's host-side transcript: the path
+// and its newest mtime for the file-based agents (claude's project dir, pi's
+// session dir, codex's rollout tree, hands's mirrored stream file — the id
+// a UUID, so the file name alone identifies the session wherever its
+// recorded cwd points; hands's mirror dir is per-worktree by construction,
+// so the worktree picks the file outright), and for
+// opencode the empty path with its session database's updated stamp (no
+// stat-able file exists — the same convention newestTranscript's opencode
+// leg holds). ok is false when the agent keeps no addressable session of
+// that id, or its source cannot be read — never a guess.
+func SessionTranscriptFor(agent, worktree, sessionID string) (path string, mtime time.Time, ok bool) {
+	if sessionID == "" {
+		return "", time.Time{}, false
+	}
+	switch agent {
+	case "claude":
+		dir, err := claudeProjectDir(worktree)
+		if err != nil {
+			return "", time.Time{}, false
+		}
+		path = filepath.Join(dir, sessionID+".jsonl")
+	case "pi":
+		var found bool
+		if path, found = piSessionFile(worktree, sessionID); !found {
+			return "", time.Time{}, false
+		}
+	case "codex":
+		var found bool
+		if path, found = codexRolloutPath(sessionID); !found {
+			return "", time.Time{}, false
+		}
+	case "hands":
+		// daedalus's own mirror (handsCotWatcher): the file exists once
+		// the round's stream carried prose, and its mtime is the face's
+		// freshness stamp.
+		path = filepath.Join(HandsSessionsDir(worktree), sessionID+".txt")
+	case "opencode":
+		sessions, listed := opencodeSessionList()
+		if !listed {
+			return "", time.Time{}, false
+		}
+		for _, s := range sessions {
+			if s.ID == sessionID && sameDir(s.Directory, worktree) && s.Updated > 0 {
+				return "", time.UnixMilli(s.Updated), true
+			}
+		}
+		return "", time.Time{}, false
+	default:
+		return "", time.Time{}, false
+	}
+	info, err := os.Stat(path)
 	if err != nil {
-		return
+		return "", time.Time{}, false
 	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	_ = os.WriteFile(path, data, 0o644)
+	return path, info.ModTime(), true
+}
+
+// WindowTranscriptFor is the bounded transcript window: the single
+// transcript written since the claim's round started in the claim agent's
+// own host-side source (claude's project dir, pi's session dir, codex's
+// rollout tree) — the fallback for a round whose session id has not
+// correlated (or whose harness never exposes one). The scan never crosses
+// agents: a claim's round writes only its own agent's source — the claim
+// stores the post-jail agent name the staging switch keys on — so a
+// cross-agent hit could only ever be a foreign round's file, and scanning
+// the other sources could only let one pose as this round's. It reports
+// ok=false — never a guess — when nothing or more than one thing matches:
+// two live writers cannot be told apart by time alone, and a newest-wins
+// pick here would be exactly the cross-session attribution the claims exist
+// to prevent. Sessions another round has claimed are excluded first, so a
+// sibling run's correlated transcript cannot pose as this round's, and the
+// same refusal covers the sole survivor a staggered overlap can hide: a
+// hit an uncorrelated same-agent sibling could own (siblingCouldOwn — the
+// sibling started no later than the hit's stamp, and this round's own file
+// may simply not have landed yet) drops out too, and the window reports
+// nothing rather than hand the faces the sibling's transcript. opencode
+// keeps no stat-able transcript and
+// aider none the faces read; their window is vacuously empty.
+func WindowTranscriptFor(claim RoundAttribution, worktree string) (path, agent string, mtime time.Time, ok bool) {
+	if claim.Started.IsZero() {
+		return "", "", time.Time{}, false
+	}
+	claimed, uncorrelated := siblingClaims(worktree, claim.Agent, claim.ActivityID)
+	type hit struct {
+		path, agent string
+		mtime       time.Time
+	}
+	var hits []hit
+	scan := func(dir, a string, idFromName func(string) (string, bool)) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			id, ok := idFromName(e.Name())
+			if !ok || claimed[id] {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil || info.ModTime().Before(claim.Started) || siblingCouldOwn(uncorrelated, info.ModTime()) {
+				continue
+			}
+			hits = append(hits, hit{filepath.Join(dir, e.Name()), a, info.ModTime()})
+		}
+	}
+	switch claim.Agent {
+	case "claude":
+		if dir, err := claudeProjectDir(worktree); err == nil {
+			scan(dir, "claude", claudeSessionID)
+		}
+	case "pi":
+		if dir, err := piSessionsDir(worktree); err == nil {
+			scan(dir, "pi", piSessionID)
+		}
+	case "codex":
+		if root, ok := codexSessionsRoot(); ok {
+			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return nil
+				}
+				id, ok := codexSessionID(d.Name())
+				if !ok || claimed[id] || !sameDir(codexRolloutCWD(p), worktree) {
+					return nil
+				}
+				info, err := d.Info()
+				if err != nil || info.ModTime().Before(claim.Started) || siblingCouldOwn(uncorrelated, info.ModTime()) {
+					return nil
+				}
+				hits = append(hits, hit{p, "codex", info.ModTime()})
+				return nil
+			})
+		}
+	}
+	if len(hits) != 1 {
+		return "", "", time.Time{}, false
+	}
+	return hits[0].path, hits[0].agent, hits[0].mtime, true
 }
 
 // recordedSession returns the conversation id on record for this worktree,
@@ -273,27 +739,18 @@ func recordedAgentSession(ctx context.Context, agent, worktree string, role Sess
 
 // recordedSessionCheck is the shared body of recordedSession and
 // recordedPiSession; transcriptExists arbitrates staleness against the
-// agent's own transcript layout.
+// agent's own transcript layout. The read rides readSessionState — not a
+// raw unmarshal — so a record written by the old single-RunID binary folds
+// into the per-run map and a retry of that run across the upgrade still
+// resumes; a foreign worktree's or run's record decodes to no slots and
+// never resumes.
 func recordedSessionCheck(ctx context.Context, worktree string, role SessionRole, transcriptExists func(worktree, id string) bool) (id string, stale bool) {
 	if role == "" {
 		return "", false
 	}
-	path, err := sessionStatePath(worktree)
-	if err != nil {
-		return "", false
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-	var st sessionState
-	if json.Unmarshal(data, &st) != nil {
-		return "", false
-	}
-	if st.Worktree != worktree || st.RunID != workflowRunID(ctx) {
-		return "", false
-	}
-	id = st.role(role)
+	st, _ := readSessionState(worktree)
+	run := st.Runs[workflowRunID(ctx)]
+	id = run.role(role)
 	if id == "" {
 		return "", false
 	}
@@ -388,6 +845,107 @@ func piSessionID(name string) (string, bool) {
 	return base[i+1:], true
 }
 
+// claimStartedFloor returns the calling round's persisted launch instant —
+// the floor a correlation candidate's stamp must clear. The claim is
+// written immediately before spawn (claimRound at the staging site), so a
+// foreign session created in the snapshot→spawn gap predates it and drops
+// out. ok is false when no claim is on record — a lost row (which
+// recordClaimSession could not correlate into anyway), or no activity
+// context (the SDK panics there and roundAttributionByID recovers to a
+// miss) — and the floor drops out, leaving the ambiguity check to stand
+// alone.
+func claimStartedFloor(ctx context.Context, worktree string) (time.Time, bool) {
+	claim, ok := roundAttributionByID(ctx, worktree)
+	return claim.Started, ok
+}
+
+// siblingClaims reports the calling run's other rounds' claims, split the
+// way the attribution gate needs: claimed holds every session id a sibling
+// round has correlated — someone else's session by definition, whatever
+// agent claims it — and uncorrelated holds the launch instants of the same
+// agent's rounds still uncorrelated, each the start of a window the sibling's
+// transcript could still land in. Same-agent is the ownership scope because
+// same-agent rounds share one transcript source; a cross-agent sibling writes
+// elsewhere and cannot own this round's candidates.
+func siblingClaims(worktree, agent, ownActivityID string) (claimed map[string]bool, uncorrelated []time.Time) {
+	claimed = map[string]bool{}
+	st, _ := readSessionState(worktree)
+	// Sibling coverage is the record's, not the querying run's: a concurrent
+	// run's same-agent round in the same worktree shares one transcript
+	// source with this round's, so its launch instant can still cover this
+	// round's candidates. Scan every bucket, not just this run's.
+	for _, run := range st.Runs {
+		for _, r := range run.Rounds {
+			if r.ActivityID == ownActivityID {
+				continue
+			}
+			if r.SessionID != "" {
+				claimed[r.SessionID] = true
+				continue
+			}
+			if r.Agent == agent {
+				uncorrelated = append(uncorrelated, r.Started)
+			}
+		}
+	}
+	return claimed, uncorrelated
+}
+
+// siblingCouldOwn reports whether an uncorrelated same-agent round started
+// no later than at: its window reaches from its claim's start forward, so
+// a candidate stamped at or after that start could be that round's file as
+// surely as it could be the calling round's — the staggered overlap where
+// the calling round's own file has not landed yet and the sole survivor is
+// the sibling's. Such a candidate drops out; the overlap correlates only
+// once it clears (the sibling correlates, or its window stops covering the
+// candidate).
+func siblingCouldOwn(starts []time.Time, at time.Time) bool {
+	for _, s := range starts {
+		if !at.Before(s) {
+			return true
+		}
+	}
+	return false
+}
+
+// soleNewTranscriptID is the shared correlation gate of the recordNew*
+// watchers: from the session ids new since the round's snapshot — each
+// carrying the stamp its face reads (file mtime for claude, pi, and codex;
+// opencode's updated stamp) — it returns the one id the round can claim,
+// and false when it cannot. Three refusals, each dropping a candidate that
+// is not provably this round's: ids another round has already correlated
+// into its own claim (siblingClaims); candidates predating the floor
+// (claimStartedFloor); candidates an uncorrelated same-agent sibling could
+// own just as well (siblingCouldOwn). One survivor correlates; more than
+// one — two same-agent rounds staged in one worktree each see both
+// sessions as new, and no timestamp can tell their files apart —
+// correlates nothing: taking one of them would plant a foreign session in
+// the claim at full session-id confidence, exactly the misattribution the
+// claims exist to prevent, while an uncorrelated claim degrades to the
+// bounded window, which refuses on the same rules. The caller re-checks
+// every scan tick, so an overlap resolves into correlation once it clears:
+// the sibling correlates and its id drops out as claimed, or its window
+// stops covering the survivor.
+func soleNewTranscriptID(newIDs map[string]time.Time, floor time.Time, floored bool, claimed map[string]bool, siblingStarts []time.Time) (string, bool) {
+	sole, found := "", false
+	for id, at := range newIDs {
+		if claimed[id] {
+			continue
+		}
+		if floored && at.Before(floor) {
+			continue
+		}
+		if siblingCouldOwn(siblingStarts, at) {
+			continue
+		}
+		if found {
+			return "", false
+		}
+		sole, found = id, true
+	}
+	return sole, found
+}
+
 // recordNewTranscript records the conversation id of a transcript created
 // after the round's snapshot — the round's own session — and reports
 // whether one was found.
@@ -396,7 +954,7 @@ func recordNewTranscript(ctx context.Context, known map[string]bool, worktree st
 	if err != nil {
 		return false
 	}
-	return recordNewTranscriptIn(ctx, dir, claudeSessionID, known, worktree, role)
+	return recordNewTranscriptIn(ctx, dir, "claude", claudeSessionID, known, worktree, role)
 }
 
 // recordNewPiTranscript is recordNewTranscript for pi: new session files in
@@ -406,27 +964,48 @@ func recordNewPiTranscript(ctx context.Context, known map[string]bool, worktree 
 	if err != nil {
 		return false
 	}
-	return recordNewTranscriptIn(ctx, dir, piSessionID, known, worktree, role)
+	return recordNewTranscriptIn(ctx, dir, "pi", piSessionID, known, worktree, role)
 }
 
 // recordNewTranscriptIn is the shared body of recordNewTranscript and
-// recordNewPiTranscript.
-func recordNewTranscriptIn(ctx context.Context, dir string, idFromName func(string) (string, bool), known map[string]bool, worktree string, role SessionRole) bool {
+// recordNewPiTranscript: the new-since-snapshot ids go through
+// soleNewTranscriptID — the agent naming the sibling-claim scope — and only
+// an unambiguous one is taken. The id lands twice: the per-role resume
+// record for a chained round, and the round's own ownership claim for every
+// round — a one-shot round's empty role maps to the dev resume slot, so
+// only the claim may take it.
+func recordNewTranscriptIn(ctx context.Context, dir, agent string, idFromName func(string) (string, bool), known map[string]bool, worktree string, role SessionRole) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return false
 	}
+	newIDs := make(map[string]time.Time, len(entries))
 	for _, e := range entries {
 		id, ok := idFromName(e.Name())
 		if !ok || known[id] {
 			continue
 		}
-		recordSession(ctx, worktree, role, id)
-		activityLogger(ctx).Info("Conversation transcript recorded for retry resume",
-			"Role", string(role), "SessionID", id)
-		return true
+		info, err := e.Info()
+		if err != nil {
+			// No stat, no stamp: the candidate cannot clear the floor, and
+			// the faces could not read it either.
+			continue
+		}
+		newIDs[id] = info.ModTime()
 	}
-	return false
+	floor, floored := claimStartedFloor(ctx, worktree)
+	claimed, siblings := siblingClaims(worktree, agent, metricsActivityID(ctx))
+	id, ok := soleNewTranscriptID(newIDs, floor, floored, claimed, siblings)
+	if !ok {
+		return false
+	}
+	if role != "" {
+		recordSession(ctx, worktree, role, id)
+	}
+	recordClaimSession(ctx, worktree, id)
+	activityLogger(ctx).Info("Conversation transcript recorded for retry resume",
+		"Role", string(role), "SessionID", id)
+	return true
 }
 
 // watchTranscripts polls until the round's transcript appears, the round
@@ -531,22 +1110,34 @@ func opencodeTranscriptIDs(worktree string) (map[string]bool, bool) {
 
 // recordNewOpencodeTranscript records the conversation id of a session
 // opencode created for this worktree after the round's snapshot — the
-// round's own session — and reports whether one was found.
+// round's own session — and reports whether one was found. The updated
+// stamp is the candidate's floor stamp, the same one SessionTranscriptFor
+// reports as the session's freshness.
 func recordNewOpencodeTranscript(ctx context.Context, known map[string]bool, worktree string, role SessionRole) bool {
 	sessions, ok := opencodeSessionList()
 	if !ok {
 		return false
 	}
+	newIDs := make(map[string]time.Time, len(sessions))
 	for _, s := range sessions {
 		if s.ID == "" || known[s.ID] || !sameDir(s.Directory, worktree) {
 			continue
 		}
-		recordSession(ctx, worktree, role, s.ID)
-		activityLogger(ctx).Info("Conversation transcript recorded for retry resume",
-			"Role", string(role), "SessionID", s.ID)
-		return true
+		newIDs[s.ID] = time.UnixMilli(s.Updated)
 	}
-	return false
+	floor, floored := claimStartedFloor(ctx, worktree)
+	claimed, siblings := siblingClaims(worktree, "opencode", metricsActivityID(ctx))
+	id, ok := soleNewTranscriptID(newIDs, floor, floored, claimed, siblings)
+	if !ok {
+		return false
+	}
+	if role != "" {
+		recordSession(ctx, worktree, role, id)
+	}
+	recordClaimSession(ctx, worktree, id)
+	activityLogger(ctx).Info("Conversation transcript recorded for retry resume",
+		"Role", string(role), "SessionID", id)
+	return true
 }
 
 // watchOpencodeTranscripts polls opencode's session list until the round's
@@ -714,13 +1305,14 @@ func codexRolloutCWD(path string) string {
 
 // recordNewCodexTranscript records the conversation id of a rollout file
 // created after the round's snapshot whose recorded cwd is this worktree —
-// the round's own session — and reports whether one was found.
+// the round's own session — and reports whether one was found. The walk
+// gathers every candidate first; soleNewTranscriptID arbitrates.
 func recordNewCodexTranscript(ctx context.Context, known map[string]bool, worktree string, role SessionRole) bool {
 	root, ok := codexSessionsRoot()
 	if !ok {
 		return false
 	}
-	recorded := false
+	newIDs := map[string]time.Time{}
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -732,16 +1324,30 @@ func recordNewCodexTranscript(ctx context.Context, known map[string]bool, worktr
 		if !ok || known[id] || !sameDir(codexRolloutCWD(path), worktree) {
 			return nil
 		}
-		recordSession(ctx, worktree, role, id)
-		activityLogger(ctx).Info("Conversation transcript recorded for retry resume",
-			"Role", string(role), "SessionID", id)
-		recorded = true
-		return filepath.SkipAll
+		info, err := d.Info()
+		if err != nil {
+			// No stat, no stamp: the candidate cannot clear the floor.
+			return nil
+		}
+		newIDs[id] = info.ModTime()
+		return nil
 	})
 	if err != nil {
 		return false
 	}
-	return recorded
+	floor, floored := claimStartedFloor(ctx, worktree)
+	claimed, siblings := siblingClaims(worktree, "codex", metricsActivityID(ctx))
+	id, ok := soleNewTranscriptID(newIDs, floor, floored, claimed, siblings)
+	if !ok {
+		return false
+	}
+	if role != "" {
+		recordSession(ctx, worktree, role, id)
+	}
+	recordClaimSession(ctx, worktree, id)
+	activityLogger(ctx).Info("Conversation transcript recorded for retry resume",
+		"Role", string(role), "SessionID", id)
+	return true
 }
 
 // watchCodexTranscripts polls codex's rollout tree until the round's file
@@ -750,30 +1356,37 @@ func watchCodexTranscripts(ctx context.Context, known map[string]bool, worktree 
 	watchTranscriptsIn(ctx, known, worktree, role, stop, recordNewCodexTranscript)
 }
 
-// codexTranscriptExists reports whether codex holds a rollout file for id —
-// the staleness check for a recorded codex session. The id is a UUID, so
-// the file name alone identifies the session wherever its recorded cwd
-// points; the walk covers the day-boundary dirs.
-func codexTranscriptExists(worktree, id string) bool {
+// codexRolloutPath locates the rollout file codex holds for a session id —
+// the sessions tree walked whole (the YYYY/MM/DD nesting is codex's own).
+// The id is a UUID, so the file name alone identifies the session wherever
+// its recorded cwd points.
+func codexRolloutPath(id string) (string, bool) {
 	root, ok := codexSessionsRoot()
 	if !ok {
-		return false
+		return "", false
 	}
-	found := false
+	var found string
 	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
+		if err != nil || d.IsDir() {
 			return nil
 		}
 		if own, ok := codexSessionID(d.Name()); ok && own == id {
-			found = true
+			found = path
 			return filepath.SkipAll
 		}
 		return nil
 	})
-	return found
+	return found, found != ""
+}
+
+// codexTranscriptExists reports whether codex holds a rollout file for id —
+// the staleness check for a recorded codex session. The worktree parameter
+// keeps the transcriptExists contract uniform with the other agents; the
+// id is a UUID, so the file name alone identifies the session wherever its
+// recorded cwd points, and the walk covers the day-boundary dirs.
+func codexTranscriptExists(worktree, id string) bool {
+	_, ok := codexRolloutPath(id)
+	return ok
 }
 
 // CodexNewestRollout returns the newest rollout file codex holds for this
@@ -822,6 +1435,12 @@ func CodexNewestRollout(worktree string) (string, time.Time, bool) {
 // live writer's newer write. Aider and opencode keep no stat-able host
 // transcript, so they contribute nothing here. ok is false when no source
 // holds a transcript; unreadable sources just do not count.
+//
+// ponytail: no production caller remains — the freshness faces moved to
+// round-attributed lookups (roundTranscriptMtime, WindowTranscriptFor),
+// because a newest-wins pick across these directories cannot tell this
+// run's transcript from another session's in a shared worktree. The scan
+// stays as the pinned baseline the attributed lookups supersede.
 func NewestTranscriptMtime(worktree string) (time.Time, bool) {
 	var newest time.Time
 	found := false
@@ -879,7 +1498,12 @@ func newestJSONLMtime(dir string) (time.Time, bool) {
 // no-delivery round joins it for the same reason: the harness killed the
 // round on its deliver contract after clean turns, the workflow parks
 // (or, on the slim planner seat, salvages) on its sentinel, and a fresh
-// start here would only regenerate the same prose into the same kill.
+// start here would only regenerate the same prose into the same kill. A
+// local-integration failure joins them for the same shape: the MCP
+// transport, hook, or jailed ai-memory command the agent's own
+// configuration reached for is dead or absent regardless of which
+// conversation serves the round, the workflow parks on its sentinel, and
+// the one fresh start would only re-enter the same missing integration.
 // The classification rides the in-package sentinels (errors.Is), never
 // output text — and every excluded class wraps its sentinel with %w
 // across runJailedRound's error paths.
@@ -890,8 +1514,14 @@ func brokenResume(err error) bool {
 		!errors.Is(err, ErrAgentSlotsBusy) &&
 		!errors.Is(err, errAgentStart) &&
 		!errors.Is(err, ErrPromptOverWindow) &&
+		// The attribution preflight's refusal: the session face it could
+		// not read backs every retry the same way, so a fresh start would
+		// only re-fail the same preflight (ErrAgentUnattributed).
+		!errors.Is(err, ErrAgentUnattributed) &&
 		!errors.Is(err, ErrAgentStuck) &&
 		!errors.Is(err, ErrAgentNoDelivery) &&
+		!errors.Is(err, ErrAgentDetached) &&
+		!errors.Is(err, ErrAgentIntegration) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded)
 }

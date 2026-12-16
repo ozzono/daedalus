@@ -39,7 +39,11 @@ func FlowScope(flow string) string {
 }
 
 // reviewerKey identifies the reviewer a standing verdict belongs to: the
-// review role plus the skill entry (empty for the default reviewer).
+// review role plus the skill entry (empty for the default reviewer), and
+// the plan-review flag — the slim flow's plan round shares the dev-review
+// role and empty skill with every sub-task review, and its verdict (and
+// empty-worktree digest) must never carry into, or be carried by, an
+// implementation review's machinery.
 // Several reviewers share one SessionRole when review_skill_list is
 // non-empty — the default reviewer and every skill all pass RoleDevReview
 // or RoleTestReview — and a standing verdict must answer only rounds by
@@ -47,6 +51,7 @@ func FlowScope(flow string) string {
 type reviewerKey struct {
 	role  activities.SessionRole
 	skill string
+	plan  bool
 }
 
 // pipelineRun carries one pipeline run's shared machinery: the activity
@@ -119,6 +124,9 @@ type pipelineRun struct {
 	// starved-run-status version marker: heartbeat stamps StatusStarved
 	// with it, StatusWaiting without, matching whatever history recorded.
 	starvedStatus bool
+	// relayPoolProbe records whether this execution may query the relay pool
+	// through the replay-safe activity used by exhausted backoff.
+	relayPoolProbe bool
 
 	// suiteGate records whether this execution recorded the terminal
 	// suite-freshness version marker; the gate emits activity commands at
@@ -169,15 +177,23 @@ type pipelineRun struct {
 	lastSuite    time.Time
 	suiteCommand string
 
-	quotaHeartbeats     int
-	consecutiveTimeouts int
-	reviewTimeouts      int
+	quotaHeartbeats      int
+	artifactRetries      int
+	consecutiveLiveBackoffs int
+	consecutiveTimeouts  int
+	reviewTimeouts       int
 	// testRebuilds counts the REBUILD rounds the test phase has spent
 	// against maxTestPhaseRebuilds (pipelineRun.rebuildRound, shared by
 	// every test-phase flow). Replayed history re-increments it
 	// deterministically — the counter rides recorded verdicts, like every
 	// workflow-local counter here.
 	testRebuilds int
+	// consecutiveRedRounds counts consecutive red suite rounds. The
+	// streak is raw and consecutive: a green suite round resets it, but
+	// round-to-round variation within the red streak resets nothing.
+	// Parks the run after maxConsecutiveRedRounds red rounds, with the
+	// last failure inventory in the park reason.
+	consecutiveRedRounds int
 	// verdictlessReviews counts consecutive review rounds that completed
 	// without any verdict marker (see maxVerdictlessReviews). Only a
 	// review carrying a real verdict resets it.
@@ -208,6 +224,14 @@ type pipelineRun struct {
 	lastReviewDigest  map[activities.SessionRole]string
 	lastVerdictDigest map[reviewerKey]string
 
+	// lastVerdictReply is the implementing agent's reply the standing
+	// verdict answered, keyed by reviewer like the body: the swift carry
+	// requires the reply unchanged too — a changed reply over an unchanged
+	// diff is the implementer disputing the verdict, and it buys a full
+	// adjudication round instead of a carried repeat. Workflow-local like
+	// the maps above: replay re-derives it from recorded agent results.
+	lastVerdictReply map[reviewerKey]string
+
 	// lastVerdictRebuild records whether the reviewer's standing verdict
 	// body (lastVerdictBody) was a REBUILD: the swift path must carry the
 	// kind, not just the body — a carried changes-requested routes to the
@@ -218,6 +242,41 @@ type pipelineRun struct {
 
 	devSession, testSession             string
 	devReviewSession, testReviewSession string
+
+	// plannerSession carries the slim flow's planner stage conversation
+	// id (RolePlanner): the plan and re-plan rounds chain there — their
+	// own session on the slim.planner model — never the coding model's
+	// devSession, whose rounds consume the approved plan only as prompt
+	// text (see SlimWorkflow).
+	plannerSession string
+
+	// triageSession carries the test-phase entry classification's own
+	// conversation id (RoleTriage), stored back after a round like every
+	// reviewer's. Cleared at every arm so each entry classification starts
+	// fresh — no classification verdict survives a dev-loop restart, and
+	// neither does the conversation that produced it; the round's own
+	// retries start fresh too (ReviewInput.Triage suppresses the
+	// recorded-session fallback): the classification prompt is
+	// self-contained, so resuming a killed attempt's conversation has no
+	// value a fresh attempt lacks.
+	triageSession string
+
+	// triageArmed gates the test-phase entry classification. Armed at
+	// test-phase start and re-armed by every dev rebuild restart: the
+	// first failed suite of an armed entry routes through the
+	// classification round (RoleTriage) before the tester loop runs, and
+	// the gate then disarms for the rest of that entry — every subsequent
+	// red goes straight to the tester, ungated (the swift-and-ungated
+	// rule: no review or classification round ever sits between a red
+	// suite and the tester's fix round after entry).
+	triageArmed bool
+
+	// baselineFace is the preflight gate's suite verdict ("green"/"red"),
+	// threaded to the entry classification as its regressive/additive
+	// anchor's baseline evidence. Empty — a baseline that never ran (the
+	// validated-baseline skip), timed out (no verdict to face), or a flow
+	// whose preflight predates the field — means unavailable.
+	baselineFace string
 
 	// devReply is the implementing agent's latest reply text: runAgent
 	// records it on every RoleDev round, and every implementation review
@@ -349,24 +408,26 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		branchScope = flowScope + "-"
 	}
 	r := &pipelineRun{
-		input:              input,
-		logger:             logger,
-		ctx:                ctx,
-		agentCtx:           agentCtx,
-		reviewCtx:          reviewCtx,
-		cleanupCtx:         cleanupCtx,
-		testTimeout:        testTimeout,
-		agentRunTimeout:    agentTimeout,
-		discoverCtx:        discoverCtx,
-		testExecCtx:        testExecCtx,
-		lastVerdictBody:    map[reviewerKey]string{},
-		identicalVerdicts:  map[reviewerKey]int{},
-		lastReviewDigest:   map[activities.SessionRole]string{},
-		lastVerdictDigest:  map[reviewerKey]string{},
-		lastVerdictRebuild: map[reviewerKey]bool{},
-		guideCh:            workflow.GetSignalChannel(ctx, "guide"),
-		wakeupCh:           workflow.GetSignalChannel(ctx, "wakeup"),
-		branchName:         fmt.Sprintf("feat/%sissue-%s-%d", branchScope, input.IssueID, workflow.Now(ctx).Unix()),
+		input:                    input,
+		logger:                   logger,
+		ctx:                      ctx,
+		agentCtx:                 agentCtx,
+		reviewCtx:                reviewCtx,
+		cleanupCtx:               cleanupCtx,
+		testTimeout:              testTimeout,
+		agentRunTimeout:          agentTimeout,
+		discoverCtx:              discoverCtx,
+		testExecCtx:              testExecCtx,
+		lastVerdictBody:          map[reviewerKey]string{},
+		identicalVerdicts:        map[reviewerKey]int{},
+		lastReviewDigest:         map[activities.SessionRole]string{},
+		lastVerdictDigest:        map[reviewerKey]string{},
+		lastVerdictReply:         map[reviewerKey]string{},
+		lastVerdictRebuild:       map[reviewerKey]bool{},
+		consecutiveLiveBackoffs:  0,
+		guideCh:                  workflow.GetSignalChannel(ctx, "guide"),
+		wakeupCh:                 workflow.GetSignalChannel(ctx, "wakeup"),
+		branchName:               fmt.Sprintf("feat/%sissue-%s-%s", branchScope, input.IssueID, workflow.Now(ctx).Format("20060102-1504")),
 		// One reviewer conversation per skill review, per phase.
 		skillDevReviewSessions:  make([]string, len(input.ReviewSkillList)),
 		skillTestReviewSessions: make([]string, len(input.ReviewSkillList)),
@@ -380,6 +441,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		BaseBranch:   input.BaseBranch,
 		Flow:         flowScope,
 		Authorship:   input.Authorship,
+		WorkflowID:   workflow.GetInfo(ctx).WorkflowExecution.ID,
 		// TaskTouchesJail stays false here: force-staging .ai-jail at
 		// finalize is opt-in per flow — only the workflows that unlock
 		// jail edits (feature-dev, dev-only) set it, so every other
@@ -388,6 +450,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	}
 	r.vis = visibilityEnabled(ctx)
 	r.starvedStatus = starvedStatusEnabled(ctx)
+	r.relayPoolProbe = workflow.GetVersion(ctx, relayPoolLivenessChangeID, workflow.DefaultVersion, 1) == 1
 	r.suiteGate = suiteFreshnessEnabled(ctx)
 	r.swiftProbe = swiftReviewProbeEnabled(ctx)
 	// Evaluated pre-await like the four gates above — see
@@ -624,6 +687,139 @@ func (r *pipelineRun) heartbeat(err error, stage string) error {
 	return nil
 }
 
+// relayPoolLiveness answers whether the relay pool serving this run still
+// has live capacity — the exhausted backoff's discriminator: full-pool dry
+// keeps the hourly heartbeat, live capacity takes the short retry (the
+// relay redirecting the re-run's request to a live key). The answer comes
+// from the relay's per-wire status extension, which lands with the relay
+// core; before that exists the only answer is unknown, and unknown is
+// treated exactly as the full-pool dry it may be — the hourly heartbeat,
+// byte-identical to the pre-pool behavior — so this dispatch merges safely
+// ahead of the relay.
+//
+// The read is an activity result, never a live in-process relay call inside
+// apiBackoff's dispatch: a decision not derived from recorded history could
+// answer differently on replay and fork the commands the history holds.
+type relayPoolState int
+
+const (
+	relayPoolUnknown relayPoolState = iota
+	relayPoolLive
+	relayPoolDry
+)
+
+const relayPoolLivenessChangeID = "relay-pool-live-backoff"
+
+func (r *pipelineRun) relayPoolLiveness() relayPoolState {
+	if !r.relayPoolProbe {
+		return relayPoolUnknown
+	}
+	var live bool
+	if err := workflow.ExecuteActivity(r.ctx, activities.RelayPoolLivenessActivity).Get(r.ctx, &live); err != nil {
+		return relayPoolUnknown
+	}
+	if live {
+		return relayPoolLive
+	}
+	return relayPoolDry
+}
+
+// apiBackoff absorbs one agent-API failure per its taxonomy kind — the
+// dispatch every isAPIExhaustion call site routes through. Pool config
+// parks fast (non-retriable config error: the model or pool entry named in
+// the error is a maintainer decision, no retry answers it — never the
+// heartbeat, never the transients). An authentication/configuration
+// rejection parks the same way: the provider refused the request's
+// credentials or endpoint configuration (the recorded 401 "Missing
+// Authentication header" that previously entered this dispatch as
+// exhaustion and spent five hourly heartbeats teaching an operator the
+// wrong layer), and no retry, failover, or quota wait answers a wrong key
+// — the fix is the wire's configuration. A local-integration failure parks
+// the same way: a dead MCP transport, hook, or jailed ai-memory command is
+// the operator's host to fix, not a provider state to wait out or fail
+// over from (the 2026-11-15 codex run had exactly this enter the
+// exhaustion crawl and bench a healthy provider). A generation artifact
+// takes the short capped re-run. Exhaustion asks the relay pool first —
+// live capacity retries short against a key that can serve, and everything
+// else (full-pool dry, or unknown while the relay's status extension has
+// yet to land) rides the hourly heartbeat unchanged. Errors whose kind
+// predates the typed channel — every history recorded before it existed —
+// answer no kind here and fall through to the heartbeat: the exact
+// decisions their history holds.
+func (r *pipelineRun) apiBackoff(err error, stage string) error {
+	kind, typed := apiErrorKind(err)
+	switch {
+	case typed && kind == activities.APIPoolConfig:
+		// The error text names the model and the pool state the relay
+		// refused (its construction is the emitter's contract); the park
+		// carries it verbatim.
+		return r.park(fmt.Sprintf("agent pool config error (stage %q): %v", stage, err))
+	case typed && kind == activities.APIAuthConfig:
+		// The error text names the agent and the provider's rejection
+		// evidence, credentials redacted (redactSecrets, the emitter's
+		// contract); the park carries it verbatim and states the
+		// category's behavior — a configuration refusal is the operator's
+		// fix, never a capacity state to wait out.
+		return r.park(fmt.Sprintf("agent api authentication/configuration rejected (stage %q): %v — fix the provider credentials/endpoint configuration for this stage's agent; no retry or quota wait is scheduled", stage, err))
+	case typed && kind == activities.APIIntegrationSetup:
+		// The error text carries the captured round output (the
+		// integration's own diagnostic — what the MCP transport or hook
+		// actually said); the park preserves it verbatim for the operator
+		// who must fix the host side.
+		return r.park(fmt.Sprintf("agent local integration failed (stage %q): %v", stage, err))
+	case typed && kind == activities.APIGenerationArtifact:
+		return r.artifactBackoff(err, stage)
+	case typed && kind == activities.APIExhausted && r.relayPoolLiveness() == relayPoolLive:
+		return r.poolLiveBackoff(stage)
+	}
+	return r.heartbeat(err, stage)
+}
+
+// artifactBackoff absorbs one generation-artifact failure: sleep
+// artifactBackoffInterval and re-run the round, up to maxArtifactRetries,
+// then park. Any completed round resets the streak, like the quota
+// heartbeat's. Unlike the heartbeat there is no wakeup race — the wait is
+// seconds and the provider is not the party that needs to recover.
+func (r *pipelineRun) artifactBackoff(err error, stage string) error {
+	r.artifactRetries++
+	if r.artifactRetries > maxArtifactRetries {
+		return r.park(fmt.Sprintf("agent api generation artifact (retriable) still failing after %d short retries (stage %q): %v",
+			maxArtifactRetries, stage, err))
+	}
+	r.logger.Warn("Generation artifact killed the round; sleeping before re-running it",
+		"Stage", stage, "Retry", r.artifactRetries, "Of", maxArtifactRetries, "Backoff", artifactBackoffInterval)
+	r.setStatus(StatusWaiting)
+	if serr := workflow.Sleep(r.ctx, artifactBackoffInterval); serr != nil {
+		return fmt.Errorf("artifact retry sleep (stage %q): %w", stage, serr)
+	}
+	r.setStatus(StatusRunning)
+	return nil
+}
+
+// poolLiveBackoff re-runs the round on a short timer when the exhausted
+// hit landed on a pool that still has live capacity — the relay redirects
+// the retry's request to a live key, so the hourly heartbeat budget is not
+// spent on a pool that can serve. When consecutive live backoffs reach
+// maxPoolLiveBackoffs the run parks on the same exhaustion budget as a dry
+// pool instead of looping 30s re-runs; the counter resets on any successful
+// round. If the activity cannot read a complete live summary, the unknown
+// result keeps the hourly heartbeat as the safe fallback.
+func (r *pipelineRun) poolLiveBackoff(stage string) error {
+	if r.consecutiveLiveBackoffs >= maxPoolLiveBackoffs {
+		return fmt.Errorf("consecutive live backoffs exhausted after %d; falling back to hourly quota heartbeat",
+			maxPoolLiveBackoffs)
+	}
+	r.logger.Warn("Relay pool still has live capacity; short retry before re-running the round",
+		"Stage", stage, "Backoff", poolLiveRetryInterval)
+	r.consecutiveLiveBackoffs++
+	r.setStatus(StatusWaiting)
+	if serr := workflow.Sleep(r.ctx, poolLiveRetryInterval); serr != nil {
+		return fmt.Errorf("pool live retry sleep (stage %q): %w", stage, serr)
+	}
+	r.setStatus(StatusRunning)
+	return nil
+}
+
 // jailedAgentActivityChangeID gates the agent-activity rename behind
 // workflow.GetVersion: the activity type name is a wire string whose
 // replay consumer is immutable — the SDK matches replay commands against
@@ -696,12 +892,15 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			SessionID:    *session,
 			Role:         role,
 			Folders:      r.input.Folders,
+			ExtraArgs:    r.input.ExtraArgs,
 			FreshRetry:   freshRetry,
 			RetryAttempt: retryAttempt,
 		}).Get(r.ctx, &result)
 		if err == nil {
 			r.consecutiveTimeouts = 0
 			r.quotaHeartbeats = 0
+			r.artifactRetries = 0
+			r.consecutiveLiveBackoffs = 0
 			r.touch()
 			// Any agent round may have edited the worktree — this is the
 			// terminal freshness gate's edit timestamp (suiteStale).
@@ -720,6 +919,16 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 		// externally killed round may well have printed before it
 		// died — a kill must not park the run in the quota heartbeat.
 		killed := isAgentKilled(err)
+		if !killed && isAgentDetached(err) {
+			// A detached round parks (D1, detach-default): the worker
+			// stopped while the round ran on under its worktree serve
+			// daemon, and the ride went home without the terminal frame.
+			// No retry, no failover — the daemon drives the conversation;
+			// a second driver is the failure class the design exists to
+			// prevent. The operator's `daedalus continue` resumes from the
+			// preserved tree. Same precedence slot as the stuck park below.
+			return activities.AgentRunResult{}, r.park(fmt.Sprintf("agent round detached to its serve daemon (stage %q): %v — the round was left running and unwatched", stage, err))
+		}
 		if !killed && isAgentStuck(err) {
 			// A stuck-classified round parks, per the routing ruling — the
 			// api-exhausted family's terminal (work preserved on the
@@ -753,8 +962,8 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			}
 			return activities.AgentRunResult{}, r.park(noDeliveryParkReason(stage, err))
 		}
-		if !killed && isAPIExhaustion(err) {
-			if herr := r.heartbeat(err, stage); herr != nil {
+		if !killed && isAgentAPIError(err) {
+			if herr := r.apiBackoff(err, stage); herr != nil {
 				return activities.AgentRunResult{}, herr
 			}
 			// The heartbeat retries the round after the quota pause; the
@@ -762,6 +971,10 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			// the exhaustion (the live incident: a 27k-token prompt
 			// re-read to 30k on a 32k window, clamping pi to one-token
 			// replies). The retry starts fresh instead of resuming it.
+			// The artifact backoff's re-run starts fresh for the same
+			// reason — the turn it died in is the broken generation — and
+			// the pool-live short retry inherits the flag unused (a
+			// redirected request has no saturated conversation to drop).
 			freshRetry = true
 			retryAttempt = true
 			continue
@@ -829,7 +1042,7 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			return activities.AgentRunResult{}, fmt.Errorf("agent run cut off %d rounds in a row (stage %q): %w",
 				r.consecutiveTimeouts, stage, err)
 		}
-		followUp, ferr := template.Continue(prompt, cutoff)
+		followUp, ferr := template.Continue(prompt, cutoff, bugDir())
 		if ferr != nil {
 			return activities.AgentRunResult{}, fmt.Errorf("build timeout-continuation prompt (stage %q): %w", stage, ferr)
 		}
@@ -855,7 +1068,21 @@ type reviewOpts struct {
 	session      *string
 	touchesJail  bool
 	claimReview  bool
-	skill        string
+	// planReview marks the slim flow's plan-review round: the focus
+	// carries the task plus the plan under judgment, the diff is empty
+	// by the phase order, and the reviewer prompt swaps the NO-DIFF
+	// contract for the plan-verification one (ReviewInput.PlanReview).
+	planReview bool
+	// triage marks the test-phase entry classification (ReviewInput.
+	// Triage): the triage prompt instead of the review prompt, RoleTriage,
+	// and no standing-verdict swift path — a re-entry classification is
+	// fresh by contract even when the tree happens to match the digest
+	// the previous verdict was rendered on.
+	triage bool
+	// baseline is the preflight gate's suite face, threaded to the triage
+	// prompt (ReviewInput.Baseline); empty elsewhere.
+	baseline string
+	skill    string
 }
 
 // review asks the reviewer for a verdict on the worktree's current state,
@@ -872,35 +1099,46 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	focus, role, session := opts.focus, opts.role, opts.session
 	// The standing verdict is keyed by reviewer, not role alone: a skill
 	// entry and the default reviewer share the role, and only the verdict's
-	// own author may carry or repeat it.
-	key := reviewerKey{role: opts.role, skill: opts.skill}
+	// own author may carry or repeat it. The plan-review round is its own
+	// reviewer here too (reviewerKey.plan) — its standing verdict and
+	// empty-worktree digest never answer a sub-task review's round.
+	key := reviewerKey{role: opts.role, skill: opts.skill, plan: opts.planReview}
 	// Same lost-session fallback as the agent rounds: one fresh retry.
 	freshFallback := false
 	// Same api-error latch as the agent rounds (runAgent): once an
 	// exhausted review has been retried, every further attempt runs fresh
-	// (ReviewInput.FreshRetry — pi only) — a fresh attempt that dies
+	// (ReviewInput.FreshRetry — Claude and pi) — a fresh attempt that dies
 	// records no session id back, so *opts.session still names the dead
 	// conversation.
 	freshRetry := false
 	// The unchanged-diff swift review (probe once per round: no agent runs
 	// between this loop's retries, so the diff cannot change mid-round).
 	// When this reviewer's previous round ended changes-requested and the
-	// worktree's collected diff is byte-identical since, a full reviewer
-	// round can only repeat the standing verdict — the standing trio is
+	// worktree's collected diff is byte-identical since AND the
+	// implementer's reply is the one that verdict already answered, a
+	// full reviewer round can only repeat the standing verdict — the
+	// standing trio is
 	// keyed by reviewer (reviewerKey), so a verdict never answers a
 	// sibling reviewer's round — the review step takes the cheap path
 	// instead of the provider round: the previous verdict carries forward
 	// with the unchanged-state re-prompt, and the identical-verdict cap
 	// counts the carried repeat (it is the not-acting park this loop
 	// terminates on; unchanged diffs never feed the verdictless strike
-	// budget at all).
-	if r.swiftProbe && !opts.claimReview && r.lastVerdictBody[key] != "" {
+	// budget at all). A changed reply over the unchanged diff is the
+	// implementer arguing back, not staying silent — it takes the full
+	// round below, where the reviewer may accept the justification and
+	// approve. Plan reviews are excluded outright: their rounds
+	// iterate on the plan text, which never touches the worktree, so an
+	// unchanged digest is the normal state between a draft plan and its
+	// revision — carrying the draft's verdict over the revised plan would
+	// skip the re-review the loop exists for.
+	if r.swiftProbe && !opts.claimReview && !opts.planReview && !opts.triage && r.lastVerdictBody[key] != "" {
 		var digest string
 		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity,
 			r.worktree.WorktreePath).Get(r.ctx, &digest); err != nil {
 			return activities.ReviewResult{}, fmt.Errorf("review change probe (focus %q): %w", focus, err)
 		}
-		if digest != "" && digest == r.lastVerdictDigest[key] {
+		if digest != "" && digest == r.lastVerdictDigest[key] && opts.agentReply == r.lastVerdictReply[key] {
 			body := r.lastVerdictBody[key]
 			r.identicalVerdicts[key]++
 			r.logger.Info("Swift review: worktree unchanged since this reviewer's standing verdict; carrying it forward",
@@ -940,6 +1178,14 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// endpoint and keeps the pi edit guardrail excluded.
 			FreshReview: r.freshReviews,
 			ClaimReview: opts.claimReview,
+			// The slim flow's plan-review round: the plan-verification
+			// framing (ReviewInput.PlanReview).
+			PlanReview: opts.planReview,
+			// The test-phase entry classification: the triage framing
+			// (ReviewInput.Triage), with the preflight gate's suite face
+			// riding as its baseline evidence.
+			Triage:   opts.triage,
+			Baseline: opts.baseline,
 			// Slim's per-sub-task acceptance criteria; nil elsewhere.
 			AcceptanceCriteria: r.reviewCriteria,
 			// The skill-review round's entry, if any; empty elsewhere.
@@ -953,7 +1199,16 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		if err == nil {
 			r.reviewTimeouts = 0
 			r.quotaHeartbeats = 0
+			r.artifactRetries = 0
 			r.touch()
+			// A reviewer round may have edited the worktree — this is the
+			// terminal freshness gate's edit timestamp (suiteStale). Plan
+			// reviews are excluded: their rounds iterate on the plan text,
+			// which never touches the worktree, so an unchanged tree is
+			// their normal state.
+			if !opts.planReview && reviewerStampEnabled(r.ctx) {
+				r.lastEdit = workflow.Now(r.ctx)
+			}
 			// The previous round's digest is read before this round's
 			// overwrites it: the verdictless strike accounting below
 			// compares the current round's digest against the previous
@@ -977,6 +1232,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 				// The role's loop ends on approval — progress by definition.
 				r.verdictlessReviews = 0
 				r.lastVerdictBody[key], r.identicalVerdicts[key] = "", 0
+				r.lastVerdictReply[key] = ""
 				return result, nil
 			}
 			if result.NoVerdict {
@@ -1035,6 +1291,7 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 				r.lastVerdictBody[key] = body
 				r.lastVerdictDigest[key] = result.DiffDigest
 				r.lastVerdictRebuild[key] = result.Rebuild
+				r.lastVerdictReply[key] = opts.agentReply
 				r.identicalVerdicts[key] = 1
 			}
 			if r.identicalVerdicts[key] >= maxIdenticalVerdicts {
@@ -1047,6 +1304,12 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		// reviewer must not park in the quota heartbeat over output
 		// text it printed before dying.
 		killed := isAgentKilled(err)
+		if !killed && isAgentDetached(err) {
+			// Same detach-default park as the agent rounds: a reviewer
+			// round riding under its serve daemon when the worker stopped
+			// was left running and unwatched — park, never re-run.
+			return result, r.park(fmt.Sprintf("reviewer round detached to its serve daemon (focus %q): %v — the round was left running and unwatched", focus, err))
+		}
 		if !killed && isAgentStuck(err) {
 			// Same park as the agent rounds: a stuck reviewer round is
 			// preserved for the operator — never re-run, never failed
@@ -1054,11 +1317,14 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			return result, r.park(fmt.Sprintf("reviewer round stuck (focus %q): %v", focus, err))
 		}
 		if !killed && isAgentNoDelivery(err) {
-			// Same park, same reasoning: a reviewer round killed on the
-			// deliver contract is terminal contract enforcement — no
-			// salvage seat exists on this path, so the park preserves the
-			// round for the operator instead of re-running it into the
-			// same kill.
+			// Same park for the fail-open residue only: the reviewer
+			// activity salvages a deliver-contract kill it can — the
+			// captured stranded prose rides the verdict parse → repair
+			// into a synthetic verdict — so this branch now sees just the
+			// unsalvageable shapes (a bare kill with no usable capture,
+			// or a verdict repair that is off, failing, or starved), and
+			// the park preserves the round for the operator instead of
+			// re-running it into the same kill.
 			return result, r.park(fmt.Sprintf("reviewer round killed on a no-delivery watchdog (focus %q): %v", focus, err))
 		}
 		if !killed && isPromptOverflow(err) {
@@ -1068,8 +1334,8 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// heartbeat can succeed — return instead of burning them.
 			return result, fmt.Errorf("reviewer prompt cannot fit the serving model's context window (focus %q); the prompt size is static, so no retry can succeed: %w", focus, err)
 		}
-		if !killed && isAPIExhaustion(err) {
-			if herr := r.heartbeat(err, "review"); herr != nil {
+		if !killed && isAgentAPIError(err) {
+			if herr := r.apiBackoff(err, "review"); herr != nil {
 				return result, herr
 			}
 			// The retried review runs fresh for pi (the conversation it
@@ -1120,19 +1386,30 @@ func normalizedVerdictBody(comments string) string {
 
 // verdictNote renders a review's decision-model repair annotation as a
 // labeled postscript for the consumers that relay review feedback onward —
-// fix prompts and park records. Empty when the round carries no annotation:
-// a parseable-marker round, or a marker-less one the repair layer never
-// classified (unconfigured endpoint, or any fail-open outcome). The
-// annotation travels typed on ReviewResult exactly so this rendering stays
-// a daedalus-owned note the reviewer cannot plant in its own output — the
-// block is appended after the comments, never merged into them.
+// fix prompts and park records. Three render states: a classified round
+// names the most-likely verdict with its confidence; a marker-less round
+// the repair layer never classified names why — "off" (the layer was not
+// armed in this worker: the env is exported at boot only, so a config edit
+// waits for a restart) or "failed" (armed, but the classify produced no
+// classification: unreachable, timed out, malformed, or budget-starved).
+// Empty otherwise — a parseable-marker round, or a RepairState the field's
+// contract never sets. The annotation travels typed on ReviewResult exactly
+// so this rendering stays a daedalus-owned note the reviewer cannot plant
+// in its own output — the block is appended after the comments, never
+// merged into them.
 // Workflow-code string work is deterministic, so this is replay-safe.
 func verdictNote(v activities.ReviewResult) string {
-	if v.LikelyVerdict == "" {
-		return ""
+	if v.LikelyVerdict != "" {
+		return fmt.Sprintf("\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker; the decision-model repair pass classified it as most likely %s (confidence %.2f).",
+			v.LikelyVerdict, v.LikelyConfidence)
 	}
-	return fmt.Sprintf("\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker; the decision-model repair pass classified it as most likely %s (confidence %.2f).",
-		v.LikelyVerdict, v.LikelyConfidence)
+	switch v.RepairState {
+	case "off":
+		return "\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker, and the decision-model repair layer was not armed in this worker — no classifier ran for this round. The verdict_repair config reaches the worker's environment only at its boot: check the boot log's verdict-repair armed-state line, and restart the worker to pick up a config edit."
+	case "failed":
+		return "\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker; the decision-model repair layer was armed but produced no classification (endpoint unreachable, timed out, malformed answer, or the round's remaining budget left no room for the call)."
+	}
+	return ""
 }
 
 // resolveTestCommand resolves the worktree's test-suite entrypoint,
@@ -1178,10 +1455,11 @@ func (r *pipelineRun) resolveTestCommand() (string, error) {
 			// carry no salvage seat, so the kill parks like a stuck one.
 			return "", fmt.Errorf("resolve test command: %w", r.park(fmt.Sprintf("test-command discovery round killed on a no-delivery watchdog: %v", err)))
 		}
-		if isAPIExhaustion(err) {
+		if isAgentAPIError(err) {
 			// Test-command discovery runs a jailed agent round, so it
-			// can hit the provider cap too.
-			if herr := r.heartbeat(err, "tests"); herr != nil {
+			// can hit the provider cap too — and the rest of the
+			// taxonomy: the dispatch answers per kind.
+			if herr := r.apiBackoff(err, "tests"); herr != nil {
 				return "", fmt.Errorf("resolve test command: %w", herr)
 			}
 			continue
@@ -1207,6 +1485,7 @@ func (r *pipelineRun) runSuite(command string) (activities.TestResult, error) {
 		// like any other completed round — even a red one, since the
 		// provider was reachable for it.
 		r.quotaHeartbeats = 0
+		r.artifactRetries = 0
 		r.touch()
 		// The terminal freshness gate's suite timestamp (suiteStale): an
 		// execution happened and produced a verdict, red or green.
@@ -1214,8 +1493,8 @@ func (r *pipelineRun) runSuite(command string) (activities.TestResult, error) {
 		// The dump relay: wherever Logs already travels — every fix
 		// prompt and reviewer round — a successful dump adds one line
 		// naming the file (worktree-relative, so a jailed agent can open
-		// it), even under the transport limit. Empty DumpPath (dumping
-		// off, or the best-effort write failed) adds nothing.
+		// it), even under the transport limit. Empty DumpPath (the
+		// best-effort write failed) adds nothing.
 		if result.DumpPath != "" {
 			result.Logs += "\nfull suite output: " + result.DumpPath + "\n"
 		}
@@ -1303,13 +1582,22 @@ func (r *pipelineRun) finalize() (string, error) {
 // dependencyReleases reports whether a dependency that stopped in state —
 // the gate's probe status, "parked" for a completed workflow carrying the
 // park marker — releases the waiting run onto the fallback branch instead
-// of failing it. The section must be in release posture (enabled, a
-// fallback branch resolved at start — the zero value keeps the historical
-// refusal, replay-safe) and the state in the skip set the section's flags
-// select. A paused dependency is outside every skip set: it has not
-// stopped, so the gate keeps waiting; a vanished id ("not found") is a
-// broken submit, never a state to release past.
-func dependencyReleases(d config.DependencyConfig, state string) bool {
+// of failing it. Without force, the section must be in release posture
+// (enabled, a fallback branch resolved at start — the zero value keeps the
+// historical refusal, replay-safe) and the state in the skip set the
+// section's flags select. Under force (`run -dep-force`, the per-run
+// override) every stopped state releases whatever the section says; a
+// paused dependency and a vanished id ("not found") stay outside even the
+// force set — paused has not stopped, and a vanished id is a broken
+// submit, never a state to release past.
+func dependencyReleases(d config.DependencyConfig, state string, force bool) bool {
+	if force {
+		switch state {
+		case "parked", "failed", "timed out", "canceled", "terminated":
+			return true
+		}
+		return false
+	}
 	if !d.ReleasePosture() {
 		return false
 	}
@@ -1398,10 +1686,13 @@ func (r *pipelineRun) awaitDependency() error {
 				if probe.Completed {
 					state = "parked"
 				}
-				if dependencyReleases(r.input.Dependency, state) {
+				if dependencyReleases(r.input.Dependency, state, r.input.DepForce) {
+					if r.input.Dependency.FallbackBranch == "" {
+						return fmt.Errorf("dependency %s %s — the forced release has nowhere to land: dependency.fallback_branch is empty and none was resolved at submit; set dependency.fallback_branch and re-submit", dep, state)
+					}
 					r.setStatus(StatusRunning)
 					r.logger.Info("Dependency stopped without approval; releasing onto the fallback branch",
-						"Dependency", dep, "State", state, "FallbackBranch", r.input.Dependency.FallbackBranch)
+						"Dependency", dep, "State", state, "FallbackBranch", r.input.Dependency.FallbackBranch, "Forced", r.input.DepForce)
 					r.worktreeInput.BaseBranch = r.input.Dependency.FallbackBranch
 					return nil
 				}

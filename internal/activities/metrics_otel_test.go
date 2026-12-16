@@ -100,6 +100,79 @@ func TestProbeOTelVersionFloors(t *testing.T) {
 	})
 }
 
+// TestMetricsRoundEnvManagedWireKeepsTheRelay pins the managed wire's hold
+// on the relay path: a managed wire (config managed_key) keeps its rounds
+// on the relay even for an OTLP-capable CLI — an OTLP-only round presents
+// no registration token, which the relay's managed path requires before
+// spending a pool credential — so the one-capture-path-per-round contract
+// keeps holding through the relay. The hold binds only while a relay root
+// is still staged: the override and fallback paths strip the roots and keep
+// the otel endpoint, and such a round keeps the agent-native path.
+func TestMetricsRoundEnvManagedWireKeepsTheRelay(t *testing.T) {
+	// The probe caches process-wide on first use; reset it so this test's
+	// fake bin is the one probed, and leave the cache pristine afterwards.
+	writeVersionBin(t, "claude", "2.1.304 (Claude Code)\n")
+	otelProbeOnce = sync.Once{}
+	otelCapable = nil
+	t.Cleanup(func() { otelProbeOnce = sync.Once{}; otelCapable = nil })
+
+	endpoint := "http://127.0.0.1:7778/v1/metrics"
+	managedEnv := func() []string {
+		return append(metricsRoundBaseEnv(),
+			config.MetricsOtelEndpointEnv+"="+endpoint,
+			config.ManagedWiresEnv+"=anthropic")
+	}
+
+	t.Run("a managed wire holds the relay path", func(t *testing.T) {
+		keyedRoundEnv(t, func(ctx context.Context) []string {
+			identity := metricsAttributionKey(ctx, RoleDev)
+			got, args, capture := metricsRoundEnv(ctx, slices.Clone(managedEnv()), RoleDev, "claude")
+			if identity == "" {
+				t.Fatal("no attribution key built inside the activity context")
+			}
+			if args != nil {
+				t.Errorf("otel args = %v, want none (the managed round stays on the relay)", args)
+			}
+			if capture != "" {
+				t.Errorf("capture endpoint = %q, want none surfaced (the relay path rides the staged URLs)", capture)
+			}
+			want := metricsrelay.StagedManagedBase("http://127.0.0.1:7778", "w-metrics", metricsrelay.WireAnthropic)
+			if base := envValue(got, "ANTHROPIC_BASE_URL"); base != want {
+				t.Errorf("ANTHROPIC_BASE_URL = %q, want the managed staged %q", base, want)
+			}
+			if key := envValue(got, "ANTHROPIC_API_KEY"); key != identity+"-rk-regtok" {
+				t.Errorf("ANTHROPIC_API_KEY = %q, want the synthetic key with the token tail", key)
+			}
+			for _, name := range []string{"CLAUDE_CODE_ENABLE_TELEMETRY", "OTEL_RESOURCE_ATTRIBUTES"} {
+				if slices.ContainsFunc(got, func(kv string) bool { return strings.HasPrefix(kv, name+"=") }) {
+					t.Errorf("%s staged on a managed round, want the relay path only", name)
+				}
+			}
+			return nil
+		})
+	})
+
+	t.Run("stripped roots release the hold", func(t *testing.T) {
+		env := managedEnv()
+		env = removeEnvVar(env, config.MetricsRelayAnthropicEnv)
+		env = removeEnvVar(env, config.MetricsRelayOpenAIEnv)
+
+		got, args, capture := metricsRoundEnv(context.Background(), env, RoleDev, "claude")
+		if args != nil {
+			t.Errorf("otel args = %v, want none (claude stages env, not argv)", args)
+		}
+		if capture != endpoint {
+			t.Errorf("capture endpoint = %q, want %q (the override shape keeps telemetry coverage)", capture, endpoint)
+		}
+		if base := envValue(got, "ANTHROPIC_BASE_URL"); base != "https://primary.example" {
+			t.Errorf("ANTHROPIC_BASE_URL = %q, want the round's own endpoint untouched", base)
+		}
+		if attrs := envValue(got, "OTEL_RESOURCE_ATTRIBUTES"); !strings.HasPrefix(attrs, "service.name=claude-code,daedalus.worker=w-metrics,") {
+			t.Errorf("OTEL_RESOURCE_ATTRIBUTES = %q, want the agent-native staging", attrs)
+		}
+	})
+}
+
 // TestClaudeOtelEnvStagesTheEightNames pins the metrics-on claude staging:
 // the eight documented env names with their exact values — the enable
 // switch, the otlp http/json exporter pointed at the endpoint, the
@@ -175,7 +248,7 @@ func TestMetricsRoundEnvClaudeStagesTheWorker(t *testing.T) {
 
 	env := append(metricsRoundBaseEnv(), config.MetricsOtelEndpointEnv+"=http://127.0.0.1:7778/v1/metrics")
 	keyedRoundEnv(t, func(ctx context.Context) []string {
-		task, roleName, round := metricsAttributionParts(ctx, RoleDev)
+		task, roleName, round, _ := metricsAttributionParts(ctx, RoleDev)
 		got, args, _ := metricsRoundEnv(ctx, slices.Clone(env), RoleDev, "claude")
 		if args != nil {
 			t.Errorf("otel args = %v, want none (claude stages env, not argv)", args)
@@ -207,32 +280,34 @@ func TestCodexOtelArgsStagesTheOverrides(t *testing.T) {
 	}
 }
 
-// TestMetricsAttributionParts pins the attribution's three parts at their
+// TestMetricsAttributionParts pins the attribution's four parts at their
 // shared source: the workflow id scrubbed of the parse anchors, the role
-// named (an empty one as none, matching the key's naming), and the
-// activity id as the round number — the shape both the synthetic key and
-// the otel resource attributes carry. Outside a real activity context the
-// task and round are empty: the key is "" and staged resource attributes
-// classify as foreign at the receiver.
+// named (an empty one as none, matching the key's naming), the activity id
+// as the round number, and the workflow's Temporal run id — the shape the
+// synthetic key encodes (the otel resource attributes carry the first
+// three). Outside a real activity context the task, round, and run are
+// empty: the key is "" and staged resource attributes classify as foreign
+// at the receiver.
 func TestMetricsAttributionParts(t *testing.T) {
 	if got := attributionScrub.Replace("task-x-role-y-round-z"); got != "task-x_role_y_round_z" {
 		t.Errorf("attributionScrub = %q, want the parse anchors rewritten", got)
 	}
 
-	task, roleName, round := metricsAttributionParts(context.Background(), RoleDev)
-	if task != "" || round != "" {
-		t.Errorf("outside an activity: task=%q round=%q, want empty", task, round)
+	task, roleName, round, run := metricsAttributionParts(context.Background(), RoleDev)
+	if task != "" || round != "" || run != "" {
+		t.Errorf("outside an activity: task=%q round=%q run=%q, want empty", task, round, run)
 	}
 	if roleName != "dev" {
 		t.Errorf("roleName = %q, want dev", roleName)
 	}
-	if _, roleName, _ := metricsAttributionParts(context.Background(), ""); roleName != "none" {
+	if _, roleName, _, _ := metricsAttributionParts(context.Background(), ""); roleName != "none" {
 		t.Errorf("empty role named %q, want none", roleName)
 	}
 
 	keyedRoundEnv(t, func(ctx context.Context) []string {
 		workflowID, activityID := activityIdentity(ctx)
-		task, roleName, round := metricsAttributionParts(ctx, RoleTest)
+		_, runID := taskLogIdentity(ctx)
+		task, roleName, round, run := metricsAttributionParts(ctx, RoleTest)
 		if task != attributionScrub.Replace(workflowID) {
 			t.Errorf("task = %q, want the workflow id scrubbed of the parse anchors", task)
 		}
@@ -242,9 +317,13 @@ func TestMetricsAttributionParts(t *testing.T) {
 		if round != activityID {
 			t.Errorf("round = %q, want the activity id %q", round, activityID)
 		}
-		// The otel attributes and the synthetic key encode the same parts.
-		if key := metricsAttributionKey(ctx, RoleTest); key != "task-"+task+"-role-"+roleName+"-round-"+round {
-			t.Errorf("key %q diverges from the parts (%q %q %q)", key, task, roleName, round)
+		if run != runID {
+			t.Errorf("run = %q, want the workflow's run id %q", run, runID)
+		}
+		// The synthetic key encodes the parts, the run segment last before
+		// any -rk- tail the staging appends.
+		if key := metricsAttributionKey(ctx, RoleTest); key != "task-"+task+"-role-"+roleName+"-round-"+round+"-run-"+run {
+			t.Errorf("key %q diverges from the parts (%q %q %q %q)", key, task, roleName, round, run)
 		}
 		return nil
 	})

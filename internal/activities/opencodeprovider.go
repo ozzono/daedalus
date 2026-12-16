@@ -79,7 +79,9 @@ type opencodeModelLimitConfig struct {
 // because opencode is dispatched with no provider wiring at all — without
 // it the section is silently dead config for opencode rounds (verified live
 // 2026-10-06: an openai-section round dialed the host's hand-configured zai
-// provider instead). The sampler and timeout exports have no verified
+// provider instead). The staged baseURL resolves through the worker's
+// provider relay when its env is exported (ToolRelayURLEnv), matching pi's
+// staging. The sampler and timeout exports have no verified
 // opencode route, so the backend's own defaults stand, per the agnostic
 // rule. With a key or model but no URL, or a URL but no model, the round
 // fails before launch: the section cannot be bridged half-specified, and a
@@ -127,9 +129,22 @@ func stageOpencodeProvider(env []string, worktreePath string) (string, []string,
 	if lim.Context > 0 || lim.Output > 0 {
 		modelEntry.Limit = &lim
 	}
+	// The provider relay: when the worker runs the loopback relay
+	// (internal/toolrelay), opencode dials the staged loopback URL instead
+	// of the upstream directly — same key and model, upstream path prefix
+	// preserved — so the relay's request-side transforms (the oversized
+	// tool-result cap and the empty-assistant sanitize) cover opencode
+	// rounds exactly as they cover pi's. Endpoint overrides scrub the
+	// relay var from the round env (provider_failover), so an overridden
+	// endpoint never routes through the primary-pinned relay — the pi
+	// staging posture.
+	baseURL := url
+	if relay := envLookup(env, config.ToolRelayURLEnv); relay != "" {
+		baseURL = relay
+	}
 	entry := opencodeProviderConfig{
 		NPM:     "@ai-sdk/openai-compatible",
-		Options: opencodeProviderOptionsConfig{BaseURL: url},
+		Options: opencodeProviderOptionsConfig{BaseURL: baseURL},
 		Models:  map[string]opencodeModelConfig{model: modelEntry},
 	}
 	if key != "" {

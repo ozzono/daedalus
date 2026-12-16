@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -36,6 +37,7 @@ import (
 	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/metricsrelay"
 	"github.com/ozzono/daedalus/internal/version"
+	"golang.org/x/term"
 )
 
 // metricsRegistrationTTL is how long a worker's registration serves staged
@@ -72,6 +74,19 @@ func metricsDBPath(cfg config.Config) (string, error) {
 	return filepath.Join(dir, "metrics.db"), nil
 }
 
+// openDashStore opens the metrics store under the boot password — the
+// re-exec transport (config.DashKeyEnv) `dash start`/`restart` handed
+// this process. The variable is dropped from the environment right
+// after: the daemon never needs it again, and one copy fewer in
+// /proc/<pid>/environ is the posture. Empty means no password was given —
+// an unciphered boot, or the locked one (--no-auth) the Keys screen can
+// unlock in place.
+func openDashStore(path string, maxAge time.Duration) (*metricsrelay.Store, error) {
+	pw := os.Getenv(config.DashKeyEnv)
+	os.Unsetenv(config.DashKeyEnv)
+	return metricsrelay.OpenStore(path, maxAge, pw)
+}
+
 // ledgerMaxAge resolves the ledger's retention horizon: the configured
 // metrics.ledger_max_age (an explicit 0s keeps every row forever), else
 // the default.
@@ -80,6 +95,51 @@ func ledgerMaxAge(cfg config.Config) time.Duration {
 		return *cfg.Metrics.LedgerMaxAge
 	}
 	return config.DefaultLedgerMaxAge
+}
+
+// decisionManagedOverride reads the dash-managed Decision API entry for
+// the worker boot's env assembly (D7/D8): when the shared sqlite store
+// holds the decision row — the wire decision row under the reserved
+// alias; a legacy pool entry that merely borrowed the alias is not
+// adopted — and this process can read it, the row's url/model/key return
+// as the effective verdict config — ok true — and the boot exports them
+// over the config's section. A worker holds no dash password, so the
+// read opens the store passwordless: a plaintext store reads, a sealed
+// one boots locked here and the config section stands — the same refusal
+// face the relay's key serving has on a locked boot (D9's lock semantics
+// are store-wide, not per surface). No metrics (or memory mode: no file),
+// no store file yet, or any read error keeps the config section alone;
+// the errors are boot-log quiet — the config fallback is a supported
+// posture, not a failure.
+func decisionManagedOverride(cfg config.Config) (vr config.VerdictRepairConfig, ok bool) {
+	if !cfg.MetricsEnabled() || cfg.Metrics.StorageBackend == "memory" {
+		return config.VerdictRepairConfig{}, false
+	}
+	path, err := metricsDBPath(cfg)
+	if err != nil {
+		return config.VerdictRepairConfig{}, false
+	}
+	if _, err := os.Stat(path); err != nil {
+		return config.VerdictRepairConfig{}, false // no store file yet — nothing stored, config stands
+	}
+	store, err := metricsrelay.OpenStore(path, 0)
+	if err != nil {
+		log.Printf("worker boot: read the managed decision entry: %v", err)
+		return config.VerdictRepairConfig{}, false
+	}
+	defer store.Close()
+	if store.Locked() {
+		return config.VerdictRepairConfig{}, false
+	}
+	k, found, err := store.Key(metricsrelay.DecisionAlias)
+	if err != nil || !found || k.Wire != metricsrelay.WireDecision {
+		return config.VerdictRepairConfig{}, false
+	}
+	vr = config.VerdictRepairConfig{URL: k.URL, Key: k.Key}
+	if len(k.Models) > 0 {
+		vr.Model = k.Models[0] // the decision model rides the row's one-entry model list
+	}
+	return vr, true
 }
 
 // metricsHTTP bounds every CLI-side call into the daemon — the ledger read
@@ -157,23 +217,159 @@ func metricsGateCheck(cfg config.Config) error {
 
 // metricsStart launches the metrics daemon as a detached process — the
 // worker daemon's start shape (spawnDaemon): re-exec `dash foreground`,
-// redirected into the metrics log, write the pid file.
-func metricsStart(cfg config.Config, configPath string) error {
+// redirected into the metrics log, write the pid file. The no-auth flag is
+// the --no-auth skip (locked boot); resetPw is --reset-pw: the new dash
+// password is prompted twice in this parent, the store is reset/sealed
+// here before the child boots, and the password travels to the child as
+// config.DashKeyEnv — never a flag, never on argv. childFlags are the
+// extra boot flags the child re-parses on its own argv (today only
+// --rotate-keys): a detached daemon's options must survive the re-exec,
+// or the invoking flag would silently no-op.
+func metricsStart(cfg config.Config, configPath string, noAuth, resetPw bool, childFlags ...string) error {
 	pidFile, logFile, _ := metricsPaths()
 	if pid, ok := readLivePid(pidFile); ok {
 		return fmt.Errorf("already running (pid %d) — use 'daedalus dash restart' or 'stop'", pid)
 	}
-	pid, err := spawnDaemon(pidFile, logFile, "dash", "foreground", "-c", configPath)
+	// resetPw seals (or re-seals) the store in this parent before the
+	// child boots; remember whether the db existed to pick the logline.
+	created := false
+	if resetPw {
+		dbPath, err := metricsDBPath(cfg)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(dbPath); err != nil {
+			created = errors.Is(err, os.ErrNotExist)
+		}
+	}
+	pw, err := resolveDashPassword(cfg, noAuth, resetPw)
 	if err != nil {
 		return err
 	}
-
+	var childEnv []string
+	if pw != "" {
+		// The dash key rides the child's environment alone (the spawn
+		// scrub drops any stale ambient copy): never on argv, never in
+		// this process's environ, never logged.
+		childEnv = []string{config.DashKeyEnv + "=" + pw}
+	}
+	childArgs := append([]string{"dash", "foreground", "-c", configPath}, childFlags...)
+	pid, err := spawnDaemonEnv(pidFile, logFile, childEnv, childArgs...)
+	if err != nil {
+		return err
+	}
+	if resetPw {
+		if created {
+			fmt.Println("metrics store created and sealed under the new password")
+		} else {
+			fmt.Println("metrics store reset — stored keys were wiped")
+		}
+	}
 	fmt.Printf("metrics daemon started (pid %d)\n", pid)
 	fmt.Printf("  relay:     127.0.0.1:%d\n", cfg.Metrics.RelayPort)
 	fmt.Printf("  dashboard: :%d\n", cfg.Metrics.Port)
 	fmt.Printf("  log:       %s\n", logFile)
 	fmt.Printf("  stop:      daedalus dash stop\n")
 	return nil
+}
+
+// resolveDashPassword resolves the dash key (password) for the daemon
+// child per the boot matrix. With --reset-pw it prompts the new password
+// twice (hidden, mismatch and blank refuse loud), resets the store in this
+// parent through metricsrelay.ResetPassword (memory mode and non-TTY
+// refuse loud first), and returns the password for the DashKeyEnv
+// transport — reset never asks for the old password. Otherwise: a sealed
+// store prompts to unlock — a wrong password retries at the prompt via the
+// verifier, a blank answer aborts; a store with no sealed row prompts on a
+// terminal only, where blank boots plaintext and a typed password sets one
+// at the child's boot; a non-terminal stdin (scripts) skips the ask on an
+// unsealed store and fails loud with the remedy on a sealed one. --no-auth
+// skips the whole matrix (the locked boot), and memory mode has no store:
+// no prompt ever. The answer never touches argv and is never logged.
+func resolveDashPassword(cfg config.Config, noAuth, resetPw bool) (string, error) {
+	if resetPw {
+		if cfg.Metrics.StorageBackend == "memory" {
+			return "", fmt.Errorf("memory mode has no store to reset")
+		}
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			return "", fmt.Errorf("--reset-pw needs a terminal — enter the new dash password interactively")
+		}
+		dbPath, err := metricsDBPath(cfg)
+		if err != nil {
+			return "", err
+		}
+		fmt.Print("new dash password: ")
+		pw1, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			return "", fmt.Errorf("read the new dash password: %v", err)
+		}
+		if string(pw1) == "" {
+			return "", fmt.Errorf("a blank password never seals the store — enter one")
+		}
+		fmt.Print("retype the new dash password: ")
+		pw2, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			return "", fmt.Errorf("read the new dash password: %v", err)
+		}
+		if string(pw1) != string(pw2) {
+			return "", fmt.Errorf("the new dash password does not match — try again")
+		}
+		if err := metricsrelay.ResetPassword(dbPath, string(pw1)); err != nil {
+			return "", err
+		}
+		return string(pw1), nil
+	}
+	if noAuth || cfg.Metrics.StorageBackend == "memory" {
+		return "", nil
+	}
+	dbPath, err := metricsDBPath(cfg)
+	if err != nil {
+		return "", err
+	}
+	sealed, err := metricsrelay.Sealed(dbPath)
+	if err != nil {
+		return "", err
+	}
+	tty := term.IsTerminal(int(os.Stdin.Fd()))
+	if !sealed && !tty {
+		// A fresh store under a script cannot be asked: boot plaintext
+		// (the pre-dash-key behavior) rather than fail the start.
+		return "", nil
+	}
+	for {
+		if !tty {
+			return "", fmt.Errorf("the metrics store is password-protected — enter the dash password from a terminal, or pass --no-auth for a locked boot")
+		}
+		fmt.Print("dash password (blank on a fresh store boots plaintext): ")
+		pw, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		if err != nil {
+			if !sealed {
+				return "", nil
+			}
+			return "", fmt.Errorf("read the dash password: %v — the store is password-protected: run from a terminal, or pass --no-auth for a locked boot", err)
+		}
+		answer := string(pw)
+		if !sealed {
+			return answer, nil
+		}
+		if answer == "" {
+			return "", fmt.Errorf("aborted — the store is password-protected: enter the dash password, or pass --no-auth for a locked boot")
+		}
+		if err := metricsrelay.VerifyPassword(dbPath, answer); err != nil {
+			if !errors.Is(err, metricsrelay.ErrWrongPassword) {
+				// A verifier that cannot be read or parsed (truncated,
+				// foreign row, deleted mid-prompt) never opens by
+				// retyping the password — abort naming the cause.
+				return "", fmt.Errorf("check the dash password: %w", err)
+			}
+			fmt.Println("  wrong password — try again (blank aborts)")
+			continue
+		}
+		return answer, nil
+	}
 }
 
 // metricsStop terminates the daemon — the worker stop shape (SIGTERM, 30s
@@ -310,11 +506,14 @@ func isDashForegroundArgv(args []string) bool {
 
 // metricsRestart cycles the daemon with the invoking command's config —
 // the serving ports re-read from disk on every restart, like the worker's.
-func metricsRestart(cfg config.Config, configPath string) error {
+// no-auth is --no-auth (locked boot); reset-pw is --reset-pw (seal fresh
+// in the parent before the child starts). childFlags pass through to the
+// fresh child's argv, exactly as metricsStart spawns them.
+func metricsRestart(cfg config.Config, configPath string, noAuth, resetPw bool, childFlags ...string) error {
 	if err := metricsStop(); err != nil {
 		return err
 	}
-	return metricsStart(cfg, configPath)
+	return metricsStart(cfg, configPath, noAuth, resetPw, childFlags...)
 }
 
 // metricsStatusDoc is the JSON document the daemon publishes to
@@ -355,24 +554,34 @@ func metricsStatus() error {
 // runMetricsDaemon is the foreground process: the relay listener, the UI
 // mux, the status publisher, and a signal-driven shutdown. In-flight
 // requests are not drained — the lifecycle contract is the worker's.
-func runMetricsDaemon(cfg config.Config) error {
+// The optional rotateKeys variadic carries the --rotate-keys boot flag —
+// the detached child and an operator's foreground run alike pass it, the
+// zero-arg face (the tests' and the plain boot's) keeps today's ordering.
+func runMetricsDaemon(cfg config.Config, rotateKeys ...bool) error {
 	// The ledger's home: sqlite mode (the default) persists the rows to
 	// the shared metrics database — the same file the golens roll-ups and
 	// the price table use; memory mode keeps them in-process, no file at
 	// all (storage_backend: memory is the decided no-disk posture).
 	ledger := &metricsrelay.Ledger{}
 	var pstore *priceStore
+	var pool *metricsrelay.Pool
 	if cfg.Metrics.StorageBackend != "memory" {
 		path, err := metricsDBPath(cfg)
 		if err != nil {
 			return fmt.Errorf("resolve metrics db: %w", err)
 		}
-		store, err := metricsrelay.OpenStore(path, ledgerMaxAge(cfg))
+		store, err := openDashStore(path, ledgerMaxAge(cfg))
 		if err != nil {
 			return fmt.Errorf("open metrics ledger: %w", err)
 		}
 		defer store.Close()
 		ledger = metricsrelay.NewLedger(store)
+		// The managed key pool rides the same store (its tables live beside
+		// the ledger's) — sqlite mode only: memory mode has no file for the
+		// entries, dry state, and assignments to persist, so no pool wires
+		// and every pool face answers off (a managed worker's rounds then
+		// get the loud pool_error refusal, never a silent bypass).
+		pool = metricsrelay.NewPool(store)
 		// The model price table's own connection to the same file — each
 		// owner opens its own, the module's coexistence shape.
 		pstore, err = openPriceStore(path)
@@ -380,6 +589,9 @@ func runMetricsDaemon(cfg config.Config) error {
 			return fmt.Errorf("open model prices: %w", err)
 		}
 		defer pstore.Close()
+		if store.Locked() {
+			fmt.Printf("metrics: key store locked (booted without the dash password) — workers cannot spend keys until it is unlocked on the Keys screen\n")
+		}
 	}
 
 	// The golens-metrics embed: the /full-metrics dashboard and the sqlite
@@ -396,6 +608,19 @@ func runMetricsDaemon(cfg config.Config) error {
 	// The dashboard server is built first: the feed below reads its price
 	// snapshot for the per-model cost counters.
 	uiSrv := newUIServer(cfg, ledger, gl, pstore)
+	registry := metricsrelay.NewRegistry(metricsRegistrationTTL)
+	// The keys screen reads the pool in-process (D21): the pool object for
+	// the runtime faces, the store handle for the persistent half, the
+	// registry for the workers' registered aliases (the D18 collision
+	// warning's source). All nil in memory mode — the screen renders its
+	// not-wired face. The wiring precedes the layout sync below: that sync
+	// places the managed keys/Seats bands from the store handle, and its
+	// merge drops any daedalus- section the want set lacks — run before the
+	// wiring, it would strip the bands an earlier save had placed.
+	uiSrv.pool, uiSrv.registry = pool, registry
+	if pool != nil {
+		uiSrv.mstore = pool.Store()
+	}
 	// The feed: every request lands in the registry as it lands in the
 	// ledger — same goroutine, non-blocking — so a mount without data
 	// cannot exist.
@@ -405,20 +630,52 @@ func runMetricsDaemon(cfg config.Config) error {
 	// relay serves, so the first dashboard open meets the bands in place.
 	uiSrv.golensSyncLayout()
 
-	registry := metricsrelay.NewRegistry(metricsRegistrationTTL)
-	relay, err := metricsrelay.Start(cfg.Metrics.RelayPort, ledger, registry)
+	relayOpts := []metricsrelay.Option{}
+	if pool != nil {
+		relayOpts = append(relayOpts, metricsrelay.WithPool(pool))
+	}
+	// --rotate-keys: the window-drain ordering rides the boot flag into
+	// the pool — off (the default), the relay wires exactly as before.
+	if len(rotateKeys) > 0 && rotateKeys[0] {
+		relayOpts = append(relayOpts, metricsrelay.WithRotateKeys(true))
+	}
+	relay, err := metricsrelay.Start(cfg.Metrics.RelayPort, ledger, registry, relayOpts...)
 	if err != nil {
 		return fmt.Errorf("start relay: %w", err)
 	}
 	defer relay.Close()
 
-	// The UI mux binds all interfaces — the LAN serving Q17 decided (no
-	// auth; the relay stays loopback-only). The dashboard (ui.go, htmx-ui
-	// pt2) owns the route map; every walk it renders reads the serving
-	// config below.
-	ui, err := net.Listen("tcp", ":"+strconv.Itoa(cfg.Metrics.Port))
+	// The pool orchestration loop (P3): assignments, revival admissions,
+	// asleep-worker wakeups, wedge detection — one goroutine for the
+	// daemon's life, stopped with it. No pool wired (memory mode), no
+	// loop: there is nothing to orchestrate.
+	stopOrch := make(chan struct{})
+	defer close(stopOrch)
+	if pool != nil {
+		go runPoolOrchestrator(poolOrchestrator{
+			pool:     pool,
+			registry: registry,
+			cfg:      cfg,
+		}, stopOrch)
+	}
+
+	// The UI mux serves all interfaces by default — the Q17 posture:
+	// the empty bind dials ":port", Go's wildcard, so the dashboard
+	// answers on loopback (127.0.0.1 and ::1 — Firefox resolves
+	// localhost to ::1 first) and the LAN alike. metrics.bind pins the
+	// listener to an explicit host for operators who want loopback-only;
+	// the relay stays loopback-only with its bearer gate either way. The
+	// serving posture around the managed-key CRUD is revisited by the
+	// future whole-tool-access task. The dashboard (ui.go, htmx-ui pt2)
+	// owns the route map; every walk it renders reads the serving config
+	// below.
+	dashAddr := ":" + strconv.Itoa(cfg.Metrics.Port)
+	if dashHost := cfg.Metrics.Bind; dashHost != "" {
+		dashAddr = net.JoinHostPort(dashHost, strconv.Itoa(cfg.Metrics.Port))
+	}
+	ui, err := net.Listen("tcp", dashAddr)
 	if err != nil {
-		return fmt.Errorf("listen on :%d: %w (the metrics.port knob names this port)", cfg.Metrics.Port, err)
+		return fmt.Errorf("listen on %s: %w (the metrics.port and metrics.bind knobs name this listener)", dashAddr, err)
 	}
 	srv := &http.Server{Handler: uiSrv.routes(), ReadHeaderTimeout: 30 * time.Second}
 	go func() {
@@ -427,8 +684,8 @@ func runMetricsDaemon(cfg config.Config) error {
 		}
 	}()
 
-	fmt.Printf("daedalus dash %s starting %s (relay 127.0.0.1:%d, dashboard :%d)\n",
-		version.String(), time.Now().Format(time.RFC3339), cfg.Metrics.RelayPort, cfg.Metrics.Port)
+	fmt.Printf("daedalus dash %s starting %s (relay 127.0.0.1:%d, dashboard %s)\n",
+		version.String(), time.Now().Format(time.RFC3339), cfg.Metrics.RelayPort, dashAddr)
 	stopPublish := make(chan struct{})
 	defer close(stopPublish)
 	go publishMetricsStatus(cfg, stopPublish)
@@ -612,10 +869,28 @@ func workerFilterNote(worker string) string {
 // a keyless section's pass-through usage labels as nothing. Called once at
 // boot (fail the start when the working listener refuses the endpoint) and
 // refreshed on the heartbeat ticker.
+//
+// The pool extension (config managed_key): a worker whose config enrolls a
+// wire in the managed key pool adds that wire's pool marker and its
+// consumer priority to the same registration, and registers no real key
+// for the wire (the pool owns the credential; an ambient key never leaks
+// past the enrollment). A config that enrolls nothing marshals the exact
+// pre-pool body, byte for byte.
 func metricsRegister(cfg config.Config, root, token string) error {
 	upstreams := map[string]string{}
 	keys := map[string]string{}
 	aliases := map[string]string{}
+	// The managed-key enrollment (config managed_key): per enrolled wire,
+	// the registration carries the pool marker and this deployment's
+	// consumer priority, and — because the pool owns the credential — no
+	// local real key. A managed section configures no base URL, and the
+	// ambient environment must not leak one (or a real key) past the
+	// enrollment, so the wire's upstream below is overridden to the relay
+	// root itself: the registry only needs the wire staged (the relay
+	// refuses a marker on an unstaged wire), and the legacy path's
+	// scheme/host never applies to a managed round — the serving pool
+	// entry's origin is dialed instead.
+	managed := cfg.ManagedWires()
 	if v := os.Getenv("ANTHROPIC_BASE_URL"); v != "" {
 		upstreams["anthropic"] = v
 		if k := os.Getenv("ANTHROPIC_API_KEY"); k != "" {
@@ -632,6 +907,10 @@ func metricsRegister(cfg config.Config, root, token string) error {
 		if k := os.Getenv("OPENAI_API_KEY"); k != "" {
 			keys["openai"] = k
 		}
+	}
+	for wire := range managed {
+		upstreams[wire] = root
+		delete(keys, wire)
 	}
 	if cfg.Provider != nil && cfg.Provider.KeyAlias != "" {
 		// The alias labels this section's key, so it rides only a wire
@@ -651,20 +930,39 @@ func metricsRegister(cfg config.Config, root, token string) error {
 		fmt.Printf("metrics relay: no provider base URL configured — nothing registered; rounds dial their CLI defaults and stay invisible to the ledger\n")
 		return nil
 	}
-	body, err := json.Marshal(map[string]any{
+	body := map[string]any{
 		"worker":    cfg.WorkerName(),
 		"queue":     cfg.Temporal.TaskQueue,
 		"upstreams": upstreams,
 		"keys":      keys,
 		"aliases":   aliases,
 		"token":     token,
-	})
+	}
+	if len(managed) > 0 {
+		// The pool extension, on opted-in workers only: a legacy
+		// registration's body stays byte-identical to the pre-pool shape.
+		body["managed"] = managed
+		body["priority"] = cfg.ConsumerPriority()
+		// The resolved slim.final_review gate rides beside them (nil →
+		// true): the relay sends final-review rounds to the dev key class
+		// when the gate is closed — the worker-side gate semantics,
+		// mirrored relay-side for pool wires.
+		finalReview := true
+		if cfg.Slim.FinalReview != nil {
+			finalReview = *cfg.Slim.FinalReview
+		}
+		body["final_review"] = finalReview
+	}
+	data, err := json.Marshal(body)
 	if err != nil { // unreachable: map of marshalable values
 		return err
 	}
-	resp, err := metricsHTTP.Post(root+"/register", "application/json", bytes.NewReader(body))
+	resp, err := metricsHTTP.Post(root+"/register", "application/json", bytes.NewReader(data))
 	if err != nil {
-		return err
+		// The transport face of a relay that is down or restarting — the
+		// daemon answered nothing. Wrapped with errRelayUnavailable so the
+		// boot retry belt can tell it from a live relay's refusals.
+		return fmt.Errorf("post to the metrics relay at %s: %w: %w", root, errRelayUnavailable, err)
 	}
 	defer resp.Body.Close()
 	// A daemon older than the token handshake mints server-side and echoes
@@ -684,6 +982,13 @@ func metricsRegister(cfg config.Config, root, token string) error {
 		// its next tick).
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("registration refused (%s): %s — a worker restarted inside the registration TTL hits this; wait for the old registration to lapse (up to a minute) and restart, or clear it now with `daedalus dash restart`: %w", resp.Status, strings.TrimSpace(string(b)), errRegistrationConflict)
+	}
+	if resp.StatusCode >= http.StatusInternalServerError {
+		// A 5xx is the relay answering while unable to serve — a daemon
+		// mid-restart — so it rides the retryable class beside the
+		// transport failures (see errRelayUnavailable).
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("registration refused (%s): %s: %w", resp.Status, strings.TrimSpace(string(b)), errRelayUnavailable)
 	}
 	if resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -735,6 +1040,26 @@ func metricsDeregister(root, worker, token string) error {
 // or a live squatter, indistinguishable client-side.
 var errRegistrationConflict = errors.New("registration conflict")
 
+// errRelayUnavailable marks a registration attempt the relay could not
+// answer at all — a transport failure (the daemon is down or restarting)
+// or a 5xx refusal from a daemon mid-restart. The boot retry belt treats
+// it as the retryable class; every other refusal (a live relay answering
+// 4xx or the server-minted-token face) is permanent and returns at once.
+var errRelayUnavailable = errors.New("relay unavailable")
+
+// metricsBootRelayAttempts and metricsBootRelayBackoff bound the boot
+// registration's unreachable-relay retry: a relay that is briefly down or
+// restarting when its worker boots used to fail the boot on the first
+// refused dial. Five attempts one second apart — a handful of tries over
+// seconds, the cheap patience a loopback dial affords — absorb a relay
+// coming back up beside its worker, and past the budget the boot fails
+// naming the relay URL and the attempts made. ponytail: fixed spacing, no
+// exponential curve — five loopback POSTs need a bound, not a schedule.
+const (
+	metricsBootRelayAttempts = 5
+	metricsBootRelayBackoff  = 1 * time.Second
+)
+
 // metricsRegistrationRetryWait bounds the boot registration's conflict
 // retry: restarting inside the registration TTL used to exit the worker
 // while the dead process's entry lingered (up to the TTL past its last
@@ -748,12 +1073,43 @@ const metricsRegistrationRetryWait = metricsRegistrationTTL + 2*metricsHeartbeat
 
 // metricsRegisterBootRetry wraps metricsRegister for the boot call only —
 // the heartbeat call site must not use it (a conflict there is logged and
-// left to the next tick). On a conflict it retries on a fixed two-second
-// tick until the budget lapses; the remedy text prints once, so the boot
-// log carries the reason without spamming the wait.
-// ponytail: fixed tick, no backoff — the attempts are cheap loopback POSTs
-// and the budget is the bound that matters.
+// left to the next tick). Two bounded belts on one call: a relay that is
+// unreachable or restarting at worker start (errRelayUnavailable — a
+// refused dial or a 5xx) is retried metricsBootRelayAttempts times
+// metricsBootRelayBackoff apart, and a live relay's name conflict retries
+// on the conflict budget (metricsRegistrationRetryWait) as before — the
+// conflict retry passes through the unreachable belt unchanged whenever
+// the relay dies mid-wait, picking the belt back up on the next outer
+// attempt. Any other refusal (a live relay's 4xx, the server-minted-token
+// face) is permanent and returns at once. When the unreachable belt
+// lapses, the error names the relay URL and the attempts made; the
+// remedy text for a conflict prints once, so the boot log carries the
+// reason without spamming the wait.
+// ponytail: fixed tick, no backoff curve — the attempts are cheap loopback
+// POSTs and the budgets are the bounds that matter.
 func metricsRegisterBootRetry(cfg config.Config, root, token string) error {
+	var err error
+	for attempt := 1; ; attempt++ {
+		err = metricsRegisterConflictRetry(cfg, root, token)
+		if err == nil || !errors.Is(err, errRelayUnavailable) || attempt >= metricsBootRelayAttempts {
+			break
+		}
+		time.Sleep(metricsBootRelayBackoff)
+	}
+	if errors.Is(err, errRelayUnavailable) {
+		return fmt.Errorf("the metrics relay at %s stayed unreachable across %d boot registration attempts: %w",
+			root, metricsBootRelayAttempts, err)
+	}
+	return err
+}
+
+// metricsRegisterConflictRetry is the boot registration's inner belt: on
+// a registration conflict it retries on a fixed two-second tick until the
+// conflict budget lapses. Every other outcome — success included —
+// returns to the caller as-is, so the outer unreachable belt sees the
+// errRelayUnavailable face and the boot caller sees every permanent
+// refusal unmasked.
+func metricsRegisterConflictRetry(cfg config.Config, root, token string) error {
 	deadline := time.Now().Add(metricsRegistrationRetryWait)
 	retrying := false
 	for {

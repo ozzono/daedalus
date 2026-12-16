@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
 	"github.com/ozzono/daedalus/internal/config"
@@ -69,6 +70,11 @@ func scrubBugFilingEnv(t *testing.T) {
 // stages its own copy at startup and every $STUB_LOG reference — preamble
 // and body alike — resolves without any ambient passthrough. The bake
 // happens at creation time, so stubBin must be called after newStubLog.
+//
+// For a command production runs outside the stubbed round — the
+// attribution preflight's `opencode session list`, shelled before any
+// launch — its invocations must stay out of the logged count: use
+// silentBin.
 func stubBin(t *testing.T, name, body string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -99,6 +105,25 @@ echo "ENV:AIDER_WEAK_MODEL=$AIDER_WEAK_MODEL" >> "$STUB_LOG"
 echo "ENV:AIDER_EDITOR_MODEL=$AIDER_EDITOR_MODEL" >> "$STUB_LOG"
 env | sed 's/^/ENV:/' >> "$STUB_LOG"
 ` + body + "\n"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub %s: %v", name, err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// silentBin installs an executable shell script named name earlier on PATH
+// that runs body and logs nothing. stubBin's preamble appends a
+// "=== CALL ===" block to $STUB_LOG on every invocation — including a
+// command the code under test runs outside the stubbed round, like the
+// attribution preflight's session list — which would land in a log whose
+// count a test pins at the round's launches alone. A host binary can never
+// pollute that log either way: the path is baked into the stub's script
+// text, so only stub-installed scripts know it.
+func silentBin(t *testing.T, name, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" + body + "\n"
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("write stub %s: %v", name, err)
@@ -410,9 +435,11 @@ exit 0`)
 	assertArgs(t, calls[0].Args, []string{"-C", "/repo", "branch", "--list", "daedalus/issue-42-*", "--format=%(refname:short)"}, "finalized check")
 	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "add", "-A"}, "preserve stage")
 	// Authorship defaults to false: the preserve commit carries the
-	// worker's git config, not a forced identity.
+	// worker's git config, not a forced identity. WorkflowID is unset here,
+	// so the commit carries the id-less fallback message — the workflow
+	// pins the id-bearing form.
 	assertArgs(t, calls[2].Args, []string{"-C", worktreePath,
-		"commit", "-m", "daedalus: run closed without approval, work preserved for continue"}, "preserve commit")
+		"commit", "-m", "daedalus: run closed without approval"}, "preserve commit")
 	assertArgs(t, calls[3].Args, []string{"-C", "/repo", "worktree", "list", "--porcelain"}, "aborted checkout probe")
 	assertArgs(t, calls[4].Args, []string{"-C", "/repo", "branch", "-D", "aborted/issue-42"}, "drop previous aborted")
 	assertArgs(t, calls[5].Args, []string{"-C", worktreePath, "branch", "-m", "aborted/issue-42"}, "preserve rename")
@@ -490,7 +517,10 @@ func TestCreateWorktreeFromAbortedBase(t *testing.T) {
 func TestAuthorshipIdentityForced(t *testing.T) {
 	home := fakeHome(t)
 	log := newStubLog(t)
-	stubBin(t, "git", "exit 0")
+	// The dirty status report keeps finalize's commit path live (the create
+	// and preserve paths never run `git status`, so only finalize sees it).
+	stubBin(t, "git", `if [ "$3" = "status" ]; then printf 'M  approved.txt\n'; fi
+exit 0`)
 	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
 	fakeGitWorktree(t, worktreePath)
 	identity := []string{"-c", "user.name=daedalus", "-c", "user.email=daedalus@local"}
@@ -511,7 +541,7 @@ func TestAuthorshipIdentityForced(t *testing.T) {
 	// order-independent ahead of the subcommand.
 	assertArgs(t, calls[2].Args, append(append([]string{}, identity...),
 		"-C", worktreePath,
-		"commit", "-m", "daedalus: run closed without approval, work preserved for continue"), "preserve commit")
+		"commit", "-m", "daedalus: run closed without approval"), "preserve commit")
 
 	if _, err := FinalizeWorktreeActivity(context.Background(), in); err != nil {
 		t.Fatalf("FinalizeWorktreeActivity: %v", err)
@@ -632,7 +662,7 @@ func TestCleanupPreservesAbortedWork(t *testing.T) {
 		t.Fatalf("git called %d times, want 9 (list, add, commit, checkout probe, drop aborted, rename, remove, prune, sweep)", len(calls))
 	}
 	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "add", "-A"}, "preserve stage")
-	if !contains(calls[2].Args, "work preserved for continue") {
+	if !contains(calls[2].Args, "closed without approval") {
 		t.Errorf("commit %v should carry the preservation message", calls[2].Args)
 	}
 	assertArgs(t, calls[3].Args, []string{"-C", "/repo", "worktree", "list", "--porcelain"}, "aborted checkout probe")
@@ -641,6 +671,37 @@ func TestCleanupPreservesAbortedWork(t *testing.T) {
 	if _, err := os.Stat(worktreePath); !os.IsNotExist(err) {
 		t.Errorf("worktree dir should be removed after preservation (stat err = %v)", err)
 	}
+}
+
+// TestCleanupPreservesAbortedWorkWithWorkflowID pins the id-bearing
+// preservation message: when the input carries the run's workflow id (set
+// by the workflow from its own execution id), the preserve commit names it
+// so `git log` on an aborted/ branch identifies the run that made it. The
+// id is opaque text carried verbatim into a single -m argv element — it
+// never meets a shell or a path, so no escaping applies.
+func TestCleanupPreservesAbortedWorkWithWorkflowID(t *testing.T) {
+	home := fakeHome(t)
+	log := newStubLog(t)
+	stubBin(t, "git", "exit 0")
+	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
+	fakeGitWorktree(t, worktreePath)
+
+	if err := CleanupWorktreeActivity(context.Background(), WorktreeInput{
+		RepoPath:   "/repo",
+		TaskQueue:  "daedalus",
+		IssueID:    "42",
+		BranchName: "feat/issue-42-7",
+		WorkflowID: "feature-dev/issue-42-1",
+	}); err != nil {
+		t.Fatalf("CleanupWorktreeActivity: %v", err)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) != 9 {
+		t.Fatalf("git called %d times, want 9 (list, add, commit, checkout probe, drop aborted, rename, remove, prune, sweep)", len(calls))
+	}
+	assertArgs(t, calls[2].Args, []string{"-C", worktreePath, "commit",
+		"-m", "daedalus: workflow feature-dev/issue-42-1 closed without approval"}, "preserve commit")
 }
 
 // TestCleanupSkipsGitlessHusk pins the stale-husk contract: a worktree
@@ -754,9 +815,41 @@ exit 0`,
 	}
 }
 
+// typedKindRide pins the boundary contract on an activity return: an error
+// carrying a taxonomy kind crosses the activity→workflow boundary as the
+// typed application error (typedAPIError) — the wrap chains are flattened
+// there, so the sentinel memberships an in-activity error answers no
+// longer hold on the return — whose message carries verbatim and whose
+// detail data decodes the kind. For the exhausted kind the message must
+// also keep the family wrap text: the workflow's rescue routes on it
+// (workflows.isAPIExhaustion), while the backoff dispatches on the decoded
+// kind — the two halves of the routing that survive the boundary.
+func typedKindRide(t *testing.T, err error, want APIErrorKind) {
+	t.Helper()
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("error = %v, want the typed application-error ride across the activity boundary (kind %d)", err, want)
+	}
+	var kind APIErrorKind
+	if !appErr.HasDetails() {
+		t.Fatalf("application error %q carries no detail data; the kind is the one typed field that crosses the boundary", appErr.Error())
+	}
+	if derr := appErr.Details(&kind); derr != nil {
+		t.Fatalf("Details: %v", derr)
+	}
+	if kind != want {
+		t.Errorf("detail kind = %d, want %d", kind, want)
+	}
+	if want == APIExhausted && !strings.Contains(appErr.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("error %q must keep the family wrap text the workflow-side text match reads", appErr.Error())
+	}
+}
+
 // TestRunJailedAPIExhaustion pins the halt labeling: when the agent CLI
-// fails with quota/rate-limit output, the error names ErrAPIExhausted so the
-// failure reads as "resume later" rather than a code bug.
+// fails with quota/rate-limit output, the error names ErrAPIExhausted (as
+// message text, riding the typed exhaustion kind across the boundary —
+// typedKindRide) so the failure reads as "resume later" rather than a code
+// bug.
 func TestRunJailedAPIExhaustion(t *testing.T) {
 	newStubLog(t)
 	stubBin(t, "ai-jail", "echo 'credit balance too low' >&2; exit 1")
@@ -768,9 +861,7 @@ func TestRunJailedAPIExhaustion(t *testing.T) {
 	if err == nil {
 		t.Fatal("want error when the agent api is exhausted")
 	}
-	if !errors.Is(err, ErrAPIExhausted) {
-		t.Errorf("error %v should wrap ErrAPIExhausted", err)
-	}
+	typedKindRide(t, err, APIExhausted)
 	if !strings.Contains(err.Error(), "credit balance too low") {
 		t.Errorf("error %q should keep the provider's message", err)
 	}
@@ -840,11 +931,96 @@ func TestRunJailedClaudeAPIErrorResultRescued(t *testing.T) {
 		WorktreePath: t.TempDir(),
 		Prompt:       "do things",
 	})
-	if !errors.Is(err, ErrAPIExhausted) {
-		t.Fatalf("error %v should wrap ErrAPIExhausted — an api_error result must route to the rescue, not a fatal wipe", err)
-	}
+	// The api_error result routes to the rescue, not a fatal wipe: the
+	// exhaustion wrap rides the typed kind across the boundary.
+	typedKindRide(t, err, APIExhausted)
 	if !strings.Contains(err.Error(), "API Error: 400") {
 		t.Errorf("error %q should keep the provider's message", err)
+	}
+}
+
+// TestRunJailedClaudeAuthConfigResultParked pins the recorded incident's
+// face: a claude round whose structured result quotes the provider's 401
+// "Missing Authentication header" refusal classifies as the auth/config
+// kind — the category, the provider's evidence, and the next diagnostic
+// action ride the boundary — never the exhaustion rescue whose five
+// hourly heartbeats once taught an operator to fix the wrong layer. A
+// credential refusal carries no family text: the workflow's text-match
+// fallback must stay deaf to it.
+func TestRunJailedClaudeAuthConfigResultParked(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","terminal_reason":"api_error","result":"Failed to authenticate. API Error: 401 Missing Authentication header"}'; exit 1`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	typedKindRide(t, err, APIAuthConfig)
+	for _, want := range []string{
+		"authentication/configuration rejected",
+		"non-retriable",
+		"401 Missing Authentication header",
+		"fix the provider credentials/endpoint configuration",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should contain %q — the category, its behavior, and the next diagnostic action ride the boundary", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("auth/config label %q must never carry the family text — the workflow's exhaustion text match would claim it", err.Error())
+	}
+	if strings.Contains(err.Error(), "exhaust") {
+		t.Errorf("auth/config label %q must never wear the exhaustion wording", err)
+	}
+}
+
+// TestRunJailedClaudeQuotaResultStaysExhausted pins the boundary the
+// auth/config face must not swallow: a claude round whose structured
+// result quotes a genuine quota/rate-limit response keeps the exhaustion
+// face — the bounded five-heartbeat retry is quota's remediation, and a
+// 429 line carries no rejection signature.
+func TestRunJailedClaudeQuotaResultStaysExhausted(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","terminal_reason":"api_error","result":"API Error: 429 rate limit exceeded, retry later"}'; exit 1`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	typedKindRide(t, err, APIExhausted)
+	if !strings.Contains(err.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("quota face %q must keep the family wrap text the workflow's rescue routes on", err)
+	}
+	if strings.Contains(err.Error(), "authentication/configuration rejected") {
+		t.Errorf("quota face %q must never wear the auth/config wording", err)
+	}
+}
+
+// TestRunJailedPiAuthConfigCleanExitParked pins pi's auth/config face:
+// pi folds a credential refusal into a message_end with stopReason
+// "error" and still exits 0 — the standing error's errorMessage carries
+// the rejection signature, so the round classifies as the auth/config
+// kind, not exhaustion.
+func TestRunJailedPiAuthConfigCleanExitParked(t *testing.T) {
+	scrubBugFilingEnv(t)
+	piTestHome(t)
+	stubPiNode(t)
+	t.Setenv("DAEDALUS_AGENT", "pi")
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"message_end","message":{"stopReason":"error","errorMessage":"invalid api key: the serving wire refused the credentials"}}'; exit 0`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	typedKindRide(t, err, APIAuthConfig)
+	if !strings.Contains(err.Error(), "invalid api key") {
+		t.Errorf("error %q should keep pi's rejection evidence", err)
+	}
+	if strings.Contains(err.Error(), ErrAPIExhausted.Error()) {
+		t.Errorf("auth/config label %q must never carry the family text", err.Error())
 	}
 }
 
@@ -876,7 +1052,8 @@ func TestRunJailedKilledAPIErrorResultNotForged(t *testing.T) {
 // not today's silent success carrying an error-shaped body.
 func TestRunJailedPiAPIErrorCleanExitRescued(t *testing.T) {
 	scrubBugFilingEnv(t)
-	fakeHome(t)
+	piTestHome(t)
+	stubPiNode(t)
 	t.Setenv("DAEDALUS_AGENT", "pi")
 	newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"message_end","message":{"content":[{"type":"text","text":"working"}]}}' '{"type":"message_end","message":{"stopReason":"error","errorMessage":"provider 500"}}'; exit 0`)
@@ -885,9 +1062,9 @@ func TestRunJailedPiAPIErrorCleanExitRescued(t *testing.T) {
 		WorktreePath: t.TempDir(),
 		Prompt:       "do things",
 	})
-	if !errors.Is(err, ErrAPIExhausted) {
-		t.Fatalf("error %v should wrap ErrAPIExhausted — pi's error stopReason on a clean exit must not pass as success", err)
-	}
+	// pi's error stopReason on a clean exit must not pass as success: the
+	// failed-round wrap rides the typed kind across the boundary.
+	typedKindRide(t, err, APIExhausted)
 	if !strings.Contains(err.Error(), "provider 500") {
 		t.Errorf("error %q should keep pi's errorMessage", err)
 	}
@@ -899,7 +1076,8 @@ func TestRunJailedPiAPIErrorCleanExitRescued(t *testing.T) {
 // healthy round (the last message_end decides), not a rescue.
 func TestRunJailedPiAutoRetriedErrorCleared(t *testing.T) {
 	scrubBugFilingEnv(t)
-	fakeHome(t)
+	piTestHome(t)
+	stubPiNode(t)
 	t.Setenv("DAEDALUS_AGENT", "pi")
 	newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"message_end","message":{"stopReason":"error","errorMessage":"transient 500"}}' '{"type":"message_end","message":{"content":[{"type":"text","text":"recovered"}]}}'; exit 0`)
@@ -919,25 +1097,32 @@ func TestRunJailedPiAutoRetriedErrorCleared(t *testing.T) {
 // TestRunJailedAPIErrorCleanExitOnlyPlainFaces pins the success-path rule:
 // aider and opencode — plain-text faces whose API failures surface as
 // litellm/connection error text in otherwise-successful output — get
-// classified on a clean exit; claude and pi, structured faces, must not:
-// text an agent printed cannot decide their healthy rounds.
+// classified on a clean exit and ride the typed exhaustion kind across the
+// boundary; claude and pi, structured faces, must not: text an agent
+// printed cannot decide their healthy rounds, which pass clean with no
+// application error minted for the unkinded passthrough.
 func TestRunJailedAPIErrorCleanExitOnlyPlainFaces(t *testing.T) {
 	scrubBugFilingEnv(t)
-	fakeHome(t)
+	piTestHome(t)
 	cases := []struct {
-		name  string
-		agent string
-		out   string
-		want  bool
+		name     string
+		agent    string
+		out      string
+		wantKind APIErrorKind // 0: the text must not classify the round at all
 	}{
-		{"aider litellm marker", "aider", "litellm.ratelimiterror: provider 429", true},
-		{"opencode connection error", "opencode", "api connection error: dial failed", true},
-		{"claude text must not forge", "claude", "api connection error: dial failed", false},
-		{"pi text must not forge", "pi", "litellm.ratelimiterror: provider 429", false},
+		{"aider litellm marker", "aider", "litellm.ratelimiterror: provider 429", APIExhausted},
+		{"opencode connection error", "opencode", "api connection error: dial failed", APIExhausted},
+		{"claude text must not forge", "claude", "api connection error: dial failed", 0},
+		{"pi text must not forge", "pi", "litellm.ratelimiterror: provider 429", 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("DAEDALUS_AGENT", c.agent)
+			if c.agent == "pi" {
+				// A pi round resolves the node runtime before launch —
+				// against a stub layout, never the ambient PATH.
+				stubPiNode(t)
+			}
 			wt := t.TempDir()
 			if c.agent == "aider" {
 				// The aider face pre-resolves the real install
@@ -953,8 +1138,19 @@ func TestRunJailedAPIErrorCleanExitOnlyPlainFaces(t *testing.T) {
 				WorktreePath: wt,
 				Prompt:       "do things",
 			})
-			if got := errors.Is(err, ErrAPIExhausted); got != c.want {
-				t.Fatalf("errors.Is(err, ErrAPIExhausted) = %v (%v), want %v", got, err, c.want)
+			if c.wantKind == 0 {
+				// A structured face is decided by its structured report
+				// alone: the printed text forges nothing, so the healthy
+				// round passes clean — the unkinded passthrough mints no
+				// application error and carries no exhaustion face.
+				if err != nil {
+					t.Fatalf("round = %v, want a clean pass — text cannot decide a structured face", err)
+				}
+				return
+			}
+			typedKindRide(t, err, c.wantKind)
+			if !strings.Contains(err.Error(), c.out) {
+				t.Errorf("error %q should keep the marker text the classification matched", err)
 			}
 		})
 	}
@@ -981,42 +1177,195 @@ func TestRunJailedGenuineFailureNotRescued(t *testing.T) {
 	}
 }
 
+// TestRunJailedFailureOutputNeverCarriesCredentialValue pins the redaction
+// on every plain-text failure wrap: a round's captured output is the one
+// place an agent could have echoed the request's own credentials (an
+// environment dump quoting ANTHROPIC_API_KEY, a provider error quoting a
+// bearer token, an endpoint with the key in its userinfo), so no rendered
+// error carries a credential value — each sentinel shape renders masked,
+// the surrounding diagnostic survives verbatim, and a short fixture word
+// like "sk-test" is not a credential shape and stays untouched.
+func TestRunJailedFailureOutputNeverCarriesCredentialValue(t *testing.T) {
+	const sentinelKey = "sk-longfixturedeadbeef42"
+	const sentinelBearer = "Bearer tokensecretabc123"
+	const sentinelHeader = "ANTHROPIC_API_KEY=" + sentinelKey
+	const sentinelURL = "https://keylongsecret99@relay.example/v1"
+	out := "diagnostic evidence kept: 401 Missing Authentication header\n" +
+		sentinelKey + "\n" + sentinelBearer + "\n" + sentinelHeader + "\n" +
+		sentinelURL + "\nand sk-test is not a credential shape\n"
+
+	cases := []struct {
+		name     string
+		agent    string
+		cleanEnv bool
+		body     string
+		wantKind APIErrorKind
+	}{
+		{"exhausted text wrap", "claude", false,
+			"printf 'credit balance too low\n" + out + "' >&2; exit 1", APIExhausted},
+		{"generic failure wrap", "claude", false,
+			"printf '" + out + "' >&2; exit 1", 0},
+		{"clean-exit exhaustion wrap", "opencode", true,
+			// The clean-exit classification reads the final non-empty line
+			// only, so the round must end on its marker — the sentinels ride
+			// the output body the wrap redacts.
+			"printf '" + out + "litellm.ratelimiterror: 429\n'; exit 0", APIExhausted},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			scrubBugFilingEnv(t)
+			if c.cleanEnv {
+				fakeHome(t)
+				t.Setenv("DAEDALUS_AGENT", c.agent)
+			}
+			newStubLog(t)
+			stubBin(t, "ai-jail", c.body)
+
+			_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+				WorktreePath: t.TempDir(),
+				Prompt:       "do things",
+			})
+			if c.wantKind == 0 {
+				if err == nil {
+					t.Fatal("want error from the failing round")
+				}
+			} else {
+				typedKindRide(t, err, c.wantKind)
+			}
+			msg := err.Error()
+			for _, secret := range []string{sentinelKey, sentinelBearer, "tokensecretabc123", sentinelHeader, sentinelURL, "keylongsecret99"} {
+				if strings.Contains(msg, secret) {
+					t.Errorf("rendered error carries the credential sentinel %q: %q", secret, msg)
+				}
+			}
+			for _, want := range []string{
+				"sk-***REDACTED***",
+				"bearer ***REDACTED***",
+				"ANTHROPIC_API_KEY=***REDACTED***",
+				"https://***REDACTED***@relay.example/v1",
+				"401 Missing Authentication header",
+				"sk-test is not a credential shape",
+			} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("rendered error %q should contain %q — the diagnostic survives, only the credential value is masked", msg, want)
+				}
+			}
+		})
+	}
+}
+
+// TestRunJailedUnverifiedCliFacesClassifyNothing pins the follow-up's
+// classification rule: neither the unrecognized_model warning that rides
+// around healthy rounds nor a dead-session message ("No conversation found
+// with session ID") is provider evidence — no marker set matches them, so
+// a round carrying one stays the ordinary bounded failure it was: no quota
+// recovery, no auth/config park, no integration verdict. The stale-session
+// shape in particular never reached a model request; the fresh-start
+// fallback owns it (brokenResume pins its classification).
+func TestRunJailedUnverifiedCliFacesClassifyNothing(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+	}{
+		{"unrecognized_model warning", `[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"sdk"}`},
+		{"stale-session message", "No conversation found with session ID: da1bd429-dd6d-4b82-8551-dd28cab95072"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			scrubBugFilingEnv(t)
+			newStubLog(t)
+			stubBin(t, "ai-jail", "printf '"+c.line+"\nround failed for its own reasons\n' >&2; exit 1")
+
+			_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+				WorktreePath: t.TempDir(),
+				Prompt:       "do things",
+			})
+			if err == nil {
+				t.Fatal("want error from the failing round")
+			}
+			for _, family := range []error{ErrAPIExhausted, ErrAgentIntegration} {
+				if errors.Is(err, family) {
+					t.Errorf("unverified CLI face must not classify as %v: %v", family, err)
+				}
+			}
+			if !strings.Contains(err.Error(), c.line) {
+				t.Errorf("error %q should carry the evidence verbatim — the classification is nothing, the diagnostic stays", err)
+			}
+		})
+	}
+}
+
 // TestAgentAPIErrorClassify pins agentAPIError's classification table:
 // only a structured report decides — pi's last message_end (an error still
 // standing at stream end, its errorMessage or a shape fallback), the
 // claude result event, hands's last failed event (retriable, or any class
-// whose reason carries a transient provider serving signature) — and chat
-// text or unstructured agents never do.
+// whose reason carries a transient provider serving signature or an
+// authentication/configuration rejection signature) — and chat text or
+// unstructured agents never do. Each report also carries its taxonomy kind
+// beside the text: a retriable hands event whose reason is a model-output
+// artifact (the incomplete_tool_call family, generationArtifactReason) is
+// the generation-artifact kind; a report whose text carries an
+// authentication/configuration rejection signature (authConfigRejection —
+// the recorded 401 "Missing Authentication header") is the auth/config
+// kind, retriable or cross-class alike, on all three structured faces;
+// every other report — retriable otherwise, the transient rider, pi,
+// claude — is exhaustion (their remediation is the family's); no report is
+// kind 0.
 func TestAgentAPIErrorClassify(t *testing.T) {
 	cases := []struct {
-		name   string
-		agent  string
-		stdout string
-		want   string
+		name     string
+		agent    string
+		stdout   string
+		want     string
+		wantKind APIErrorKind
 	}{
 		{"claude api_error result", "claude",
 			`{"type":"result","terminal_reason":"api_error","result":"boom"}`,
-			"terminal_reason api_error: boom"},
+			"terminal_reason api_error: boom", APIExhausted},
 		{"claude healthy result", "claude",
-			`{"type":"result","result":"done"}`, ""},
+			`{"type":"result","result":"done"}`, "", 0},
 		{"claude non-result events ignored", "claude",
-			"not json\n" + `{"type":"system","subtype":"init"}`, ""},
+			"not json\n" + `{"type":"system","subtype":"init"}`, "", 0},
 		{"pi error standing", "pi",
-			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"p500"}}`, "p500"},
+			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"p500"}}`, "p500", APIExhausted},
 		{"pi error standing without a message", "pi",
-			`{"type":"message_end","message":{"stopReason":"error"}}`, "stopReason error"},
+			`{"type":"message_end","message":{"stopReason":"error"}}`, "stopReason error", APIExhausted},
 		{"pi error then clean end", "pi",
 			`{"type":"message_end","message":{"stopReason":"error"}}` + "\n" +
-				`{"type":"message_end","message":{}}`, ""},
+				`{"type":"message_end","message":{}}`, "", 0},
 		{"pi clean stream", "pi",
-			`{"type":"message_end","message":{"content":[{"type":"text","text":"done"}]}}`, ""},
+			`{"type":"message_end","message":{"content":[{"type":"text","text":"done"}]}}`, "", 0},
 		{"hands retriable failure", "hands",
 			`{"kind":"failed","payload":{"class":"retriable","reason":"connection refused"}}`,
-			"class retriable: connection refused"},
+			"class retriable: connection refused", APIExhausted},
+		// The generation-artifact face: a retriable hands event whose
+		// reason names a model-output artifact — the work is good and the
+		// generation was not, so the kind must say artifact (the workflow's
+		// short re-run), never exhaustion (the hourly crawl whose premise,
+		// a dry provider, is false here). Matched on the artifact's shapes
+		// only: the underscore token, its spaced prose, any casing.
+		{"hands retriable generation artifact (the underscore token)", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool_call: the tool call arrived truncated"}}`,
+			"class retriable: incomplete_tool_call: the tool call arrived truncated", APIGenerationArtifact},
+		{"hands retriable generation artifact (the spaced prose)", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"the serving wire refused the incomplete tool call mid-stream"}}`,
+			"class retriable: the serving wire refused the incomplete tool call mid-stream", APIGenerationArtifact},
+		{"hands retriable generation artifact ignores case", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"Incomplete_Tool_Call while streaming the turn"}}`,
+			"class retriable: Incomplete_Tool_Call while streaming the turn", APIGenerationArtifact},
+		// Near-miss phrasings stay out of the artifact family and their
+		// rounds ride the exhaustion face — the bounded mis-bucket the
+		// shape match accepts until a live round's reason grows the family.
+		{"hands retriable near-miss stem stays exhaustion", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool: the turn arrived truncated"}}`,
+			"class retriable: incomplete_tool: the turn arrived truncated", APIExhausted},
+		{"hands retriable reordered artifact prose stays exhaustion", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"tool call incomplete: retry the turn"}}`,
+			"class retriable: tool call incomplete: retry the turn", APIExhausted},
 		{"hands last retriable wins", "hands",
 			`{"kind":"failed","payload":{"class":"retriable","reason":"first try"}}` + "\n" +
 				`{"kind":"failed","payload":{"class":"retriable","reason":"second try"}}`,
-			"class retriable: second try"},
+			"class retriable: second try", APIExhausted},
 		// hands's failed events are stream-terminal (probe-pinned
 		// 2026-10-25: always the stream's last line, exit 1 — internal
 		// retries are silent, so nothing real ever follows a failed
@@ -1030,47 +1379,100 @@ func TestAgentAPIErrorClassify(t *testing.T) {
 			`{"kind":"failed","payload":{"class":"retriable","reason":"first try"}}` + "\n" +
 				`{"kind":"started","payload":{"session":"s-9"}}` + "\n" +
 				`{"kind":"delivered","payload":{"payload":{"summary":"done"}}}`,
-			"class retriable: first try"},
+			"class retriable: first try", APIExhausted},
 		// The transient-serving reclassification: a non-retriable failed
 		// event whose reason names a transient provider state reports
 		// anyway — the harness cannot know a serving stack's vocabulary,
 		// and the 409 unload-pending wedge reached this parser as class
-		// terminal while the server answered minutes later.
+		// terminal while the server answered minutes later. The rider is
+		// unchanged by the taxonomy: a reclassified transient is the
+		// exhaustion face, never a kind of its own.
 		{"hands 409 unload-pending reclassifies a terminal round", "hands",
 			`{"kind":"failed","payload":{"class":"terminal","reason":"409 Model glm-selfhost is busy; cannot start work while unload is pending (try again shortly)"}}`,
-			"provider transient (declared terminal): 409 Model glm-selfhost is busy; cannot start work while unload is pending (try again shortly)"},
+			"provider transient (declared terminal): 409 Model glm-selfhost is busy; cannot start work while unload is pending (try again shortly)", APIExhausted},
 		{"hands a classless failed event reclassifies as none", "hands",
 			`{"kind":"failed","payload":{"reason":"502 bad gateway"}}`,
-			"provider transient (declared none): 502 bad gateway"},
+			"provider transient (declared none): 502 bad gateway", APIExhausted},
 		{"hands 429 reclassifies a round-level class", "hands",
 			`{"kind":"failed","payload":{"class":"no-delivery","reason":"429 rate limited"}}`,
-			"provider transient (declared no-delivery): 429 rate limited"},
+			"provider transient (declared no-delivery): 429 rate limited", APIExhausted},
 		{"hands 409 without the unload phrase keeps its class", "hands",
-			`{"kind":"failed","payload":{"class":"terminal","reason":"409 conflicting session write"}}`, ""},
+			`{"kind":"failed","payload":{"class":"terminal","reason":"409 conflicting session write"}}`, "", 0},
+		// The auth/config faces: a rejection signature in a structured
+		// report is the auth/config kind — never exhaustion, whose hourly
+		// crawl once absorbed the recorded 401 and sent an operator fixing
+		// the wrong layer. Matched on the status word and the rejection
+		// vocabulary only, so quota lines (429, credit balance) keep the
+		// exhaustion face and a 401 inside a larger number is not a word.
+		{"claude 401 result is the auth/config face", "claude",
+			`{"type":"result","terminal_reason":"api_error","result":"Failed to authenticate. API Error: 401 Missing Authentication header"}`,
+			"terminal_reason api_error: Failed to authenticate. API Error: 401 Missing Authentication header", APIAuthConfig},
+		{"claude invalid-key result is the auth/config face", "claude",
+			`{"type":"result","terminal_reason":"api_error","result":"invalid api key provided"}`,
+			"terminal_reason api_error: invalid api key provided", APIAuthConfig},
+		{"claude 429 result stays exhaustion", "claude",
+			`{"type":"result","terminal_reason":"api_error","result":"API Error: 429 rate limit exceeded"}`,
+			"terminal_reason api_error: API Error: 429 rate limit exceeded", APIExhausted},
+		{"claude 401 inside a larger number stays exhaustion", "claude",
+			`{"type":"result","terminal_reason":"api_error","result":"request 4012 was rejected"}`,
+			"terminal_reason api_error: request 4012 was rejected", APIExhausted},
+		{"pi 401 errorMessage is the auth/config face", "pi",
+			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"Failed to authenticate. API Error: 401 Missing Authentication header"}}`,
+			"Failed to authenticate. API Error: 401 Missing Authentication header", APIAuthConfig},
+		{"pi 429 errorMessage stays exhaustion", "pi",
+			`{"type":"message_end","message":{"stopReason":"error","errorMessage":"provider 429 rate limited"}}`,
+			"provider 429 rate limited", APIExhausted},
+		{"hands retriable auth rejection keeps its report shape", "hands",
+			`{"kind":"failed","payload":{"class":"retriable","reason":"401 Missing Authentication header"}}`,
+			"class retriable: 401 Missing Authentication header", APIAuthConfig},
+		{"hands cross-class auth rejection reclassifies", "hands",
+			`{"kind":"failed","payload":{"class":"terminal","reason":"authentication_error: the wire's key was refused"}}`,
+			"provider auth/config rejection (declared terminal): authentication_error: the wire's key was refused", APIAuthConfig},
+		{"hands classless auth rejection reclassifies as none", "hands",
+			`{"kind":"failed","payload":{"reason":"missing authentication header"}}`,
+			"provider auth/config rejection (declared none): missing authentication header", APIAuthConfig},
+		{"hands 401 inside a larger number keeps its class", "hands",
+			`{"kind":"failed","payload":{"class":"terminal","reason":"request 4012 rejected"}}`, "", 0},
+		// The recorded healthy-shape warning: the unrecognized_model line
+		// rides around healthy and failed rounds alike — a CLI warning is
+		// never an authoritative terminal verdict, so it classifies nothing
+		// (no model change, no dry-hold, no quota recovery).
+		{"claude unrecognized_model warning beside a healthy result classifies nothing", "claude",
+			`[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"sdk"}` + "\n" +
+				`{"type":"result","result":"done"}`, "", 0},
 		{"hands a code inside a larger number is not a status", "hands",
-			`{"kind":"failed","payload":{"class":"terminal","reason":"error 4290 sub-codes"}}`, ""},
+			`{"kind":"failed","payload":{"class":"terminal","reason":"error 4290 sub-codes"}}`, "", 0},
+		// The retriable branch decides first: a retriable event whose
+		// reason is a transient serving state keeps its face and its kind
+		// is plain exhaustion — the artifact question never reaches it,
+		// and the transient rider never overrides a declared-retriable
+		// class.
 		{"hands retriable keeps its face even on a transient reason", "hands",
 			`{"kind":"failed","payload":{"class":"retriable","reason":"503 upstream unavailable"}}`,
-			"class retriable: 503 upstream unavailable"},
+			"class retriable: 503 upstream unavailable", APIExhausted},
 		{"hands last failed event wins across classes", "hands",
 			`{"kind":"failed","payload":{"class":"retriable","reason":"first try"}}` + "\n" +
 				`{"kind":"failed","payload":{"class":"terminal","reason":"409 unload is pending; model busy"}}`,
-			"provider transient (declared terminal): 409 unload is pending; model busy"},
+			"provider transient (declared terminal): 409 unload is pending; model busy", APIExhausted},
 		{"hands no-delivery stays generic", "hands",
-			`{"kind":"failed","payload":{"class":"no-delivery","reason":"loop guard"}}`, ""},
+			`{"kind":"failed","payload":{"class":"no-delivery","reason":"loop guard"}}`, "", 0},
 		{"hands terminal class stays generic", "hands",
-			`{"kind":"failed","payload":{"class":"terminal","reason":"unusable response"}}`, ""},
+			`{"kind":"failed","payload":{"class":"terminal","reason":"unusable response"}}`, "", 0},
 		{"hands clean stream", "hands",
 			`{"kind":"started","payload":{"session":"s"}}` + "\n" +
-				`{"kind":"delivered","payload":{"payload":{"summary":"done"}}}`, ""},
-		{"hands non-json lines ignored", "hands", "not json", ""},
-		{"aider has no structured face", "aider", "litellm.apitimeouterror", ""},
-		{"opencode has no structured face", "opencode", "api connection error", ""},
+				`{"kind":"delivered","payload":{"payload":{"summary":"done"}}}`, "", 0},
+		{"hands non-json lines ignored", "hands", "not json", "", 0},
+		{"aider has no structured face", "aider", "litellm.apitimeouterror", "", 0},
+		{"opencode has no structured face", "opencode", "api connection error", "", 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := agentAPIError(c.agent, c.stdout); got != c.want {
+			got, kind := agentAPIError(c.agent, c.stdout)
+			if got != c.want {
 				t.Errorf("agentAPIError(%q, %q) = %q, want %q", c.agent, c.stdout, got, c.want)
+			}
+			if kind != c.wantKind {
+				t.Errorf("agentAPIError(%q, %q) kind = %d, want %d", c.agent, c.stdout, kind, c.wantKind)
 			}
 		})
 	}
@@ -1105,6 +1507,50 @@ func TestTransientProviderReason(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			if got := transientProviderReason(c.reason); got != c.want {
 				t.Errorf("transientProviderReason(%q) = %v, want %v", c.reason, got, c.want)
+			}
+		})
+	}
+}
+
+// TestAuthConfigRejection pins the credential-rejection vocabulary the
+// auth/config reclassification reads: the 401 status word as a bare word
+// (by definition a credential/configuration refusal, never a capacity
+// state) and the rejection phrases, any casing; a code inside a larger
+// number is not a word; quota and transient codes carry no rejection
+// evidence, so their rounds keep their own categories; an unverified CLI
+// warning (the unrecognized_model line that rides around healthy rounds)
+// and a dead-session message are not rejection evidence; and ambiguous
+// text stays out — the category parks the run for the operator, so a false
+// park would bench a healthy provider under a wrong label.
+func TestAuthConfigRejection(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		want   bool
+	}{
+		{"the recorded 401 face", "Failed to authenticate. API Error: 401 Missing Authentication header", true},
+		{"bare 401 status word", "401", true},
+		{"missing authentication phrase", "missing authentication header", true},
+		{"invalid api key, spaced", "invalid api key provided", true},
+		{"invalid_api_key, underscored", "invalid_api_key: refused", true},
+		{"invalid x-api-key", "invalid x-api-key header", true},
+		{"authentication error, spaced", "authentication error: bad credentials", true},
+		{"authentication_error, underscored", "authentication_error", true},
+		{"unauthorized, any casing", "Unauthorized", true},
+		{"a code inside a larger number is not a word", "error 4012 sub-codes", false},
+		{"429 quota carries no rejection evidence", "429 too many requests", false},
+		{"credit balance carries no rejection evidence", "credit balance too low", false},
+		{"503 transient carries no rejection evidence", "503 upstream unavailable", false},
+		{"409 conflict carries no rejection evidence", "409 conflicting session write", false},
+		{"an unverified CLI warning is not rejection evidence", `[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"sdk"}`, false},
+		{"a dead-session message is not rejection evidence", "No conversation found with session ID: da1bd429", false},
+		{"plain task failure stays out", "tests failed: 3 broken", false},
+		{"empty reason stays out", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := authConfigRejection(c.reason); got != c.want {
+				t.Errorf("authConfigRejection(%q) = %v, want %v", c.reason, got, c.want)
 			}
 		})
 	}
@@ -1610,7 +2056,7 @@ func TestRunJailedAgentActivityResumeOtherAgents(t *testing.T) {
 			[]string{"--mask", ".claude/settings.json", "--mask", ".claude/settings.local.json",
 				"--mask", homeClaudeMask(t)},
 			ocMount,
-			[]string{"--", "opencode", "run", "-s", "sess-7", "--auto", "--standalone"},
+			[]string{"--", "opencode", "run", "-s", "sess-7", "--auto"},
 		), "ai-jail")
 	})
 
@@ -1777,7 +2223,7 @@ func TestRunJailedAgentActivityOpenCode(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			"--standalone"},
+		},
 	), "ai-jail")
 	if calls[0].Stdin != "fix the bug" {
 		t.Errorf("ai-jail stdin = %q, want the prompt", calls[0].Stdin)
@@ -1822,7 +2268,7 @@ func TestRunJailedAgentActivityAgentOverride(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			"--standalone"},
+		},
 	), "ai-jail")
 }
 
@@ -1945,6 +2391,12 @@ func TestParseReviewVerdict(t *testing.T) {
 		{"lowercase is not approved", "fine\napproved", false, false, false, true, "fine\napproved"},
 		{"lowercase is not a maintainer halt", "fine\nneeds_maintainer", false, false, false, true, "fine\nneeds_maintainer"},
 		{"lowercase is not a rebuild", "fine\nrebuild", false, false, false, true, "fine\nrebuild"},
+		// The run 01a1ff36 failure shape: the verdict word wrapped in a
+		// markdown heading is not a verdict line, whatever the word —
+		// exactly-token matching degrades it to NoVerdict (still a
+		// changes-requested round, but counted against the strike budget),
+		// with the whole output — heading included — riding back as comments.
+		{"markdown-embedded is no verdict", "the plan skips validation\n### **CHANGES_REQUESTED**:", false, false, false, true, "the plan skips validation\n### **CHANGES_REQUESTED**:"},
 		{"empty output is verdictless", "", false, false, false, true, ""},
 	}
 	for _, tc := range cases {
@@ -2058,13 +2510,76 @@ exit 0`)
 	}
 }
 
+// TestRunJailedReviewerActivityPlanReview pins the plan-review framing's
+// ride from ReviewInput to the rendered reviewer prompt: PlanReview true
+// swaps the blind-collection NO-DIFF contract for the plan-verification
+// one (repository inspection in scope, the judge-the-plan phase rule, the
+// plan-shaped verdict contract) — without it, an empty-diff plan round
+// would render the failed-collection guard and park every plan review.
+func TestRunJailedReviewerActivityPlanReview(t *testing.T) {
+	log := newStubLog(t)
+	stubBin(t, "git", `exit 0`)
+	stubBin(t, "ai-jail", `printf 'The plan is sound.\nAPPROVED\n'; exit 0`)
+
+	res, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+		WorktreePath: t.TempDir(),
+		Focus:        "the plan for this run. The task:\n\nship the widget\n\nThe plan:\n\nSub-task 1: build the widget.",
+		Role:         RoleDevReview,
+		PlanReview:   true,
+	})
+	if err != nil {
+		t.Fatalf("RunJailedReviewerActivity: %v", err)
+	}
+	if !res.Approved {
+		t.Errorf("Approved = false (comments %q), want the plan review to run and approve", res.Comments)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) == 0 {
+		t.Fatal("no subprocess calls recorded, want the jailed reviewer round")
+	}
+	jailed := calls[len(calls)-1]
+	if jailed.Args[0] != "--worktree" {
+		t.Fatalf("last call args %v, want the ai-jail round", jailed.Args)
+	}
+	for _, want := range []string{
+		"NO DIFF — by design, not by failure",
+		"Verifying the plan against the repository is this review's job",
+		"this is the plan-review phase, so you write no code, change no files, and judge the plan only",
+		"the plan for this run",
+		"Sub-task 1: build the widget.",
+	} {
+		if !strings.Contains(jailed.Stdin, want) {
+			t.Errorf("reviewer prompt should carry the plan-verification framing and the plan itself (%q)", want)
+		}
+	}
+	for _, ban := range []string{
+		"Do not search the worktree",
+		"the collection failed and the verdict is NEEDS_MAINTAINER, naming the empty diff",
+		"Verifying the claim against the repository is this review's job",
+	} {
+		if strings.Contains(jailed.Stdin, ban) {
+			t.Errorf("reviewer prompt must not carry %q", ban)
+		}
+	}
+}
+
 // TestRunJailedReviewerActivityAgentOverride pins the reviewer-side -cli
 // plumbing: ReviewInput.Agent picks the jailed CLI for the review round too,
 // over the worker's DAEDALUS_AGENT.
+//
+// The opencode round's attribution bookkeeping shells out to `opencode
+// session list` — the pre-launch snapshot, watcher ticks while the round
+// runs, and the post-round sweep — so neither the call count nor the
+// ai-jail index is stable: the total depends on host timing. The jail call
+// is asserted by identification (its --worktree argv), and the attribution
+// polling is pinned on its deterministic legs (the snapshot and the sweep)
+// rather than an exact total.
 func TestRunJailedReviewerActivityAgentOverride(t *testing.T) {
 	scrubBugFilingEnv(t)
 	ocMount := opencodeTestEnv(t)
 	log := newStubLog(t)
+	fakeOpencodeList(t, "[]") // the attribution list: hermetic, empty, instant
 	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
 exit 0`)
 	stubBin(t, "ai-jail", `printf 'Looks good.\nAPPROVED\n'; exit 0`)
@@ -2079,12 +2594,26 @@ exit 0`)
 	}
 
 	calls := readCalls(t, log)
-	if len(calls) != 7 {
-		t.Fatalf("%d subprocess calls, want 7 (diff digest's add/diff HEAD/reset, then the prompt diff's add/diff HEAD/reset, then ai-jail)", len(calls))
+	jail := -1
+	lists := 0
+	for i, call := range calls {
+		if len(call.Args) > 0 && call.Args[0] == "--worktree" {
+			if jail >= 0 {
+				t.Fatalf("ai-jail called twice: %v and %v", calls[jail].Args, call.Args)
+			}
+			jail = i
+			continue
+		}
+		if len(call.Args) >= 2 && call.Args[0] == "session" && call.Args[1] == "list" {
+			lists++
+		}
 	}
-	assertArgs(t, calls[6].Args, slices.Concat(
+	if jail < 0 {
+		t.Fatalf("no ai-jail call among %d subprocess calls: %v", len(calls), calls)
+	}
+	assertArgs(t, calls[jail].Args, slices.Concat(
 		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
-		roundEnvRiders(calls[6].Env),
+		roundEnvRiders(calls[jail].Env),
 		[]string{"--mask",
 			".claude/settings.json",
 			"--mask",
@@ -2096,8 +2625,15 @@ exit 0`)
 			"opencode",
 			"run",
 			"--auto",
-			"--standalone"},
+		},
 	), "review jail")
+	// The attribution polling's deterministic legs: the pre-launch snapshot
+	// and the post-round sweep each consult the session list exactly once;
+	// the 2s watcher ticks between them land only as host timing allows,
+	// which is why no exact total is pinned.
+	if lists < 2 {
+		t.Errorf("%d `opencode session list` calls, want at least the snapshot and the post-round sweep", lists)
+	}
 }
 
 // TestRunJailedReviewerActivityThinking pins the reviewer CoT capture: a
@@ -2242,7 +2778,10 @@ exit 0`)
 func TestFinalizeWorktreeActivity(t *testing.T) {
 	home := fakeHome(t)
 	log := newStubLog(t)
-	stubBin(t, "git", "exit 0")
+	// A dirty status report keeps the commit path live: a stubbed-clean tree
+	// is the empty-round skip pinned by TestFinalizeWorktreeActivityEmptyTree.
+	stubBin(t, "git", `if [ "$3" = "status" ]; then printf 'M  approved.txt\n'; fi
+exit 0`)
 	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
 
 	preserved, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
@@ -2259,14 +2798,15 @@ func TestFinalizeWorktreeActivity(t *testing.T) {
 	}
 
 	calls := readCalls(t, log)
-	if len(calls) != 3 {
-		t.Fatalf("git called %d times, want 3 (add, commit, branch -m)", len(calls))
+	if len(calls) != 4 {
+		t.Fatalf("git called %d times, want 4 (add, status, commit, branch -m)", len(calls))
 	}
 	assertArgs(t, calls[0].Args, []string{"-C", worktreePath, "add", "-A"}, "finalize add")
-	if !contains(calls[1].Args, "commit") || !contains(calls[1].Args, "daedalus: issue 42") {
-		t.Errorf("finalize commit args = %v, want a commit with the issue message", calls[1].Args)
+	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "status", "--porcelain"}, "dirty check")
+	if !contains(calls[2].Args, "commit") || !contains(calls[2].Args, "daedalus: issue 42") {
+		t.Errorf("finalize commit args = %v, want a commit with the issue message", calls[2].Args)
 	}
-	assertArgs(t, calls[2].Args, []string{"-C", worktreePath, "branch", "-m", "daedalus/issue-42-123"}, "branch rename")
+	assertArgs(t, calls[3].Args, []string{"-C", worktreePath, "branch", "-m", "daedalus/issue-42-123"}, "branch rename")
 }
 
 // TestFinalizeWorktreeActivityCustomPrefix pins the per-run prefix: the
@@ -2275,7 +2815,8 @@ func TestFinalizeWorktreeActivity(t *testing.T) {
 func TestFinalizeWorktreeActivityCustomPrefix(t *testing.T) {
 	home := fakeHome(t)
 	log := newStubLog(t)
-	stubBin(t, "git", "exit 0")
+	stubBin(t, "git", `if [ "$3" = "status" ]; then printf 'M  approved.txt\n'; fi
+exit 0`)
 	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
 
 	preserved, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
@@ -2293,17 +2834,20 @@ func TestFinalizeWorktreeActivityCustomPrefix(t *testing.T) {
 	}
 
 	calls := readCalls(t, log)
-	if len(calls) != 3 {
-		t.Fatalf("git called %d times, want 3 (add, commit, branch -m)", len(calls))
+	if len(calls) != 4 {
+		t.Fatalf("git called %d times, want 4 (add, status, commit, branch -m)", len(calls))
 	}
-	assertArgs(t, calls[2].Args, []string{"-C", worktreePath, "branch", "-m", "team/ship/issue-42-123"}, "branch rename")
+	assertArgs(t, calls[3].Args, []string{"-C", worktreePath, "branch", "-m", "team/ship/issue-42-123"}, "branch rename")
 }
 
 // TestFinalizeWorktreeActivityJailStage pins finalize's jail opt-in: only a
 // TaskTouchesJail run force-stages the worktree's .ai-jail (invisible to
 // `add -A` where the repo ignores the file), and only when it carries
-// content — the jail's untouched empty drop must not ship as a commit. Any
-// other run keeps the plain staging, discarding an out-of-scope jail edit.
+// content — the jail's untouched empty drop must not ship as a commit. The
+// stubbed tree stays clean throughout, so the committed case is precisely
+// the jail-content deliverable: an authored spec alone carries the
+// otherwise empty round through commit and rename, while every other shape
+// skips both and returns the in-flight branch.
 func TestFinalizeWorktreeActivityJailStage(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -2311,11 +2855,13 @@ func TestFinalizeWorktreeActivityJailStage(t *testing.T) {
 		writeSpec    bool
 		spec         string
 		wantForceAdd bool
+		wantCalls    int
+		wantBranch   string
 	}{
-		{name: "authored spec force-staged", touchesJail: true, writeSpec: true, spec: "grant read /etc\n", wantForceAdd: true},
-		{name: "empty untouched drop not staged", touchesJail: true, writeSpec: true},
-		{name: "missing spec not staged", touchesJail: true},
-		{name: "no flag keeps plain staging", touchesJail: false, writeSpec: true, spec: "out-of-scope edit\n"},
+		{name: "authored spec force-staged and committed", touchesJail: true, writeSpec: true, spec: "grant read /etc\n", wantForceAdd: true, wantCalls: 5, wantBranch: "daedalus/issue-42-123"},
+		{name: "empty untouched drop skips commit", touchesJail: true, writeSpec: true, wantCalls: 2, wantBranch: "feat/issue-42-123"},
+		{name: "missing spec skips commit", touchesJail: true, wantCalls: 2, wantBranch: "feat/issue-42-123"},
+		{name: "no flag keeps plain staging, skips commit", touchesJail: false, writeSpec: true, spec: "out-of-scope edit\n", wantCalls: 2, wantBranch: "feat/issue-42-123"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := fakeHome(t)
@@ -2331,23 +2877,23 @@ func TestFinalizeWorktreeActivityJailStage(t *testing.T) {
 				}
 			}
 
-			if _, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
+			branch, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
 				RepoPath:        "/repo",
 				TaskQueue:       "daedalus",
 				IssueID:         "42",
 				BranchName:      "feat/issue-42-123",
 				TaskTouchesJail: tc.touchesJail,
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatalf("FinalizeWorktreeActivity: %v", err)
+			}
+			if branch != tc.wantBranch {
+				t.Errorf("returned branch = %q, want %q", branch, tc.wantBranch)
 			}
 
 			calls := readCalls(t, log)
-			want := 3
-			if tc.wantForceAdd {
-				want = 4
-			}
-			if len(calls) != want {
-				t.Fatalf("git called %d times, want %d (add, [force add,] commit, branch -m)", len(calls), want)
+			if len(calls) != tc.wantCalls {
+				t.Fatalf("git called %d times, want %d (add, [force add,] status[, commit, branch -m])", len(calls), tc.wantCalls)
 			}
 			assertArgs(t, calls[0].Args, []string{"-C", worktreePath, "add", "-A"}, "plain stage")
 			if tc.wantForceAdd {
@@ -2455,24 +3001,38 @@ func TestCleanupRejectsReservedBranchPrefix(t *testing.T) {
 	}
 }
 
-// TestFinalizeWorktreeActivityNothingToCommit pins the anomaly path: an
-// approved change with an empty diff fails finalize instead of preserving a
-// meaningless branch.
-func TestFinalizeWorktreeActivityNothingToCommit(t *testing.T) {
-	fakeHome(t)
-	newStubLog(t)
+// TestFinalizeWorktreeActivityEmptyTree pins the empty approved round: a
+// clean tree (nothing staged, no jail content) is a completed round, not a
+// failure — finalize skips the commit and rename, returning the in-flight
+// branch name so the run completes green. The stub fails any commit, so a
+// regression to the unconditional commit surfaces here as the old
+// "commit approved work" error instead of silently re-failing live runs.
+func TestFinalizeWorktreeActivityEmptyTree(t *testing.T) {
+	home := fakeHome(t)
+	log := newStubLog(t)
 	stubBin(t, "git", `case " $* " in *" commit "*) echo 'nothing to commit, working tree clean' >&2; exit 1 ;; esac
 exit 0`)
+	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
 
-	_, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
+	branch, err := FinalizeWorktreeActivity(context.Background(), WorktreeInput{
 		RepoPath:   "/repo",
 		TaskQueue:  "daedalus",
 		IssueID:    "42",
 		BranchName: "feat/issue-42-123",
 	})
-	if err == nil || !strings.Contains(err.Error(), "commit approved work") {
-		t.Fatalf("want nothing-to-commit error, got %v", err)
+	if err != nil {
+		t.Fatalf("FinalizeWorktreeActivity on a clean tree: %v", err)
 	}
+	if branch != "feat/issue-42-123" {
+		t.Errorf("returned branch = %q, want the in-flight feat/issue-42-123", branch)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) != 2 {
+		t.Fatalf("git called %d times, want 2 (add, status)", len(calls))
+	}
+	assertArgs(t, calls[0].Args, []string{"-C", worktreePath, "add", "-A"}, "stage")
+	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "status", "--porcelain"}, "clean-tree check")
 }
 
 // goWorktree returns a temp worktree carrying a go.mod marker so the static
@@ -3035,7 +3595,7 @@ func TestNativeTestsAIDiscoveryAgentOverride(t *testing.T) {
 			"opencode",
 			"run",
 			"--auto",
-			"--standalone"},
+		},
 	), "discovery jail")
 }
 
@@ -3483,9 +4043,10 @@ func TestRunNativeTestsActivityFail(t *testing.T) {
 // test output at or under the transport limit (testOutputTailLimit) reaches
 // the activity result complete — no truncation marker, no byte bound — so a
 // tests-fix round digests the whole failure, head and tail alike. Over-limit
-// output follows the other contract: boundedOutput reduces it to a marker
-// plus the tail, with the complete record already in the task log (pinned on
-// RunTestSuiteActivity and on boundedOutput directly).
+// output follows the other contract: boundedOutput reduces it to both ends
+// — the first and last testOutputTailLimit bytes around a marker — with the
+// complete record already in the task log (pinned on RunTestSuiteActivity
+// and on boundedOutput directly).
 func TestRunNativeTestsActivityCarriesUnderLimitLogsComplete(t *testing.T) {
 	newStubLog(t)
 	stubBin(t, "go", `head -c 100000 /dev/zero | tr '\0' 'x'; echo 'FAIL: at the end'; exit 1`)
@@ -3817,24 +4378,27 @@ func TestRunTestSuiteActivity(t *testing.T) {
 	})
 }
 
-// hugeSuiteCommand returns a shell command whose combined output is a
-// HEAD-ONLY sentinel line, fill bytes of filler, and a failing tail line —
+// hugeSuiteCommand returns a shell command whose combined output is a HEAD
+// sentinel line, fill bytes of filler, and a tail sentinel line —
 // deterministic byte total, head and tail straddling the transport bound —
-// plus that total for marker assertions.
-func hugeSuiteCommand() (command string, head, tail string, total int) {
-	head, tail = "HEAD-ONLY-SENTINEL", "FAIL: at the end"
+// plus that total for marker assertions. exitCode picks the verdict: 1
+// makes a red round, 0 a green one.
+func hugeSuiteCommand(exitCode int) (command string, head, tail string, total int) {
+	head, tail = "HEAD-SENTINEL", "THE-END-SENTINEL"
 	const fill = 600000
-	command = fmt.Sprintf("printf '%s\\n'; head -c %d /dev/zero | tr '\\0' 'y'; printf '\\n%s\\n'; exit 1", head, fill, tail)
+	command = fmt.Sprintf("printf '%s\\n'; head -c %d /dev/zero | tr '\\0' 'y'; printf '\\n%s\\n'; exit %d", head, fill, tail, exitCode)
 	total = len(head) + 1 + fill + 1 + len(tail) + 1
 	return command, head, tail, total
 }
 
 // TestBoundedOutput pins the transport-bounding contract at the function
 // level: output that fits the limit travels byte-identical; larger output
-// becomes a marker line — the true total size, the fact of the cut, and
-// (when one was written) the task-log path holding the complete record —
-// followed by exactly the final testOutputTailLimit bytes, so the end of
-// the run (where failures live) always survives.
+// keeps both ends — exactly the first testOutputTailLimit bytes, then a
+// marker line (the true total size, the fact of the cut, and when one was
+// written the path holding the complete record), then exactly the final
+// testOutputTailLimit bytes — so the head (where a multi-package suite's
+// failure blocks live) and the tail (where the summary trails last) both
+// survive the bound.
 func TestBoundedOutput(t *testing.T) {
 	t.Run("fits the limit, travels complete", func(t *testing.T) {
 		out := strings.Repeat("x", testOutputTailLimit-1)
@@ -3852,37 +4416,63 @@ func TestBoundedOutput(t *testing.T) {
 		}
 	})
 
-	t.Run("over the limit becomes marker plus tail", func(t *testing.T) {
-		head, tail := "HEAD-ONLY-SENTINEL\n", "FAIL: at the end\n"
+	t.Run("over the limit keeps both ends around the marker", func(t *testing.T) {
+		head, tail := "HEAD-SENTINEL\n", "THE-END-SENTINEL\n"
 		out := head + strings.Repeat("y", testOutputTailLimit) + tail
 		got := boundedOutput("", out)
-		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; last %d bytes follow]\n",
+		if !strings.HasPrefix(got, out[:testOutputTailLimit]) {
+			t.Errorf("bounded output lost the head: the first %d bytes must travel verbatim (where multi-package failure blocks live)", testOutputTailLimit)
+		}
+		if !strings.HasSuffix(got, out[len(out)-testOutputTailLimit:]) {
+			t.Errorf("bounded output lost the tail: the last %d bytes must travel verbatim (where the summary trails)", testOutputTailLimit)
+		}
+		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow]\n",
 			len(out), testOutputTailLimit)
-		if !strings.HasPrefix(got, wantMarker) {
-			t.Errorf("marker = %q, want %q (true total, the cut, no path — none was written)", firstLine(got), wantMarker)
-		}
-		if got != wantMarker+out[len(out)-testOutputTailLimit:] {
-			t.Errorf("body after the marker is not the final %d bytes verbatim", testOutputTailLimit)
-		}
-		if strings.Contains(got, head) {
-			t.Error("bounded output carried the head; over-limit output must keep the tail, not the head")
-		}
-		if !strings.HasSuffix(got, tail) {
-			t.Error("bounded output lost the tail (where failures live)")
+		if want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]; got != want {
+			t.Errorf("bounded output = %d bytes, want %d — the first %d bytes, the marker, then the last %d bytes",
+				len(got), len(want), testOutputTailLimit, testOutputTailLimit)
 		}
 	})
 
-	t.Run("over the limit names the task log", func(t *testing.T) {
+	t.Run("over the limit names the full record", func(t *testing.T) {
 		out := strings.Repeat("y", testOutputTailLimit+10)
 		const path = "/tmp/daedalus/wf-1.log"
 		got := boundedOutput(path, out)
-		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; last %d bytes follow; full output: %s]\n",
+		if !strings.Contains(got, fmt.Sprintf("; full output: %s]", path)) {
+			t.Errorf("marker does not name the path holding the complete record: %q", path)
+		}
+		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow; full output: %s]\n",
 			len(out), testOutputTailLimit, path)
-		if !strings.HasPrefix(got, wantMarker) {
-			t.Errorf("marker = %q, want %q (naming the task log holding the complete record)", firstLine(got), wantMarker)
+		if want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]; got != want {
+			t.Errorf("bounded output = %d bytes, want %d — the first %d bytes, the marker naming %q, then the last %d bytes",
+				len(got), len(want), testOutputTailLimit, path, testOutputTailLimit)
+		}
+	})
+
+	t.Run("1 byte over the limit", func(t *testing.T) {
+		out := strings.Repeat("x", testOutputTailLimit+1)
+		got := boundedOutput("", out)
+		wantMarker := fmt.Sprintf("[daedalus: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow]\n",
+			len(out), testOutputTailLimit)
+		want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]
+		if got != want {
+			t.Errorf("bounded output = %d, want %d:\n got: %s\nwant: %s",
+				len(got), len(want), got, want)
+		}
+		if !strings.HasPrefix(got, out[:testOutputTailLimit]) {
+			t.Errorf("bounded output lost the head (first %d bytes)", testOutputTailLimit)
 		}
 		if !strings.HasSuffix(got, out[len(out)-testOutputTailLimit:]) {
-			t.Error("bounded output lost the tail")
+			t.Errorf("bounded output lost the tail (last %d bytes)", testOutputTailLimit)
+		}
+	})
+
+	t.Run("empty output travels complete", func(t *testing.T) {
+		out := ""
+		for _, path := range []string{"", "/tmp/daedalus/wf.log"} {
+			if got := boundedOutput(path, out); got != out {
+				t.Errorf("boundedOutput(%q) empty output (got %d bytes, want %d, byte-identical)", path, len(got), len(out))
+			}
 		}
 	})
 }
@@ -3897,20 +4487,23 @@ func firstLine(s string) string {
 }
 
 // TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs pins the
-// payload-limit contract end to end, inside a real activity context: output
-// past the transport limit lands complete in the run's task log BEFORE the
-// result is bounded (the head the result loses must survive in the record),
-// while Logs carries the marker naming that exact path plus the final bytes
-// — a failing suite stays a red round, not a system error.
+// payload-limit contract end to end, inside a real activity context: a red
+// round's over-limit output lands complete in the run's task log BEFORE the
+// result is bounded (the record never loses a byte), the bounded Logs keep
+// both ends around the marker, and the red round — dumping off, here —
+// still dumps the complete record into the worktree's default
+// .daedalus/test-output dir, whose path the marker names. A failing suite
+// stays a red round, not a system error.
 func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
 	dir := useTaskLogDir(t)
-	command, head, tail, total := hugeSuiteCommand()
+	command, head, tail, total := hugeSuiteCommand(1)
+	wt := t.TempDir()
 
 	suite := &testsuite.WorkflowTestSuite{}
 	env := suite.NewTestActivityEnvironment()
 	env.RegisterActivity(RunTestSuiteActivity)
 	v, err := env.ExecuteActivity(RunTestSuiteActivity, TestRunInput{
-		WorktreePath: t.TempDir(),
+		WorktreePath: wt,
 		Command:      command,
 	})
 	if err != nil {
@@ -3923,56 +4516,98 @@ func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
 	if res.Passed {
 		t.Error("Passed = true, want false on non-zero exit")
 	}
-	if !strings.Contains(res.Logs, tail) {
-		t.Error("bounded logs lost the tail (where failures live)")
+	if !strings.Contains(res.Logs, head) {
+		t.Error("bounded logs lost the head (where multi-package failure blocks live)")
 	}
-	if strings.Contains(res.Logs, head) {
-		t.Error("logs carried over-limit output complete; want the bounded tail")
+	if !strings.Contains(res.Logs, tail) {
+		t.Error("bounded logs lost the tail (where the summary trails)")
 	}
 	if !strings.Contains(res.Logs, fmt.Sprintf("%d bytes total", total)) {
-		t.Errorf("marker does not name the true output size %d: %q", total, firstLine(res.Logs))
+		t.Errorf("marker does not name the true output size %d (logs %d bytes)", total, len(res.Logs))
 	}
 	m := regexp.MustCompile(`full output: ([^\]]+)\]`).FindStringSubmatch(res.Logs)
 	if m == nil {
-		t.Fatalf("marker does not name the task log: %q", firstLine(res.Logs))
+		t.Fatalf("marker does not name the complete record (logs %d bytes)", len(res.Logs))
 	}
-	if filepath.Dir(m[1]) != dir {
-		t.Errorf("marker names %q, outside the configured task-log dir %q", m[1], dir)
+	if m[1] != res.DumpPath {
+		t.Errorf("marker names %q, want the dump path %q", m[1], res.DumpPath)
 	}
-	data, err := os.ReadFile(m[1])
+	if dumpRe := regexp.MustCompile(`^\.daedalus/test-output/\d{8}-\d{6}\.log$`); !dumpRe.MatchString(res.DumpPath) {
+		t.Fatalf("DumpPath = %q, want the default-dir dump a red round writes even with dumping off", res.DumpPath)
+	}
+	data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
 	if err != nil {
-		t.Fatalf("the path in the marker (%q) is not readable: %v", m[1], err)
+		t.Fatalf("the dump (%q) is not readable: %v", res.DumpPath, err)
 	}
-	record := string(data)
-	if !strings.Contains(record, head) || !strings.Contains(record, tail) {
+	if record := string(data); !strings.Contains(record, head) || !strings.Contains(record, tail) {
+		t.Errorf("the dump lacks the complete record (head or tail missing): %d bytes, want %d", len(record), total)
+	}
+	// The task log still holds the complete record, written before anything
+	// was bounded.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("task-log dir holds %d entries, want the one suite log", len(entries))
+	}
+	data, err = os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record := string(data); !strings.Contains(record, head) || !strings.Contains(record, tail) {
 		t.Errorf("the task log lacks the complete record (head or tail missing): %d bytes", len(record))
 	}
 }
 
 // TestRunTestSuiteActivityHugeOutputNoTaskLog pins the unit-test path:
-// outside a real activity context no task log exists, so over-limit output
-// still bounds and the marker names the cut without naming any path — and
-// no task-log file appears.
+// outside a real activity context no task log exists, and a green round
+// with dumping off still dumps the complete record into the worktree's
+// default .daedalus/test-output dir — so over-limit output still bounds,
+// the marker names the worktree dump (never the nonexistent task log), no
+// task-log file appears, and the dump itself holds the whole record the
+// bounded Logs cut the middle from.
 func TestRunTestSuiteActivityHugeOutputNoTaskLog(t *testing.T) {
 	dir := useTaskLogDir(t)
-	command, head, tail, _ := hugeSuiteCommand()
+	command, head, tail, total := hugeSuiteCommand(0)
+	wt := t.TempDir()
 
 	res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
-		WorktreePath: t.TempDir(),
+		WorktreePath: wt,
 		Command:      command,
 	})
 	if err != nil {
-		t.Fatalf("a failing suite must not be a system error, got %v", err)
+		t.Fatalf("RunTestSuiteActivity: %v", err)
 	}
-	if res.Passed {
-		t.Error("Passed = true, want false on non-zero exit")
+	if !res.Passed {
+		t.Error("Passed = false, want true on exit 0")
 	}
-	if !strings.Contains(res.Logs, tail) || strings.Contains(res.Logs, head) {
-		t.Errorf("logs not bounded to the tail: %d bytes, head present = %v, tail present = %v",
-			len(res.Logs), strings.Contains(res.Logs, head), strings.Contains(res.Logs, tail))
+	if !strings.Contains(res.Logs, head) || !strings.Contains(res.Logs, tail) {
+		t.Errorf("bounded logs lost an end: head present = %v, tail present = %v (%d bytes)",
+			strings.Contains(res.Logs, head), strings.Contains(res.Logs, tail), len(res.Logs))
 	}
-	if strings.Contains(res.Logs, "full output") {
-		t.Errorf("marker names a task log none was written: %q", firstLine(res.Logs))
+	if !strings.Contains(res.Logs, fmt.Sprintf("%d bytes total", total)) {
+		t.Errorf("marker does not name the true output size %d (logs %d bytes)", total, len(res.Logs))
+	}
+	m := regexp.MustCompile(`full output: ([^\]]+)\]`).FindStringSubmatch(res.Logs)
+	if m == nil {
+		t.Fatalf("marker does not name the complete record (logs %d bytes)", len(res.Logs))
+	}
+	if m[1] != res.DumpPath {
+		t.Errorf("marker names %q, want the dump path %q", m[1], res.DumpPath)
+	}
+	if dumpRe := regexp.MustCompile(`^\.daedalus/test-output/\d{8}-\d{6}\.log$`); !dumpRe.MatchString(res.DumpPath) {
+		t.Fatalf("DumpPath = %q, want the default-dir dump a green round writes with dumping off", res.DumpPath)
+	}
+	data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
+	if err != nil {
+		t.Fatalf("the dump (%q) is not readable: %v", res.DumpPath, err)
+	}
+	if record := string(data); len(record) != total || !strings.Contains(record, head) || !strings.Contains(record, tail) {
+		t.Errorf("the dump is not the complete record: %d bytes, want %d (head or tail missing)", len(record), total)
+	}
+	if strings.Contains(res.Logs, dir) {
+		t.Errorf("marker names the task log %q no context created: %q", dir, firstLine(res.Logs))
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -3999,35 +4634,16 @@ func gitInfoExclude(t *testing.T, wt string) string {
 	return path
 }
 
-// TestRunTestSuiteActivityOutputDump pins the suite-output dump contract:
-// off (OutputDir empty) writes nothing at all; on, the complete combined
-// output lands at <dir>/<timestamp>.log inside the worktree and DumpPath
-// names it worktree-relative; a same-second collision gains a -2 suffix,
-// never an overwrite; and a failed dump is best-effort — DumpPath empty,
-// the verdict untouched. A real git repository backs the enabled case, so
-// the .git/info/exclude side effect is asserted too.
+// TestRunTestSuiteActivityOutputDump pins the suite-output dump contract
+// with dumping on: the complete combined output lands at
+// <dir>/<timestamp>.log inside the worktree and DumpPath names it
+// worktree-relative; a same-second collision gains a -2 suffix, never an
+// overwrite; and a failed dump is best-effort — DumpPath empty, the
+// verdict untouched. A real git repository backs the enabled case, so the
+// .git/info/exclude side effect is asserted too. The dumping-off contract
+// — every round dumps to the default dir — is pinned by
+// TestRunTestSuiteActivityDumpsToDefaultDir.
 func TestRunTestSuiteActivityOutputDump(t *testing.T) {
-	t.Run("off writes nothing", func(t *testing.T) {
-		newStubLog(t)
-		wt := t.TempDir()
-		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
-			WorktreePath: wt,
-			Command:      "echo 'suite green'",
-		})
-		if err != nil {
-			t.Fatalf("RunTestSuiteActivity: %v", err)
-		}
-		if res.DumpPath != "" {
-			t.Errorf("DumpPath = %q, want empty with dumping off", res.DumpPath)
-		}
-		if _, err := os.Stat(filepath.Join(wt, ".daedalus", "test-output")); !os.IsNotExist(err) {
-			t.Errorf("dump dir exists with dumping off: %v", err)
-		}
-		if !strings.Contains(res.Logs, "suite green") {
-			t.Errorf("logs %q should contain suite output", res.Logs)
-		}
-	})
-
 	t.Run("enabled writes the complete record, excluded from status", func(t *testing.T) {
 		newStubLog(t)
 		wt := gitRepo(t)
@@ -4163,13 +4779,136 @@ func TestRunTestSuiteActivityOutputDump(t *testing.T) {
 	})
 }
 
+// TestRunTestSuiteActivityDumpsToDefaultDir pins the default-dir record
+// contract with dumping off: every round — green and red — dumps its
+// complete combined output into the worktree's default
+// .daedalus/test-output dir (a round whose full record no jailed round
+// can read starves triage), DumpPath names it worktree-relative, the
+// dump stays best-effort — a failed write leaves DumpPath empty and the
+// ordinary verdict untouched, whatever color the round ran — and the
+// dump never joins the deliverable diff (the default dir is excluded
+// from `git status`).
+func TestRunTestSuiteActivityDumpsToDefaultDir(t *testing.T) {
+	t.Run("green round dumps with dumping off", func(t *testing.T) {
+		newStubLog(t)
+		wt := gitRepo(t)
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: wt,
+			Command:      "echo 'suite green'",
+		})
+		if err != nil {
+			t.Fatalf("RunTestSuiteActivity: %v", err)
+		}
+		if !res.Passed {
+			t.Error("Passed = false, want true on exit 0")
+		}
+		dumpRe := regexp.MustCompile(`^\.daedalus/test-output/\d{8}-\d{6}\.log$`)
+		if !dumpRe.MatchString(res.DumpPath) {
+			t.Fatalf("DumpPath = %q, want a worktree-relative <timestamp>.log under the default .daedalus/test-output dir", res.DumpPath)
+		}
+		data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
+		if err != nil {
+			t.Fatalf("read dump: %v", err)
+		}
+		if !strings.Contains(string(data), "suite green") {
+			t.Errorf("dump %q lacks the complete combined output", data)
+		}
+		// The output fits the transport, so Logs carries it complete too.
+		if !strings.Contains(res.Logs, "suite green") {
+			t.Errorf("logs %q should contain suite output", res.Logs)
+		}
+		// The dump never joins the deliverable diff: the every-round dump
+		// keeps the default dir out of `git status` via .git/info/exclude,
+		// so even a stage-everything round cannot pick the file up.
+		if out, err := exec.Command("git", "-C", wt, "status", "--porcelain").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "" {
+			t.Errorf("git status after the default dump = %q (%v), want a clean tree", out, err)
+		}
+	})
+
+	t.Run("red round dumps with dumping off", func(t *testing.T) {
+		newStubLog(t)
+		wt := t.TempDir()
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: wt,
+			Command:      "echo 'HEAD of a red suite'; echo 'FAIL: TestBoom' >&2; exit 2",
+		})
+		if err != nil {
+			t.Fatalf("RunTestSuiteActivity: %v", err)
+		}
+		if res.Passed {
+			t.Error("Passed = true, want false on non-zero exit")
+		}
+		dumpRe := regexp.MustCompile(`^\.daedalus/test-output/\d{8}-\d{6}\.log$`)
+		if !dumpRe.MatchString(res.DumpPath) {
+			t.Fatalf("DumpPath = %q, want a worktree-relative <timestamp>.log under the default .daedalus/test-output dir", res.DumpPath)
+		}
+		data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
+		if err != nil {
+			t.Fatalf("read dump: %v", err)
+		}
+		if !strings.Contains(string(data), "HEAD of a red suite") || !strings.Contains(string(data), "FAIL: TestBoom") {
+			t.Errorf("dump %q lacks the complete combined output (stdout or stderr missing)", data)
+		}
+		// The output fits the transport, so Logs carries it complete too.
+		if !strings.Contains(res.Logs, "FAIL: TestBoom") {
+			t.Errorf("logs %q should contain failure output", res.Logs)
+		}
+	})
+
+	t.Run("failed default dump on a green round is best-effort", func(t *testing.T) {
+		newStubLog(t)
+		wt := t.TempDir()
+		// A regular file where the default dump dir would go makes MkdirAll
+		// fail — the dump gives up, the suite stays green.
+		if err := os.WriteFile(filepath.Join(wt, ".daedalus"), []byte("in the way"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: wt,
+			Command:      "echo 'suite green'",
+		})
+		if err != nil {
+			t.Fatalf("a failed dump must not fail the suite, got %v", err)
+		}
+		if res.DumpPath != "" {
+			t.Errorf("DumpPath = %q, want empty after the failed dump", res.DumpPath)
+		}
+		if !res.Passed || !strings.Contains(res.Logs, "suite green") {
+			t.Errorf("result = %+v, want the ordinary green result with its logs", res)
+		}
+	})
+
+	t.Run("failed default dump on a red round is best-effort", func(t *testing.T) {
+		newStubLog(t)
+		wt := t.TempDir()
+		// A regular file where the default dump dir's parent would go makes
+		// MkdirAll fail — the dump gives up, the suite stays red.
+		if err := os.WriteFile(filepath.Join(wt, ".daedalus"), []byte("in the way"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: wt,
+			Command:      "echo 'FAIL: TestBoom' >&2; exit 1",
+		})
+		if err != nil {
+			t.Fatalf("a failed dump must not fail the suite, got %v", err)
+		}
+		if res.DumpPath != "" {
+			t.Errorf("DumpPath = %q, want empty after the failed dump", res.DumpPath)
+		}
+		if res.Passed || !strings.Contains(res.Logs, "FAIL: TestBoom") {
+			t.Errorf("result = %+v, want the ordinary red result with its logs", res)
+		}
+	})
+}
+
 // TestRunTestSuiteActivityHugeOutputDumpNamesWorktreeRecord pins the
 // over-limit contract with dumping on: the marker names the worktree dump
 // — readable by a jailed agent — instead of the task log, and the dump
 // file itself holds the complete record the result lost.
 func TestRunTestSuiteActivityHugeOutputDumpNamesWorktreeRecord(t *testing.T) {
 	dir := useTaskLogDir(t)
-	command, head, tail, total := hugeSuiteCommand()
+	command, head, tail, total := hugeSuiteCommand(1)
 	wt := t.TempDir()
 
 	suite := &testsuite.WorkflowTestSuite{}
@@ -4406,6 +5145,8 @@ func gitRepo(t *testing.T) string {
 // captured from pi's event shapes).
 func TestRunJailedAgentActivityPi(t *testing.T) {
 	scrubBugFilingEnv(t)
+	home := piTestHome(t)
+	nodeRoot := stubPiNode(t)
 	log := newStubLog(t)
 	script := `printf '%s\n' ` +
 		`'{"type":"session","id":"sess-pi-9"}' ` +
@@ -4449,6 +5190,14 @@ func TestRunJailedAgentActivityPi(t *testing.T) {
 			".claude/settings.local.json",
 			"--mask",
 			homeClaudeMask(t),
+			// ai-jail 3.x defaults agent-state mounting off, so pi's state
+			// tree mounts explicitly, read-write at the host path pi
+			// resolves it from (piJailMounts), and the managed node runtime
+			// pi's launcher chain needs rides as the second map.
+			"--rw-map",
+			filepath.Join(home, ".pi") + ":" + filepath.Join(home, ".pi"),
+			"--rw-map",
+			nodeRoot + ":" + nodeRoot,
 			"--",
 			"pi",
 			"--mode",
@@ -4579,6 +5328,12 @@ func TestRunJailedPiThinkingFlag(t *testing.T) {
 		{"off does not leak to claude", "off", true, "claude", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			piTestHome(t)
+			if c.agent == "pi" {
+				// A pi round resolves the node runtime before launch —
+				// against a stub layout, never the ambient PATH.
+				stubPiNode(t)
+			}
 			if c.set {
 				t.Setenv("DAEDALUS_THINKING", c.thinking)
 			}
@@ -4827,6 +5582,8 @@ func TestParseRoundOutput(t *testing.T) {
 // output-mode flags, so the raw-stdout fallback is what carries the reply).
 func TestNativeTestsAIDiscoveryPi(t *testing.T) {
 	scrubBugFilingEnv(t)
+	home := piTestHome(t)
+	nodeRoot := stubPiNode(t)
 	log := newStubLog(t)
 	stubBin(t, "ai-jail", "echo 'make check'; exit 0")
 	stubBin(t, "sh", "echo 'suite green'; exit 0")
@@ -4864,6 +5621,13 @@ func TestNativeTestsAIDiscoveryPi(t *testing.T) {
 			".claude/settings.local.json",
 			"--mask",
 			homeClaudeMask(t),
+			// pi's state tree mounts explicitly (piJailMounts) — the
+			// discovery round jails pi like any other, node runtime root
+			// and all.
+			"--rw-map",
+			filepath.Join(home, ".pi") + ":" + filepath.Join(home, ".pi"),
+			"--rw-map",
+			nodeRoot + ":" + nodeRoot,
 			"--",
 			"pi",
 			"-p",
@@ -5080,7 +5844,9 @@ exit 0`)
 // wiring: with dumping on and DAEDALUS_TEST_OUTPUT_MIRROR set, the dump
 // is copied into the host mirror under its dump name (best-effort — the
 // verdict is untouched either way); with the env absent, or dumping off,
-// nothing is mirrored.
+// nothing is mirrored — including the default-dir dump every round writes
+// with dumping off (the mirror env is only exported when test_output is
+// on).
 func TestRunTestSuiteActivityOutputMirror(t *testing.T) {
 	t.Run("enabled mirrors the dump", func(t *testing.T) {
 		newStubLog(t)
@@ -5129,14 +5895,40 @@ func TestRunTestSuiteActivityOutputMirror(t *testing.T) {
 		mirror := filepath.Join(t.TempDir(), "mirror")
 		t.Setenv(config.TestOutputMirrorEnv, mirror)
 
-		if _, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
 			WorktreePath: t.TempDir(),
 			Command:      "echo 'suite green'",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("RunTestSuiteActivity: %v", err)
+		}
+		// The green round still dumps to the default dir — it just never
+		// mirrors, the mirror env being exported only when test_output is on.
+		if res.DumpPath == "" {
+			t.Errorf("DumpPath = %q, want the default-dir dump a green round writes with dumping off", res.DumpPath)
 		}
 		if _, err := os.Stat(mirror); !os.IsNotExist(err) {
 			t.Errorf("mirror dir created with dumping off: %v", err)
+		}
+	})
+
+	t.Run("config-off red dump mirrors nothing", func(t *testing.T) {
+		newStubLog(t)
+		mirror := filepath.Join(t.TempDir(), "mirror")
+		t.Setenv(config.TestOutputMirrorEnv, mirror)
+
+		res, err := RunTestSuiteActivity(context.Background(), TestRunInput{
+			WorktreePath: t.TempDir(),
+			Command:      "echo red; exit 1",
+		})
+		if err != nil {
+			t.Fatalf("RunTestSuiteActivity: %v", err)
+		}
+		if res.Passed || res.DumpPath == "" {
+			t.Errorf("result = %+v, want a red round whose default-dir dump was written", res)
+		}
+		if _, err := os.Stat(mirror); !os.IsNotExist(err) {
+			t.Errorf("mirror dir created for the config-off red dump: %v", err)
 		}
 	})
 }

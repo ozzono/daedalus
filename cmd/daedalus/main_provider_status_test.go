@@ -68,26 +68,26 @@ func providerServer(t *testing.T, status int, body string) string {
 	return srv.URL
 }
 
-// writeProviderConfig writes a loadable config whose anthropic section
-// points at url with key, plus the optional extra YAML (e.g. a fallback
-// block), and returns its path.
+// writeProviderConfig writes a loadable config whose provider section
+// points at url with key (typed anthropic), plus the optional extra YAML
+// (e.g. a fallback block), and returns its path.
 func writeProviderConfig(t *testing.T, url, key, extra string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	doc := "agent: claude\ntemporal:\n  task_queue: q\nanthropic:\n  url: " + url + "\n  key: " + key + "\n  model: m\n" + extra
+	doc := "agent: claude\ntemporal:\n  task_queue: q\nprovider:\n  type: anthropic\n  url: " + url + "\n  key: " + key + "\n  model: m\n" + extra
 	if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return path
 }
 
-// writeOpenAILegacyConfig writes a loadable config whose legacy openai
-// section stands alone — no provider: section, no anthropic: section — the
+// writeOpenAILegacyConfig writes a loadable config whose openai-typed
+// provider section stands alone — no anthropic-typed provider — the
 // openai-only shape whose served channel the status probe must find.
 func writeOpenAILegacyConfig(t *testing.T, url, key, extra string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	doc := "agent: claude\ntemporal:\n  task_queue: q\nopenai:\n  url: " + url + "\n  key: " + key + "\n  model: m\n" + extra
+	doc := "agent: claude\ntemporal:\n  task_queue: q\nprovider:\n  type: openai\n  url: " + url + "\n  key: " + key + "\n  model: m\n" + extra
 	if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestProviderStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("configured anthropic section is still the primary over the legacy openai section", func(t *testing.T) {
+	t.Run("configured provider section probes its own wire only", func(t *testing.T) {
 		var hits int
 		open := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits++
@@ -306,43 +306,31 @@ func TestProviderStatus(t *testing.T) {
 			_, _ = w.Write([]byte(`{}`))
 		}))
 		t.Cleanup(anth.Close)
-		// Both legacy sections configured: the anthropic side stays the
-		// primary — the openai section is probed only when the anthropic
-		// side is unset, never alongside it.
-		extra := "openai:\n  url: " + open.URL + "\n  key: sk-oa\n  model: gpt-x\n"
-		if got := providerStatus(writeProviderConfig(t, anth.URL, "k", extra)); !strings.Contains(got, "ok (http 200)") {
+		// The provider section is the only serving source: its wire is
+		// probed, nothing else.
+		if got := providerStatus(writeProviderConfig(t, anth.URL, "k", "")); !strings.Contains(got, "ok (http 200)") {
 			t.Errorf("providerStatus = %q, want ok", got)
 		}
 		if path != "/v1/messages/count_tokens" || key != "k" {
-			t.Errorf("probe = %q with x-api-key %q, want the anthropic wire's token-free check carrying the anthropic key", path, key)
+			t.Errorf("probe = %q with x-api-key %q, want the anthropic wire's token-free check carrying the provider key", path, key)
 		}
 		if hits != 0 {
-			t.Errorf("openai endpoint hit %d times, want 0 (anthropic is the primary)", hits)
+			t.Errorf("non-primary endpoint hit %d times, want 0 (the provider section is the only source)", hits)
 		}
 	})
 
-	t.Run("anthropic url without a key falls to the openai channel", func(t *testing.T) {
-		var hits int
-		anth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits++
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{}`))
-		}))
-		t.Cleanup(anth.Close)
-		open := providerServer(t, 200, `{}`)
-		// A keyless anthropic endpoint cannot serve a round, so the openai
-		// section is the probeable channel — mirroring the worker's own
-		// unset-side choice.
+	t.Run("provider section without a key reports n/a", func(t *testing.T) {
+		// A provider section typed anthropic with a URL but no key is not
+		// a configured serving source — there's no legacy section to fall
+		// back to, and the key is required for the probe.
+		srv := providerServer(t, 200, `{}`)
 		path := filepath.Join(t.TempDir(), "config.yaml")
-		doc := "agent: claude\ntemporal:\n  task_queue: q\nanthropic:\n  url: " + anth.URL + "\n  model: claude-x\nopenai:\n  url: " + open + "\n  key: sk-oa\n  model: gpt-x\n"
+		doc := "agent: claude\ntemporal:\n  task_queue: q\nprovider:\n  type: anthropic\n  url: " + srv + "\n  model: claude-x\n"
 		if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := providerStatus(path); !strings.Contains(got, "ok (http 200)") {
-			t.Errorf("providerStatus = %q, want ok", got)
-		}
-		if hits != 0 {
-			t.Errorf("keyless anthropic endpoint hit %d times, want 0 (the openai channel is the probeable one)", hits)
+		if got := providerStatus(path); !strings.Contains(got, "n/a") {
+			t.Errorf("providerStatus = %q, want n/a for a keyless provider", got)
 		}
 	})
 
@@ -452,12 +440,14 @@ func TestProviderStatusProviderSection(t *testing.T) {
 		}))
 		t.Cleanup(legacy.Close)
 		open := providerServer(t, 200, `{}`)
-		extra := "anthropic:\n  url: " + legacy.URL + "\n  key: sk\n  model: claude-x\n"
-		if got := providerStatus(writeProviderSectionConfig(t, "openai", open, "k", extra)); !strings.Contains(got, "ok (http 200)") {
+		// No legacy anthropic section exists anymore — the openai-typed
+		// provider is trivially the only serving source, so nothing else
+		// is probed.
+		if got := providerStatus(writeProviderSectionConfig(t, "openai", open, "k", "")); !strings.Contains(got, "ok (http 200)") {
 			t.Errorf("providerStatus = %q, want ok", got)
 		}
 		if hits != 0 {
-			t.Errorf("legacy anthropic endpoint hit %d times, want 0 (the openai-typed provider is the primary)", hits)
+			t.Errorf("legacy anthropic endpoint hit %d times, want 0 (no legacy section exists)", hits)
 		}
 	})
 

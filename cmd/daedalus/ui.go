@@ -1,13 +1,17 @@
 // The dashboard UI (htmx-ui pt2): the views the metrics daemon serves on
 // its LAN listener (metrics.port) — Workers (the `/` landing), Runs,
 // Run detail, New Task, the metrics view (the relay ledger's aggregates
-// plus the live session counts), and the Models tab — the price table
-// plus the usage surfaces (ui_metrics.go). Everything is
+// plus the live session counts), the Models tab — the price table
+// plus the usage surfaces (ui_metrics.go) — and the Keys tab (ui_keys.go),
+// the managed key pool's operational view with its seats section. Everything is
 // read-only except the New-Task submit — which goes through
 // internal/runstart, the exact path `daedalus run` submits through, so
-// the form can never drift from the CLI's gates (Q4 = C) — and the
+// the form can never drift from the CLI's gates (Q4 = C) — the
 // Models price save, which writes the model_prices table of the shared
-// metrics db (ui_metrics.go's priceStore). All views read
+// metrics db (ui_metrics.go's priceStore) — and the Keys tab's pool
+// writes (ui_keys.go): the key and seat upserts and the delete and
+// re-enable row actions, which write the managed pool's store tables
+// (managed_keys, seats, key_assignments). All views read
 // the same walks the CLI reads: Workers and Runs ride the Temporal
 // visibility list `list` uses (one shared status derivation,
 // runDisplayStatus), Run detail's usage table reads the same history
@@ -90,6 +94,17 @@ type uiServer struct {
 	ledger     *metricsrelay.Ledger
 	golens     *golens.Registry
 	priceStore *priceStore
+	// The managed key pool's in-process faces (D21): the pool object for
+	// the runtime state (in-flight counters, hold queues, probe journal,
+	// stopped FIFO), the store handle for the persistent half, and the
+	// relay registry for the workers' registered aliases (the D18
+	// collision warning's source). All nil in memory mode — the keys
+	// screen renders its not-wired face; a store without a pool (the
+	// degraded wiring) renders the entries from the store alone with "—"
+	// in every runtime cell.
+	pool     *metricsrelay.Pool
+	mstore   *metricsrelay.Store
+	registry *metricsrelay.Registry
 
 	mu     sync.Mutex
 	cl     client.Client
@@ -115,6 +130,11 @@ func newUIServer(cfg config.Config, ledger *metricsrelay.Ledger, gl *golens.Regi
 		// tok and usd are the usage tables' token and cost formatters.
 		"tok": fmtTokens,
 		"usd": fmtUSD,
+		// pathseg escapes one alias/name for a hx-post path segment:
+		// PathEscape, not urlquery — the query form maps a space to '+',
+		// which the mux's segment unescape leaves literal, while PathEscape
+		// round-trips through PathValue exactly.
+		"pathseg": url.PathEscape,
 	}).ParseFS(uiTemplateFS, "ui_templates.html"))
 	return &uiServer{cfg: cfg, tpl: tpl, ledger: ledger, golens: gl, priceStore: pstore,
 		inputs: map[string]workflows.PipelineInput{},
@@ -157,9 +177,10 @@ func (s *uiServer) dropClient() {
 // and is cached (the payload is history — it will not improve on re-read);
 // a failed walk is not cached, or one transient error would blank the
 // run's labels until the cap reset.
-func (s *uiServer) runInput(c client.Client, workflowID string) workflows.PipelineInput {
+func (s *uiServer) runInput(c client.Client, workflowID, runID string) workflows.PipelineInput {
+	key := workflowID + "\x00" + runID
 	s.mu.Lock()
-	in, ok := s.inputs[workflowID]
+	in, ok := s.inputs[key]
 	s.mu.Unlock()
 	if ok {
 		return in
@@ -167,7 +188,7 @@ func (s *uiServer) runInput(c client.Client, workflowID string) workflows.Pipeli
 	var decoded workflows.PipelineInput
 	walkErr := false
 	dc := converter.GetDefaultDataConverter()
-	iter := c.GetWorkflowHistory(context.Background(), workflowID, "",
+	iter := c.GetWorkflowHistory(context.Background(), workflowID, runID,
 		false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	for iter.HasNext() {
 		ev, err := iter.Next()
@@ -193,16 +214,17 @@ func (s *uiServer) runInput(c client.Client, workflowID string) workflows.Pipeli
 	if len(s.inputs) >= uiCacheCap {
 		s.inputs = map[string]workflows.PipelineInput{}
 	}
-	s.inputs[workflowID] = decoded
+	s.inputs[key] = decoded
 	s.mu.Unlock()
 	return decoded
 }
 
 // routes builds the mux behind the decided route map (Q14). Pages render
 // the full shell; the `frag_` endpoints render only the polled regions
-// htmx swaps. No CORS headers are set: the decided posture is an
-// unauthenticated LAN listener — reachable by direct network peers, not
-// by arbitrary web pages the operator's browser visits.
+// htmx swaps. No CORS headers are set: the listener is unauthenticated
+// and serves all interfaces by default (metrics.bind pins it to an
+// explicit host) — a web page in the operator's browser can reach it
+// cross-origin, the accepted posture for a local tool on a trusted LAN.
 func (s *uiServer) routes() http.Handler {
 	mux := http.NewServeMux()
 	// Runs are the default view — what an operator opens the dashboard
@@ -212,12 +234,42 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("GET /workers/rows", s.fragWorkers)
 	mux.HandleFunc("GET /runs", s.pageRuns)
 	mux.HandleFunc("GET /runs/rows", s.fragRuns)
-	mux.HandleFunc("GET /runs/{id}", s.pageRun)
-	mux.HandleFunc("GET /runs/{id}/body", s.fragRun)
-	mux.HandleFunc("GET /runs/{id}/cot", s.fragCot)
+	mux.HandleFunc("GET /runs/{id}/{run}", s.pageRun)
+	mux.HandleFunc("GET /runs/{id}/{run}/body", s.fragRun)
+	mux.HandleFunc("GET /runs/{id}/{run}/cot", s.fragCot)
 	mux.HandleFunc("GET /new", s.pageNew)
 	mux.HandleFunc("GET /new/agents", s.fragAgents)
 	mux.HandleFunc("POST /new", s.submitNew)
+	// The Keys tab (D21): the entry table and its polled body, the
+	// add/edit form, the D18 controls (test, delete, re-enable), and the
+	// seats section (D20). The forms post through htmx and re-render
+	// themselves on a field error; the buttons answer flash fragments.
+	mux.HandleFunc("GET /keys", s.pageKeys)
+	mux.HandleFunc("GET /keys/body", s.fragKeys)
+	// The entry form and the Decision API form (D11) share the save route,
+	// dispatched on the submission's kind field; the Decision API form's
+	// Probe button (D10) posts beside the key form's Check — one live
+	// classify call against the entered endpoint, nothing persisted.
+	mux.HandleFunc("POST /keys", s.saveKey)
+	mux.HandleFunc("POST /keys/decision/probe", s.decisionProbe)
+	// The create form's Check button (CK-E): the pasted field values
+	// verified before anything is saved — the ad-hoc check persists
+	// nothing, the verdict renders inline in the form's action row.
+	mux.HandleFunc("POST /keys/check", s.checkKeyForm)
+	mux.HandleFunc("POST /keys/{alias}/delete", s.deleteKey)
+	mux.HandleFunc("POST /keys/{alias}/test", s.testKey)
+	mux.HandleFunc("POST /keys/{alias}/reenable", s.reenableKey)
+	// The row's Check Now button (CK-G): the stored entry's quota check
+	// through the standing QuotaCheck — persistence intended — the
+	// refreshed triple flashed.
+	mux.HandleFunc("POST /keys/{alias}/check", s.checkKeyRow)
+	mux.HandleFunc("POST /seats", s.saveSeat)
+	mux.HandleFunc("POST /seats/{name}/delete", s.deleteSeat)
+	// The dash key's password face: unlock a locked store, or set the
+	// password (the cipher-legacy toggle riding along) on an unciphered
+	// one. The submit redirects back — a failure re-renders the password
+	// form with the error, a success a screen with no form to keep.
+	mux.HandleFunc("POST /keys/unlock", s.unlockKeys)
 	// The Models tab: the price form (GET), its upsert-only save
 	// (POST, a redirect back to the form), the polled body fragment
 	// the header countdown re-fetches — the read-only surfaces below the
@@ -387,6 +439,7 @@ type uiSnapshot struct {
 // older-date row above today's); templates never see it.
 type uiRunRow struct {
 	WorkflowID string
+	RunID      string
 	Status     string
 	Badge      string
 	Issue      string
@@ -395,7 +448,9 @@ type uiRunRow struct {
 	Started    string
 	LastAt     string
 	// LastCoT is the runs table's time-since-last-CoT cell: the relative
-	// age of the run's newest exited round, "-" when it has none.
+	// age of the row's own LastActivityAt attribute — the stamp the
+	// cot-progress signal advances mid-round as the API last outputted
+	// CoT — "-" before the attribute exists.
 	LastCoT string
 
 	startedAt time.Time
@@ -551,9 +606,10 @@ func (s *uiServer) snapshot() uiSnapshot {
 			}
 			for _, info := range resp.GetExecutions() {
 				vis := decodeRunVisibility(info.GetSearchAttributes(), dc)
-				in := s.runInput(c, info.GetExecution().GetWorkflowId())
+				in := s.runInput(c, info.GetExecution().GetWorkflowId(), info.GetExecution().GetRunId())
 				row := uiRunRow{
 					WorkflowID: info.GetExecution().GetWorkflowId(),
+					RunID:      info.GetExecution().GetRunId(),
 					Status:     runDisplayStatus(c, info, vis),
 					Issue:      in.IssueID,
 					Repo:       in.RepoPath,
@@ -581,7 +637,7 @@ func (s *uiServer) snapshot() uiSnapshot {
 					row.LastAt = relTime(at, snap.Generated)
 				}
 				row.Badge = badgeClass(row.Status)
-				row.LastCoT = lastCoTAge(row.WorkflowID, snap.Generated)
+				row.LastCoT = relTime(vis.LastAt, snap.Generated)
 				snap.Rows = append(snap.Rows, row)
 				byQueue[q] = append(byQueue[q], row)
 			}
@@ -637,22 +693,6 @@ func (s *uiServer) snapshot() uiSnapshot {
 	return snap
 }
 
-// lastCoTAge renders the runs feed's Last-CoT cell: the age of the run's
-// newest exited round — the task log's own round-exit stamp, the same
-// grammar `daedalus log` parses — and "-" for a run with no completed
-// round or no readable log (relTime renders the zero time as a dash).
-func lastCoTAge(workflowID string, now time.Time) string {
-	path, err := activities.TaskLogPath(workflowID)
-	if err != nil {
-		return "-"
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "-"
-	}
-	return relTime(lastRoundExit(string(data)), now)
-}
-
 // queueWork derives a queue's in-flight rounds from its running runs' task
 // logs — the same parser `daedalus log` uses. The work is attributed to
 // the queue, not the worker process: history stamps Usage.Worker only at
@@ -686,7 +726,7 @@ func (s *uiServer) queueWork(rows []uiRunRow) []uiWork {
 		if stage == "" {
 			stage = "unknown"
 		}
-		in := s.runInput(c, r.WorkflowID)
+		in := s.runInput(c, r.WorkflowID, r.RunID)
 		works = append(works, uiWork{
 			WorkflowID: r.WorkflowID,
 			Repo:       in.RepoPath,
@@ -782,11 +822,14 @@ func (s *uiServer) runsView(w http.ResponseWriter, req *http.Request, tpl string
 // uiUsage is one usage-table row — the per-round figures `daedalus worker
 // report` aggregates, here raw per the no-truncation stance (the sums are
 // GoLens's charts' job). NA renders the literal `n/a` for agents without
-// capture.
+// capture. Alias is the serving pool entry the round's provider calls rode
+// (D18 — the ledger fold's newest stamp for the round), "-" when the run
+// has no managed attribution.
 type uiUsage struct {
 	Round    int
 	Role     string
 	Agent    string
+	Alias    string
 	In       int64
 	Out      int64
 	Duration string
@@ -967,23 +1010,25 @@ func roundRole(role activities.SessionRole) string {
 	return "agent"
 }
 
-// detail walks one run's full history — the same material `daedalus
+// detail walks one execution's full history — the same material `daedalus
 // worker report` aggregates and `daedalus log` parses — into the page's
-// typed view. Any single decode failure skips its piece; the page never
-// fails whole over one malformed event.
-func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
-	d := uiRunDetail{WorkflowID: workflowID, Branch: "-"}
+// typed view. The page addresses one execution exactly: the route's run
+// id is authoritative for the describe, the input decode, and the history
+// walk, so two executions sharing a workflow id stay distinct pages. Any
+// single decode failure skips its piece; the page never fails whole over
+// one malformed event.
+func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
+	d := uiRunDetail{WorkflowID: workflowID, RunID: runID, Branch: "-"}
 	c, err := s.temporal()
 	if err != nil {
 		return d, err
 	}
-	resp, err := c.DescribeWorkflowExecution(context.Background(), workflowID, "")
+	resp, err := c.DescribeWorkflowExecution(context.Background(), workflowID, runID)
 	if err != nil {
 		s.dropClient()
 		return d, fmt.Errorf("describe %s: %w", workflowID, err)
 	}
 	info := resp.GetWorkflowExecutionInfo()
-	d.RunID = info.GetExecution().GetRunId()
 	d.Queue = info.GetTaskQueue()
 	dc := converter.GetDefaultDataConverter()
 	vis := decodeRunVisibility(info.GetSearchAttributes(), dc)
@@ -1004,7 +1049,7 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 	} else {
 		d.LastAt = clockOrDate(vis.LastAt)
 	}
-	in := s.runInput(c, workflowID)
+	in := s.runInput(c, workflowID, runID)
 	d.Issue, d.Repo, d.Flow = in.IssueID, in.RepoPath, in.Flow
 	d.Branch = s.runBranch(c, info, in)
 	d.TemporalURL = temporalUILink(s.cfg.Temporal.Host, workflowID)
@@ -1023,20 +1068,25 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 	at := map[int64]time.Time{}
 	roundN := 0
 	prices := s.currentPrices()
+	ledger := s.ledgerEntries()
 	var roundCosts map[string]float64
 	if len(prices) > 0 {
-		roundCosts = roundLedgerCosts(s.ledgerEntries(), prices, ledgerTaskID(workflowID))
+		roundCosts = roundLedgerCosts(ledger, prices, ledgerTaskID(workflowID))
 	}
+	// The serving-entry column's fold: one ledger read prices the rounds
+	// and names the key each rode (D18).
+	roundAliases := roundLedgerAliases(ledger, ledgerTaskID(workflowID))
 
-	addRound := func(role, agent, outcome, badge string, span time.Duration, u uiUsage) {
+	addRound := func(role, agent, actID, outcome, badge string, span time.Duration, u uiUsage) {
 		roundN++
 		u.Round = roundN
 		u.Role, u.Agent = role, agent
+		u.Alias = roundAliases[actID]
 		d.Nodes = append(d.Nodes, uiNode{Kind: "round", Role: role, Agent: agent, Outcome: outcome, Badge: badge, Duration: dur(span)})
 		d.Usage = append(d.Usage, u)
 	}
 
-	iter := c.GetWorkflowHistory(context.Background(), workflowID, "",
+	iter := c.GetWorkflowHistory(context.Background(), workflowID, d.RunID,
 		false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	for iter.HasNext() {
 		ev, err := iter.Next()
@@ -1070,7 +1120,7 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 						u.Cost = roundCostCell(roundCosts, sc.actID)
 					}
 				}
-				addRound(roundRole(sc.role), sc.agent, "ok", "b-run", span, u)
+				addRound(roundRole(sc.role), sc.agent, sc.actID, "ok", "b-run", span, u)
 			case "RunJailedReviewerActivity":
 				u := uiUsage{NA: true}
 				outcome, badge := "ok", "b-run"
@@ -1085,7 +1135,7 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 						d.ReviewBody = r.Comments
 					}
 				}
-				addRound("review", sc.agent, outcome, badge, span, u)
+				addRound("review", sc.agent, sc.actID, outcome, badge, span, u)
 			case "RunTestSuiteActivity", "RunNativeTestsActivity":
 				tn := uiNode{Kind: "test", Role: "suite", Outcome: "failed", Badge: "b-fail", Duration: dur(span)}
 				if len(ps) > 0 {
@@ -1114,9 +1164,9 @@ func (s *uiServer) detail(workflowID string) (uiRunDetail, error) {
 			span := ev.GetEventTime().AsTime().Sub(at[a.GetScheduledEventId()])
 			switch sc.name {
 			case "RunJailedAgentActivity", "RunJailedClaudeActivity":
-				addRound(roundRole(sc.role), sc.agent, "failed", "b-fail", span, uiUsage{NA: true})
+				addRound(roundRole(sc.role), sc.agent, sc.actID, "failed", "b-fail", span, uiUsage{NA: true})
 			case "RunJailedReviewerActivity":
-				addRound("review", sc.agent, "failed", "b-fail", span, uiUsage{NA: true})
+				addRound("review", sc.agent, sc.actID, "failed", "b-fail", span, uiUsage{NA: true})
 			case "RunTestSuiteActivity", "RunNativeTestsActivity":
 				d.Nodes = append(d.Nodes, uiNode{Kind: "test", Role: "suite", Outcome: "failed", Badge: "b-fail", Duration: dur(span)})
 			}
@@ -1229,117 +1279,85 @@ func (s *uiServer) fragRun(w http.ResponseWriter, req *http.Request) {
 	s.runBody(w, req, "frag_run")
 }
 
-// uiCot is the run detail's last-round CoT box payload. Poll arms the
-// box's own refresh — the only state the box carries: a live section's
-// `last write` stamp advances only if the box re-fetches, and an idle
-// serve whose walk still lags the task log re-renders once the history
-// catches up. Both ride the same wrapper div, retired by the first
-// response that needs no more polling.
+// uiCot is the run detail's last-CoT box payload — the addressed
+// execution's last CoT, content or empty, framed with the task-log
+// section grammar (D8): Head is the material's own cotHeader line (the
+// run's round ordinal, the role and agent off the round state and its
+// ownership claim, the run prefix, the claim's start stamp) and Tail the
+// matching last-update line; both empty when the log holds no round of
+// this run — a frame would stamp nothing, and the box stays bare. Poll
+// arms the box's own refresh on the wrapper: the face is cheap now (two
+// HTTP GETs plus at most one file read — no history walk in the common
+// path), so an open box re-fetches every 5s and the arm is self-replacing;
+// the client holds the fetches while the box is closed (the foot script's
+// beforeRequest veto).
 type uiCot struct {
 	Err  string
 	Head string
+	Tail string
 	Body string
 	ID   string
+	Run  string
 	Poll bool
 }
 
-// fragCot serves the detail page's collapsed CoT box with the same view
-// the CLI's `log -cot` prints at default settings: every finished section
-// of every execution of the id, oldest first, the live face following — a
-// contentful live section (an agent whose transcript the view reads) or
-// the one-line in-flight status when the round's CoT is not followable
-// yet — and no footer. A contentless live status never empties the box:
-// the finished sections ride above it, and a first-round-in-flight render
-// carries the status line alone as the body. The walk pays for the live
-// face too now (parity means the box never tails), which is why the box
-// keeps its own poll out of the polled body — rendering there would
-// double every poll's work for a box that is closed almost all the time.
-// The poll is armed by the responses that need it (a live face, so the
-// `last write` stamp advances while the round streams and the box picks
-// the round's finished section up when it ends, and an idle face whose
-// walk still lags the task log's round count, so a section finished
-// between the live probe and the walk re-renders without a reopen), and
-// the client fetches only while the box is open.
+// fragCot serves the detail page's CoT box with the addressed execution's
+// last-CoT face — the shared state machine liveCotSectionWith renders,
+// content or empty. The in-process relay root (the loopback listener this
+// process owns) feeds the capture legs; a Temporal dial that fails leaves
+// the client nil and the history fallback leg skips — the capture and
+// transcript legs still serve the face. The frame material is the same
+// round state the CLI claim legs read: roundStateFor names the log's
+// newest round of this run, RoundAttributionFor pins its agent, role, and
+// start (the log's newest round-start stamp standing in for a claim that
+// is lost or predates the field).
 func (s *uiServer) fragCot(w http.ResponseWriter, req *http.Request) {
 	id := req.PathValue("id")
-	// listWorkflowRuns exits on an id its visibility query cannot carry;
-	// the daemon must answer, not die, so the guard lands here first.
+	run := req.PathValue("run")
 	if strings.ContainsAny(id, "'\\") {
 		s.render(w, http.StatusOK, "frag_cot", uiCot{Err: "workflow id carries characters the CoT walk cannot query"})
 		return
 	}
-	c, err := s.temporal()
-	if err != nil {
-		s.render(w, http.StatusOK, "frag_cot", uiCot{Err: err.Error()})
-		return
+	var c client.Client
+	if cc, err := s.temporal(); err == nil {
+		c = cc
 	}
-	// The walk covers every execution of the id, a restarted session's
-	// earlier runs included — the same walk the CLI's dump makes.
-	var out uiCot
-	runs := listWorkflowRuns(c, id)
-	// A visibility miss walks the latest execution alone while the task
-	// log counts rounds across all of them — that mismatch never closes,
-	// so the lag arm below stays off in this degraded mode.
-	full := len(runs) > 0
-	if !full {
-		runs = []string{""}
-	}
-	// In-process, the daemon knows its own relay port — the same source
-	// precedence the CLI's -cot resolves from the status file, dialed over
-	// the loopback listener this process owns.
 	src := fmt.Sprintf("http://127.0.0.1:%d", s.cfg.Metrics.RelayPort)
-	sections, err := cotSectionsWith(c, id, runs, src)
-	if err != nil {
-		s.render(w, http.StatusOK, "frag_cot", uiCot{Err: err.Error()})
-		return
+	out := uiCot{
+		ID:   id,
+		Run:  run,
+		Body: liveCotSectionWith(c, id, run, src),
+		Poll: true,
 	}
-	// The section stream, CLI order: finished sections then the live face.
-	// Each section's own header line rides inside it; the stream's first
-	// line fills the box's head slot and the rest its body, so a
-	// single-line stream (the one-line in-flight status alone) renders as
-	// the body and never trips the empty-body placeholder.
-	live := liveCotSectionWith(id, c)
-	var b strings.Builder
-	for _, sec := range sections {
-		b.WriteString(sec)
-		b.WriteString("\n")
-	}
-	if live != "" {
-		b.WriteString(live)
-	}
-	if head, body, ok := strings.Cut(strings.TrimRight(b.String(), "\n"), "\n"); ok {
-		out.Head, out.Body = head, body
-	} else {
-		out.Body = strings.TrimRight(b.String(), "\n")
-	}
-	out.Poll = live != ""
-	// A round that finished (or started) between the live probe and this
-	// walk — its task-log line landed, its history event may not have —
-	// leaves the walk exactly one round behind: the log has started one
-	// more round than the walk finished. Arm the poll for exactly that
-	// transient shape, so the next fetch re-renders the finished section
-	// (or the live one) instead of pinning the stale face until a reopen —
-	// the empty face included, where the arm rides the placeholder. A
-	// wider mismatch is a permanent one (an undecodable round result,
-	// the visibility fallback above); arming on it would re-walk full
-	// history every tick forever, so that face stays fetch-once.
-	// ponytail: a single permanently-undecodable round reads as the
-	// transient shape too and would keep an open box re-walking; the
-	// writer always emits decode-able payloads, so that corner is the
-	// accepted ceiling (closing the box stops the fetches).
-	if !out.Poll && full {
-		if path, perr := activities.TaskLogPath(id); perr == nil {
-			if data, rerr := os.ReadFile(path); rerr == nil && roundStarts(string(data)) == len(sections)+1 {
-				out.Poll = true
+	if path, err := activities.TaskLogPath(id); err == nil {
+		if data, rerr := os.ReadFile(path); rerr == nil {
+			log := string(data)
+			if name, stage, worktree, _, found := roundStateFor(log, run); found {
+				agent, role, at := name, stage, lastRoundStart(log)
+				if claim, claimed := activities.RoundAttributionFor(worktree, run, name, stage); claimed {
+					if claim.Agent != "" {
+						agent = claim.Agent
+					}
+					if claim.Role != "" {
+						role = claim.Role
+					}
+					if !claim.Started.IsZero() {
+						at = claim.Started
+					}
+				}
+				if role == "" {
+					role = "none" // the attribution key's empty-role naming
+				}
+				out.Head = cotHeader(roundOrdinal(log, run), role, agent, run, at)
+				out.Tail = fmt.Sprintf("=== last update @ %s ===", time.Now().Format("2006-01-02 15:04:05 MST"))
 			}
 		}
 	}
-	out.ID = id
 	s.render(w, http.StatusOK, "frag_cot", out)
 }
 
 func (s *uiServer) runBody(w http.ResponseWriter, req *http.Request, tpl string) {
-	d, err := s.detail(req.PathValue("id"))
+	d, err := s.detail(req.PathValue("id"), req.PathValue("run"))
 	if err != nil {
 		// The polled error face joins the fragment cache under the poll's
 		// URI — identical errors dedupe harmlessly (the DOM already holds
@@ -1389,13 +1407,15 @@ type uiQueueSessions struct {
 }
 
 // uiMetricsView is the metrics tab's data: the headline counters, the
-// per-queue live session counts, and the walk-error face — one build
-// shared by the page shell and its polled body, so the two can never
-// disagree.
+// per-queue live session counts, the walk-error face, and — when a pool is
+// wired — the managed-keys fold with its parallel Seats section (D10/D20).
+// One build shared by the page shell and its polled body, so the two can
+// never disagree.
 type uiMetricsView struct {
 	Relay    relayTotals
 	Sessions []uiQueueSessions
 	WalkErr  string
+	Managed  *uiManagedFold
 }
 
 // metricsView walks the host once and folds that walk into the view.
@@ -1423,6 +1443,7 @@ func (s *uiServer) metricsView() uiMetricsView {
 		Relay:    foldRelayTotals(s.ledgerEntries(), now),
 		Sessions: sessions,
 		WalkErr:  snap.WalkErr,
+		Managed:  s.managedFold(),
 	}
 }
 
@@ -1553,6 +1574,7 @@ func (s *uiServer) fragAgents(w http.ResponseWriter, req *http.Request) {
 type uiSubmitResult struct {
 	OK       bool
 	Workflow string
+	RunID    string
 	Queue    string
 	Warning  string
 	Error    string
@@ -1676,6 +1698,7 @@ func (s *uiServer) submitNew(w http.ResponseWriter, req *http.Request) {
 	res := uiSubmitResult{
 		OK:       true,
 		Workflow: run.WorkflowID,
+		RunID:    run.RunID,
 		Queue:    cfg.Temporal.TaskQueue,
 		Warning:  strings.TrimSpace(warn.String()),
 	}

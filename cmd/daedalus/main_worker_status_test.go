@@ -430,7 +430,7 @@ func TestProbeProviderLive(t *testing.T) {
 
 	t.Run("a legacy-only primary probes its wire's token-free check", func(t *testing.T) {
 		srv, hits := stand(http.StatusOK)
-		conf := writeCfg("agent: claude\nanthropic:\n  url: " + srv.URL + "\n  key: k\n  model: m\n")
+		conf := writeCfg("agent: claude\nprovider:\n  type: anthropic\n  url: " + srv.URL + "\n  key: k\n  model: m\n")
 		p := probeProvider(conf)
 		if !p.Main.OK || p.Main.Detail != "ok (http 200)" {
 			t.Errorf("Main = %+v, want ok (http 200)", p.Main)
@@ -455,7 +455,7 @@ func TestProbeProviderLive(t *testing.T) {
 	t.Run("a down primary arms the configured openai fallback", func(t *testing.T) {
 		downSrv, downHits := stand(http.StatusInternalServerError)
 		okSrv, okHits := stand(http.StatusOK)
-		conf := writeCfg("agent: claude\nanthropic:\n  url: " + downSrv.URL + "\n  key: k\n  model: m\n" +
+		conf := writeCfg("agent: claude\nprovider:\n  type: anthropic\n  url: " + downSrv.URL + "\n  key: k\n  model: m\n" +
 			"fallback:\n  enabled: true\n  type: openai\n  url: " + okSrv.URL + "\n  key: fk\n  model: fbm\n")
 		p := probeProvider(conf)
 		if p.Main.OK {
@@ -499,7 +499,7 @@ func TestProbeProviderLive(t *testing.T) {
 
 	t.Run("primary and fallback both down render active none", func(t *testing.T) {
 		downSrv, _ := stand(http.StatusInternalServerError)
-		conf := writeCfg("agent: claude\nanthropic:\n  url: " + downSrv.URL + "\n  key: k\n  model: m\n" +
+		conf := writeCfg("agent: claude\nprovider:\n  type: anthropic\n  url: " + downSrv.URL + "\n  key: k\n  model: m\n" +
 			"fallback:\n  enabled: true\n  type: anthropic\n  url: " + downSrv.URL + "\n  key: fk\n  model: fbm\n")
 		if got := providerStatus(conf); !strings.Contains(got, "[active: none]") {
 			t.Errorf("providerStatus = %q, want [active: none]", got)

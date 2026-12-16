@@ -4,11 +4,13 @@ go 1.26.5
 
 require (
 	github.com/GoLens-Project/golens-metrics v1.1.9
+	github.com/coder/websocket v1.8.15
 	github.com/pkoukk/tiktoken-go v0.1.8
 	github.com/stretchr/testify v1.10.0
 	go.temporal.io/api v1.63.4
 	go.temporal.io/sdk v1.48.0
-	golang.org/x/sys v0.45.0
+	golang.org/x/sys v0.47.0
+	golang.org/x/term v0.45.0
 	google.golang.org/grpc v1.82.1
 	google.golang.org/protobuf v1.36.11
 	gopkg.in/yaml.v3 v3.0.1

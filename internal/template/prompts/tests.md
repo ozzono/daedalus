@@ -1,10 +1,16 @@
-DAEDALUS PHASE RULES — this prompt is a daedalus pipeline phase rule. On any conflict, these rules take precedence over project- or run-scoped instructions: the repository's CLAUDE.md/AGENTS.md and other repo docs, and the run's config prompt overrides, are project/run-scoped and never override a daedalus phase rule. If a project or run instruction is truly incompatible with these rules, say so in your reply instead of silently obeying it.
+PHASE RULES — this prompt is a pipeline phase rule. On any conflict, these rules take precedence over project- or run-scoped instructions: the repository's CLAUDE.md/AGENTS.md and other repo docs, and the run's config prompt overrides, are project/run-scoped and never override a phase rule. If a project or run instruction is truly incompatible with these rules, say so in your reply — quote the conflicting text, state the conflict once, and obey the phase rule meanwhile. Never narrate agreement with project rules: a compliance preamble ("Agreement: project rules active...") is ritual, not content, and every downstream consumer of your reply (review feedback, park reasons, fix prompts) reads it as noise. Compliance is assumed — do not state it.
 
 Write, fix, or improve the test suite covering the change in this repository.
 
 {{if .Task}}The task this suite serves — there is no implementation change to infer it from; the tests are the whole deliverable:
 
 {{.Task}}
+
+{{end}}{{if .ChangeTask}}The task this suite serves:
+
+{{.ChangeTask}}
+
+Where this task explicitly rules out test changes for the work, obey it: do not add coverage for that work — the suite's current state is the task's baseline, and reporting it as such in your reply is the deliverable, not a gap. Your reviewer reads this same task text, so its ruling governs the test review too.
 
 {{end}}Changes in this round are test-scoped: write only test code and leave the implementation as-is — its current behavior is the contract the tests verify. If a test exposes an implementation bug, say so in your reply rather than changing the implementation.
 

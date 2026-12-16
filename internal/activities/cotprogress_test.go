@@ -198,7 +198,12 @@ type cotRoundIdentity struct {
 // baseline sends exactly one signal — never a per-tick stream — whose
 // payload is the RFC3339 mtime and whose target is the running activity's
 // own workflow, a failed send costs nothing (the loop carries on and
-// stamps the next advance), and closing done ends the loop for good.
+// stamps the next advance), and closing done ends the loop for good. The
+// loop reads the round's OWN transcript now — the ownership claim seeded
+// here before the loop starts is what makes the single claude transcript
+// the round's bounded window at all; without it the loop would advance on
+// nothing, which is the unattributed contract TestRoundTranscriptMtime
+// pins separately.
 func TestCotProgressLoopSignalsTranscriptAdvances(t *testing.T) {
 	fakeHome(t)
 	fakeCodexHome(t) // keep the codex leg off the host's real sessions tree
@@ -224,6 +229,14 @@ func TestCotProgressLoopSignalsTranscriptAdvances(t *testing.T) {
 
 	probe := func(ctx context.Context, wt string) (cotRoundIdentity, error) {
 		id, runID := taskLogIdentity(ctx)
+		// The round claims ownership before its loop starts (the staging's
+		// own order), and the claim's start is rewound under every fixture
+		// mtime so the window covers the choreography's fixed past stamps —
+		// the live write's clock cannot be choreographed, the claim's can.
+		claimRound(ctx, wt, "claude", RoleDev, "")
+		st, path := readSessionState(wt)
+		st.Runs[runID].Rounds[0].Started = base.Add(-2 * time.Hour)
+		writeSessionState(path, st)
 		done := make(chan struct{})
 		var once sync.Once
 		stop := func() { once.Do(func() { close(done) }) }
@@ -345,17 +358,20 @@ func TestCotProgressLoopSignalsTranscriptAdvances(t *testing.T) {
 // gate: a jailed transcript-writing round (pi stands in for
 // claude/pi/codex) watches its worktree and signals its first mid-round
 // transcript write — even when no transcript existed at round start, the
-// loop's baseline being the zero time — while a round on an agent that
-// keeps no stat-able host transcript (opencode) sends nothing even as the
-// same file appears mid-round. Each signal names the wire signal and
-// addresses the round's own workflow with an RFC3339 mtime — the shape the
-// run workflow's receive loop decodes.
+// loop's baseline being the zero time — while a write OUTSIDE the round's
+// own source never signals: not for a pi round (the window never crosses
+// agents — the claude-side file the old newest-wins scan would have taken)
+// and not for an agent that keeps no stat-able host transcript (opencode).
+// Each signal names the wire signal and addresses the round's own workflow
+// with an RFC3339 mtime — the shape the run workflow's receive loop
+// decodes.
 func TestJailedRoundCotProgressFollowsTranscriptAgents(t *testing.T) {
 	cases := []struct {
 		name        string
 		agent       string
 		stub        string
 		roundEnv    func() []string
+		writeAgent  string // whose transcript dir the mid-round write lands in
 		wantSignals int
 	}{
 		{
@@ -365,7 +381,18 @@ func TestJailedRoundCotProgressFollowsTranscriptAgents(t *testing.T) {
 sleep 0.3
 exit 0`,
 			roundEnv:    jailedPiRoundEnv,
+			writeAgent:  "pi",
 			wantSignals: 1,
+		},
+		{
+			name:  "a pi round ignores a claude-side write",
+			agent: "pi",
+			stub: `printf '%s\n' '{"type":"session","id":"sess-cot"}' '{"type":"message_end","message":{"content":[{"type":"text","text":"cot ok"}]}}'
+sleep 0.3
+exit 0`,
+			roundEnv:    jailedPiRoundEnv,
+			writeAgent:  "claude",
+			wantSignals: 0,
 		},
 		{
 			name:  "an opencode round sends nothing",
@@ -374,34 +401,56 @@ exit 0`,
 echo opencode done
 exit 0`,
 			roundEnv:    func() []string { return os.Environ() },
+			writeAgent:  "claude",
 			wantSignals: 0,
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			newStubLog(t)
-			fakeHome(t)
+			piTestHome(t)
+			stubPiNode(t)
 			fakeCodexHome(t)
 			wt := t.TempDir()
 			rec := installCotProgressRecorder(t, 10*time.Millisecond)
 			stubBin(t, "ai-jail", c.stub)
+			// The opencode attribution snapshot fails its list: opencode is
+			// exempt, so the round launches without a host `opencode` binary
+			// answering the snapshot — its answer could never move the signal
+			// count, but a slow one would stall the round's staging.
+			stubBin(t, "opencode", "exit 1")
 
 			// The worktree holds no transcript at round start: the loop's
-			// baseline is the zero time, so the file the round's agent
-			// creates mid-round is its first advance. The write lands 100ms
-			// in, well inside the stub round's 300ms lifetime; the channel
-			// keeps the goroutine's error off t until the test is back on
-			// the main goroutine.
+			// baseline is the zero time, so the file written mid-round is
+			// the round's first advance — when it lands in the round's own
+			// transcript source. The write lands 100ms in, well inside the
+			// stub round's 300ms lifetime; the channel keeps the goroutine's
+			// error off t until the test is back on the main goroutine.
 			wrote := make(chan error, 1)
 			go func() {
 				time.Sleep(100 * time.Millisecond)
 				var err error
-				if dir, e := claudeProjectDir(wt); e != nil {
-					err = e
-				} else if e := os.MkdirAll(dir, 0o755); e != nil {
-					err = e
-				} else {
-					err = os.WriteFile(filepath.Join(dir, "live.jsonl"), []byte("{}\n"), 0o644)
+				switch c.writeAgent {
+				case "pi":
+					// pi's own session dir, the file named in pi's
+					// <timestamp>_<session-id>.jsonl layout — the source the
+					// round's bounded window reads.
+					var dir string
+					if dir, err = piSessionsDir(wt); err == nil {
+						err = os.MkdirAll(dir, 0o755)
+					}
+					if err == nil {
+						err = os.WriteFile(filepath.Join(dir, "20260920_101010_sess-cot.jsonl"),
+							[]byte("{}\n"), 0o644)
+					}
+				default: // "claude": the unrelated agent's transcript source
+					if dir, e := claudeProjectDir(wt); e != nil {
+						err = e
+					} else if e := os.MkdirAll(dir, 0o755); e != nil {
+						err = e
+					} else {
+						err = os.WriteFile(filepath.Join(dir, "live.jsonl"), []byte("{}\n"), 0o644)
+					}
 				}
 				wrote <- err
 			}()

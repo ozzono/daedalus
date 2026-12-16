@@ -36,12 +36,14 @@ func TestPathSlug(t *testing.T) {
 func TestSessionStateRoleAccessors(t *testing.T) {
 	ids := map[SessionRole]string{
 		RoleDev:         "d",
+		RolePlanner:     "p",
 		RoleTest:        "t",
 		RoleDevReview:   "dr",
 		RoleTestReview:  "tr",
 		RoleFinalReview: "fr",
+		RoleTriage:      "tg",
 	}
-	var st sessionState
+	var st runRecord
 	for role, id := range ids {
 		st.set(role, id)
 	}
@@ -66,7 +68,7 @@ func TestRecordedSessionRoundTrip(t *testing.T) {
 	if id != "sess-t" || stale {
 		t.Fatalf("recordedSession = %q (stale=%v), want sess-t live", id, stale)
 	}
-	for _, role := range []SessionRole{RoleDev, RoleDevReview, RoleTestReview, RoleFinalReview} {
+	for _, role := range []SessionRole{RoleDev, RolePlanner, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage} {
 		if id, _ := recordedSession(ctx, wt, role); id != "" {
 			t.Errorf("role %s resumed %q; one role's session must not serve another", role, id)
 		}
@@ -92,7 +94,7 @@ func TestRecordedSessionOtherRunNeverResumes(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(sessionState{Worktree: wt, RunID: "run-1", Dev: "sess-1"})
+	data, err := json.Marshal(sessionState{Worktree: wt, Runs: map[string]runRecord{"run-1": {Dev: "sess-1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +106,70 @@ func TestRecordedSessionOtherRunNeverResumes(t *testing.T) {
 	if id, stale := recordedSession(ctx, wt, RoleDev); id != "" || stale {
 		t.Errorf("recordedSession = %q (stale=%v), want no resume across runs", id, stale)
 	}
+}
+
+// TestRecordedSessionLegacyRecordResumesAcrossUpgrade pins the upgrade
+// path: a record written by the old single-RunID binary — run_id and the
+// role slots at the top level, no runs map — still serves its session to
+// a retry of the same run. (Before the resume lookup rode readSessionState,
+// a raw unmarshal of this shape found no per-run slots and the retry
+// restarted the conversation from zero.)
+func TestRecordedSessionLegacyRecordResumesAcrossUpgrade(t *testing.T) {
+	fakeHome(t)
+	wt := t.TempDir()
+
+	inActivityEnv(t, func(ctx context.Context) error {
+		_, runID := taskLogIdentity(ctx)
+		path, err := sessionStatePath(wt)
+		if err != nil {
+			return err
+		}
+		plantLegacyRecord(t, path, wt, runID, RoleDev, "sess-legacy")
+		plantTranscript(t, wt, "sess-legacy")
+
+		id, stale := recordedSession(ctx, wt, RoleDev)
+		if id != "sess-legacy" || stale {
+			return fmt.Errorf("recordedSession = %q (stale=%v), want sess-legacy live — the old binary's record must still resume", id, stale)
+		}
+		return nil
+	})
+}
+
+// TestRecordedSessionLegacyRecordNeverCrossesTreeOrRun pins the scoping on
+// the folded shape: a legacy record whose stored worktree differs (the
+// slug-collision case) and one left by another run both decode to no
+// slots — neither resumes, and neither reports stale (there was never a
+// session on record for this caller to lose).
+func TestRecordedSessionLegacyRecordNeverCrossesTreeOrRun(t *testing.T) {
+	fakeHome(t)
+	wt := t.TempDir()
+
+	inActivityEnv(t, func(ctx context.Context) error {
+		_, runID := taskLogIdentity(ctx)
+		path, err := sessionStatePath(wt)
+		if err != nil {
+			return err
+		}
+
+		// A foreign tree's record under this tree's path (the slug
+		// collision the read arbitrates by the stored worktree), its run
+		// id matching the caller's: only the stored worktree may refuse it.
+		plantLegacyRecord(t, path, "/somewhere/else", runID, RoleDev, "sess-foreign")
+		plantTranscript(t, wt, "sess-foreign")
+		if id, stale := recordedSession(ctx, wt, RoleDev); id != "" || stale {
+			return fmt.Errorf("foreign-worktree record resumed %q (stale=%v), want no resume across trees", id, stale)
+		}
+
+		// Another run's record in this tree (every old binary's record
+		// carries its own run id): the direct call's empty run id — the
+		// shape unit tests run under — matches nothing of it.
+		plantLegacyRecord(t, path, wt, "run-old", RoleDev, "sess-other")
+		plantTranscript(t, wt, "sess-other")
+		if id, stale := recordedSession(context.Background(), wt, RoleDev); id != "" || stale {
+			return fmt.Errorf("other-run record resumed %q (stale=%v), want no resume across runs", id, stale)
+		}
+		return nil
+	})
 }
 
 // TestRecordedSessionStaleWhenTranscriptGone pins the stale signal: a
@@ -165,7 +231,7 @@ func TestRecordSessionCollisionResets(t *testing.T) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		t.Fatalf("parse record: %v", err)
 	}
-	if st.Worktree != wt || st.Dev != "sess-mine" || st.Test != "" {
+	if st.Worktree != wt || st.Runs[""].Dev != "sess-mine" || st.Runs[""].Test != "" {
 		t.Errorf("record after collision = %+v, want a fresh record for %s holding only sess-mine", st, wt)
 	}
 }
@@ -295,8 +361,12 @@ func TestWatchTranscriptsStopsWhenClosed(t *testing.T) {
 // start shrinks it), a stuck round (the ruled no-retry face: a fresh
 // session would re-enter the very silence the round was killed for), a
 // no-delivery round (same ruled face: a fresh session would regenerate the
-// same prose into the same deliver-contract kill), a cancelled or expired
-// context — keeps the round as it is.
+// same prose into the same deliver-contract kill), a detached round (same
+// ruled face: the daemon already drives the conversation — a fresh start
+// would put a second driver on it), a local-integration
+// failure (same ruled face: the dead MCP transport, hook, or missing
+// ai-memory command is there regardless of which conversation serves the
+// round), a cancelled or expired context — keeps the round as it is.
 func TestBrokenResume(t *testing.T) {
 	cases := []struct {
 		name string
@@ -312,6 +382,8 @@ func TestBrokenResume(t *testing.T) {
 		{"window preflight refusal", fmt.Errorf("run jailed: %w: pi round refused before launch", ErrPromptOverWindow), false},
 		{"stuck round", fmt.Errorf("wrap: %w", ErrAgentStuck), false},
 		{"no-delivery round", fmt.Errorf("wrap: %w", ErrAgentNoDelivery), false},
+		{"detached round", fmt.Errorf("wrap: %w", ErrAgentDetached), false},
+		{"local-integration failure", fmt.Errorf("wrap: %w", ErrAgentIntegration), false},
 		{"cancelled", fmt.Errorf("wrap: %w", context.Canceled), false},
 		{"deadline exceeded", context.DeadlineExceeded, false},
 	}
@@ -336,6 +408,32 @@ func plantTranscript(t *testing.T, worktree, id string) {
 	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"),
 		[]byte("{\"type\":\"system\",\"subtype\":\"init\"}\n"), 0o644); err != nil {
 		t.Fatalf("write transcript: %v", err)
+	}
+}
+
+// plantLegacyRecord writes the session record in the old single-RunID
+// binary's shape — the worktree, the run id, and the role slots all at the
+// top level, no runs map — the on-disk shape a retry across the upgrade
+// must still resume from. The stored worktree and the path it is written
+// to are separate on purpose: the path slug can collide two trees into one
+// file, and the stored worktree is what the read arbitrates by.
+func plantLegacyRecord(t *testing.T, path, storedWorktree, runID string, role SessionRole, id string) {
+	t.Helper()
+	var slots runRecord
+	slots.set(role, id)
+	data, err := json.Marshal(struct {
+		Worktree string `json:"worktree"`
+		RunID    string `json:"run_id"`
+		runRecord
+	}{storedWorktree, runID, slots})
+	if err != nil {
+		t.Fatalf("marshal legacy record: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir record dir: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("write legacy record: %v", err)
 	}
 }
 
@@ -852,6 +950,56 @@ func TestCleanupWorktreeActivityRemovesSessionRecord(t *testing.T) {
 	}
 }
 
+// TestCleanupWorktreeActivityStopsHandsServeDaemon pins the cleanup's
+// first step: a recorded hands serve daemon dies before the worktree does
+// — the SIGTERM→SIGKILL face, its record and socket going with it — so
+// the daemon's mounts and socket go with a stopped daemon rather than a
+// live one. The socket file's removal is the ordering witness: only the
+// deliberate stop removes it; a straggler sweep never touches records or
+// sockets.
+func TestCleanupWorktreeActivityStopsHandsServeDaemon(t *testing.T) {
+	home := fakeHome(t)
+	newStubLog(t)
+	stubBin(t, "git", "exit 0")
+	wt := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
+	dummy := startDummyProcess(t, "hands", "serve", wt)
+	pidFile := handsServePidPath(wt)
+	if err := os.MkdirAll(filepath.Dir(pidFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf(`{"pid":%d,"key":"k"}`, dummy.pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	socket := handsServeSocketPath(wt)
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(socket, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CleanupWorktreeActivity(context.Background(), WorktreeInput{
+		RepoPath:   "/repo",
+		TaskQueue:  "daedalus",
+		IssueID:    "42",
+		BranchName: "feat/issue-42-7",
+	}); err != nil {
+		t.Fatalf("CleanupWorktreeActivity: %v", err)
+	}
+
+	select {
+	case <-dummy.done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("hands serve daemon pid %d survived the cleanup", dummy.pid)
+	}
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Errorf("pid record survived the cleanup (stat err = %v)", err)
+	}
+	if _, err := os.Stat(socket); !os.IsNotExist(err) {
+		t.Errorf("socket file survived the cleanup (stat err = %v)", err)
+	}
+}
+
 // plantPiSession fakes pi's own record of a session: the session file under
 // the worktree's per-directory session dir, which the activities watch. The
 // file name follows pi's <timestamp>_<session-id>.jsonl layout.
@@ -1024,7 +1172,8 @@ func TestRecordNewPiTranscript(t *testing.T) {
 // --session flag, not claude's --resume.
 func TestRunJailedAgentActivityPiRecordsKilledRoundSessionAndResumes(t *testing.T) {
 	scrubBugFilingEnv(t)
-	fakeHome(t)
+	home := piTestHome(t)
+	nodeRoot := stubPiNode(t)
 	wt := t.TempDir()
 	sessionsDir, err := piSessionsDir(wt)
 	if err != nil {
@@ -1084,6 +1233,13 @@ exit 0`)
 			".claude/settings.local.json",
 			"--mask",
 			homeClaudeMask(t),
+			// pi's state tree mounts explicitly (piJailMounts) — the same
+			// mount the session tracking below reads through, with the
+			// managed node runtime root riding second.
+			"--rw-map",
+			filepath.Join(home, ".pi") + ":" + filepath.Join(home, ".pi"),
+			"--rw-map",
+			nodeRoot + ":" + nodeRoot,
 			"--",
 			"pi",
 			"--mode",
@@ -1241,6 +1397,100 @@ exit 0`)
 	}
 }
 
+// TestRunJailedReviewerActivityTriagePrompt pins the entry-classification
+// routing at the activity boundary: a Triage round renders the triage
+// prompt — the failing suite output, the brief, the producer's reply, and
+// the baseline face in; the classification vocabulary and the three-verdict
+// contract out; the review prompt's bug policy has no seat — and its
+// output parses through the same verdict parser a review's does. An empty
+// baseline face (never run, skipped, or timed out) drops the baseline
+// section rather than rendering an unavailable verdict.
+func TestRunJailedReviewerActivityTriagePrompt(t *testing.T) {
+	scrubBugFilingEnv(t)
+	fakeHome(t)
+
+	for _, tc := range []struct {
+		name       string
+		baseline   string
+		want       []string
+		wantAbsent []string
+	}{
+		{
+			name:     "baseline face rides the classification",
+			baseline: "green",
+			want: []string{
+				"The change's brief:\n\nthe test-phase entry classification",
+				"The producing agent's latest reply",
+				"the dev session's own account",
+				"Baseline suite face",
+				"preflight gate: green.",
+				"The failing suite's output:\n\n--- FAIL: TestBoom",
+				"NOT ALLOWED",
+				"ALLOWED TO FAIL",
+				"APPROVED does not exist in this phase",
+			},
+			wantAbsent: []string{"Bug policy"},
+		},
+		{
+			name: "unavailable baseline face drops the section",
+			want: []string{
+				"The failing suite's output:\n\n--- FAIL: TestBoom",
+			},
+			wantAbsent: []string{"Baseline suite face"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wt := t.TempDir()
+			log := newStubLog(t)
+			stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M adder.go\n'; fi
+exit 0`)
+			stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","subtype":"success","result":"TestBoom is a regression: the handler drops the error path.\nREBUILD","session_id":"triage-1"}'; exit 0`)
+
+			res, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+				WorktreePath: wt,
+				Focus:        "the test-phase entry classification",
+				AgentReply:   "the dev session's own account",
+				Baseline:     tc.baseline,
+				TestLogs:     "--- FAIL: TestBoom",
+				Role:         RoleTriage,
+				Triage:       true,
+			})
+			if err != nil {
+				t.Fatalf("RunJailedReviewerActivity: %v", err)
+			}
+			// The same verdict parser consumes the classification: the
+			// REBUILD marker routes as a review's rebuild would.
+			if !res.Rebuild {
+				t.Errorf("Rebuild = false, want the triage REBUILD verdict parsed")
+			}
+			if !strings.Contains(res.Comments, "TestBoom is a regression") {
+				t.Errorf("Comments = %q, want the classification body above the verdict line", res.Comments)
+			}
+
+			var jail *stubCall
+			calls := readCalls(t, log)
+			for i, c := range calls {
+				if len(c.Args) > 0 && c.Args[0] == "--worktree" {
+					jail = &calls[i]
+				}
+			}
+			if jail == nil {
+				t.Fatal("no ai-jail call recorded")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(jail.Stdin, want) {
+					t.Errorf("triage prompt %q should contain %q", jail.Stdin, want)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(jail.Stdin, absent) {
+					t.Errorf("triage prompt %q should not contain %q", jail.Stdin, absent)
+				}
+			}
+		})
+	}
+}
+
 // TestRunJailedReviewerActivityFreshReviewSkipsResume pins the slim flow's
 // context isolation at the activity boundary: with FreshReview set, a
 // recorded reviewer session for the role is never resumed and the
@@ -1285,6 +1535,97 @@ exit 0`)
 	}
 	if contains(jail.Args, "--resume") || contains(jail.Args, "rev-past") {
 		t.Errorf("fresh review args %v must start clean, not resume rev-past", jail.Args)
+	}
+}
+
+// TestRunJailedReviewerActivityTriageNeverResumesRecordedSession pins the
+// classification's context isolation at the activity boundary: a triage
+// round whose SessionID is empty never resumes the conversation the
+// session watcher recorded for RoleTriage — every classification starts
+// fresh (ReviewInput.Triage suppresses the recorded-session fallback; no
+// classification conversation survives the dev-loop restart that re-arms
+// its gate) — while the same call without Triage does resume it (the
+// resume contract the flag suppresses, pinned by
+// TestRunJailedReviewerActivityResumesRecordedSession).
+func TestRunJailedReviewerActivityTriageNeverResumesRecordedSession(t *testing.T) {
+	fakeHome(t)
+	wt := t.TempDir()
+	slug := pathSlug(wt)
+	log := newStubLog(t)
+	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
+exit 0`)
+	// Round one: the entry classification, leaving its transcript behind —
+	// exactly the record a re-entry classification would otherwise resume.
+	stubBin(t, "ai-jail", `mkdir -p "$HOME/.claude/projects/`+slug+`"
+printf '%s\n' '{"type":"system","subtype":"init"}' > "$HOME/.claude/projects/`+slug+`/triage-1.jsonl"
+printf '%s\n' '{"type":"result","subtype":"success","result":"TestBoom is a regression: the handler drops the error path.\nREBUILD","session_id":"triage-1"}'; exit 0`)
+
+	if _, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+		WorktreePath: wt,
+		Focus:        "the test-phase entry classification",
+		AgentReply:   "the dev session's own account",
+		TestLogs:     "--- FAIL: TestBoom",
+		Role:         RoleTriage,
+		Triage:       true,
+	}); err != nil {
+		t.Fatalf("first triage round: %v", err)
+	}
+	// The round recorded its conversation for the role — the record whose
+	// resume the next round forbids.
+	if id, stale := recordedSession(context.Background(), wt, RoleTriage); id != "triage-1" || stale {
+		t.Fatalf("recorded triage session = %q (stale=%v), want triage-1 live", id, stale)
+	}
+
+	// Round two: the restart's re-entry classification — Triage with an
+	// empty SessionID starts a fresh conversation, never triage-1.
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","subtype":"success","result":"TestStale is allowed to fail: update it to the renamed handler.\nCHANGES_REQUESTED","session_id":"triage-2"}'; exit 0`)
+	res, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+		WorktreePath: wt,
+		Focus:        "the test-phase entry classification",
+		AgentReply:   "the dev session's own account",
+		TestLogs:     "--- FAIL: TestStale",
+		Role:         RoleTriage,
+		Triage:       true,
+	})
+	if err != nil {
+		t.Fatalf("re-entry triage round: %v", err)
+	}
+	if res.SessionID != "triage-2" {
+		t.Errorf("res.SessionID = %q, want the fresh session triage-2", res.SessionID)
+	}
+	jailCalls := func() []stubCall {
+		var out []stubCall
+		for _, c := range readCalls(t, log) {
+			if len(c.Args) > 0 && c.Args[0] == "--worktree" {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	if calls := jailCalls(); len(calls) != 2 {
+		t.Fatalf("ai-jail called %d times, want 2 (the recording round, the fresh re-entry)", len(calls))
+	} else if contains(calls[1].Args, "--resume") || contains(calls[1].Args, "triage-1") {
+		t.Errorf("triage re-entry args %v must start clean, not resume triage-1", calls[1].Args)
+	}
+
+	// Control: the same call without Triage does resume the recorded
+	// conversation — the fallback the flag suppresses.
+	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"result","subtype":"success","result":"Fine.\nAPPROVED","session_id":"triage-3"}'; exit 0`)
+	if _, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+		WorktreePath: wt,
+		Focus:        "the test-phase entry classification",
+		AgentReply:   "the dev session's own account",
+		TestLogs:     "--- FAIL: TestStale",
+		Role:         RoleTriage,
+	}); err != nil {
+		t.Fatalf("control round: %v", err)
+	}
+	calls := jailCalls()
+	if len(calls) != 3 {
+		t.Fatalf("ai-jail called %d times, want 3 (recording round, fresh re-entry, resuming control)", len(calls))
+	}
+	if !contains(calls[2].Args, "--resume") || !contains(calls[2].Args, "triage-1") {
+		t.Errorf("control args %v should resume the recorded triage session triage-1", calls[2].Args)
 	}
 }
 
@@ -1879,7 +2220,8 @@ func TestRunJailedAgentActivityFreshRetryPiStartsNewSession(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			scrubBugFilingEnv(t)
-			fakeHome(t)
+			piTestHome(t)
+			stubPiNode(t)
 			wt := t.TempDir()
 			log := newStubLog(t)
 			stubBin(t, "ai-jail", piFreshSuccessStubBody(t, wt, "sess-fresh", "fresh"))
@@ -1965,25 +2307,30 @@ func TestRunJailedAgentActivityFreshRetryIgnoredWithoutPi(t *testing.T) {
 	}
 }
 
-// TestRunJailedReviewerActivityFreshRetryPiStartsNewSession pins the
-// reviewer side of the api-error fresh start: a pi review retried after a
-// provider api error starts a NEW session — the dead conversation's id is
-// dropped — and, the review prompt being self-contained (focus, diff, and
-// logs ride in it), no fresh-session hand-off is appended. A non-pi
-// reviewer ignores the flag and keeps resuming.
-func TestRunJailedReviewerActivityFreshRetryPiStartsNewSession(t *testing.T) {
+// TestRunJailedReviewerActivityFreshRetryStartsNewSession pins the
+// reviewer side of the api-error fresh start: Claude and pi retries drop
+// the dead conversation's id. The self-contained review prompt needs no
+// fresh-session hand-off; a non-retry Claude review still resumes.
+func TestRunJailedReviewerActivityFreshRetryStartsNewSession(t *testing.T) {
 	for _, c := range []struct {
 		name       string
 		agent      string
+		role       SessionRole
 		freshRetry bool
 		wantResume bool
 	}{
-		{"pi reviewer drops the dead session", "pi", true, false},
-		{"claude reviewer ignores the flag", "claude", true, true},
+		{"pi reviewer drops the dead session", "pi", RoleDevReview, true, false},
+		{"test reviewer drops the dead Claude session", "claude", RoleTestReview, true, false},
+		{"ordinary Claude review resumes", "claude", RoleDevReview, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			scrubBugFilingEnv(t)
-			fakeHome(t)
+			piTestHome(t)
+			if c.agent == "pi" {
+				// A pi round resolves the node runtime before launch —
+				// against a stub layout, never the ambient PATH.
+				stubPiNode(t)
+			}
 			wt := t.TempDir()
 			log := newStubLog(t)
 			stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
@@ -2001,7 +2348,7 @@ exit 0`)
 			res, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
 				WorktreePath: wt,
 				Focus:        "subtask 1 (add the adder)",
-				Role:         RoleDevReview,
+				Role:         c.role,
 				Agent:        c.agent,
 				SessionID:    "sess-rev-dead",
 				FreshRetry:   c.freshRetry,
@@ -2025,11 +2372,11 @@ exit 0`)
 			}
 			if c.wantResume {
 				if !contains(jail.Args, "--resume") || !contains(jail.Args, "sess-rev-dead") {
-					t.Errorf("%s review args %v should resume sess-rev-dead — FreshRetry is pi-only", c.agent, jail.Args)
+					t.Errorf("%s review args %v should resume sess-rev-dead when FreshRetry is false", c.agent, jail.Args)
 				}
 				return
 			}
-			if contains(jail.Args, "--session") || contains(jail.Args, "sess-rev-dead") {
+			if contains(jail.Args, "--resume") || contains(jail.Args, "--session") || contains(jail.Args, "sess-rev-dead") {
 				t.Errorf("fresh-retry review args %v must start a new session, not resume the dead conversation", jail.Args)
 			}
 			if strings.Contains(jail.Stdin, piFreshSessionHandoff) {

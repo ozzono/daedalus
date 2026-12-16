@@ -167,22 +167,28 @@ func LoadOverrides(dir, baseDir string) error {
 		// still fail at render time — a nested access (.Handoff.Path) or
 		// one a guard no longer shields (the override stripped the
 		// {{if}}) errors only here, never again mid-round. review renders
-		// three shapes: the zero value (the framing every non-handoff
+		// four shapes: the zero value (the framing every non-handoff
 		// round actually renders), a non-nil Handoff (the guarded branch
 		// of the embedded shape — an override with a broken access behind
 		// a surviving {{if .Handoff}} fails here instead of on the first
-		// oversized diff), and the test-review framing the verdict check
-		// below reads. Both extra shapes carry SkillInstructions too, so
-		// the skill-review branch's guard is exercised in the same renders
-		// — a broken reference behind a surviving {{if .SkillInstructions}}
-		// fails the start instead of killing the first configured skill
-		// round mid-flight.
+		// oversized diff), the plan-review framing (the slim flow's
+		// {{else if .PlanReview}} branch — an override broken only inside
+		// it fails the start instead of killing the first slim plan
+		// review mid-run), and the test-review framing the verdict check
+		// below reads. The Handoff and plan-review shapes carry
+		// SkillInstructions too, so the skill-review branch's guard is
+		// exercised in the same renders — a broken reference behind a
+		// surviving {{if .SkillInstructions}} fails the start instead of
+		// killing the first configured skill round mid-flight.
 		if _, err := renderOverride(ov, representativeData[name]); err != nil {
 			return fmt.Errorf("prompt overrides: %s: %w", path, err)
 		}
 		if name == "review" {
 			if _, err := renderOverride(ov, reviewData{Handoff: &DiffHandoff{}, SkillInstructions: "skill instructions"}); err != nil {
 				return fmt.Errorf("prompt overrides: %s (with a diff handoff attached): %w", path, err)
+			}
+			if _, err := renderOverride(ov, reviewData{PlanReview: true, SkillInstructions: "skill instructions"}); err != nil {
+				return fmt.Errorf("prompt overrides: %s (in the plan-review framing): %w", path, err)
 			}
 			// The wholesale-replacement guard runs against the test-review
 			// framing, the one shape that renders all four words: REBUILD
@@ -266,6 +272,7 @@ var representativeData = map[string]any{
 	"tests":            testsData{},
 	"tests_failed":     testsFailedData{},
 	"tests_review":     testsReviewData{},
+	"triage":           triageData{},
 }
 
 // checkOverride is the cheap structural pre-filter of a parsed override
@@ -448,43 +455,53 @@ func Implement(task, bugDir string, handoff ...bool) (string, error) {
 type continueData struct {
 	Task          string
 	PriorFeedback string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 	// Handoff arms the test-only hand-off clause — see implementData.
 	Handoff bool
 }
 
 // Continue builds the phase-1 opener for a resumed run: the new task, the
 // framing that the worktree already contains an aborted attempt's work, and
-// that attempt's last review feedback when available. The trailing handoff
-// flag arms the test-only hand-off clause; variadic so flows without the
-// marker check keep the plain call.
-func Continue(task, priorFeedback string, handoff ...bool) (string, error) {
-	return render("continue", continueData{Task: task, PriorFeedback: priorFeedback, Handoff: len(handoff) > 0 && handoff[0]})
+// that attempt's last review feedback when available. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy. The
+// trailing handoff flag arms the test-only hand-off clause; variadic so
+// flows without the marker check keep the plain call.
+func Continue(task, priorFeedback, bugDir string, handoff ...bool) (string, error) {
+	return render("continue", continueData{Task: task, PriorFeedback: priorFeedback, BugDir: bugDir, Handoff: len(handoff) > 0 && handoff[0]})
 }
 
 // implementFixData is implement_fix.md's data.
 type implementFixData struct {
 	Comments    string
 	TouchesJail bool
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 }
 
 // ImplementFix feeds code-review comments back to the implementing agent
-// inside the phase-1 (implementation ↔ code review) loop. jail.Touches,
-// when set, marks a task whose own text names .ai-jail: the fix prompt's
-// scope clause then allows acting on .ai-jail comments. It trails as
-// variadic so existing single-argument callers stay valid.
-func ImplementFix(comments string, jail ...Jail) (string, error) {
+// inside the phase-1 (implementation ↔ code review) loop. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy.
+// jail.Touches, when set, marks a task whose own text names .ai-jail: the
+// fix prompt's scope clause then allows acting on .ai-jail comments. They
+// trail as variadic so existing single-argument callers stay valid.
+func ImplementFix(comments, bugDir string, jail ...Jail) (string, error) {
 	j := Jail{}
 	if len(jail) > 0 {
 		j = jail[0]
 	}
-	return render("implement_fix", implementFixData{comments, j.Touches})
+	return render("implement_fix", implementFixData{comments, j.Touches, bugDir})
 }
 
 // testsData is tests.md's data. Task, when set, carries the run's task
 // text — the hand-off framings (a confirmed test-only hand-off, the
 // test-only flow) have no implementation diff for the tester to infer the
-// task from.
-type testsData struct{ Task, BugDir string }
+// task from. ChangeTask, when set, carries the same text in the
+// change-serving framing (TestsForChange): the suite serves an
+// implementation change whose task text may itself rule out test changes.
+type testsData struct{ Task, ChangeTask, BugDir string }
 
 // Tests opens phase 2: the agent writes or improves the test suite covering
 // the change. bugDir is the configured out-of-scope-bug filing folder; empty
@@ -497,6 +514,12 @@ func Tests(bugDir string) (string, error) {
 // text (see testsData.Task).
 func TestsForTask(task, bugDir string) (string, error) {
 	return render("tests", testsData{Task: task, BugDir: bugDir})
+}
+
+// TestsForChange is Tests' change-serving framing: the opener carries the
+// run's task text as what the suite serves (see testsData.ChangeTask).
+func TestsForChange(task, bugDir string) (string, error) {
+	return render("tests", testsData{ChangeTask: task, BugDir: bugDir})
 }
 
 // TestOnlyHandoff is the machine marker a dev session ends its reply with
@@ -534,25 +557,26 @@ func IsTestOnlyHandoff(reply string) bool {
 }
 
 // TestsFix feeds phase-2 (tests ↔ test review) failures back to the agent:
-// the failing test output, the test-review comments, or both. Empty
-// arguments are omitted.
-func TestsFix(testLogs, comments string) (string, error) {
+// the failing test output, the test-review comments, or both. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy from
+// both arms. Empty arguments are omitted.
+func TestsFix(testLogs, comments, bugDir string) (string, error) {
 	var parts []string
 	if testLogs != "" {
-		p, err := render("tests_failed", testsFailedData{testLogs})
+		p, err := render("tests_failed", testsFailedData{testLogs, bugDir})
 		if err != nil {
 			return "", err
 		}
 		parts = append(parts, p)
 	}
 	if comments != "" {
-		p, err := render("tests_review", testsReviewData{comments})
+		p, err := render("tests_review", testsReviewData{comments, bugDir})
 		if err != nil {
 			return "", err
 		}
 		parts = append(parts, p)
 	}
-	// Both arms open with the same DAEDALUS PHASE RULES marker line; when
+	// Both arms open with the same PHASE RULES marker line; when
 	// both render, state it once. Keyed on the first part's own opening
 	// line, so an override that dropped (or changed) the marker in one arm
 	// strips nothing — no constant in Go to drift from the embedded text.
@@ -565,10 +589,10 @@ func TestsFix(testLogs, comments string) (string, error) {
 }
 
 // testsFailedData is tests_failed.md's data.
-type testsFailedData struct{ Logs string }
+type testsFailedData struct{ Logs, BugDir string }
 
 // testsReviewData is tests_review.md's data.
-type testsReviewData struct{ Comments string }
+type testsReviewData struct{ Comments, BugDir string }
 
 // DiffHandoff routes an oversized review diff to a worktree file: the
 // prompt then carries the change digest, the per-file table of contents,
@@ -592,10 +616,11 @@ type DiffHandoff struct {
 }
 
 // ReviewExtra is one optional attachment to a reviewer prompt. The
-// interface is sealed by its unexported method to this package's four
+// interface is sealed by its unexported method to this package's five
 // concrete kinds: Jail (the jail carve-out), *DiffHandoff (the
 // oversized-diff file handoff), Skill (one skill review's resolved
-// instructions), and Claim (the test-only hand-off confirmation).
+// instructions), Claim (the test-only hand-off confirmation), and Plan
+// (the slim flow's plan review).
 type ReviewExtra interface{ reviewExtra() }
 
 func (Jail) reviewExtra() {}
@@ -624,14 +649,26 @@ type Claim struct{}
 
 func (Claim) reviewExtra() {}
 
+// Plan is the slim flow's plan-review attachment: the review target is the
+// plan in the focus, written before any implementation exists, so the
+// empty diff is the phase order's design — the template swaps the NO-DIFF
+// paragraph (which would route every plan round to NEEDS_MAINTAINER) for
+// the plan-verification contract, states the phase's own rule (judge the
+// plan, write no code), and keeps repository inspection in scope for
+// verifying the plan's premises.
+type Plan struct{}
+
+func (Plan) reviewExtra() {}
+
 // reviewExtras splits a review builder's optional attachments into their
 // parts. At most one of each kind is meaningful; the last one wins. Claim
-// has no payload, so its presence travels as a bool.
-func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool) {
+// and Plan have no payload, so their presence travels as bools.
+func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool, bool) {
 	var j Jail
 	var h *DiffHandoff
 	var s Skill
 	claim := false
+	plan := false
 	for _, e := range extra {
 		switch v := e.(type) {
 		case Jail:
@@ -642,9 +679,11 @@ func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool) {
 			s = v
 		case Claim:
 			claim = true
+		case Plan:
+			plan = true
 		}
 	}
-	return j, h, s, claim
+	return j, h, s, claim, plan
 }
 
 // reviewData is the shared data of review.md. AcceptanceCriteria, when
@@ -663,6 +702,10 @@ type reviewData struct {
 	// diff is by design, and the NO-DIFF paragraph gives way to the
 	// claim-verification contract (see Claim).
 	ClaimReview bool
+	// PlanReview marks the slim flow's plan-review round: the empty diff
+	// is the phase order's design, and the NO-DIFF paragraph gives way to
+	// the plan-verification contract (see Plan).
+	PlanReview bool
 }
 
 // review renders the shared reviewer template for all framings.
@@ -692,7 +735,7 @@ func review(d reviewData) (string, error) {
 // handoff (see DiffHandoff), and a Skill adds the skill-review section (see
 // Skill). They trail as variadic so existing callers stay valid.
 func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, claim := reviewExtras(extra)
+	jail, handoff, skill, claim, plan := reviewExtras(extra)
 	return review(reviewData{
 		Focus:             focus,
 		Diff:              diff,
@@ -705,6 +748,7 @@ func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir 
 		Handoff:           handoff,
 		SkillInstructions: skill.Instructions,
 		ClaimReview:       claim,
+		PlanReview:        plan,
 	})
 }
 
@@ -714,7 +758,7 @@ func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir 
 // REBUILD verdict exists in this framing. The trailing extras are Review's
 // (jail carve-out, diff file handoff, skill section).
 func ReviewRepro(focus, diff, testLogs, agentReply, bugDir string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, _ := reviewExtras(extra)
+	jail, handoff, skill, _, _ := reviewExtras(extra)
 	return review(reviewData{
 		Focus:             focus,
 		Diff:              diff,
@@ -740,7 +784,7 @@ func ReviewRepro(focus, diff, testLogs, agentReply, bugDir string, extra ...Revi
 // testLogs), and no REBUILD verdict. The trailing extras are Review's
 // (jail carve-out, diff file handoff, skill section).
 func SlimReview(focus, diff, testLogs, agentReply, bugDir string, criteria []string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, _ := reviewExtras(extra)
+	jail, handoff, skill, _, _ := reviewExtras(extra)
 	return review(reviewData{
 		Focus:              focus,
 		Diff:               diff,
@@ -756,70 +800,134 @@ func SlimReview(focus, diff, testLogs, agentReply, bugDir string, criteria []str
 }
 
 // rebuildData is rebuild.md's data.
-type rebuildData struct{ Finding string }
+type rebuildData struct{ Finding, BugDir string }
 
 // Rebuild feeds a test-review REBUILD finding back to the implementing
 // agent: a tight, finding-only prompt — the change was already code- and
 // test-reviewed once, so the template fences the agent against reworking
-// anything the finding does not demand.
-func Rebuild(finding string) (string, error) {
-	return render("rebuild", rebuildData{finding})
+// anything the finding does not demand. bugDir is the configured
+// out-of-scope-bug filing folder; empty drops the bug policy.
+func Rebuild(finding, bugDir string) (string, error) {
+	return render("rebuild", rebuildData{finding, bugDir})
+}
+
+// triageData is triage.md's data. Handoff is the oversized-diff file
+// handoff (nil embeds the diff inline, byte-identical to the original
+// prompt shape); Baseline is the preflight gate's suite face ("green" or
+// "red") — empty when the baseline never produced a verdict, and the
+// prompt's baseline section drops out with it.
+type triageData struct {
+	Task, Reply, Baseline, Logs string
+	Diff                        string
+	Handoff                     *DiffHandoff
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
+
+// Triage builds the test-phase entry-classification prompt: the first red
+// suite's output, the change's diff, and the run's handoff (the task plus
+// the producing agent's reply) in — one routing verdict out. The round is
+// read-only: it classifies each failing test as allowed-to-fail
+// (intended-new, stale expectation ⇒ the tester moves it forward green) or
+// not-allowed (a real issue ⇒ REBUILD routes the dev rebuild), on the same
+// verdict vocabulary every review round parses (REBUILD /
+// CHANGES_REQUESTED / NEEDS_MAINTAINER — APPROVED does not exist here).
+// bugDir is the configured out-of-scope-bug filing folder; empty drops the
+// bug policy (the classification seat still reads the repo and test logs,
+// so it carries the same out-of-scope outlet as every other seat).
+func Triage(task, reply, baseline, logs, diff, bugDir string, handoff *DiffHandoff) (string, error) {
+	return render("triage", triageData{
+		Task:     task,
+		Reply:    reply,
+		Baseline: baseline,
+		Logs:     logs,
+		Diff:     diff,
+		Handoff:  handoff,
+		BugDir:   bugDir,
+	})
 }
 
 // investigateData is investigate.md's data.
-type investigateData struct{ Task string }
+type investigateData struct {
+	Task string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // Investigate opens a docs-only investigation run: analysis and written
-// deliverables, no code changes.
-func Investigate(task string) (string, error) {
-	return render("investigate", investigateData{task})
+// deliverables, no code changes. bugDir is the configured out-of-scope-bug
+// filing folder; empty drops the bug policy.
+func Investigate(task, bugDir string) (string, error) {
+	return render("investigate", investigateData{task, bugDir})
 }
 
 // investigateFixData is investigate_fix.md's data.
-type investigateFixData struct{ Comments string }
+type investigateFixData struct {
+	Comments string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // InvestigateFix feeds docs-review comments back to the agent inside the
-// investigation loop.
-func InvestigateFix(comments string) (string, error) {
-	return render("investigate_fix", investigateFixData{comments})
+// investigation loop. bugDir is the configured out-of-scope-bug filing
+// folder; empty drops the bug policy.
+func InvestigateFix(comments, bugDir string) (string, error) {
+	return render("investigate_fix", investigateFixData{comments, bugDir})
 }
 
 // refactorData is refactor.md's data.
-type refactorData struct{ Task string }
+type refactorData struct {
+	Task string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // Refactor opens a behavior-frozen refactoring run: structure only, the
-// existing suite green and untouched.
-func Refactor(task string) (string, error) {
-	return render("refactor", refactorData{task})
+// existing suite green and untouched. bugDir is the configured
+// out-of-scope-bug filing folder; empty drops the bug policy.
+func Refactor(task, bugDir string) (string, error) {
+	return render("refactor", refactorData{task, bugDir})
 }
 
 // refactorFixData is refactor_fix.md's data.
-type refactorFixData struct{ Logs, Comments string }
+type refactorFixData struct{ Logs, Comments, BugDir string }
 
 // RefactorFix feeds a refactoring round's failure back to the agent: the
-// frozen suite's red output, the review comments, or both. Empty arguments
-// are omitted.
-func RefactorFix(testLogs, comments string) (string, error) {
-	return render("refactor_fix", refactorFixData{testLogs, comments})
+// frozen suite's red output, the review comments, or both. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy.
+// Empty arguments are omitted.
+func RefactorFix(testLogs, comments, bugDir string) (string, error) {
+	return render("refactor_fix", refactorFixData{testLogs, comments, bugDir})
 }
 
 // bugfixData is bugfix.md's data.
-type bugfixData struct{ Task string }
+type bugfixData struct {
+	Task string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // BugFix opens a test-first bug-fix run: the repro test and the minimal fix
-// in one deliverable.
-func BugFix(task string) (string, error) {
-	return render("bugfix", bugfixData{task})
+// in one deliverable. bugDir is the configured out-of-scope-bug filing
+// folder; empty drops the bug policy.
+func BugFix(task, bugDir string) (string, error) {
+	return render("bugfix", bugfixData{task, bugDir})
 }
 
 // bugfixFixData is bugfix_fix.md's data.
-type bugfixFixData struct{ Logs, Comments string }
+type bugfixFixData struct{ Logs, Comments, BugDir string }
 
 // BugFixFix feeds a bug-fix round's failure back to the agent: the suite's
 // red output (or the repro-first gate's refusal), the review comments, or
-// both. Empty arguments are omitted.
-func BugFixFix(testLogs, comments string) (string, error) {
-	return render("bugfix_fix", bugfixFixData{testLogs, comments})
+// both. bugDir is the configured out-of-scope-bug filing folder; empty
+// drops the bug policy. Empty arguments are omitted.
+func BugFixFix(testLogs, comments, bugDir string) (string, error) {
+	return render("bugfix_fix", bugfixFixData{testLogs, comments, bugDir})
 }
 
 // SlimSubtask is one atomized unit of the slim flow's plan — the JSON
@@ -836,14 +944,20 @@ type SlimSubtask struct {
 }
 
 // slimPlanData is slim_plan.md's data.
-type slimPlanData struct{ Task string }
+type slimPlanData struct {
+	Task string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
+}
 
 // SlimPlan builds the slim flow's planner opener: the task, deconstructed
 // in prose into a strictly ordered queue of atomic sub-tasks. Pure
 // generation — no JSON contract; transcription into the machine queue is
-// the parse round's job (SlimParse).
-func SlimPlan(task string) (string, error) {
-	return render("slim_plan", slimPlanData{task})
+// the parse round's job (SlimParse). bugDir is the configured
+// out-of-scope-bug filing folder; empty drops the bug policy.
+func SlimPlan(task, bugDir string) (string, error) {
+	return render("slim_plan", slimPlanData{task, bugDir})
 }
 
 // slimParseData is slim_parse.md's data.
@@ -873,23 +987,42 @@ func SlimParseReask(parseErr string) (string, error) {
 type slimStepData struct {
 	Index, Total int
 	Subtask      SlimSubtask
+	// Plan, when set, is the approved prose plan — the planner stage's
+	// deliverable, delivered into the coding model's first round prompt
+	// as context (the plan lives in the planner conversation now; the
+	// worker conversation opens on this round and inherits it from here).
+	Plan string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 }
 
 // SlimStep builds the slim worker prompt for one sub-task (1-based index
-// of total): implement only this sub-task, in the dev conversation that
-// already carries the plan and every completed sub-task before it.
-func SlimStep(index, total int, st SlimSubtask) (string, error) {
-	return render("slim_step", slimStepData{index, total, st})
+// of total): implement only this sub-task. bugDir is the configured
+// out-of-scope-bug filing folder; empty drops the bug policy. The optional
+// trailing plan argument is the approved prose plan, carried by the first
+// sub-task's prompt — the one that opens the coding model's conversation,
+// which every chained round after it inherits.
+func SlimStep(index, total int, st SlimSubtask, bugDir string, plan ...string) (string, error) {
+	data := slimStepData{Index: index, Total: total, Subtask: st, BugDir: bugDir}
+	if len(plan) > 0 {
+		data.Plan = plan[0]
+	}
+	return render("slim_step", data)
 }
 
 // slimFixData is slim_fix.md's data.
 type slimFixData struct {
 	Description, Logs, Comments string
+	// BugDir is the configured out-of-scope-bug filing folder; empty drops
+	// the bug policy (see Implement).
+	BugDir string
 }
 
 // SlimFix feeds a slim sub-task round's failure back to the worker: the
-// suite's red output, the reviewer's comments, or both. Empty arguments
-// are omitted.
-func SlimFix(description, testLogs, comments string) (string, error) {
-	return render("slim_fix", slimFixData{description, testLogs, comments})
+// suite's red output, the reviewer's comments, or both. bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy.
+// Empty arguments are omitted.
+func SlimFix(description, testLogs, comments, bugDir string) (string, error) {
+	return render("slim_fix", slimFixData{description, testLogs, comments, bugDir})
 }

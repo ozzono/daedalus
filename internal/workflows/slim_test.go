@@ -3,15 +3,20 @@ package workflows
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/ozzono/daedalus/internal/activities"
+	"github.com/ozzono/daedalus/internal/config"
+	"github.com/ozzono/daedalus/internal/template"
 )
 
 // twoSubtaskProsePlan is a well-formed plan round reply: the prose plan the
@@ -328,11 +333,13 @@ func TestParseSlimPlanTargetGate(t *testing.T) {
 }
 
 // TestSlimWorkflowHappyPath pins the slim flow's shape end to end: the plan
-// round opens the dev conversation, the parse round opens a fresh session of
+// round opens the planner's own conversation (RolePlanner), the parse round
+// opens a fresh session of
 // its own (the plan text rides its prompt verbatim, so the planner's
 // exploration never inflates the parse prompt) and stays out of that
 // conversation for good, each sub-task implements in the chained worker
-// conversation while every review is a
+// conversation — opened cold by the first slim-step, which carries the
+// approved plan as prompt text — while every review is a
 // fresh session judged against exactly that sub-task's acceptance criteria,
 // a red suite blocks approval even under an approving review (its logs ride
 // the fix prompt, green logs stay out of the review prompt), each acceptance
@@ -353,8 +360,10 @@ func TestSlimWorkflowHappyPath(t *testing.T) {
 	}
 	// Round 1 approves while the suite is red (and must still loop);
 	// round 2 rejects a green suite (comments-only fix prompt); round 3
-	// and sub-task 2's review approve.
+	// and sub-task 2's review approve. The plan review approves up front —
+	// its round is inputs[0] below, the sub-task rounds follow it.
 	reviews.script = []reviewStep{
+		{result: activities.ReviewResult{Approved: true}},
 		{result: activities.ReviewResult{Approved: true, Comments: "verdict yes despite the red suite"}},
 		{result: activities.ReviewResult{Approved: false, Comments: "the shape is wrong"}},
 		{result: activities.ReviewResult{Approved: true}},
@@ -382,13 +391,19 @@ func TestSlimWorkflowHappyPath(t *testing.T) {
 	}
 
 	// Worker rounds: plan, parse, step 1, fix 1, fix 2, step 2 — the
-	// implementation rounds chain the plan's dev conversation, while the
-	// parse round's fresh session stays out of the chain entirely.
+	// plan and re-plan rounds chain the planner's own conversation
+	// (RolePlanner), the parse round opens a fresh session that stays out
+	// of every chain, and the coding rounds chain the dev conversation
+	// the first slim-step opens cold (the plan reaches it only as prompt
+	// text — never the planner's session state).
 	if len(agents.inputs) != 6 {
 		t.Fatalf("agent ran %d times, want 6 (plan, parse, step, fix, fix, step)", len(agents.inputs))
 	}
 	if got := agents.inputs[0].SessionID; got != "" {
-		t.Errorf("planner SessionID = %q, want empty (the dev conversation starts cold)", got)
+		t.Errorf("planner SessionID = %q, want empty (the planner conversation starts cold)", got)
+	}
+	if got := agents.inputs[0].Role; got != activities.RolePlanner {
+		t.Errorf("plan round Role = %v, want %v (the planner stage is its own role and conversation)", got, activities.RolePlanner)
 	}
 	if p := agents.inputs[0].Prompt; !strings.Contains(p, "implement the feature") || !strings.Contains(p, "PLANNER") {
 		t.Errorf("planner prompt should carry the task through the slim plan template, got:\n%s", p)
@@ -396,18 +411,34 @@ func TestSlimWorkflowHappyPath(t *testing.T) {
 	if got := agents.inputs[1].SessionID; got != "" {
 		t.Errorf("parse round SessionID = %q, want empty (the parse round opens a fresh session — the planner's exploration must not inflate the parse prompt)", got)
 	}
+	if got := agents.inputs[1].Role; got != activities.RoleDev {
+		t.Errorf("parse round Role = %v, want %v (the parse seat is a coding-model round)", got, activities.RoleDev)
+	}
 	if p := agents.inputs[1].Prompt; !strings.Contains(p, twoSubtaskProsePlan) ||
 		!strings.Contains(p, "raw JSON array") || !strings.Contains(p, `"acceptance_criteria"`) {
 		t.Errorf("parse prompt should carry the plan it transcribes and the JSON array contract, got:\n%s", p)
 	}
-	for i, wantSession := range []string{"dev-1", "dev-3", "dev-4", "dev-5"} {
+	for i, wantSession := range []string{"", "dev-3", "dev-4", "dev-5"} {
 		if got := agents.inputs[i+2].SessionID; got != wantSession {
-			t.Errorf("worker round %d SessionID = %q, want %q (the implementation rounds chain the plan's dev conversation)", i+2, got, wantSession)
+			t.Errorf("worker round %d SessionID = %q, want %q (the coding rounds chain the dev conversation the first slim-step opens cold — the planner's session is not theirs)", i+2, got, wantSession)
+		}
+		if got := agents.inputs[i+2].Role; got != activities.RoleDev {
+			t.Errorf("worker round %d Role = %v, want %v (every coding round resolves as dev)", i+2, got, activities.RoleDev)
 		}
 	}
 	if p := agents.inputs[2].Prompt; !strings.Contains(p, "sub-tasks 1 of 2") || !strings.Contains(p, "add the adder") ||
 		!strings.Contains(p, "Add(2,2) returns 4") {
 		t.Errorf("step prompt should carry sub-task 1 of 2 with its own description and criteria, got:\n%s", p)
+	}
+	// The approved plan rides exactly the first slim-step's prompt — the
+	// coding model's conversation opens there and inherits it; the second
+	// sub-task's prompt must not re-carry the plan (its conversation
+	// already holds it from the first prompt).
+	if p := agents.inputs[2].Prompt; !strings.Contains(p, twoSubtaskProsePlan) {
+		t.Errorf("first step prompt should carry the approved plan as context (the planner session is not shared), got:\n%s", p)
+	}
+	if p := agents.inputs[5].Prompt; strings.Contains(p, twoSubtaskProsePlan) {
+		t.Errorf("second step prompt should not re-carry the plan (the first slim-step's prompt already put it in the dev conversation), got:\n%s", p)
 	}
 	if p := agents.inputs[3].Prompt; !strings.Contains(p, "--- FAIL: TestAdd") ||
 		strings.Contains(p, "Reviewer comments") {
@@ -420,18 +451,31 @@ func TestSlimWorkflowHappyPath(t *testing.T) {
 		t.Errorf("step 2 prompt should carry sub-task 2 of 2, got:\n%s", p)
 	}
 
-	// Reviews: one fresh session per round, judged against exactly the
-	// current sub-task's criteria; red logs travel, green logs stay out.
-	// Role: every sub-task but the last reviews as the plain reviewer;
-	// the last sub-task's reviews are the run's terminal review (its
-	// worktree diff carries the whole plan's accepted work) and resolve
-	// as the final-review role.
-	if len(reviews.inputs) != 4 {
-		t.Fatalf("reviewer ran %d times, want 4 (three rounds for sub-task 1, one for sub-task 2)", len(reviews.inputs))
+	// Reviews: the plan review first, then one fresh session per sub-task
+	// round, judged against exactly the current sub-task's criteria; red
+	// logs travel, green logs stay out.
+	// Role: the plan review and every sub-task but the last review as the
+	// plain reviewer; the last sub-task's reviews are the run's terminal
+	// review (its worktree diff carries the whole plan's accepted work)
+	// and resolve as the final-review role.
+	if len(reviews.inputs) != 5 {
+		t.Fatalf("reviewer ran %d times, want 5 (plan + three rounds for sub-task 1, one for sub-task 2)", len(reviews.inputs))
+	}
+	if !reviews.inputs[0].PlanReview {
+		t.Error("plan review PlanReview = false, want the plan-verification framing flagged — without it the empty-diff guard parks every plan round")
+	}
+	if got := reviews.inputs[0].Focus; got != "the plan for this run. The task:\n\nimplement the feature\n\nThe plan:\n\n"+twoSubtaskProsePlan {
+		t.Errorf("plan review Focus = %q, want the task and the plan under judgment", got)
+	}
+	if reviews.inputs[0].AcceptanceCriteria != nil {
+		t.Errorf("plan review AcceptanceCriteria = %v, want nil (no sub-task criteria exist yet)", reviews.inputs[0].AcceptanceCriteria)
+	}
+	if reviews.inputs[1].PlanReview {
+		t.Error("first sub-task review PlanReview = true, want the sub-task framing")
 	}
 	for i, in := range reviews.inputs {
 		wantRole := activities.RoleDevReview
-		if i == 3 {
+		if i == 4 {
 			wantRole = activities.RoleFinalReview
 		}
 		if !in.FreshReview {
@@ -444,8 +488,9 @@ func TestSlimWorkflowHappyPath(t *testing.T) {
 			t.Errorf("review %d Role = %v, want %v", i, in.Role, wantRole)
 		}
 	}
+	planFocus := "the plan for this run. The task:\n\nimplement the feature\n\nThe plan:\n\n" + twoSubtaskProsePlan
 	for i, want := range []string{
-		"subtask 1 (add the adder)", "subtask 1 (add the adder)",
+		planFocus, "subtask 1 (add the adder)", "subtask 1 (add the adder)",
 		"subtask 1 (add the adder)", "subtask 2 (multiply the adder)",
 	} {
 		if got := reviews.inputs[i].Focus; got != want {
@@ -453,20 +498,27 @@ func TestSlimWorkflowHappyPath(t *testing.T) {
 		}
 	}
 	for i, want := range [][]string{
+		nil,
 		{"adder.go defines Add", "Add(2,2) returns 4"},
 		{"adder.go defines Add", "Add(2,2) returns 4"},
 		{"adder.go defines Add", "Add(2,2) returns 4"},
 		{"mul.go defines Mul", "Mul(3,2) returns 6"},
 	} {
 		got := reviews.inputs[i].AcceptanceCriteria
+		if want == nil {
+			if got != nil {
+				t.Errorf("review %d criteria = %v, want nil", i, got)
+			}
+			continue
+		}
 		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 			t.Errorf("review %d criteria = %v, want %v (the reviewer judges exactly this sub-task)", i, got, want)
 		}
 	}
-	if logs := reviews.inputs[0].TestLogs; !strings.Contains(logs, "--- FAIL: TestAdd") {
+	if logs := reviews.inputs[1].TestLogs; !strings.Contains(logs, "--- FAIL: TestAdd") {
 		t.Errorf("red round's review TestLogs = %q, want the failing suite output relayed", logs)
 	}
-	for i := 1; i < len(reviews.inputs); i++ {
+	for i := 2; i < len(reviews.inputs); i++ {
 		if logs := reviews.inputs[i].TestLogs; logs != "" {
 			t.Errorf("green round's review %d TestLogs = %q, want empty (the reviewer runs the suite itself)", i, logs)
 		}
@@ -534,8 +586,8 @@ func TestSlimWorkflowParseRetry(t *testing.T) {
 		if strings.Contains(retry, "PLANNER") {
 			t.Errorf("re-ask prompt = the parse round's conversation, never a planner re-run, got:\n%s", retry)
 		}
-		if got := agents.inputs[3].SessionID; got != "dev-1" {
-			t.Errorf("worker step SessionID = %q, want %q (the step resumes the plan's dev conversation — the parse round's session is abandoned once the queue parses)", got, "dev-1")
+		if got := agents.inputs[3].SessionID; got != "" {
+			t.Errorf("worker step SessionID = %q, want empty (the step opens the coding conversation cold — the plan rides its prompt; the planner's and the parse round's sessions are both out of the chain)", got)
 		}
 	})
 	t.Run("second reply parks", func(t *testing.T) {
@@ -545,6 +597,8 @@ func TestSlimWorkflowParseRetry(t *testing.T) {
 			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
 			{result: garbage}, {result: garbage},
 		}
+		// The plan review approves up front; the park is the parse round's.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
 		err := runSlimErr(t, env)
 		for _, want := range []string{ErrAwaitingMaintainer.Error(), "parse round could not produce a parseable subtask queue"} {
 			if !strings.Contains(err.Error(), want) {
@@ -554,8 +608,8 @@ func TestSlimWorkflowParseRetry(t *testing.T) {
 		if len(agents.inputs) != 3 {
 			t.Errorf("agent ran %d times, want 3 (plan, parse, one re-ask)", len(agents.inputs))
 		}
-		if len(reviews.inputs) != 0 {
-			t.Errorf("reviewer ran %d times, want 0 (nothing to review without a queue)", len(reviews.inputs))
+		if len(reviews.inputs) != 1 {
+			t.Errorf("reviewer ran %d times, want 1 (the approved plan review — the park is the parse round's)", len(reviews.inputs))
 		}
 		if len(suites.runs) != 1 {
 			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
@@ -577,6 +631,8 @@ func TestSlimWorkflowParseRetry(t *testing.T) {
 			{result: activities.AgentRunResult{Text: targetless}},
 			{result: activities.AgentRunResult{Text: targetless}},
 		}
+		// The plan review approves up front; the park is the parse round's.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
 		err := runSlimErr(t, env)
 		for _, want := range []string{
 			ErrAwaitingMaintainer.Error(),
@@ -593,16 +649,15 @@ func TestSlimWorkflowParseRetry(t *testing.T) {
 		if retry := agents.inputs[2].Prompt; !strings.Contains(retry, "carries no target files") || strings.Contains(retry, "PLANNER") {
 			t.Errorf("re-ask prompt should carry the target-files failure inside the parse round's own conversation, got:\n%s", retry)
 		}
-		if len(reviews.inputs) != 0 {
-			t.Errorf("reviewer ran %d times, want 0 (nothing to review without a queue)", len(reviews.inputs))
+		if len(reviews.inputs) != 1 {
+			t.Errorf("reviewer ran %d times, want 1 (the approved plan review — the park is the parse round's)", len(reviews.inputs))
 		}
 		if len(suites.runs) != 1 {
 			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
 		}
-		// No AssertExpectations: the reviewer recorder's minimum-call
-		// expectation can never be met on a park path that runs no review
-		// (the "second reply parks" subtest above omits it for the same
-		// reason).
+		// No AssertExpectations: this pin is the park shape, not the mock
+		// bookkeeping (TestSlimWorkflowScopeGateParks carries the
+		// expectation-audited park).
 	})
 }
 
@@ -696,8 +751,8 @@ func TestSlimWorkflowParseRepair(t *testing.T) {
 		if retry := agents.inputs[2].Prompt; !strings.Contains(retry, "could not be parsed as the required JSON array") {
 			t.Errorf("re-ask prompt should carry the parse failure, got:\n%s", retry)
 		}
-		if got := agents.inputs[3].SessionID; got != "dev-1" {
-			t.Errorf("worker step SessionID = %q, want %q (the step resumes the plan's dev conversation — the parse round's session is abandoned once the queue parses)", got, "dev-1")
+		if got := agents.inputs[3].SessionID; got != "" {
+			t.Errorf("worker step SessionID = %q, want empty (the step opens the coding conversation cold — the plan rides its prompt; the planner's and the parse round's sessions are both out of the chain)", got)
 		}
 		// The two markers are independent: this replay pins only the parse
 		// repair off, so the scope gate still fires at the acceptance of
@@ -806,7 +861,12 @@ func TestSlimWorkflowReviewHaltsParks(t *testing.T) {
 		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
 		{result: activities.AgentRunResult{Text: `[{"id":1,"type":"implement","target_files":["a.go"],"description":"do it","acceptance_criteria":["a.go exists"]}]`}},
 	}
-	reviews.script = []reviewStep{{result: activities.ReviewResult{NeedsMaintainer: true, Comments: "the criteria contradict each other"}}}
+	// The plan review approves up front; the halt below is the sub-task
+	// review's.
+	reviews.script = []reviewStep{
+		{result: activities.ReviewResult{Approved: true}},
+		{result: activities.ReviewResult{NeedsMaintainer: true, Comments: "the criteria contradict each other"}},
+	}
 
 	err := runSlimErr(t, env)
 	for _, want := range []string{ErrAwaitingMaintainer.Error(), "slim subtask 1 review halted the run", "the criteria contradict each other"} {
@@ -824,39 +884,62 @@ func TestSlimWorkflowReviewHaltsParks(t *testing.T) {
 // cap: a sub-task that cannot reach a green suite plus an approving review
 // within maxSlimStepRounds ground-truth rounds parks the run — the suite
 // and the reviewer both stay live through every round, and the counter
-// counts rounds, not agent calls.
+// counts rounds, not agent calls. The queue is a faithful transcription of
+// the plan (ids 1..N, sequential — the structural validation would park an
+// id-gapped queue at parse): every warm-up sub-task converges on its green
+// round, and the last sub-task is the stubborn one whose red rounds hit the
+// cap.
 func TestSlimWorkflowSubtaskRoundCapParks(t *testing.T) {
 	env, agents, reviews, suites, _ := stubSlimRun(t)
+	// A seven-sub-task queue: warm-ups 1..6 converge, sub-task 7 is the
+	// stubborn one.
+	steps := make([]string, maxSlimStepRounds-2)
+	for i := range steps {
+		steps[i] = fmt.Sprintf(`{"id":%d,"type":"fix","target_files":["a.go"],"description":"warm-up %d","acceptance_criteria":["a.go compiles"]}`, i+1, i+1)
+	}
+	steps = append(steps, `{"id":7,"type":"fix","target_files":["a.go"],"description":"the stubborn one","acceptance_criteria":["a.go compiles"]}`)
+	stubbornQueue := "[" + strings.Join(steps, ",") + "]"
 	agents.script = []agentStep{
 		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
-		{result: activities.AgentRunResult{Text: `[{"id":7,"type":"fix","target_files":["a.go"],"description":"the stubborn one","acceptance_criteria":["a.go compiles"]}]`}},
+		{result: activities.AgentRunResult{Text: stubbornQueue}},
 	}
 	// Every round after the green preflight baseline: red suite, approving
 	// review — approval must never land while the suite is red, until the
 	// cap parks the run.
 	reviews.stub = []activities.ReviewResult{{Approved: true}}
-	script := make([]suiteStep, maxSlimStepRounds+1)
-	script[0] = suiteStep{result: activities.TestResult{Passed: true, Logs: "ok"}}
-	for i := 1; i < len(script); i++ {
+	// The warm-ups' ground truth is green (preflight + one converging round
+	// each); the stubborn sub-task's capped rounds are all red.
+	warmups := maxSlimStepRounds - 2
+	script := make([]suiteStep, 1+warmups+maxSlimStepRounds)
+	for i := range script {
+		script[i] = suiteStep{result: activities.TestResult{Passed: i < 1+warmups, Logs: "ok"}}
+	}
+	for i := 1 + warmups; i < len(script); i++ {
 		script[i] = suiteStep{result: activities.TestResult{Passed: false, Logs: "--- FAIL: round"}}
 	}
 	suites.script = script
 
 	err := runSlimErr(t, env)
-	for _, want := range []string{ErrAwaitingMaintainer.Error(), "slim subtask 7 failed to converge", "8 ground-truth rounds", "the stubborn one"} {
+	for _, want := range []string{ErrAwaitingMaintainer.Error(), "slim subtask 7 failed to converge", fmt.Sprintf("%d ground-truth rounds", maxSlimStepRounds), "the stubborn one"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	if len(suites.runs) != maxSlimStepRounds+1 {
-		t.Errorf("suite ran %d times, want %d (green preflight + the capped rounds)", len(suites.runs), maxSlimStepRounds+1)
+	// Suite: the green preflight, one green round per converged warm-up,
+	// then the stubborn sub-task's capped red rounds.
+	if len(suites.runs) != 1+warmups+maxSlimStepRounds {
+		t.Errorf("suite ran %d times, want %d (preflight + one per warm-up + the capped rounds)", len(suites.runs), 1+warmups+maxSlimStepRounds)
 	}
-	if len(reviews.inputs) != maxSlimStepRounds {
-		t.Errorf("reviewer ran %d times, want %d", len(reviews.inputs), maxSlimStepRounds)
+	// Reviewer: the plan review, one per warm-up round, one per capped
+	// round.
+	if len(reviews.inputs) != 1+warmups+maxSlimStepRounds {
+		t.Errorf("reviewer ran %d times, want %d (the plan review + one per warm-up + one per capped round)", len(reviews.inputs), 1+warmups+maxSlimStepRounds)
 	}
-	// plan + parse + step + one fix per capped round.
-	if len(agents.inputs) != 3+maxSlimStepRounds {
-		t.Errorf("agent ran %d times, want %d (plan, parse, step, one fix per round)", len(agents.inputs), 3+maxSlimStepRounds)
+	// plan + parse + one implement per sub-task + one fix per capped round
+	// including the last — the park follows the final spent fix, its output
+	// never ground-truthed.
+	if len(agents.inputs) != 2+(warmups+1)+maxSlimStepRounds {
+		t.Errorf("agent ran %d times, want %d (plan, parse, one step per sub-task, one fix per capped round including the last)", len(agents.inputs), 2+(warmups+1)+maxSlimStepRounds)
 	}
 	env.AssertExpectations(t)
 }
@@ -879,7 +962,9 @@ func TestSlimWorkflowScopeGateParks(t *testing.T) {
 			{result: activities.AgentRunResult{Text: twoSubtaskPlan}},
 			{result: activities.AgentRunResult{Text: "step one done"}},
 		}
-		reviews.script = []reviewStep{{result: activities.ReviewResult{Approved: true}}}
+		// The plan review approves up front; the sub-task round's approval
+		// is what admits the scope gate.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
 		suites.script = []suiteStep{
 			{result: activities.TestResult{Passed: true, Logs: "ok"}},
 			{result: activities.TestResult{Passed: true, Logs: "ok"}},
@@ -901,8 +986,8 @@ func TestSlimWorkflowScopeGateParks(t *testing.T) {
 		if len(scope.inputs) != 1 {
 			t.Errorf("write-scope gate ran %d times, want 1 (the first sub-task's acceptance)", len(scope.inputs))
 		}
-		if len(reviews.inputs) != 1 {
-			t.Errorf("reviewer ran %d times, want 1 (the gate judges only after the reviewer approves)", len(reviews.inputs))
+		if len(reviews.inputs) != 2 {
+			t.Errorf("reviewer ran %d times, want 2 (plan review + the approving sub-task round)", len(reviews.inputs))
 		}
 		if len(suites.runs) != 2 {
 			t.Errorf("suite ran %d times, want 2 (preflight + the green acceptance round)", len(suites.runs))
@@ -919,10 +1004,9 @@ func TestSlimWorkflowScopeGateParks(t *testing.T) {
 			{result: activities.AgentRunResult{Text: "step one done"}},
 			{result: activities.AgentRunResult{Text: "fixed the failure"}},
 		}
-		reviews.script = []reviewStep{
-			{result: activities.ReviewResult{Approved: true}},
-			{result: activities.ReviewResult{Approved: true}},
-		}
+		// The plan review and both sub-task rounds approve — the red suite
+		// is what keeps the loop running, never the reviewer.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
 		suites.script = []suiteStep{
 			{result: activities.TestResult{Passed: true, Logs: "ok"}},
 			{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestAdd"}},
@@ -1054,6 +1138,332 @@ func TestSlimWorkflowScopeGateReplay(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestValidateSlimQueue pins the parse queue's structural validation,
+// gated on by default: the ids must be 1-based, sequential, and in
+// execution order (a gapped, duplicated, reordered, or zero-based queue is
+// provably not a transcription of the plan's numbered sections), and every
+// target file must name a safe repo-relative path — non-empty, never
+// absolute, never climbing out through a ".." element, and never the parse
+// prompt's own placeholder. A valid queue passes untouched, and only the
+// exact ".." segment counts as a climb.
+func TestValidateSlimQueue(t *testing.T) {
+	mk := func(ids []int, targets ...string) []template.SlimSubtask {
+		queue := make([]template.SlimSubtask, len(ids))
+		for i, id := range ids {
+			queue[i] = template.SlimSubtask{
+				ID:                 id,
+				Type:               "implement",
+				TargetFiles:        targets,
+				Description:        "do it",
+				AcceptanceCriteria: []string{"a.go exists"},
+			}
+		}
+		return queue
+	}
+	if err := validateSlimQueue(mk([]int{1, 2}, "adder.go")); err != nil {
+		t.Fatalf("validateSlimQueue(valid) = %v, want nil", err)
+	}
+	for _, c := range []struct {
+		name    string
+		ids     []int
+		targets []string
+		wantErr string
+	}{
+		{"an id gap", []int{1, 3}, []string{"a.go"}, "subtask 2 carries id 3"},
+		{"an id starting at zero", []int{0}, []string{"a.go"}, "subtask 1 carries id 0"},
+		{"a duplicate id", []int{1, 1}, []string{"a.go"}, "subtask 2 carries id 1"},
+		{"a reordered queue", []int{2, 1}, []string{"a.go"}, "subtask 1 carries id 2"},
+		{"an empty target file", []int{1}, []string{""}, "carries an empty target file"},
+		{"an absolute path", []int{1}, []string{"/etc/passwd"}, "is an absolute path"},
+		{"a .. climb", []int{1}, []string{"../outside.go"}, "climbs out of the repository"},
+		{"a nested .. climb", []int{1}, []string{"docs/../../escape.go"}, "climbs out of the repository"},
+		{"the prompt's own placeholder", []int{1}, []string{"path/from/repo/root"}, "the prompt's own placeholder"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := validateSlimQueue(mk(c.ids, c.targets...))
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("validateSlimQueue() error = %v, want it to contain %q", err, c.wantErr)
+			}
+		})
+	}
+	// Only the exact ".." segment is a climb: dot-carrying names are just
+	// file names.
+	if err := validateSlimQueue(mk([]int{1}, "a..b.go", "go../x", "path.../y")); err != nil {
+		t.Errorf("validateSlimQueue(dot-carrying names) = %v, want nil", err)
+	}
+}
+
+// TestSlimWorkflowPlanReview pins the plan-review phase: the approved plan
+// is the only plan the parse round ever transcribes, a changes-requested
+// round returns the reviewer's comments to the planner — a re-plan resumed
+// in the plan conversation, re-reviewed once, with no swift-digest carry
+// (the worktree never changes between plan rounds; the re-review must
+// dispatch) — a second non-convergence and a reviewer halt both park, the
+// slim.disable_plan_review opt-out sends the draft straight to parsing with
+// the skip stamped on the run memo, and a pre-marker replay skips the
+// phase and stamps nothing. The planner's pinned hands contract rides this
+// phase's argv: --skip-tool-check on exactly the plan round.
+func TestSlimWorkflowPlanReview(t *testing.T) {
+	oneSubtaskQueue := `[{"id":1,"type":"implement","target_files":["adder.go"],"description":"add the adder","acceptance_criteria":["adder.go defines Add","Add(2,2) returns 4"]}]`
+	planFocus := "the plan for this run. The task:\n\nimplement the feature\n\nThe plan:\n\n"
+
+	t.Run("an approved plan proceeds to parsing", func(t *testing.T) {
+		env, agents, reviews, _, _ := stubSlimRun(t)
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
+			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+		}
+		reviews.script = []reviewStep{{result: activities.ReviewResult{Approved: true}}}
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+
+		if _, err := runSlim(t, env); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if len(reviews.inputs) != 2 {
+			t.Fatalf("reviewer ran %d times, want 2 (plan + sub-task)", len(reviews.inputs))
+		}
+		in := reviews.inputs[0]
+		if !in.PlanReview {
+			t.Error("plan review PlanReview = false, want the plan-verification framing flagged")
+		}
+		if in.Role != activities.RoleDevReview || !in.FreshReview || in.SessionID != "" {
+			t.Errorf("plan review = role %v fresh %v session %q, want the fresh dev-review round", in.Role, in.FreshReview, in.SessionID)
+		}
+		if in.AcceptanceCriteria != nil || in.TestLogs != "" {
+			t.Errorf("plan review criteria %v logs %q, want both empty (no sub-task exists yet)", in.AcceptanceCriteria, in.TestLogs)
+		}
+		if got := in.Focus; got != planFocus+twoSubtaskProsePlan {
+			t.Errorf("plan review Focus = %q, want the task and the plan under judgment", got)
+		}
+		if reviews.inputs[1].PlanReview {
+			t.Error("sub-task review PlanReview = true, want the sub-task framing")
+		}
+
+		// The planner's pinned hands contract: --skip-tool-check rides
+		// exactly the plan round's argv; the parse and step rounds launch
+		// with their existing argv.
+		if !reflect.DeepEqual(agents.inputs[0].ExtraArgs, []string{"--skip-tool-check"}) {
+			t.Errorf("plan round ExtraArgs = %v, want [--skip-tool-check]", agents.inputs[0].ExtraArgs)
+		}
+		for i := 1; i < len(agents.inputs); i++ {
+			if len(agents.inputs[i].ExtraArgs) != 0 {
+				t.Errorf("round %d ExtraArgs = %v, want none — the flag clears before the plan round's result is examined", i, agents.inputs[i].ExtraArgs)
+			}
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("changes-requested re-plans in the plan conversation and re-reviews once", func(t *testing.T) {
+		revisedPlan := "Sub-task 1 (implement, adder.go): add the adder — Add(2,2) returns 4.\nSub-task 2 (docs, README.md): document the adder."
+		env, agents, reviews, _, _ := stubSlimRun(t)
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: revisedPlan, SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
+			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+		}
+		reviews.script = []reviewStep{
+			{result: activities.ReviewResult{Approved: false, Comments: "the second sub-task is not atomic", DiffDigest: "plan-diff"}},
+			{result: activities.ReviewResult{Approved: true}},
+		}
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+		// The probe answers every digest question with the plan round's own
+		// digest: the worktree never changes between plan rounds, so a
+		// swift-carry regression would answer the re-review without
+		// dispatching it — and this run would park on the repeated verdict
+		// instead of finalizing.
+		probeRecorderFor(env).digest = "plan-diff"
+
+		if _, err := runSlim(t, env); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if len(reviews.inputs) != 3 {
+			t.Fatalf("reviewer ran %d times, want 3 (plan CR, re-review, sub-task)", len(reviews.inputs))
+		}
+		if !reviews.inputs[1].PlanReview {
+			t.Error("re-review PlanReview = false, want the plan framing on the second round too")
+		}
+		if got := reviews.inputs[1].Focus; !strings.Contains(got, revisedPlan) {
+			t.Errorf("re-review Focus = %q, want the revised plan under judgment", got)
+		}
+		if probes := probeRecorderFor(env).probes; len(probes) != 0 {
+			t.Errorf("the swift digest probe dispatched %d times, want 0 — plan rounds iterate on the plan text, never the worktree, so a digest carry could only skip the re-review", len(probes))
+		}
+		if len(agents.inputs) != 4 {
+			t.Fatalf("agent ran %d times, want 4 (plan, re-plan, parse, step)", len(agents.inputs))
+		}
+		if got := agents.inputs[1].SessionID; got != "dev-1" {
+			t.Errorf("re-plan SessionID = %q, want %q (the planner revises its own draft)", got, "dev-1")
+		}
+		if got := agents.inputs[1].Role; got != activities.RolePlanner {
+			t.Errorf("re-plan Role = %v, want %v (the re-plan rides the planner stage's role and conversation)", got, activities.RolePlanner)
+		}
+		t.Setenv(config.BugDirEnv, "")
+		planPrompt, err := template.SlimPlan("implement the feature", "")
+		if err != nil {
+			t.Fatalf("build SlimPlan: %v", err)
+		}
+		replan := agents.inputs[1].Prompt
+		if !strings.HasPrefix(replan, planPrompt) ||
+			!strings.Contains(replan, "The plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:") ||
+			!strings.Contains(replan, "the second sub-task is not atomic") {
+			t.Errorf("re-plan prompt should carry the plan prompt with the reviewer's verdict and comments appended, got:\n%s", replan)
+		}
+		if p := agents.inputs[2].Prompt; !strings.Contains(p, revisedPlan) {
+			t.Errorf("parse prompt should transcribe the revised (approved) plan, got:\n%s", p)
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("a second non-convergence parks", func(t *testing.T) {
+		env, agents, reviews, suites, _ := stubSlimRun(t)
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
+			{result: activities.AgentRunResult{Text: "a revised plan"}},
+		}
+		reviews.script = []reviewStep{
+			{result: activities.ReviewResult{Approved: false, Comments: "not atomic"}},
+			{result: activities.ReviewResult{Approved: false, Comments: "still not atomic"}},
+		}
+
+		err := runSlimErr(t, env)
+		for _, want := range []string{
+			ErrAwaitingMaintainer.Error(),
+			"plan review could not converge after re-planning",
+			"(verdict CHANGES_REQUESTED again)",
+			"still not atomic",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("park error %q should contain %q", err, want)
+			}
+		}
+		if len(agents.inputs) != 2 {
+			t.Errorf("agent ran %d times, want 2 (plan, re-plan — the parse seat never transcribes an unapproved plan)", len(agents.inputs))
+		}
+		if len(reviews.inputs) != 2 {
+			t.Errorf("reviewer ran %d times, want 2 (draft, revision — a third round is not bought)", len(reviews.inputs))
+		}
+		if len(suites.runs) != 1 {
+			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("a plan-review halt parks", func(t *testing.T) {
+		env, agents, reviews, _, _ := stubSlimRun(t)
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
+		}
+		reviews.script = []reviewStep{
+			{result: activities.ReviewResult{NeedsMaintainer: true, Comments: "the task contradicts the repository"}},
+		}
+
+		err := runSlimErr(t, env)
+		for _, want := range []string{
+			ErrAwaitingMaintainer.Error(),
+			"plan review halted the run",
+			"(verdict NEEDS_MAINTAINER)",
+			"the task contradicts the repository",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("park error %q should contain %q", err, want)
+			}
+		}
+		if len(agents.inputs) != 1 {
+			t.Errorf("agent ran %d times, want 1 (the plan alone — nothing proceeds past a halt)", len(agents.inputs))
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("the opt-out skips the phase and stamps the run memo", func(t *testing.T) {
+		env, agents, reviews, _, _ := stubSlimRun(t)
+		env.OnUpsertMemo(map[string]interface{}{"PlanReviewSkipped": true}).Return(nil).Once()
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
+			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+		}
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+
+		in := baseInput()
+		in.Flow = "slim"
+		skip := true
+		in.DisablePlanReview = &skip
+		env.ExecuteWorkflow(SlimWorkflow, in)
+		var branch string
+		if err := env.GetWorkflowResult(&branch); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if reviews.inputs[0].PlanReview {
+			t.Errorf("first review PlanReview = true, want the draft plan to skip the phase entirely")
+		}
+		if got := reviews.inputs[0].Focus; !strings.HasPrefix(got, "subtask 1") {
+			t.Errorf("first review Focus = %q, want the sub-task (no plan round ran)", got)
+		}
+		// The memo assertion rides AssertExpectations: exactly one stamp,
+		// exactly the PlanReviewSkipped map.
+		env.AssertExpectations(t)
+	})
+
+	t.Run("an explicit false keeps the review", func(t *testing.T) {
+		env, agents, reviews, _, _ := stubSlimRun(t)
+		env.OnUpsertMemo(map[string]interface{}{"PlanReviewSkipped": true}).Never()
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
+			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+		}
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+
+		in := baseInput()
+		in.Flow = "slim"
+		keep := false
+		in.DisablePlanReview = &keep
+		env.ExecuteWorkflow(SlimWorkflow, in)
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if !reviews.inputs[0].PlanReview {
+			t.Error("first review PlanReview = false, want the explicit false to keep the plan round")
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("a pre-marker replay skips the phase and stamps nothing", func(t *testing.T) {
+		env, agents, reviews, _, _ := stubSlimRun(t)
+		env.OnGetVersion(slimPlanReviewChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+		env.OnUpsertMemo(map[string]interface{}{"PlanReviewSkipped": true}).Never()
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
+			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+		}
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+
+		if _, err := runSlim(t, env); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if reviews.inputs[0].PlanReview {
+			t.Error("first review PlanReview = true, want a pre-marker replay to parse the draft directly")
+		}
+		if got := reviews.inputs[0].Focus; !strings.HasPrefix(got, "subtask 1") {
+			t.Errorf("first review Focus = %q, want the sub-task (no plan round ran)", got)
+		}
+		env.AssertExpectations(t)
+	})
+}
+
 // runSlim executes SlimWorkflow on the env with the base input's flow set
 // and returns the finalized branch.
 func runSlim(t *testing.T, env *testsuite.TestWorkflowEnvironment) (string, error) {
@@ -1165,11 +1575,13 @@ func TestSlimWorkflowNoDeliverySalvage(t *testing.T) {
 
 // salvageRecorder captures every SlimParseSalvageActivity dispatch — the
 // parse stage's one automatic transcription call — and plays its scripted
-// outputs in order before falling back to the last.
+// outputs in order before falling back to the last. inputs and timeouts are
+// indexed together: inputs[i] ran under the StartToCloseTimeout timeouts[i].
 type salvageRecorder struct {
-	env    *testsuite.TestWorkflowEnvironment
-	inputs []activities.SlimParseSalvageInput
-	script []activities.SlimParseSalvageOutput
+	env      *testsuite.TestWorkflowEnvironment
+	inputs   []activities.SlimParseSalvageInput
+	timeouts []time.Duration
+	script   []activities.SlimParseSalvageOutput
 }
 
 func (r *salvageRecorder) record() {
@@ -1178,6 +1590,9 @@ func (r *salvageRecorder) record() {
 			for _, a := range args {
 				if in, ok := a.(activities.SlimParseSalvageInput); ok {
 					r.inputs = append(r.inputs, in)
+				}
+				if ctx, ok := a.(context.Context); ok {
+					r.timeouts = append(r.timeouts, activity.GetInfo(ctx).StartToCloseTimeout)
 				}
 			}
 		}).
@@ -1242,8 +1657,8 @@ func TestSlimWorkflowParseSalvage(t *testing.T) {
 		if strings.Contains(prompt, twoSubtaskProsePlan) {
 			t.Errorf("salvage prompt rides the capture, never the plan round's own reply, got:\n%s", prompt)
 		}
-		if got := agents.inputs[2].SessionID; got != "dev-1" {
-			t.Errorf("step SessionID = %q, want %q — the implementation rounds chain the plan's dev conversation, never the killed parse round's", got, "dev-1")
+		if got := agents.inputs[2].SessionID; got != "" {
+			t.Errorf("step SessionID = %q, want empty — the coding conversation opens cold at the first slim-step (the plan rides its prompt), never on the planner's or the killed parse round's session", got)
 		}
 		if len(suites.runs) != 2 {
 			t.Errorf("suite ran %d times, want 2 (preflight + the accepted round)", len(suites.runs))
@@ -1263,14 +1678,17 @@ func TestSlimWorkflowParseSalvage(t *testing.T) {
 			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
 			{err: errNoDeliveryBareStub},
 		}
+		// The plan review approves up front; the park is the parse round's.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
 		salvage := &salvageRecorder{env: env}
 		salvage.record()
 
 		err := runSlimErr(t, env)
 		for _, want := range []string{
 			ErrAwaitingMaintainer.Error(),
-			"parse round:",
-			"agent round killed on a no-delivery watchdog",
+			// The park is the parse round's no-delivery kill, recorded by
+			// the shared watchdog wording — no salvage dispatch preceded it.
+			`agent round killed on a no-delivery watchdog (stage "slim-parse")`,
 			errNoDeliveryBareStub.Error(),
 		} {
 			if !strings.Contains(err.Error(), want) {
@@ -1283,8 +1701,8 @@ func TestSlimWorkflowParseSalvage(t *testing.T) {
 		if len(agents.inputs) != 2 {
 			t.Errorf("agent ran %d times, want 2 (plan, killed parse — the kill parks)", len(agents.inputs))
 		}
-		if len(reviews.inputs) != 0 {
-			t.Errorf("reviewer ran %d times, want 0 (nothing to review without a queue)", len(reviews.inputs))
+		if len(reviews.inputs) != 1 {
+			t.Errorf("reviewer ran %d times, want 1 (the approved plan review — the park is the parse round's)", len(reviews.inputs))
 		}
 		if len(suites.runs) != 1 {
 			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
@@ -1298,6 +1716,8 @@ func TestSlimWorkflowParseSalvage(t *testing.T) {
 			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
 			{err: errNoDeliveryStub},
 		}
+		// The plan review approves up front; the park is the parse round's.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
 		salvage := &salvageRecorder{env: env, script: []activities.SlimParseSalvageOutput{
 			{OK: false},
 		}}
@@ -1318,8 +1738,8 @@ func TestSlimWorkflowParseSalvage(t *testing.T) {
 		if len(agents.inputs) != 2 {
 			t.Errorf("agent ran %d times, want 2 (plan, killed parse — the kill is never re-run)", len(agents.inputs))
 		}
-		if len(reviews.inputs) != 0 {
-			t.Errorf("reviewer ran %d times, want 0 (nothing to review without a queue)", len(reviews.inputs))
+		if len(reviews.inputs) != 1 {
+			t.Errorf("reviewer ran %d times, want 1 (the approved plan review — the park is the parse round's)", len(reviews.inputs))
 		}
 		if len(suites.runs) != 1 {
 			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
@@ -1334,6 +1754,8 @@ func TestSlimWorkflowParseSalvage(t *testing.T) {
 			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
 			{err: errNoDeliveryStub},
 		}
+		// The plan review approves up front; the park is the parse round's.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
 		salvage := &salvageRecorder{env: env}
 		salvage.record()
 
@@ -1352,11 +1774,182 @@ func TestSlimWorkflowParseSalvage(t *testing.T) {
 		if len(agents.inputs) != 2 {
 			t.Errorf("agent ran %d times, want 2 (plan, killed parse — the park alone, as the history recorded)", len(agents.inputs))
 		}
-		if len(reviews.inputs) != 0 {
-			t.Errorf("reviewer ran %d times, want 0 (nothing to review without a queue)", len(reviews.inputs))
+		if len(reviews.inputs) != 1 {
+			t.Errorf("reviewer ran %d times, want 1 (the plan review predates the salvage marker and stays on)", len(reviews.inputs))
 		}
 		if len(suites.runs) != 1 {
 			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
 		}
 	})
+}
+
+// TestSlimWorkflowParseSalvageCeilingAndValidation pins the salvage call's
+// own budget and its validation share: the transcription call schedules on
+// the configured parse salvage ceiling — both the activity's
+// StartToCloseTimeout and the Timeout field the parsing-AI HTTP deadline
+// derives from, never the shared 15-minute activity context whose window
+// would truncate the configured budget — a zero input (a run predating the
+// field) takes the default, and a transcribed queue that fails the
+// structural validation is not a recovery: the kill parks exactly as the
+// unarmed path would have.
+func TestSlimWorkflowParseSalvageCeilingAndValidation(t *testing.T) {
+	// runKilledParse arms the salvage seat around a killed parse round and
+	// returns the recorder plus the workflow error.
+	runKilledParse := func(t *testing.T, salvageTimeout time.Duration, salvageOut activities.SlimParseSalvageOutput) (*salvageRecorder, error) {
+		t.Helper()
+		env, agents, reviews, _, _ := stubSlimRun(t)
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+			{err: errNoDeliveryStub},
+			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+		}
+		salvage := &salvageRecorder{env: env, script: []activities.SlimParseSalvageOutput{salvageOut}}
+		salvage.record()
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+
+		in := baseInput()
+		in.Flow = "slim"
+		in.SlimParseSalvageTimeout = salvageTimeout
+		env.ExecuteWorkflow(SlimWorkflow, in)
+
+		if len(salvage.inputs) != 1 {
+			t.Fatalf("parsing AI called %d times, want exactly one automatic pass", len(salvage.inputs))
+		}
+		if len(salvage.timeouts) != 1 {
+			t.Fatalf("salvage schedule recorded %d timeouts, want 1", len(salvage.timeouts))
+		}
+		return salvage, env.GetWorkflowError()
+	}
+
+	t.Run("the configured ceiling rides the schedule and the input", func(t *testing.T) {
+		salvage, err := runKilledParse(t, 45*time.Minute, activities.SlimParseSalvageOutput{OK: true, Text: slimSalvageQueue})
+		if err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if got := salvage.inputs[0].Timeout; got != 45*time.Minute {
+			t.Errorf("salvage input Timeout = %v, want the configured 45m (the HTTP deadline derives from it)", got)
+		}
+		if got := salvage.timeouts[0]; got != 45*time.Minute {
+			t.Errorf("salvage StartToCloseTimeout = %v, want the configured 45m — the shared activity context must not truncate it", got)
+		}
+	})
+
+	t.Run("a zero input ceiling takes the default", func(t *testing.T) {
+		salvage, err := runKilledParse(t, 0, activities.SlimParseSalvageOutput{OK: true, Text: slimSalvageQueue})
+		if err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if got := salvage.inputs[0].Timeout; got != config.DefaultSlimParseSalvageTimeout {
+			t.Errorf("salvage input Timeout = %v, want the default %v", got, config.DefaultSlimParseSalvageTimeout)
+		}
+		if got := salvage.timeouts[0]; got != config.DefaultSlimParseSalvageTimeout {
+			t.Errorf("salvage StartToCloseTimeout = %v, want the default %v", got, config.DefaultSlimParseSalvageTimeout)
+		}
+	})
+
+	t.Run("a structurally invalid transcription is not a recovery", func(t *testing.T) {
+		gapped := `[{"id":7,"type":"implement","target_files":["adder.go"],"description":"add the adder","acceptance_criteria":["adder.go defines Add"]}]`
+		salvage, err := runKilledParse(t, 45*time.Minute, activities.SlimParseSalvageOutput{OK: true, Text: gapped})
+		for _, want := range []string{
+			ErrAwaitingMaintainer.Error(),
+			`agent round killed on a no-delivery watchdog (stage "slim-parse")`,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("park error %q should contain %q", err, want)
+			}
+		}
+		if got := salvage.inputs[0].Timeout; got != 45*time.Minute {
+			t.Errorf("salvage input Timeout = %v, want the configured 45m", got)
+		}
+	})
+}
+
+// TestSlimWorkflowReviewerNoDeliverySalvageReplans pins the reviewer seat's
+// salvage at the workflow boundary: the reviewer activity judged a
+// no-delivery kill's captured prose itself and returned the synthetic
+// changes-requested result — NoVerdict kept (the verdictless strike budget
+// must see the round) with the repair layer's LikelyVerdict annotation — so
+// the flow treats it exactly like a parsed changes-requested round: the
+// planner re-plans in its own conversation (the slim-plan-reask stage), the
+// re-review converges, and the run completes. No park: the kill's
+// deliverable reached its judge.
+func TestSlimWorkflowReviewerNoDeliverySalvageReplans(t *testing.T) {
+	revisedPlan := "Sub-task 1 (implement, adder.go): add the adder — Add(2,2) returns 4.\nSub-task 2 (docs, README.md): document the adder."
+	env, agents, reviews, _, _ := stubSlimRun(t)
+	agents.script = []agentStep{
+		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+		{result: activities.AgentRunResult{Text: revisedPlan, SessionID: "dev-1"}},
+		{result: activities.AgentRunResult{Text: slimSalvageQueue, SessionID: "dev-2"}},
+		{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+	}
+	reviews.script = []reviewStep{
+		// The synthetic result the activity's salvage hook returns for a
+		// capture the repair layer classified at 0.8: changes-requested,
+		// annotated, NoVerdict kept for the strike budget.
+		{result: activities.ReviewResult{
+			Approved: false, NoVerdict: true,
+			LikelyVerdict: "CHANGES_REQUESTED", LikelyConfidence: 0.8,
+			Comments: "the plan skips the validation gate",
+		}},
+		{result: activities.ReviewResult{Approved: true}},
+	}
+	reviews.stub = []activities.ReviewResult{{Approved: true}}
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+
+	branch, err := runSlim(t, env)
+	if err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if branch != "daedalus/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name — no park on a salvaged changes-requested round", branch)
+	}
+	if len(reviews.inputs) != 3 {
+		t.Fatalf("reviewer ran %d times, want 3 (plan CR, re-review, sub-task)", len(reviews.inputs))
+	}
+	if len(agents.inputs) != 4 {
+		t.Fatalf("agent ran %d times, want 4 (plan, re-plan, parse, step)", len(agents.inputs))
+	}
+	replan := agents.inputs[1].Prompt
+	if !strings.Contains(replan, "The plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:") ||
+		!strings.Contains(replan, "the plan skips the validation gate") {
+		t.Errorf("re-plan prompt should carry the verdict and the salvaged review's comments, got:\n%s", replan)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestSlimWorkflowReviewerNoDeliveryFailOpenParks pins the fail-open at the
+// workflow boundary: a reviewer round that dies on the deliver contract with
+// the salvage envelope riding (the shape every activity-side fail-open
+// outcome crosses with — empty or colliding capture, unconfigured or failing
+// classify) parks the run, the stranded prose kept in the park reason for
+// the maintainer. The kill is never re-run.
+func TestSlimWorkflowReviewerNoDeliveryFailOpenParks(t *testing.T) {
+	env, agents, reviews, _, _ := stubSlimRun(t)
+	agents.script = []agentStep{
+		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
+	}
+	reviews.stubErr = errNoDeliveryStub
+
+	err := runSlimErr(t, env)
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"reviewer round killed on a no-delivery watchdog",
+		`focus "the plan for this run. The task:`,
+		errNoDeliveryStub.Error(),
+		slimSalvagePlanText,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err.Error(), want)
+		}
+	}
+	if len(reviews.inputs) != 1 {
+		t.Errorf("reviewer ran %d times, want 1 — the kill is never re-run", len(reviews.inputs))
+	}
+	if len(agents.inputs) != 1 {
+		t.Errorf("agent ran %d times, want 1 (the plan alone — the parse seat never transcribes an unapproved plan)", len(agents.inputs))
+	}
+	env.AssertExpectations(t)
 }

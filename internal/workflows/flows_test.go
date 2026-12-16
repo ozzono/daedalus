@@ -3,9 +3,12 @@ package workflows
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
 	"go.temporal.io/sdk/testsuite"
@@ -92,6 +95,9 @@ func (r *reproGateRecorder) record() {
 // through the write-scope gate to finalize, and the flow-scoped input
 // namespaces every derived name (branch, worktree path) under the flow.
 func TestInvestigateWorkflowHappyPath(t *testing.T) {
+	// The expected prompt below pins the no-bug-dir rendering; a worker host
+	// with bug_filing enabled exports DAEDALUS_BUG_DIR into this process.
+	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
 
 	var created activities.WorktreeInput
@@ -127,13 +133,13 @@ func TestInvestigateWorkflowHappyPath(t *testing.T) {
 	if created.Flow != "investigate" {
 		t.Errorf("WorktreeInput.Flow = %q, want investigate", created.Flow)
 	}
-	if !strings.HasPrefix(created.BranchName, "feat/investigate-issue-42-") {
-		t.Errorf("BranchName = %q, want the flow-scoped in-flight branch", created.BranchName)
+	if ok, err := regexp.MatchString(`^feat/investigate-issue-42-\d{8}-\d{4}$`, created.BranchName); err != nil || !ok {
+		t.Errorf("BranchName = %q, want the flow-scoped in-flight branch with the now-f timestamp tail (YYYYMMDD-HHMM)", created.BranchName)
 	}
 	if len(rec.inputs) != 1 {
 		t.Fatalf("agent ran %d times, want 1 (investigate)", len(rec.inputs))
 	}
-	want, err := template.Investigate("implement the feature")
+	want, err := template.Investigate("implement the feature", "")
 	if err != nil {
 		t.Fatalf("build expected investigate prompt: %v", err)
 	}
@@ -318,6 +324,9 @@ func TestTestOnlyWorkflowSuiteLoop(t *testing.T) {
 	if created.Flow != "test-only" || !strings.HasPrefix(created.BranchName, "feat/test-only-issue-42-") {
 		t.Errorf("WorktreeInput = %+v, want the flow-scoped names", created)
 	}
+	if created.WorkflowID != "default-test-workflow-id" {
+		t.Errorf("WorktreeInput WorkflowID = %q, want the run's execution id (the SDK suite's default here), so the preserve commit names the run", created.WorkflowID)
+	}
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (tests, tests-fix — no implementation round)", len(rec.inputs))
 	}
@@ -355,8 +364,8 @@ func TestTestOnlyWorkflowSuiteLoop(t *testing.T) {
 		t.Errorf("second test review logs = %q, want this round's coverage with the delta", rev.inputs[1].TestLogs)
 	}
 	for i, ri := range rev.inputs {
-		if ri.Focus != "the test suite" || !ri.TestsInScope || ri.ReproInScope || ri.AgentReply != "stub agent output" {
-			t.Errorf("test review %d input = %+v, want the suite focus, tests in scope, and the tester's relay", i, ri)
+		if ri.Focus != "the test suite. The task:\n\nimplement the feature" || !ri.TestsInScope || ri.ReproInScope || ri.AgentReply != "stub agent output" {
+			t.Errorf("test review %d input = %+v, want the suite focus with the task text, tests in scope, and the tester's relay", i, ri)
 		}
 		if got := ri.Role; got != activities.RoleTestReview {
 			t.Errorf("test review %d Role = %q, want %q", i, got, activities.RoleTestReview)
@@ -501,11 +510,177 @@ func TestTestOnlyWorkflowRebuildLiftsScopeCheckAtFinalize(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestTestOnlyWorkflowRedSuiteSkipsReview pins the red half of the loop:
+// a red suite engages no reviewer round at all — the failing logs ride the
+// tester fix prompt directly — and the green round after the fix is the
+// first suite review, whose approval finalizes through the intact
+// test-path scope check.
+func TestTestOnlyWorkflowRedSuiteSkipsReview(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/test-only-issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline; the loop's round is red; the post-fix
+	// round falls back to green.
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestRepair\nrepair blew up"}},
+	}
+
+	scope := &scopeRecorder{env: env}
+	scope.record()
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/test-only-issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	in := baseInput()
+	in.Flow = "test-only"
+	in.AllowedPaths = activities.TestPathPatterns
+	env.ExecuteWorkflow(TestOnlyWorkflow, in)
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "daedalus/test-only-issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	if len(rec.inputs) != 2 {
+		t.Fatalf("agent ran %d times, want 2 (tests, tests-fix)", len(rec.inputs))
+	}
+	fixPrompt := rec.inputs[1].Prompt
+	for _, want := range []string{
+		"Tests failed with output:",
+		"--- FAIL: TestRepair",
+		"Fix the tests so they pass.",
+	} {
+		if !strings.Contains(fixPrompt, want) {
+			t.Errorf("test-fix prompt %q should contain %q (the red round's logs ride the fix prompt)", fixPrompt, want)
+		}
+	}
+	if strings.Contains(fixPrompt, "Test review feedback") {
+		t.Errorf("test-fix prompt %q carries review feedback — a red suite engages no reviewer round", fixPrompt)
+	}
+	if got := rec.inputs[1].Role; got != activities.RoleTest {
+		t.Errorf("test-fix round Role = %q, want %q", got, activities.RoleTest)
+	}
+	if got := rec.inputs[1].SessionID; got != "test-s1" {
+		t.Errorf("test-fix round SessionID = %q, want the tester session", got)
+	}
+	// The reviewer's one call: the post-fix green round's suite review —
+	// the red round engaged no reviewer, triage or otherwise.
+	if len(rev.inputs) != 1 {
+		t.Fatalf("reviewer ran %d times, want 1 (the green round's test review only)", len(rev.inputs))
+	}
+	review := rev.inputs[0]
+	if got := review.Role; got != activities.RoleTestReview || review.Triage {
+		t.Errorf("review Role/Triage = %q/%v, want the test-review framing, not a triage round", review.Role, review.Triage)
+	}
+	if got := review.TestLogs; got != "ok" {
+		t.Errorf("test review logs = %q, want the green round's output — the failing logs went to the tester, not a reviewer", got)
+	}
+	if len(suiteRec.runs) != 3 {
+		t.Errorf("suite ran %d times, want 3 (baseline, the red round, post-fix)", len(suiteRec.runs))
+	}
+	if len(scope.inputs) != 1 {
+		t.Errorf("write-scope gate ran %d times, want 1 (no rebuild spent — the red round fixed without one)", len(scope.inputs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestTestOnlyWorkflowRedStreakCapParks pins the red path's one bound in
+// the flow that lives on it: the eighth consecutive red suite round
+// parks the run for a maintainer restart instead of looping on the
+// tester forever. There is no entry-classification round: every red
+// round counts raw and consecutive from the start, and none of that
+// progress resets the streak — a green round is the only reset. The
+// park carries the last round's failure inventory; the attempt's work
+// is preserved (cleanup, no finalize, no reviewer round after the gate).
+func TestTestOnlyWorkflowRedStreakCapParks(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/test-only-issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline, then nine red rounds whose failures
+	// differ round to round — diff progress between reds must not buy
+	// the loop another life. The streak starts from the first red
+	// round; the cap at 8 parks after the eighth red round.
+	script := []suiteStep{{result: activities.TestResult{Passed: true, Logs: "ok"}}}
+	for i := 1; i <= 9; i++ {
+		script = append(script, suiteStep{result: activities.TestResult{
+			Passed: false,
+			Logs:   fmt.Sprintf("--- FAIL: TestRepair (round %d)", i),
+		}})
+	}
+	suiteRec.script = script
+
+	var cleanupCount int
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { cleanupCount++ }).
+		Return(nil).Once()
+
+	// If the cap regresses, the repeating stubs would feed this loop
+	// forever — bound the test so the regression fails fast instead of
+	// hanging until the go-test timeout.
+	env.SetTestTimeout(30 * time.Second)
+
+	in := baseInput()
+	in.Flow = "test-only"
+	in.AllowedPaths = activities.TestPathPatterns
+	env.ExecuteWorkflow(TestOnlyWorkflow, in)
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want workflow error from the red-streak cap parking the run")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"test phase exceeded 8 consecutive red rounds",
+		"last failure inventory:",
+		"--- FAIL: TestRepair (round 8)",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	// Agent rounds: the opener plus one fix per red round that does not
+	// park — reds 1 through 7 each get a fix; the eighth parks before its
+	// fix would run.
+	if len(rec.inputs) != 8 {
+		t.Errorf("agent ran %d times, want 8 (1 opener + 7 tests-fix; "+
+			"the 8th red round triggers the park before its fix)", len(rec.inputs))
+	}
+	if len(suiteRec.runs) != 9 {
+		t.Errorf("suite ran %d times, want 9 (1 baseline + 8 red rounds; "+
+			"the 9th red round never runs, the park triggers after the 8th)", len(suiteRec.runs))
+	}
+	if cleanupCount != 1 {
+		t.Errorf("cleanup ran %d times, want 1 (the attempt's work is preserved for continue)", cleanupCount)
+	}
+	env.AssertExpectations(t)
+}
+
 // TestRefactorWorkflowLoop pins the behavior-frozen flow: the refactor
 // prompt opens the run, a red suite still goes to the reviewer (who judges
 // structure), both the red logs and the comments travel in the fix prompt,
 // and approval leads through the frozen-path gate to finalize.
 func TestRefactorWorkflowLoop(t *testing.T) {
+	// The expected prompt below pins the no-bug-dir rendering; a worker host
+	// with bug_filing enabled exports DAEDALUS_BUG_DIR into this process.
+	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
@@ -543,7 +718,7 @@ func TestRefactorWorkflowLoop(t *testing.T) {
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (refactor, refactor-fix)", len(rec.inputs))
 	}
-	want, err := template.Refactor("implement the feature")
+	want, err := template.Refactor("implement the feature", "")
 	if err != nil {
 		t.Fatalf("build expected refactor prompt: %v", err)
 	}
@@ -586,6 +761,9 @@ func TestRefactorWorkflowLoop(t *testing.T) {
 // repro (gate reproduced) reaches the reviewer in the repro framing, then
 // finalize without a write-scope gate (the flow has no path policy).
 func TestBugFixWorkflowReproGateLoops(t *testing.T) {
+	// The expected prompt below pins the no-bug-dir rendering; a worker host
+	// with bug_filing enabled exports DAEDALUS_BUG_DIR into this process.
+	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
@@ -617,7 +795,7 @@ func TestBugFixWorkflowReproGateLoops(t *testing.T) {
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (bug-fix, fix after the gate refusal)", len(rec.inputs))
 	}
-	want, err := template.BugFix("implement the feature")
+	want, err := template.BugFix("implement the feature", "")
 	if err != nil {
 		t.Fatalf("build expected bug-fix prompt: %v", err)
 	}
@@ -636,7 +814,7 @@ func TestBugFixWorkflowReproGateLoops(t *testing.T) {
 		t.Fatalf("repro gate ran %d times, want 2 (refused round, reproduced round)", len(gate.inputs))
 	}
 	if len(suiteRec.runs) != 3 {
-		t.Fatalf("suite ran %d times, want 3 (preflight baseline plus one per loop round)", len(suiteRec.runs))
+		t.Fatalf("suite ran %d times, want 4 (preflight baseline plus one per loop round, extra round)", len(suiteRec.runs))
 	}
 	if gate.inputs[0].Command != "go test ./..." || gate.inputs[0].RepoPath != "/repo" ||
 		gate.inputs[0].WorktreePath != "/wt/issue-42" {
@@ -1261,7 +1439,7 @@ func TestDevOnlyWorkflowJailTaskThreaded(t *testing.T) {
 	if len(rec.inputs) != 2 {
 		t.Fatalf("agent ran %d times, want 2 (implement, implement-fix)", len(rec.inputs))
 	}
-	wantFix, err := template.ImplementFix("duplicate grant entry", template.Jail{Touches: true})
+	wantFix, err := template.ImplementFix("duplicate grant entry", "", template.Jail{Touches: true})
 	if err != nil {
 		t.Fatalf("build expected fix prompt: %v", err)
 	}
@@ -1319,15 +1497,17 @@ func TestFeatureDevWorkflowJailTaskThreaded(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 
+	// The tests round opens before the code gate (the gate rides the green
+	// suite), so the fix prompt is the third round.
 	if len(rec.inputs) != 3 {
-		t.Fatalf("agent ran %d times, want 3 (implement, implement-fix, tests)", len(rec.inputs))
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, implement-fix)", len(rec.inputs))
 	}
-	wantFix, err := template.ImplementFix("duplicate grant entry", template.Jail{Touches: true})
+	wantFix, err := template.ImplementFix("duplicate grant entry", "", template.Jail{Touches: true})
 	if err != nil {
 		t.Fatalf("build expected fix prompt: %v", err)
 	}
-	if rec.inputs[1].Prompt != wantFix {
-		t.Errorf("fix prompt = %q, want %q", rec.inputs[1].Prompt, wantFix)
+	if rec.inputs[2].Prompt != wantFix {
+		t.Errorf("fix prompt = %q, want %q", rec.inputs[2].Prompt, wantFix)
 	}
 	if len(rev.inputs) != 3 {
 		t.Fatalf("reviewer ran %d times, want 3 (two code reviews, test review)", len(rev.inputs))

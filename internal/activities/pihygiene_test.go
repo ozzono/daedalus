@@ -233,6 +233,7 @@ func TestScanPiSession(t *testing.T) {
 func TestRunJailedAgentActivityPiDropsPoisonedResume(t *testing.T) {
 	scrubBugFilingEnv(t)
 	fakeHome(t)
+	stubPiNode(t)
 	wt := t.TempDir()
 	log := newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"session","id":"sess-fresh"}' '{"type":"message_end","message":{"content":[{"type":"text","text":"started over"}]}}'; exit 0`)
@@ -271,6 +272,7 @@ func TestRunJailedAgentActivityPiDropsPoisonedResume(t *testing.T) {
 func TestRunJailedAgentActivityPiSteersEditLoopResume(t *testing.T) {
 	scrubBugFilingEnv(t)
 	fakeHome(t)
+	stubPiNode(t)
 	wt := t.TempDir()
 	log := newStubLog(t)
 	stubBin(t, "ai-jail", `printf '%s\n' '{"type":"session","id":"sess-loop"}' '{"type":"message_end","message":{"content":[{"type":"text","text":"steered"}]}}'; exit 0`)
@@ -314,6 +316,7 @@ func TestRunJailedReviewerActivityPiHygiene(t *testing.T) {
 	t.Run("poisoned transcript drops the resume", func(t *testing.T) {
 		scrubBugFilingEnv(t)
 		fakeHome(t)
+		stubPiNode(t)
 		wt := t.TempDir()
 		log := newStubLog(t)
 		stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
@@ -352,6 +355,7 @@ exit 0`)
 	t.Run("edit loop neither drops nor steers", func(t *testing.T) {
 		scrubBugFilingEnv(t)
 		fakeHome(t)
+		stubPiNode(t)
 		wt := t.TempDir()
 		log := newStubLog(t)
 		stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi

@@ -897,7 +897,8 @@ func postModels(t *testing.T, h *uiHarness, form url.Values) (int, string, strin
 }
 
 // setDetailRun teaches the fake frontend one live run: a describe answer
-// and the started-event history the detail walk reads.
+// and the started-event history the detail walk reads — run-id keyed, the
+// same address the page's route now carries.
 func setDetailRun(t *testing.T, h *uiHarness, id string) {
 	t.Helper()
 	h.fake.describes[id] = &workflowservice.DescribeWorkflowExecutionResponse{
@@ -908,7 +909,7 @@ func setDetailRun(t *testing.T, h *uiHarness, id string) {
 			StartTime: timestamppb.New(time.Now().Add(-time.Hour)),
 		},
 	}
-	h.fake.wfHistory[id] = []*historypb.HistoryEvent{
+	h.fake.wfHistory["run-"+id] = []*historypb.HistoryEvent{
 		uiStartedEvent(t, workflows.PipelineInput{IssueID: "9", RepoPath: "", Flow: "feature-dev"}),
 	}
 }
@@ -1113,7 +1114,7 @@ func TestUIRunDetailLedgerCost(t *testing.T) {
 	t.Run("unpriced, the section is the dash", func(t *testing.T) {
 		h := newUIHarness(t)
 		seed(t, h, "listq-iss9", "listq-iss9")
-		out := h.get(t, "/runs/listq-iss9")
+		out := h.get(t, "/runs/listq-iss9/run-listq-iss9")
 		if !strings.Contains(out, "Ledger cost (priced models only)") {
 			t.Errorf("the detail page lost the ledger cost card:\n%s", out)
 		}
@@ -1134,7 +1135,7 @@ func TestUIRunDetailLedgerCost(t *testing.T) {
 			t.Fatalf("the save answered %d", code)
 		}
 
-		out := h.get(t, "/runs/listq-iss9")
+		out := h.get(t, "/runs/listq-iss9/run-listq-iss9")
 		for _, want := range []string{
 			`<td class="mcell py-1 mono" data-th="Model">mA</td><td class="mcell" data-th="Calls">2</td><td class="mcell mono" data-th="Cost USD">$6.5000</td>`,
 			`<td class="mcell py-1 mono" data-th="Model">mC</td><td class="mcell" data-th="Calls">1</td><td class="mcell mono" data-th="Cost USD">$1.0000</td>`,
@@ -1164,7 +1165,7 @@ func TestUIRunDetailLedgerCost(t *testing.T) {
 		if code, _, _ := postModels(t, h, url.Values{"in[mA]": {"3"}}); code != http.StatusSeeOther {
 			t.Fatalf("the save answered %d", code)
 		}
-		out := h.get(t, "/runs/listq-iss-role-a-round-3")
+		out := h.get(t, "/runs/listq-iss-role-a-round-3/run-listq-iss-role-a-round-3")
 		// The seed's two mA entries at an out rate of 0: $3.00 + $1.50.
 		if !strings.Contains(out, `<td class="mcell py-1 mono" data-th="Model">mA</td><td class="mcell" data-th="Calls">2</td><td class="mcell mono" data-th="Cost USD">$4.5000</td>`) ||
 			!strings.Contains(out, `colspan="2">Total</td><td class="mcell mono">$4.5000</td>`) {
@@ -1520,7 +1521,7 @@ func TestUIRunDetailRoundsPriceFromTheLedger(t *testing.T) {
 			},
 		}
 		at := time.Now().Add(-30 * time.Minute)
-		h.fake.wfHistory[id] = []*historypb.HistoryEvent{
+		h.fake.wfHistory["run-9"] = []*historypb.HistoryEvent{
 			uiStartedEvent(t, workflows.PipelineInput{IssueID: "9", RepoPath: "", Flow: "feature-dev"}),
 			uiScheduled(t, 4, at, "RunJailedClaudeActivity", activities.AgentRunInput{Agent: "pi", Role: activities.RoleDev}),
 			completedEvent(t, 4, at.Add(time.Minute), activities.AgentRunResult{Usage: activities.Usage{InputTokens: 100, OutputTokens: 50, CostUSD: 0.25}}),
@@ -1545,7 +1546,7 @@ func TestUIRunDetailRoundsPriceFromTheLedger(t *testing.T) {
 
 	t.Run("without prices, every cell is the dash", func(t *testing.T) {
 		h := build(t)
-		out := h.get(t, "/runs/listq-iss9")
+		out := h.get(t, "/runs/listq-iss9/run-9")
 		if n := strings.Count(out, `<td class="mcell mono" data-th="Cost USD">—</td>`); n < 2 {
 			t.Errorf("the unpriced rounds table rendered %d dash cost cells, want both rounds':\n%s", n, out)
 		}
@@ -1565,7 +1566,7 @@ func TestUIRunDetailRoundsPriceFromTheLedger(t *testing.T) {
 			t.Fatalf("the save answered %d", code)
 		}
 
-		out := h.get(t, "/runs/listq-iss9")
+		out := h.get(t, "/runs/listq-iss9/run-9")
 		// Round 1 = activity 4: 1M in at $3. Round 2 = activity 6: 1M out
 		// at $2. The unpriced mB call on activity 4 must not add to it.
 		// (The cells' durations are the usage records' own, not the rail's
@@ -1580,8 +1581,9 @@ func TestUIRunDetailRoundsPriceFromTheLedger(t *testing.T) {
 		}
 		// The rounds total is the ledger's whole priced window for the run
 		// — $3 + $2 + the $0.30 call on the history-less round 9 — never
-		// the CLI's 0.25 + 0.75.
-		if !strings.Contains(out, `colspan="6">Total cost</td><td class="mcell mono">$5.3000</td>`) {
+		// the CLI's 0.25 + 0.75. The total spans the usage table's seven
+		// figure columns (the serving-entry Key column included, D18).
+		if !strings.Contains(out, `colspan="7">Total cost</td><td class="mcell mono">$5.3000</td>`) {
 			t.Errorf("the rounds total is not the ledger's priced window:\n%s", out)
 		}
 		for _, banned := range []string{"0.2500", "0.7500", "1.0000"} {

@@ -242,6 +242,84 @@ func TestCompleteRestartForceKeepsTargets(t *testing.T) {
 	}
 }
 
+// TestCompleteRunIDPositions pins the `log <wf>/` run completion: after a
+// workflow-id prefix with a slash the word completes to that workflow's run
+// uuids — each spelled with its workflow prefix so the shell's own prefix
+// filter sees the whole word, the run part prefix-filtered by the typed
+// tail — while the pre-slash positions (no slash at all, or a slash-less
+// word) keep answering the recent workflow ids and never consult the run
+// source. `continue` and `wipe` take no execution address, so their
+// slash-forms stay inert too, and a saturated position consults nothing.
+func TestCompleteRunIDPositions(t *testing.T) {
+	recent := &idSourceSpy{ids: []string{"wf-1", "wf-2"}}
+	stubIDSources(t, nil, recent)
+	origRuns := runCompletionIDs
+	t.Cleanup(func() { runCompletionIDs = origRuns })
+	var runsSeen []string
+	runCompletionIDs = func(configPath, workflowID string) []string {
+		runsSeen = append(runsSeen, workflowID)
+		return []string{"wf-1/aaaa1111-0000-0000-0000-000000000001", "wf-1/bbbb2222-0000-0000-0000-000000000002"}
+	}
+
+	for _, c := range []struct {
+		words []string
+		want  []string
+	}{
+		{[]string{"log", "wf-1/"}, []string{"wf-1/aaaa1111-0000-0000-0000-000000000001", "wf-1/bbbb2222-0000-0000-0000-000000000002"}},
+		{[]string{"log", "wf-1/aaaa"}, []string{"wf-1/aaaa1111-0000-0000-0000-000000000001"}},
+		{[]string{"log", "wf-"}, []string{"wf-1", "wf-2"}},
+		{[]string{"log", "-cot", ""}, []string{"wf-1", "wf-2"}}, // the -cot flag never reads as a wf/ prefix
+	} {
+		if got := complete(c.words); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("complete(%q) = %q, want %q", c.words, got, c.want)
+		}
+	}
+	if want := []string{"wf-1", "wf-1"}; !reflect.DeepEqual(runsSeen, want) {
+		t.Errorf("run source saw %v, want one call per wf/-form with the typed workflow id %v", runsSeen, want)
+	}
+	if n := len(recent.calls); n != 2 {
+		t.Errorf("recent source consulted %d times, want the two slash-less forms", n)
+	}
+
+	// `continue` and `wipe` address a whole workflow: the slash form is a
+	// prefix no recent id carries, and the run source stays unconsulted.
+	runsSeen = nil
+	for _, words := range [][]string{{"continue", "wf-1/"}, {"wipe", "wf-1/"}} {
+		if got := complete(words); got != nil {
+			t.Errorf("complete(%q) = %q, want nil", words, got)
+		}
+	}
+	if len(runsSeen) != 0 {
+		t.Errorf("the run source consulted for a non-log command (%v)", runsSeen)
+	}
+
+	// Past the id position nothing completes — and nothing consults.
+	if got := complete([]string{"log", "wf-1", ""}); got != nil {
+		t.Errorf("complete(log wf-1 <tab>) = %q, want nil past the id", got)
+	}
+	if len(runsSeen) != 0 {
+		t.Errorf("the saturated position consulted the run source (%v)", runsSeen)
+	}
+}
+
+// TestRunCompletionIDsFailurePaths pins the run source's fail-open contract
+// by its own default: a workflow id that cannot ride a visibility query
+// answers empty without dialing, and a loadable config pointing at a dead
+// Temporal fails the dial fast and answers empty — the completion scripts
+// fall back to shell file completion on empty.
+func TestRunCompletionIDsFailurePaths(t *testing.T) {
+	if got := runCompletionIDs(writeCompletionConfig(t, "daedalus"), "q'uote"); got != nil {
+		t.Errorf("runCompletionIDs(hostile id) = %q, want empty", got)
+	}
+	start := time.Now()
+	if got := runCompletionIDs(writeCompletionConfig(t, "daedalus"), "wf-1"); got != nil {
+		t.Errorf("runCompletionIDs(dead temporal) = %q, want empty", got)
+	}
+	if elapsed := time.Since(start); elapsed.Seconds() > 10 {
+		t.Errorf("the dead-Temporal probe took %s — completion must never hang on Temporal", elapsed)
+	}
+}
+
 // TestListCompletionIDFailurePaths pins the probe's fail-open contract:
 // a config that cannot be resolved or loaded, a queue that cannot ride a
 // visibility query, and a dead Temporal all answer empty — never an

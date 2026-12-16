@@ -15,6 +15,7 @@ the help text are kept in agreement.
 | `guide` | `<workflow-id> "<message>"` | — | Send operator instructions to a running pipeline |
 | `attach` | `<workflow-id>` | — | Reconnect to an in-flight or completed pipeline |
 | `list` | `[max]` | — | Display past and current sessions on the task queue (newest first; `max` defaults to 10) |
+| `status` | — | `-v` | At-a-glance activity on this task queue: active runs (running + queued at the dependency gate, queued count broken out) and live workers, or a single `idle` line when neither — read-only (`worker status` is the roster with the stuck-work recapture). `-v` adds the overall picture: task queue and config path, the runs by id with their stamps, sleeping runs (starved/waiting), per-worker name/state rows, and live managed-key counts from the host relay |
 | `log` | `<workflow-id>` | `--status -cot -cot-n` | Show a session's captured task log (raw, status brief, or chain-of-thought — raw and `--status` read the task log file by name alone, no config and no Temporal; `-cot` dials Temporal at the resolved config's host) |
 | `wipe` | `<workflow-id>` | `--yes` | Stop the run if it is still executing, then erase everything daedalus put on disk for it (worktree, branches, session record, task log) |
 | `worker start` | — | `-c -t` | Run the worker daemon detached (the default worker action) |
@@ -26,9 +27,9 @@ the help text are kept in agreement.
 | `worker foreground` | — | `-c -t` | Run the worker attached to this terminal |
 | `worker wakeup` | `<workflow-id>` | `-c` | Interrupt a RUNNING session's quota heartbeat so the round resumes |
 | `worker report` | — | `--json --table` | Summarize AI provider usage (cost, tokens, time) for this config's worker, plus worker slots |
-| `metrics start` | — | `-c` | Run the host metrics daemon detached (the default metrics action): usage relay, ledger, dashboard |
+| `metrics start` | — | `-c --no-auth|--reset-pw` | Run the host metrics daemon detached (the default metrics action): usage relay, ledger, dashboard. Prompts hidden for the dash key (password) first — blank on a fresh store boots plaintext, on a password-protected store it unlocks; `--reset-pw` prompts a new password twice and seals fresh (managed keys wiped, seats and assignments untouched) |
 | `metrics stop` / `metrics status` | — | — | Terminate the daemon / report its pid, ports, and version (record-driven, no config) |
-| `metrics restart` | — | `-c` | Stop + start the daemon with the config re-read from disk |
+| `metrics restart` | — | `-c --no-auth|--reset-pw` | Stop + start the daemon with the config re-read from disk. The dash key prompt runs on the fresh start; `--reset-pw` replaces the password without asking for the old one |
 | `metrics list` | — | `--worker --page --json` | Query the live usage ledger, newest first |
 | `metrics foreground` | — | `-c` | Run the metrics daemon attached to this terminal |
 | `init` | `[prompt] [slim]` | — | Generate a fully commented `config-example.yaml` — see command notes below for the profile arguments |
@@ -51,7 +52,8 @@ Flag reference:
 | `-p, --prefix <prefix>` | fresh `run` | Name the preserved branch `<prefix>/issue-<id>-<timestamp>`, overriding the config's `branch_prefix` |
 | `-cli, --cli <agent>` | fresh `run` | Jailed agent for this run: `claude`, `opencode`, `amp`, `pi`, `aider` (deprecated), `codex` |
 | `-folder, --folder <path>` | fresh `run` (repeatable) | Grant the run read-write access to a host folder, mounted at `.daedalus-folders/<basename>` |
-| `-dep, --depends <workflow-id>` | fresh `run` | Chain the run behind another; it starts from the dependency's preserved branch once that finishes approved. When the dependency stops without approval, the `dependency` config decides: refuse (the default) or release onto `dependency.fallback_branch` when the stopped state is skip-listed |
+| `-dep, --depends <workflow-id>` | fresh `run` | Chain the run behind another; it starts from the dependency's preserved branch once that finishes approved. When the dependency stops without approval, the `dependency` config decides: refuse (the default, parked included) or release onto `dependency.fallback_branch` when the stopped state is skip-listed |
+| `-dep-force, --dep-force` | fresh `run` (with `-dep`) | Release this one chain past a dependency that already stopped without approval — parked, failed, timed out, canceled, terminated — whatever the config's skip flags say. A vanished dependency id still refuses, and the flag is rejected without `-dep/--depends` |
 | `-f, --file <path>` | `run` (fresh and `-a`) | Read the task description from a file (glob-expandable); replaces the `"<prompt>"` argument |
 | `-a, --append <id>` | `run` | Append mode: fold the prompt into an already-running pipeline's next fix round |
 | `--status` | `log` | Print a maintainer-facing status brief instead of the raw log |
@@ -60,9 +62,12 @@ Flag reference:
 | `-t, --type dev\|test` | `worker start`, bare `worker restart`, `worker foreground` | Which pollers the daemon starts (`dev` or `test`; omit for both). Rejected everywhere else — `run`, `worker status`, the record-driven restarts, `worker stop`/`wakeup`, and every non-worker command |
 | `--all` | `worker restart` | Restart every worker on record (same as the `all` argument; host-global — every worker on record in ~/.local/state/daedalus, any invoking directory) |
 | `--force` (`-f`) | `worker restart` | Immediate swap: SIGTERM the old daemon and start the replacement at once instead of scheduling a drain. The drain restart keeps the old daemon serving until it has drained, then re-executes in place, so only a failure at or after the re-exec takes it down; a forced replacement is a fresh start — a failure after the old daemon was signaled (a relay dying mid-swap, a config deleted after it was loaded, a spawn or boot failure) leaves that worker down |
+| `--no-auth` | `dash start`, `dash restart` | Skip the hidden dash-key (password) prompt: a fresh store boots plaintext; a password-protected one boots locked — keys cannot be read, saved, or served until the Keys screen unlocks it (or the daemon restarts prompted). The password itself never takes a flag: it is prompted hidden so nothing lands on argv or in shell history |
+| `--reset-pw` | `dash start`, `dash restart` | Replace the dash password: prompt the new password twice (never the old one), wipe the stored managed keys, and seal the store fresh under it. Seats and assignments survive whole; re-enter keys through the dashboard. Contradictory with `--no-auth`. Creates the store sealed on a fresh host; migrates a store still wearing a legacy `<db>.masterkey`/`<db>.masterbox` sidecar (removed by the reset) |
 | `--yes` | `wipe` | Skip the interactive confirmation (scripted use) |
 | `--json` / `--table` | `worker report`, `metrics list` | JSON vs table output (table is the default; `--table` is accepted for explicitness) |
 | `--worker <name>` / `--page <n>` | `metrics list` | Filter the ledger page to one worker / pick the page (50 entries per page, newest first) |
+| `-v, --verbose` | `status` | The detailed face: task queue and config path, active runs by id with their status stamps (queued marked), the sleeping (`starved`/`waiting`) runs, per-worker name/state rows, and live managed-key counts per wire from the host relay's count-only `/status`. Rejected on every other command — a bare `-v` before any command word stays the version flag |
 
 Command notes the table compresses:
 
@@ -71,7 +76,17 @@ Command notes the table compresses:
   — `metrics …` is the kept pre-`dash` alias for the same actions. The
   record-driven ones (`dash status`, `dash stop`, `dash list`) read the
   daemon's recorded files alone, no config, like their `metrics`
-  spellings.
+  spellings. The dash key (password): `dash start`/`restart` prompt for
+  it hidden by default — blank on a fresh store boots plaintext, a typed
+  password seals the keys under it (sha256(password) is the AES-256 key;
+  no salt, no KDF, no master key, no sidecar files — the sealed state is
+  two rows in a store_meta table inside the db), and a password-protected
+  store unlocks with it; `--no-auth` skips the ask (locked boot), and
+  `--reset-pw` replaces the password without asking for the old one
+  (managed keys wiped, seats and assignments survive). It gates the Keys
+  screen and, once set, workers spend keys only while the daemon runs
+  unlocked. `dash foreground` takes the password through
+  `DAEDALUS_DASH_KEY` in its environment.
 - **`init` profiles.** Bare `init` writes the full example and refuses to
   overwrite an existing file. With profile arguments — `init slim`,
   `init prompt`, or both — it *regenerates* `./config-example.yaml` as the
@@ -277,5 +292,96 @@ namespace).
   verified the provider recovered but the run is still waiting out its
   hourly retry. It takes no prompt (that is `guide`/`continue`); the run
   keeps its id and worktree. Closed sessions still resume with `continue`.
+
+### Managed keys and seats
+
+The metrics daemon can own a wire's provider credential instead of the
+worker's config: a pool of enrolled keys, edited on the dash's Keys
+screen, with the relay picking the serving key per request —
+redirecting around dry entries, holding at saturated ones, and stamping
+each ledger row with the alias that served it. Key material rests
+AES-256-GCM in the daemon's store under a master keyfile beside it (a
+dash password seals the box — see the `dash` notes above). The pool
+requires `metrics.enabled: true`: config.yaml declares only the
+enrollment, never key material.
+
+**Enroll a worker through config** — set `managed_key` on the
+`provider:` section (or a legacy `anthropic:`/`openai:` section), and
+optionally the top-level `priority`:
+
+- `managed_key: ""` (the default) is off — the section's own `url` and
+  `key` serve every round as before.
+- `managed_key: "pool"` rides the pool's assignments: the relay picks
+  the serving key per request.
+- any other non-empty value pins the wire to the pool entry of that
+  alias — that entry always, never rerouted; its failures are the
+  round's failures.
+
+Rules the config load enforces: a managed section carries no endpoint
+of its own (`url`/`key` beside `managed_key` is a load error — the pool
+entries own both), and an out-of-range `priority` fails the load.
+`priority: 1`–`3` (default 3) orders this deployment's waits wherever
+the pool arbitrates — the hold queue at a saturated key, and revival
+admissions when a dried key comes back — never the routing: a lower
+priority waits longer at the same key, it is not served by a different
+one. A role override (`dev:`/`reviewer:`/`final_reviewer:`) or
+`fallback:` with its own `key`/`url` bypasses the pool; without, it
+inherits managed mode.
+
+At worker boot the enrolled wires register with the relay (the
+enrollment marker and priority ride the registration; `worker_id` names
+the worker) and stage no local real key: rounds dial the relay's
+loopback path with a synthetic attribution key, and the relay
+substitutes the serving entry's credential per request. Set
+`worker_id` when several workers share one pool, so placement and the
+usage ledger tell them apart.
+
+**Add managed keys** on the dash's Keys screen (`metrics.port`,
+default 7777; a dash password gates it when one is set). Each entry:
+`alias` (the name a config pins and ledger rows stamp), `wire`
+(anthropic/openai), `url` (bare origin — the request path rides each
+round's staged path), the `key` material, `models` (empty serves
+everything), `tier` 1–3 with optional `max_workers`/`max_runs`
+overrides (0 = tier default: tier 1 = 4, tier 2 = 2, tier 3 = 1 —
+the placement budget and the per-key in-flight cap respectively), an
+optional expiry (past = ineligible everywhere; revival by edit only),
+and the optional quota face (provider format, declared window, anchor —
+set on the entry, not in config). **Test** runs a one-shot probe. The
+relay owns dry state: a 429-class response stands the entry down
+(minutes for a rate-limit blip, the stated or declared boundary for
+quota exhaustion, a billing face permanently and disabled), and a probe
+loop re-admits entries at their revival boundary. Deleting an entry
+with assigned workers or bound seats names them in the confirmation
+(the assignments cascade; in-flight rounds die loud at the next
+request).
+
+**Add a seat** (the same screen's Seats fold) when a non-worker
+consumer — a local tool, an editor integration — should spend a pool
+key through the same relay. A seat is a named static binding: optional
+Bearer secret, one bound key (picked from the eligible entries),
+priority 1–3, enabled flag. Its endpoint is
+`http://127.0.0.1:7778/seat/<name>/<wire>/…` (`metrics.relay_port`,
+loopback-only); the bound key resolves through the same per-request
+pipeline, redirecting when it is dry, expired, disabled, or not
+serving the model. Ledger attribution is the `seat:<name>`
+pseudo-worker; a seat holds no assignment and never enters the pool's
+stopped list. Deleting a seat makes its endpoint answer not-found from
+the next request.
+
+**How a worker gets its key.** The config never names a serving key
+(unless pinned): the pool orchestrator places each registered
+pool-mode worker with work onto the eligible key with the most free
+slots — tier 1 first, strict fill, soft-overflow onto the least-loaded
+beyond every cap — and the placement is sticky until the worker
+deregisters or goes idle. The placement is a locality hint, never a
+reservation: per request the relay's scan (tier ascending, then
+least-recently-used) picks the serving entry and may redirect away
+from the hint; a full key holds the request up to ten seconds before
+redirecting. When nothing eligible serves a request, the relay answers
+loudly and the run behaves by the refusal's face: `pool_config` (no
+entries for the wire, none serving the model, a pinned alias not
+enrolled) parks the run fast — a maintainer decision; `pool_dry`
+(every eligible entry dry, disabled, expired, or at cap) is a waiting
+state — the run holds for revival the way a quota heartbeat does.
 
 `daedalus` or `daedalus --help` prints full usage.
