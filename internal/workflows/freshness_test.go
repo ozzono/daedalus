@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/mock"
+	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 
 	"github.com/ozzono/daedalus/internal/activities"
 )
@@ -183,6 +185,195 @@ func TestParkWithoutSuiteCommandRecordsUnvalidated(t *testing.T) {
 	}
 	if len(rec.inputs) != 1 {
 		t.Errorf("agent ran %d times, want 1 (the investigate round alone)", len(rec.inputs))
+	}
+	env.AssertExpectations(t)
+}
+
+// The park-on-plan idiom: a slim run that parks inside its planner
+// conversation on a stuck plan round. The park is the only terminal
+// transition the plan-review half of the gate can surface at — the run
+// has no sub-task yet, so no approve-side check exists before it — and a
+// park is the workflow's own terminal state either way.
+func parkOnStuckPlanRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agentRecorder, *reviewerRecorder, *suiteRecorder) {
+	t.Helper()
+	env, agents, reviews, suites, _ := stubSlimRun(t)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Never()
+	agents.script = []agentStep{
+		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "plan-1"}},
+		// The re-plan round dies stuck: a park, never re-run.
+		{err: errStuckStub},
+	}
+	// The plan review rejects once; the re-review is never reached.
+	reviews.stub = []activities.ReviewResult{
+		{Approved: false, Comments: "the plan skips the error path"},
+	}
+	return env, agents, reviews, suites
+}
+
+// TestReviewerCompletionStampsSuiteGate pins the defect class the reviewer
+// stamp closes: a non-plan reviewer round whose completion postdates the
+// last suite execution (here: a suite review re-queued once past a busy
+// slot, the corpus's stand-in for the real clock the mock environment's
+// back-to-back completions collapse) must stale the terminal freshness
+// gate, so the approval transition re-enters the test phase for fresh
+// suite executions instead of finalizing the reviewer-edited tree
+// unvalidated — the hodlbook reviewer-edit shape, ending validated.
+//
+// Pinned by counts, not the full dispatch journal (that is the
+// gateorder corpus's craft): without the stamp the run finalizes on the
+// first green pass — three suite executions, two reviewer rounds; with
+// it, the approval transition re-enters the phase, whose green branch
+// re-validates the tree before re-opening the implementation gate and
+// consulting the suite reviewer — five suite executions, five reviewer
+// dispatches (the slot-busy attempt, its re-queue, the code gate twice,
+// the suite reviewer), one finalize either way. The re-entry's second
+// suite execution is the gate working as designed: the re-opened gate's
+// approval is itself a non-plan reviewer round, so its completion must
+// sit behind a fresh validation too.
+func TestReviewerCompletionStampsSuiteGate(t *testing.T) {
+	env := newTestEnv(t)
+	// Arm the terminal freshness gate: the re-entry under test rides it.
+	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil).Once()
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	// The suite review's first attempt queues behind a busy slot: the
+	// reviewer never launched (the re-queue retries the same focus), and
+	// the backoff sleep is what moves the review's completion strictly
+	// past the last suite execution's stamp.
+	rev.script = []reviewStep{{err: errSlotStub}}
+	disc, suiteRec := stubTestPhase(env)
+	var finalizeCalls int
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { finalizeCalls++ }).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	// Three executions without the stamp (preflight, the opener's green
+	// pass, the code gate's re-validation), five with it (plus the
+	// re-entry's fresh pass and the re-opened gate's validation).
+	if len(suiteRec.runs) != 5 {
+		t.Errorf("suite ran %d times, want 5 — a reviewer completion postdating the last suite must stale the gate: the approval transition re-enters the test phase (one fresh pass) and the re-opened code gate re-validates before its review", len(suiteRec.runs))
+	}
+	if len(disc.agents) != 5 {
+		t.Errorf("discovery ran %d times, want 5 (one per suite round)", len(disc.agents))
+	}
+	// The recorded dispatches: the code gate (approved), the slot-busy
+	// suite review plus its re-queue (approved), and the re-entry's green
+	// branch — its code gate (approved) and its suite reviewer
+	// (approved, the stub's repeat). Five rounds, the last two proving
+	// the re-entry reached the reviewer chain on a freshly validated
+	// tree instead of stopping at the fresh pass.
+	if len(rev.inputs) != 5 {
+		t.Errorf("reviewer rounds = %d, want 5 (the code gate, the slot-busy suite review plus its re-queue, the re-entry's code gate and suite reviewer)", len(rev.inputs))
+	}
+	if rev.inputs[1].Focus != rev.inputs[2].Focus {
+		t.Errorf("slot re-queue changed the review focus: %q != %q", rev.inputs[2].Focus, rev.inputs[1].Focus)
+	}
+	// The reviewer-edited tree reached exactly one validated finalize.
+	if finalizeCalls != 1 {
+		t.Errorf("finalize ran %d times, want 1 (the re-entry ends in one approval, never a second finalize)", finalizeCalls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestPlanReviewDoesNotStaleSuiteGate pins the plan-review exclusion the
+// reviewer stamp carries: plan reviews iterate on the plan text, which
+// never touches the worktree, so their completions stamp no edit and
+// stale no gate — a plan review completing after the last suite
+// execution triggers no additional suite execution, at the approve side
+// or at a park.
+//
+// The observable seat is a park immediately after a late plan review: the
+// re-plan round's stuck park sits directly behind the plan review in the
+// slim flow, before any sub-task — no approve-side check exists ahead of
+// it — so with the stamp wrongly applied to plan rounds the park's
+// freshness gate would fire here (the stamps' ordering rides the same
+// slot-backoff clock advance the approval-side pin uses), forcing a suite
+// execution the plan-review pin forbids. The plain park error proves the
+// guard.
+func TestPlanReviewDoesNotStaleSuiteGate(t *testing.T) {
+	env, _, reviews, suites := parkOnStuckPlanRun(t)
+	// Arm the gate, so a wrongly-stamped plan review would fire the
+	// park's force-run (the pre-guard shape this pin forbids).
+	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
+	// The plan review's first attempt queues behind a busy slot — the
+	// backoff sleep moves its completion strictly past the preflight
+	// suite execution's stamp.
+	reviews.script = []reviewStep{{err: errSlotStub}}
+
+	env.ExecuteWorkflow(SlimWorkflow, baseInput())
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the park error")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent round stuck",
+		`stage "slim-plan-reask"`,
+		errStuckStub.Error(),
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	// The park's freshness gate must not fire: the plan review stamped no
+	// edit, so no force-run rides the park — exactly the preflight
+	// execution, nothing attributable to the plan review or the park.
+	if len(suites.runs) != 1 {
+		t.Errorf("suite ran %d times, want 1 (the preflight baseline alone; a late plan review stales no gate)", len(suites.runs))
+	}
+	if got := suites.runs[0]; got.Command != "go test ./..." || got.WorktreePath != "/wt/issue-42" {
+		t.Errorf("suite run = %+v, want the resolved command in the run's worktree", got)
+	}
+	env.AssertExpectations(t)
+}
+
+// slimQueue is a well-formed one-sub-task parse round reply, transcribing
+// the prose plan: the sub-task loop converges on its first green round.
+const slimQueue = `[{"id":1,"type":"implement","target_files":["adder.go"],"description":"add the adder","acceptance_criteria":["adder.go defines Add","Add(2,2) returns 4"]}]`
+
+// TestReviewerStampAppliesToNonPlanReviewsOnly pins the stamp's guard at
+// review()'s completion bookkeeping directly: a non-plan review round
+// completion advances the gate's edit timestamp, a plan-review round's
+// does not — the flag the guard keys on is ReviewInput.PlanReview, so the
+// pin reads it off the recorded rounds.
+func TestReviewerStampAppliesToNonPlanReviewsOnly(t *testing.T) {
+	env, agents, reviews, _, _ := stubSlimRun(t)
+	env.OnGetVersion(slimPlanReviewChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	agents.script = []agentStep{
+		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "plan-1"}},
+		{result: activities.AgentRunResult{Text: slimQueue, SessionID: "dev-2"}},
+		{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+	}
+	// The plan review approves; the sub-task review approves (the stub
+	// repeats).
+	reviews.stub = []activities.ReviewResult{{Approved: true}}
+
+	in := baseInput()
+	in.Flow = "slim"
+	env.ExecuteWorkflow(SlimWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(reviews.inputs) != 2 {
+		t.Fatalf("review rounds = %d, want 2 (the plan review, the sub-task review)", len(reviews.inputs))
+	}
+	if !reviews.inputs[0].PlanReview {
+		t.Errorf("review rounds[0].PlanReview = false, want the plan review to carry it")
+	}
+	if reviews.inputs[1].PlanReview {
+		t.Errorf("review rounds[1].PlanReview = true, want the sub-task review to be a worktree round")
 	}
 	env.AssertExpectations(t)
 }
