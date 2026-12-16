@@ -3943,9 +3943,15 @@ func TestFeatureDevWorkflowReviewerAuthConfigParksFast(t *testing.T) {
 // TestFeatureDevWorkflowReviewerGenerationArtifactRetries pins the review
 // call site: an artifact-killed reviewer round re-runs after the short
 // timer and the verdict then flows normally. The cancel 10 minutes in is
-// the hourly-heartbeat discriminator, same as the agent site's.
+// the hourly-heartbeat discriminator, same as the agent site's. The
+// terminal freshness gate is armed: the artifacted round is the opener
+// green pass's code gate, and its re-queue stamps an edit past that
+// pass's suite execution — the approval transition re-enters the test
+// phase (fresh pass, re-opened gate) before the suite review, the third
+// code-review round the count pins.
 func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
 	env := newTestEnv(t)
+	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
 
@@ -3968,14 +3974,22 @@ func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v — the artifact re-run must land before a 10-minute cancel (an hourly heartbeat would still be sleeping)", err)
 	}
-	if got := rev.devReviewCount(); got != 2 {
-		t.Errorf("code-review rounds = %d, want 2 (the artifacted round, then its re-run)", got)
+	// The re-queue's round stamped an edit past the opener pass's suite
+	// execution, so the flow runs: gate (artifacted), re-queue (approves),
+	// re-entry's code gate, suite review — three code-review rounds. The
+	// re-entry's gate runs fresh: only the artifacted attempt latched
+	// freshRetry, and the latch dies with that review loop.
+	if got := rev.devReviewCount(); got != 3 {
+		t.Errorf("code-review rounds = %d, want 3 (the artifacted round, its re-run, then the freshness re-entry's code gate)", got)
 	}
 	if rev.inputs[0].FreshRetry {
 		t.Error("first review carries FreshRetry; only a retried artifact may latch it")
 	}
 	if !rev.inputs[1].FreshRetry {
 		t.Error("the review re-run must run fresh (ReviewInput.FreshRetry)")
+	}
+	if rev.inputs[2].FreshRetry {
+		t.Error("the re-entry's gate carries FreshRetry; the latch must not cross review loops")
 	}
 	env.AssertExpectations(t)
 }
@@ -4135,9 +4149,15 @@ func TestFeatureDevWorkflowQuotaRetryLatchesFresh(t *testing.T) {
 
 // TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers pins the review
 // call site: an exhausted reviewer round heartbeats and retries, and the
-// verdict then flows normally.
+// verdict then flows normally. The terminal freshness gate is armed: the
+// exhausted-and-retried round is the opener green pass's code gate, whose
+// retry stamps an edit past that pass's suite execution — the approval
+// transition re-enters the test phase ahead of the suite review, and the
+// re-entry's re-opened gate is the third call (a new review loop: no
+// latched FreshRetry) with the test review the fourth.
 func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 	env := newTestEnv(t)
+	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
 
@@ -4172,11 +4192,16 @@ func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if reviewCalls != 3 {
-		t.Fatalf("review calls = %d, want 3 (exhausted code review, retry, test review)", reviewCalls)
+	// The retried gate's round stamped an edit past the opener pass's
+	// suite execution: the approval transition re-enters the test phase
+	// ahead of the suite review, and the re-entry's re-opened gate is the
+	// third call, the test review the fourth.
+	if reviewCalls != 4 {
+		t.Fatalf("review calls = %d, want 4 (exhausted code review, retry, the freshness re-entry's code gate, test review)", reviewCalls)
 	}
 	// The exhausted review's retry carries the api-error fresh-start flag;
-	// the later test review is a new phase and starts resumed again.
+	// the re-entry's code gate and the later test review are new review
+	// loops and a new phase, and start resumed again.
 	if reviewInputs[0].FreshRetry {
 		t.Error("first review carries FreshRetry; only a retried exhaustion may latch it")
 	}
@@ -4184,6 +4209,9 @@ func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 		t.Error("the review retry must run fresh (ReviewInput.FreshRetry)")
 	}
 	if reviewInputs[2].FreshRetry {
+		t.Error("the re-entry's code gate carries FreshRetry; the latch must not cross review loops")
+	}
+	if reviewInputs[3].FreshRetry {
 		t.Error("the test review carries FreshRetry; the latch must not cross phases")
 	}
 	env.AssertExpectations(t)
@@ -4287,9 +4315,15 @@ func TestFeatureDevWorkflowSlotWaitRetries(t *testing.T) {
 
 // TestFeatureDevWorkflowReviewerSlotWaitRetries pins the review call site:
 // a reviewer round that never got a slot is retried with the same focus,
-// and the verdict then flows normally.
+// and the verdict then flows normally. The terminal freshness gate is
+// armed: the slot-busy round is the opener green pass's code gate, and the
+// backoff sleep stamps its re-queue past that pass's suite execution —
+// the approval transition re-enters the test phase before the suite
+// review, and the re-entry's own gate repeats the same-focus re-queue the
+// count pins.
 func TestFeatureDevWorkflowReviewerSlotWaitRetries(t *testing.T) {
 	env := newTestEnv(t)
+	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
 
@@ -4310,11 +4344,19 @@ func TestFeatureDevWorkflowReviewerSlotWaitRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(rev.inputs) != 3 {
-		t.Fatalf("review calls = %d, want 3 (slot-busy code review, re-queue, test review)", len(rev.inputs))
+	// The recorded dispatches: the opener's slot-busy code gate, its
+	// same-focus re-queue (approves), then the approval transition's
+	// freshness re-entry — its code gate and the suite review.
+	if len(rev.inputs) != 4 {
+		t.Fatalf("review calls = %d, want 4 (slot-busy code review, re-queue, the freshness re-entry's code gate, test review)", len(rev.inputs))
 	}
 	if rev.inputs[1].Focus != rev.inputs[0].Focus {
 		t.Errorf("slot re-queue changed the review focus: %q != %q", rev.inputs[1].Focus, rev.inputs[0].Focus)
+	}
+	// The re-entry's gate re-queues the same focus on a freshly validated
+	// tree — the round the stamp adds before the suite review closes.
+	if rev.inputs[2].Focus != rev.inputs[1].Focus {
+		t.Errorf("the freshness re-entry changed the review focus: %q != %q", rev.inputs[2].Focus, rev.inputs[1].Focus)
 	}
 	env.AssertExpectations(t)
 }
