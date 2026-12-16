@@ -1201,6 +1201,14 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			r.quotaHeartbeats = 0
 			r.artifactRetries = 0
 			r.touch()
+			// A reviewer round may have edited the worktree — this is the
+			// terminal freshness gate's edit timestamp (suiteStale). Plan
+			// reviews are excluded: their rounds iterate on the plan text,
+			// which never touches the worktree, so an unchanged tree is
+			// their normal state.
+			if !opts.planReview {
+				r.lastEdit = workflow.Now(r.ctx)
+			}
 			// The previous round's digest is read before this round's
 			// overwrites it: the verdictless strike accounting below
 			// compares the current round's digest against the previous
