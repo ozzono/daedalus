@@ -340,7 +340,7 @@ func TestPlanReviewDoesNotStaleSuiteGate(t *testing.T) {
 	// edit, so no force-run rides the park — exactly the preflight
 	// execution, nothing attributable to the plan review or the park.
 	if len(suites.runs) != 1 {
-		t.Errorf("suite ran %d times, want 1 (the preflight baseline alone; a late plan review stales no gate)", len(suites.runs))
+		t.Fatalf("suite ran %d times, want 1 (the preflight baseline alone; a late plan review stales no gate)", len(suites.runs))
 	}
 	if got := suites.runs[0]; got.Command != "go test ./..." || got.WorktreePath != "/wt/issue-42" {
 		t.Errorf("suite run = %+v, want the resolved command in the run's worktree", got)

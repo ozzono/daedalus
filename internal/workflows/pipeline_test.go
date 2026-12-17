@@ -407,7 +407,7 @@ func (d *probeTailDecoder) FromPayload(payload *commonpb.Payload, valuePtr any) 
 // anchored probe's decode straight past the override above. Batches with
 // no interceptable target delegate wholesale; only the anomalous batch
 // walks per-payload through the overriding FromPayload.
-func (d *probeTailDecoder) FromPayloads(payloads *commonpb.Payloads, valuePtrs []any) error {
+func (d *probeTailDecoder) FromPayloads(payloads *commonpb.Payloads, valuePtrs ...any) error {
 	intercepts := false
 	for _, valuePtr := range valuePtrs {
 		if _, ok := valuePtr.(*[]interface{}); ok {
@@ -416,7 +416,7 @@ func (d *probeTailDecoder) FromPayloads(payloads *commonpb.Payloads, valuePtrs [
 		}
 	}
 	if !intercepts {
-		return d.DataConverter.FromPayloads(payloads, valuePtrs)
+		return d.DataConverter.FromPayloads(payloads, valuePtrs...)
 	}
 	wire := payloads.GetPayloads()
 	for i, valuePtr := range valuePtrs {
