@@ -102,6 +102,17 @@ type AgentRunInput struct {
 	// byte. ExtraArgs are per-activity and set by the flow that needs them;
 	// the default zero value means no extra flags.
 	ExtraArgs []string
+	// SelfTestCmd, when set, arms the round's own scoped suite self-run
+	// (runSelfTest, executed inside this activity before the agent
+	// launches): the run rides the prompt verbatim so the round sees its
+	// own suite execution and can report it — the tester-dev's half of the
+	// 2026-12-16 self-run ruling (the reviewer's half rides ReviewInput).
+	// The workflow passes the gate-resolved composition; a command it
+	// cannot verify degrades inside the activity to the declared skip
+	// (tests-present face named in the appendix), never to a fabricated
+	// run. Empty keeps the round prompt appendix out entirely — the
+	// replay-safe zero value.
+	SelfTestCmd string
 }
 
 // AgentRunResult carries the agent's visible text and chain of thought into
@@ -251,6 +262,15 @@ type ReviewInput struct {
 	// a timed-out baseline — means unavailable, and the prompt's baseline
 	// section drops out.
 	Baseline string
+	// SelfTest arms the test-review round's scoped suite self-run: the
+	// activity executes the worktree's tests itself (SelfTestCmd, the
+	// gate-resolved composition, first; the native tooling when the gate
+	// resolver found nothing) and renders the result into the prompt as
+	// the evidence the verdict cites. Nil — a non test-review round, a
+	// self-run that errored, or a run predating the field — drops the
+	// section entirely.
+	SelfTest    *SelfTestResult
+	SelfTestCmd string
 }
 
 // ReviewResult is a reviewer verdict. Comments holds everything the reviewer
@@ -328,6 +348,43 @@ type ReviewResult struct {
 	SessionID string
 	// Usage is the round's raw provider metrics (see Usage).
 	Usage Usage
+}
+
+// selfTestPromptAppendix renders a self-run result into the tester round's
+// prompt: the run's face (command, exit verdict, bounded output, task-log
+// path) or the skip's exact cause — including the dead-testing finding the
+// round must carry into its reply. The gated tester acts on what this text
+// says, so the faces are spelled out, not just recorded.
+func selfTestPromptAppendix(st SelfTestResult) string {
+	if st == (SelfTestResult{}) {
+		// The zero result — no command, no skip face, nothing ran — has no
+		// face to report; the appendix stays out entirely (the change's own
+		// pin: a zero SelfTestResult renders an empty appendix).
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n---\nDaedalus test self-run (this round's own suite execution, completed before you launched):\n")
+	if st.Skipped {
+		b.WriteString("Nothing ran: " + st.SkippedReason + "\n")
+		if st.TestsPresent {
+			b.WriteString("This is a finding you must carry into your reply: tests exist in this tree and your round executed none of them — name the files and the reason nothing ran, so the reviewer can raise the dead-testing verdict.\n")
+		} else {
+			b.WriteString("The tree genuinely carries no tests — say so explicitly in your reply; never report an unrun suite as if it had run.\n")
+		}
+		return b.String()
+	}
+	verdict := "FAIL"
+	if st.Passed {
+		verdict = "PASS"
+	}
+	fmt.Fprintf(&b, "Command: %s (resolved from %s) — exit verdict: %s\n", st.Command, st.Discovery, verdict)
+	if st.DumpPath != "" {
+		fmt.Fprintf(&b, "Complete output: %s\n", st.DumpPath)
+	} else if st.LogPath != "" {
+		fmt.Fprintf(&b, "Complete output: %s\n", st.LogPath)
+	}
+	b.WriteString("Output:\n" + st.Output + "\n")
+	return b.String()
 }
 
 // RunJailedClaudeActivity is the jailed agent round under its pre-rename
@@ -413,6 +470,22 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 		if id != "" {
 			resume = id
 			logger.Info("Resuming the previous attempt's recorded agent session", "SessionID", id)
+		}
+	}
+	// The tester round's own suite self-run (2026-12-16 ruling, tester-dev
+	// leg): the run happens inside the activity, before the agent
+	// launches, and rides the prompt verbatim — the round reads its own
+	// suite's face (command, exit verdict, output, the skip faces) and
+	// reports it. Non-fatal on self-run failure: the round proceeds
+	// without the appendix, never failing over its own evidence
+	// gathering.
+	if input.SelfTestCmd != "" {
+		st, err := runSelfTest(ctx, input.WorktreePath, input.SelfTestCmd)
+		if err != nil {
+			activityLogger(ctx).Warn("Tester test self-run failed; proceeding without it",
+				"Error", err)
+		} else {
+			input.Prompt += selfTestPromptAppendix(st)
 		}
 	}
 	// pi session hygiene, gated to pi so every other agent's resume path is
@@ -585,6 +658,28 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	if err != nil {
 		return ReviewResult{}, err
 	}
+	// The test reviewer's self-run (maintainer ruling, 2026-12-16): before
+	// the round renders, this activity executes the worktree's own suite —
+	// the gate-resolved composition first (SelfTestCmd, deterministic, no
+	// second discovery round), the native tooling when the resolver found
+	// nothing, and a declared skip (with the dead-testing finding face)
+	// when the tree carries nothing runnable. The triage seat renders
+	// template.Triage, which carries no SelfTest seat — its prompt would
+	// silently drop the result and its minutes of suite time, so the triage
+	// seat never runs the self-run at all. The result rides the prompt as
+	// the evidence the verdict cites; a failure of the self-run itself is
+	// non-fatal — the review proceeds without the section rather than
+	// failing a round over its own evidence gathering.
+	var selfTest *SelfTestResult
+	if input.SelfTest != nil && !input.Triage {
+		st, err := runSelfTest(ctx, input.WorktreePath, input.SelfTestCmd)
+		if err != nil {
+			activityLogger(ctx).Warn("Reviewer test self-run failed; proceeding without it",
+				"Error", err)
+		} else {
+			selfTest = &st
+		}
+	}
 	prompt, err := func() (string, error) {
 		// The triage framing swaps the whole review prompt for the entry
 		// classification's: the verdict vocabulary is the same (the same
@@ -641,6 +736,17 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 				return "", serr
 			}
 			extras = append(extras, template.Skill{Instructions: skill})
+		}
+		if selfTest != nil {
+			extras = append(extras, template.SelfTest{
+				Command:       selfTest.Command,
+				Discovery:     selfTest.Discovery,
+				Passed:        selfTest.Passed,
+				Skipped:       selfTest.Skipped,
+				TestsPresent:  selfTest.TestsPresent,
+				SkippedReason: selfTest.SkippedReason,
+				Output:        boundedSelfTestOutput(selfTest.Output, selfTest.DumpPath, selfTest.LogPath),
+			})
 		}
 		if input.ReproInScope {
 			return template.ReviewRepro(input.Focus, diff, input.TestLogs, input.AgentReply, bugDir, extras...)
@@ -842,6 +948,29 @@ func resolveSkillInstructions(worktreePath, entry string) (string, error) {
 		return "", errors.New("review skill entry is empty — every entry is a /name or hand-written prompt text")
 	}
 	return entry, nil
+}
+
+// boundedSelfTestOutput fits the self-run's bounded output inside the
+// reviewer prompt's payload budget: under the cap it rides whole; over it,
+// head and tail survive around a marker naming the cut and pointing at the
+// complete record — the worktree dump the round can read (DumpPath),
+// falling back to the durable host-side task log when the dump failed —
+// the same both-ends shape boundedOutput keeps for the suite's own
+// transport.
+func boundedSelfTestOutput(out, dumpPath, logPath string) string {
+	const budget = 128 << 10 // 128 KiB of prompt space for the suite output
+	if len(out) <= budget {
+		return out
+	}
+	loc := ""
+	if dumpPath != "" {
+		loc = "; the complete output: " + dumpPath
+	} else if logPath != "" {
+		loc = "; the complete output: " + logPath
+	}
+	marker := fmt.Sprintf("\n[daedalus: self-run output exceeds the prompt budget — %d bytes total; the middle is cut, the first and last %d bytes follow%s]\n",
+		len(out), budget, loc)
+	return out[:budget] + marker + out[len(out)-budget:]
 }
 
 // symlinkedComponent reports whether any path component below base — base

@@ -138,6 +138,13 @@ type pipelineRun struct {
 	// command and must stay off pre-marker replays (see vis).
 	swiftProbe bool
 
+	// reviewerSelfTest arms the test-review round's scoped suite self-run
+	// (runSelfTest, executed inside RunJailedReviewerActivity and rendered
+	// into the reviewer prompt). Sourced from PipelineInput.
+	// ReviewerSelfTest at start, it travels on the input — recorded
+	// history — so replays are deterministic with no version marker of its
+	// own; nil input keeps it off (the pre-field face).
+	reviewerSelfTest bool
 	// jailedActivity is the agent-round activity type name runAgent
 	// schedules (jailedAgentActivity), evaluated once in startRun beside
 	// the early gates. The evaluation must precede every await: at the
@@ -176,6 +183,13 @@ type pipelineRun struct {
 	lastEdit     time.Time
 	lastSuite    time.Time
 	suiteCommand string
+	// The test phase's self-run arm (selfTestArm / runAgentSelfTest /
+	// selfTestCmd): armed when the run's ReviewerSelfTest policy is on and
+	// the flow ran a suite resolution; the command is the resolved
+	// composition (empty on a no-suite resolution — the self-run then
+	// decides the skip faces itself).
+	selfTestArmed  bool
+	selfTestCmdVal string
 
 	quotaHeartbeats      int
 	artifactRetries      int
@@ -453,6 +467,11 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	r.relayPoolProbe = workflow.GetVersion(ctx, relayPoolLivenessChangeID, workflow.DefaultVersion, 1) == 1
 	r.suiteGate = suiteFreshnessEnabled(ctx)
 	r.swiftProbe = swiftReviewProbeEnabled(ctx)
+	// Reviewer/tester self-run (2026-12-16 ruling): submit-resolved like
+	// the input's other policy fields — nil (a pre-field input) keeps the
+	// self-run off, replay-safe by the same construction SkipPreflight
+	// uses.
+	r.reviewerSelfTest = input.ReviewerSelfTest != nil && *input.ReviewerSelfTest
 	// Evaluated pre-await like the four gates above — see
 	// pipelineRun.jailedActivity for the replay contract.
 	r.jailedActivity = jailedAgentActivity(ctx)
@@ -861,8 +880,12 @@ func jailedAgentActivity(ctx workflow.Context) string {
 // also recorded on the run (devReply) as the implementing agent's latest
 // word for every implementation review. The role also scopes the
 // activity's recorded-session fallback, so a retry of a round killed at its
-// ceiling resumes that role's own conversation.
-func (r *pipelineRun) runAgent(prompt string, stage string, role activities.SessionRole, session *string) (activities.AgentRunResult, error) {
+// ceiling resumes that role's own conversation. selfTestCmd, when non-empty
+// (reviewerSelfTest armed and the gate's discovery completed — the suite
+// command, or empty for its native-tooling/skip faces), arms the round's
+// own scoped suite self-run inside the activity: the tester reads its own
+// suite's face and reports it (2026-12-16 ruling, tester-dev leg).
+func (r *pipelineRun) runAgent(prompt string, stage string, role activities.SessionRole, session *string, selfTestCmd ...string) (activities.AgentRunResult, error) {
 	// One per-call fallback when a resumed round fails outright (e.g. the
 	// session no longer exists under the jail's state dir): retry the
 	// round fresh rather than failing the whole run over a lost
@@ -883,6 +906,14 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 	// latch untouched; a first attempt that lands straight into a busy
 	// slot must not inherit another phase's recorded conversation.
 	retryAttempt := false
+	// The tester round's own suite self-run command, empty unless the one
+	// variadic arm carries it (runAgentSelfTest's contract — a misdirected
+	// arm on another role is dropped, never leaked into a dev round's
+	// prompt).
+	selfTest := ""
+	if len(selfTestCmd) > 0 && role == activities.RoleTest {
+		selfTest = selfTestCmd[0]
+	}
 	for {
 		var result activities.AgentRunResult
 		err := workflow.ExecuteActivity(r.agentCtx, r.jailedActivity, activities.AgentRunInput{
@@ -895,6 +926,7 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			ExtraArgs:    r.input.ExtraArgs,
 			FreshRetry:   freshRetry,
 			RetryAttempt: retryAttempt,
+			SelfTestCmd:  selfTest,
 		}).Get(r.ctx, &result)
 		if err == nil {
 			r.consecutiveTimeouts = 0
@@ -1190,6 +1222,14 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			AcceptanceCriteria: r.reviewCriteria,
 			// The skill-review round's entry, if any; empty elsewhere.
 			SkillEntry: opts.skill,
+			// The reviewer's scoped suite self-run: armed by the run's
+			// submit-resolved policy flag and the test phase's suite
+			// resolution (selfTestArm), carrying the gate-resolved
+			// command as the composition the self-run prefers. Nil on
+			// every other seat — the section drops from their prompts
+			// entirely.
+			SelfTest:    r.selfTestCmd(opts),
+			SelfTestCmd: r.selfTestCmdVal,
 			// The worktree's starting sha — the empty-diff detector's
 			// anchor (ReviewInput.BaseHead); empty when unrecorded.
 			BaseHead: r.worktree.BaseHead,
@@ -1410,6 +1450,52 @@ func verdictNote(v activities.ReviewResult) string {
 		return "\n\n---\nDaedalus verdict note: this round's review ended without a parseable verdict marker; the decision-model repair layer was armed but produced no classification (endpoint unreachable, timed out, malformed answer, or the round's remaining budget left no room for the call)."
 	}
 	return ""
+}
+
+// selfTestCmd returns the ReviewInput.SelfTest value for a review round:
+// armed only when the run's submit-resolved policy flag says so (nil
+// PipelineInput.ReviewerSelfTest — a pre-field input — keeps the self-run
+// off), only on a test-suite review seat, and only once the flow's suite
+// resolution completed (selfTestArm — an unresolved run arms nothing, so
+// the self-run never fabricates a skip face out of a not-yet-resolved
+// suite). The returned marker carries no faces of its own — the activity's
+// runSelfTest derives them — it only arms the round's own suite execution
+// with the composition r.selfTestCmdVal names (empty → the resolver found
+// no suite: the self-run decides between the native tooling and the skip
+// faces).
+func (r *pipelineRun) selfTestCmd(opts reviewOpts) *activities.SelfTestResult {
+	if !r.reviewerSelfTest || !r.selfTestArmed || opts.role != activities.RoleTestReview {
+		return nil
+	}
+	return &activities.SelfTestResult{}
+}
+
+// selfTestArm records the arm state a test phase's self-runs read: armed
+// (the run's ReviewerSelfTest policy) once a suite resolution completed,
+// carrying the resolved composition as the command the self-run prefers.
+// Flows that never call it (no suite phase) leave it zero: the self-run
+// arms nowhere. resolved gates the arm — an unresolved resolution arms
+// nothing (the self-run never fabricates a skip face out of a failed
+// discovery); both callers arm exactly when resolveTestCommand completed
+// with a composition in hand (pipeline.go suiteRound, testonly.go's
+// resolution).
+func (r *pipelineRun) selfTestArm(resolved bool, command string) {
+	if !r.reviewerSelfTest || !resolved {
+		return
+	}
+	r.selfTestArmed = true
+	r.selfTestCmdVal = command
+}
+
+// runAgentSelfTest is runAgent's variadic arm value for a tester round:
+// the resolved suite command when the run's self-run policy is armed and
+// a suite resolution completed; empty otherwise (never arms — the
+// zero-variadic face stays byte-identical to the pre-field behavior).
+func (r *pipelineRun) runAgentSelfTest() string {
+	if !r.reviewerSelfTest || !r.selfTestArmed {
+		return ""
+	}
+	return r.selfTestCmdVal
 }
 
 // resolveTestCommand resolves the worktree's test-suite entrypoint,

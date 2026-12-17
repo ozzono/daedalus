@@ -237,10 +237,27 @@ type handsServeRideResult struct {
 // the start's own auto-attach replays it to its terminal), evicted names
 // the store recovery path, shutting-down is retryable at the caller. A
 // caller cancel or a worker stop disconnects and reports detached — never
-// a round kill: the daemon owns the round's lifecycle now.
-func rideHandsServeRound(ctx context.Context, c *handsServeClient, role SessionRole, worktreePath string, watcher *handsCotWatcher, events *[]handsEvent, body *strings.Builder, session *string) handsServeRideResult {
+// a round kill: the daemon owns the round's lifecycle now. The variadic
+// arm carries the started round's id; with it, the evicted outcome's
+// cancel of the abandoned round is written on this connection before the
+// ride returns — the teardown cancel + conn abort would otherwise race a
+// post-return send and could lose the frame before the wire.
+func rideHandsServeRound(ctx context.Context, c *handsServeClient, role SessionRole, worktreePath string, watcher *handsCotWatcher, events *[]handsEvent, body *strings.Builder, session *string, cancelOnEvicted ...string) handsServeRideResult {
 	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// Teardown is one deferred unit: cancel unblocks the reader
+	// goroutine's conn.Read (coder/websocket aborts the connection under
+	// a read error), so any send on this connection must precede it — the
+	// evicted outcome below releases it only after the abandoned round's
+	// cancel frame has been written to the wire.
+	teardown := func() { cancel(); c.close() }
+	defer teardown()
+	// The started round's id, carried by the variadic arm (empty without
+	// it): names the abandoned round whose cancel the evicted outcome
+	// writes below, on the live connection, before the return.
+	cancelRound := ""
+	if len(cancelOnEvicted) > 0 {
+		cancelRound = cancelOnEvicted[0]
+	}
 	type frame struct {
 		env handsServeEnvelope
 		err error
@@ -310,6 +327,24 @@ func rideHandsServeRound(ctx context.Context, c *handsServeClient, role SessionR
 						// past it.
 						continue
 					case "evicted":
+						// The abandoned round's cancel must leave this
+						// connection before the ride tears it down: the
+						// deferred teardown cancels rctx, which unblocks the
+						// reader's conn.Read — and coder/websocket aborts the
+						// connection on a read error — so a cancel written
+						// after the ride returned raced that teardown and
+						// could be lost before the wire (the eviction-recovery
+						// race: the daemon saw start, start and no cancel,
+						// leaving the orphan unbounded). Send it here, on the
+						// live connection, before the return; the caller only
+						// closes a connection with nothing in flight. No
+						// variadic arm, nothing to cancel (the caller did not
+						// name a round) — the bare evicted outcome stands.
+						if cancelRound != "" {
+							if err := c.send(ctx, handsServeFrame{V: 1, Op: "cancel", RoundID: cancelRound}); err != nil {
+								activityLogger(ctx).Warn("hands serve cancel of the evicted round failed", "round", cancelRound, "Error", err)
+							}
+						}
 						return handsServeRideResult{outcome: handsRideEvicted, reason: ev.Payload.Reason}
 					case "shutdown":
 						return handsServeRideResult{outcome: handsRideShutdown, reason: ev.Payload.Reason}
@@ -890,15 +925,19 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 			c.close()
 			return jailResult{}, fmt.Errorf("hands serve start %s: %w", currentID, err)
 		}
-		ride := rideHandsServeRound(ctx, c, role, worktreePath, watcher, &events, &body, &session)
+		ride := rideHandsServeRound(ctx, c, role, worktreePath, watcher, &events, &body, &session, currentID)
 		if ride.outcome == handsRideEvicted {
 			// D4's store branch: cancel first — a still-running orphan's
 			// only bound face (a finished round's cancel is a silent
 			// no-op; both are intent-satisfied) — then settle the store
 			// and resume the conversation, never over a live round.
-			if err := c.send(ctx, handsServeFrame{V: 1, Op: "cancel", RoundID: currentID}); err != nil {
-				activityLogger(ctx).Warn("hands serve cancel of the evicted round failed", "round", currentID, "Error", err)
-			}
+			// The cancel already went out: the ride writes it on the
+			// still-live connection before its own teardown fires (the
+			// eviction-recovery race — a cancel written after the ride's
+			// reader teardown raced the conn abort and could be lost
+			// before the wire, leaving the orphan unbounded), and warns
+			// there if the send failed. This close drops a connection
+			// with nothing in flight.
 			c.close()
 			sid := session
 			if sid == "" {
