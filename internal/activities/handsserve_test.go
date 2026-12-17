@@ -1326,7 +1326,15 @@ func TestHandsRoundEvictedRecoversFresh(t *testing.T) {
 	if res.SessionID != "sess-evicted-2" {
 		t.Errorf("res.SessionID = %q, want the retry's session", res.SessionID)
 	}
-	frames := readServeTransport(t, transport)
+	// The poll is the synchronization, not the assertion: the client's
+	// cancel send is a synchronous conn.Write that completes before the
+	// round proceeds to the retry, but the stub daemon logs the frame when
+	// its read loop picks it up — under -race scheduling that lands after
+	// the whole retry ride is done, so a single read raced the log (the
+	// two-frame flake master CI caught). Waiting for the third frame
+	// bounds the wait; the exact count below stays strict — the abandoned
+	// ride must contribute no further frames.
+	frames := waitForTransportFrames(t, transport, 3)
 	if len(frames) != 3 {
 		t.Fatalf("transport holds %d frames, want start, cancel, start", len(frames))
 	}
@@ -1695,5 +1703,53 @@ func TestStagedDialTarget(t *testing.T) {
 		if got := stagedDialTarget(tc.env); got != tc.want {
 			t.Errorf("%s: stagedDialTarget = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestMakefileTestCoverageRecipeRaceTrue pins the suite gate's command
+// face to master CI's (2026-12-16 ruling): the daedalus gate resolves the
+// repo's own composition through detectedTestCommand → `make test` →
+// test-coverage, while CI (`.github/workflows/ci.yml`) runs
+// `go test -race -coverprofile=coverage.out ./...` — and before the
+// alignment the gate's face carried no -race and no -count=1, so a
+// cache-replayed, race-blind pass (the gate log's `ok ... (cached)`)
+// read as green while a -race-only failure (`TestHandsRoundEvicted-
+// RecoversFresh`) sat on master. The recipe must carry both flags so
+// gate-green means CI-green; a silent recipe edit re-diverging the faces
+// fails here instead of landing race-blind evidence again.
+func TestMakefileTestCoverageRecipeRaceTrue(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	lines := strings.Split(string(data), "\n")
+	var recipe []string
+	inTarget := false
+	for _, line := range lines {
+		if strings.HasPrefix(line, "test-coverage:") {
+			inTarget = true
+			recipe = append(recipe, line) // a same-line recipe (or continuation) still counts
+			continue
+		}
+		if inTarget {
+			if strings.HasPrefix(line, "\t") {
+				recipe = append(recipe, line) // the rule's recipe lines, until the rule ends
+				continue
+			}
+			break
+		}
+	}
+	if len(recipe) == 0 {
+		t.Fatal("Makefile declares no test-coverage: target — the suite gate resolves make test through it and would find nothing to run")
+	}
+	// make joins a rule's recipe lines with a space, and backslash
+	// continuations fold the same way; compare against that join so the
+	// pin holds whichever shape the recipe is written in.
+	joined := strings.Join(recipe, " ")
+	if !strings.Contains(joined, "-race") || !strings.Contains(joined, "-count=1") {
+		t.Errorf("test-coverage recipe %q lacks -race or -count=1 — the gate's face diverged from master CI's (`go test -race -coverprofile=coverage.out ./...`): a cached, race-blind pass would read as gate-green again", joined)
+	}
+	if !strings.Contains(joined, "coverprofile=coverage.out") || !strings.Contains(joined, "./...") {
+		t.Errorf("test-coverage recipe %q is not the CI shape (go test -race -count=1 -coverprofile=coverage.out ./...)", joined)
 	}
 }

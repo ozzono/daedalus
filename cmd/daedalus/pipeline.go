@@ -761,7 +761,11 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool)
 		DisablePlanReview: prev.DisablePlanReview,
 		SharedTestQueue:   sharedTestQueueInput(cfg),
 		TestOutputDir:     cfg.TestOutputDir(),
-		BaseBranch:        base,
+		// The reviewer/tester suite self-run keeps the aborted attempt's
+		// policy, frozen at start like the fields above; a pre-field
+		// attempt's nil continues with it off.
+		ReviewerSelfTest: prev.ReviewerSelfTest,
+		BaseBranch:       base,
 		// The skip-key, threaded down the chain: this attempt's own green
 		// native-suite evidence (the preflight pass, or a green round
 		// after it), or the recorded flag of an earlier link — the skip

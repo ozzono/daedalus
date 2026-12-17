@@ -162,6 +162,16 @@ func SharedTestQueue(cfg config.Config) *bool {
 	return &shared
 }
 
+// ReviewerSelfTest resolves the reviewer/tester suite self-run policy into
+// the PipelineInput field: always a concrete value (never nil), on by
+// default — the 2026-12-16 maintainer ruling arms the jailed reviewer's
+// (and tester's, via the same seat machinery) own scoped suite run and the
+// no-dead-testing guard with it.
+func ReviewerSelfTest(cfg config.Config) *bool {
+	on := true
+	return &on
+}
+
 // ResolveRepoPath turns the operator's repo path into an absolute path and
 // verifies it is a git repository before the workflow starts. The path
 // crosses a process boundary: activities execute on the worker daemon,
@@ -422,12 +432,16 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		DisablePlanReview: cfg.Slim.DisablePlanReview,
 		SharedTestQueue:   SharedTestQueue(cfg),
 		TestOutputDir:     cfg.TestOutputDir(),
-		Folders:           mountFolders,
-		DependsOn:         req.Depends,
-		Dependency:        cfg.Dependency,
-		ReviewSkillList:   cfg.ReviewSkillList,
-		SkipPreflight:     req.SkipPreflight,
-		DepForce:          req.DepForce,
+		// The reviewer/tester suite self-run (2026-12-16 maintainer
+		// ruling): always-concrete, like SharedTestQueue — the no-dead-
+		// testing guard is on unless a future config knob turns it off.
+		ReviewerSelfTest: ReviewerSelfTest(cfg),
+		Folders:          mountFolders,
+		DependsOn:        req.Depends,
+		Dependency:       cfg.Dependency,
+		ReviewSkillList:  cfg.ReviewSkillList,
+		SkipPreflight:    req.SkipPreflight,
+		DepForce:         req.DepForce,
 	})
 	if err != nil {
 		return Run{}, fmt.Errorf("start workflow: %w", err)
