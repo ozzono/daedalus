@@ -191,11 +191,11 @@ type pipelineRun struct {
 	selfTestArmed  bool
 	selfTestCmdVal string
 
-	quotaHeartbeats      int
-	artifactRetries      int
+	quotaHeartbeats         int
+	artifactRetries         int
 	consecutiveLiveBackoffs int
-	consecutiveTimeouts  int
-	reviewTimeouts       int
+	consecutiveTimeouts     int
+	reviewTimeouts          int
 	// testRebuilds counts the REBUILD rounds the test phase has spent
 	// against maxTestPhaseRebuilds (pipelineRun.rebuildRound, shared by
 	// every test-phase flow). Replayed history re-increments it
@@ -422,26 +422,26 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		branchScope = flowScope + "-"
 	}
 	r := &pipelineRun{
-		input:                    input,
-		logger:                   logger,
-		ctx:                      ctx,
-		agentCtx:                 agentCtx,
-		reviewCtx:                reviewCtx,
-		cleanupCtx:               cleanupCtx,
-		testTimeout:              testTimeout,
-		agentRunTimeout:          agentTimeout,
-		discoverCtx:              discoverCtx,
-		testExecCtx:              testExecCtx,
-		lastVerdictBody:          map[reviewerKey]string{},
-		identicalVerdicts:        map[reviewerKey]int{},
-		lastReviewDigest:         map[activities.SessionRole]string{},
-		lastVerdictDigest:        map[reviewerKey]string{},
-		lastVerdictReply:         map[reviewerKey]string{},
-		lastVerdictRebuild:       map[reviewerKey]bool{},
-		consecutiveLiveBackoffs:  0,
-		guideCh:                  workflow.GetSignalChannel(ctx, "guide"),
-		wakeupCh:                 workflow.GetSignalChannel(ctx, "wakeup"),
-		branchName:               fmt.Sprintf("feat/%sissue-%s-%s", branchScope, input.IssueID, workflow.Now(ctx).Format("20060102-1504")),
+		input:                   input,
+		logger:                  logger,
+		ctx:                     ctx,
+		agentCtx:                agentCtx,
+		reviewCtx:               reviewCtx,
+		cleanupCtx:              cleanupCtx,
+		testTimeout:             testTimeout,
+		agentRunTimeout:         agentTimeout,
+		discoverCtx:             discoverCtx,
+		testExecCtx:             testExecCtx,
+		lastVerdictBody:         map[reviewerKey]string{},
+		identicalVerdicts:       map[reviewerKey]int{},
+		lastReviewDigest:        map[activities.SessionRole]string{},
+		lastVerdictDigest:       map[reviewerKey]string{},
+		lastVerdictReply:        map[reviewerKey]string{},
+		lastVerdictRebuild:      map[reviewerKey]bool{},
+		consecutiveLiveBackoffs: 0,
+		guideCh:                 workflow.GetSignalChannel(ctx, "guide"),
+		wakeupCh:                workflow.GetSignalChannel(ctx, "wakeup"),
+		branchName:              fmt.Sprintf("feat/%sissue-%s-%s", branchScope, input.IssueID, workflow.Now(ctx).Format("20060102-1504")),
 		// One reviewer conversation per skill review, per phase.
 		skillDevReviewSessions:  make([]string, len(input.ReviewSkillList)),
 		skillTestReviewSessions: make([]string, len(input.ReviewSkillList)),

@@ -422,9 +422,9 @@ func TestSelfTestPromptAppendixEmptyOnZeroResult(t *testing.T) {
 // face the verdict cites (command, discovery marker, verdict, output).
 func TestRunJailedReviewerActivitySelfRunRidesPrompt(t *testing.T) {
 	log := newStubLog(t)
-	// git -C <wt> add -N -A, then git -C <wt> diff HEAD prints the diff,
-	// then git -C <wt> reset -q restores the index — six ride calls before
-	// the self-run's own.
+	// Review collection and digest each use add/diff/reset. The self-run
+	// then records its output and excludes the dump before the reviewer
+	// launches.
 	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
 exit 0`)
 	stubBin(t, "ai-jail", `printf 'Looks good.\nAPPROVED\n'; exit 0`)
@@ -450,8 +450,8 @@ exit 0`)
 	}
 
 	calls := readCalls(t, log)
-	if len(calls) != 8 {
-		t.Fatalf("%d stub calls, want 8 (six git rides, the self-run, then the round)", len(calls))
+	if len(calls) != 9 {
+		t.Fatalf("%d stub calls, want 9 (six git rides, the self-run, dump exclusion, then the round)", len(calls))
 	}
 	// The self-run is the seventh call: the suite command executes inside
 	// the worktree (the ride order puts it after the diff collection,
@@ -463,7 +463,7 @@ exit 0`)
 	assertArgs(t, calls[6].Args, []string{"test", "./..."}, "self-run runner")
 	// The round's prompt (the last call, via stdin) cites the self-run.
 	for _, want := range []string{"Your own suite run", "'go' 'test' './...'", "go.mod", "PASS", "reviewer suite green"} {
-		if !strings.Contains(calls[7].Stdin, want) {
+		if !strings.Contains(calls[len(calls)-1].Stdin, want) {
 			t.Errorf("reviewer prompt should cite the self-run's %q", want)
 		}
 	}
