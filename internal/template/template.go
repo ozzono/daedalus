@@ -649,6 +649,33 @@ type Claim struct{}
 
 func (Claim) reviewExtra() {}
 
+// SelfTest is the test reviewer's own suite-run attachment: the result of
+// the scoped self-run the reviewer activity executes before the round
+// renders (runSelfTest — the gate-resolved composition first, native
+// tooling when nothing is wired, and a declared skip otherwise, complete
+// output in the run's task log). The reviewer cites it as its own
+// verification evidence and acts on its skip faces: a skip over a
+// test-bearing tree is the dead-testing finding the verdict raises.
+type SelfTest struct {
+	// Command is the shell line the run executed; empty on a skip.
+	Command string
+	// Discovery names where the command resolved from.
+	Discovery string
+	// Passed is the run's exit verdict; false when Skipped.
+	Passed bool
+	// Skipped reports that nothing ran.
+	Skipped bool
+	// TestsPresent marks the dead-testing face: tests exist in the tree,
+	// nothing executed.
+	TestsPresent bool
+	// SkippedReason is the skip's exact cause.
+	SkippedReason string
+	// Output is the suite's bounded output.
+	Output string
+}
+
+func (SelfTest) reviewExtra() {}
+
 // Plan is the slim flow's plan-review attachment: the review target is the
 // plan in the focus, written before any implementation exists, so the
 // empty diff is the phase order's design — the template swaps the NO-DIFF
@@ -663,12 +690,13 @@ func (Plan) reviewExtra() {}
 // reviewExtras splits a review builder's optional attachments into their
 // parts. At most one of each kind is meaningful; the last one wins. Claim
 // and Plan have no payload, so their presence travels as bools.
-func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool, bool) {
+func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool, bool, SelfTest) {
 	var j Jail
 	var h *DiffHandoff
 	var s Skill
 	claim := false
 	plan := false
+	var st SelfTest
 	for _, e := range extra {
 		switch v := e.(type) {
 		case Jail:
@@ -681,9 +709,11 @@ func reviewExtras(extra []ReviewExtra) (Jail, *DiffHandoff, Skill, bool, bool) {
 			claim = true
 		case Plan:
 			plan = true
+		case SelfTest:
+			st = v
 		}
 	}
-	return j, h, s, claim, plan
+	return j, h, s, claim, plan, st
 }
 
 // reviewData is the shared data of review.md. AcceptanceCriteria, when
@@ -706,6 +736,9 @@ type reviewData struct {
 	// is the phase order's design, and the NO-DIFF paragraph gives way to
 	// the plan-verification contract (see Plan).
 	PlanReview bool
+	// SelfTest, when set (the caller omits the extra instead of passing a
+	// zero value), carries the round's own suite-run result (see SelfTest).
+	SelfTest *SelfTest
 }
 
 // review renders the shared reviewer template for all framings.
@@ -735,8 +768,8 @@ func review(d reviewData) (string, error) {
 // handoff (see DiffHandoff), and a Skill adds the skill-review section (see
 // Skill). They trail as variadic so existing callers stay valid.
 func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, claim, plan := reviewExtras(extra)
-	return review(reviewData{
+	jail, handoff, skill, claim, plan, st := reviewExtras(extra)
+	d := reviewData{
 		Focus:             focus,
 		Diff:              diff,
 		TestLogs:          testLogs,
@@ -749,17 +782,20 @@ func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir 
 		SkillInstructions: skill.Instructions,
 		ClaimReview:       claim,
 		PlanReview:        plan,
-	})
+	}
+	if st.Command != "" || st.Skipped {
+		d.SelfTest = &st
+	}
+	return review(d)
 }
-
 // ReviewRepro is Review's bug-fix framing: the diff's own tests are part of
 // its deliverable, and the reviewer must judge whether the repro actually
 // captures the reported bug — something the repro-first gate cannot. No
 // REBUILD verdict exists in this framing. The trailing extras are Review's
 // (jail carve-out, diff file handoff, skill section).
 func ReviewRepro(focus, diff, testLogs, agentReply, bugDir string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, _, _ := reviewExtras(extra)
-	return review(reviewData{
+	jail, handoff, skill, _, _, st := reviewExtras(extra)
+	d := reviewData{
 		Focus:             focus,
 		Diff:              diff,
 		TestLogs:          testLogs,
@@ -770,7 +806,11 @@ func ReviewRepro(focus, diff, testLogs, agentReply, bugDir string, extra ...Revi
 		JailSpec:          jail.Spec,
 		Handoff:           handoff,
 		SkillInstructions: skill.Instructions,
-	})
+	}
+	if st.Command != "" || st.Skipped {
+		d.SelfTest = &st
+	}
+	return review(d)
 }
 
 // SlimReview renders the reviewer prompt for the slim flow's atomic
@@ -784,8 +824,8 @@ func ReviewRepro(focus, diff, testLogs, agentReply, bugDir string, extra ...Revi
 // testLogs), and no REBUILD verdict. The trailing extras are Review's
 // (jail carve-out, diff file handoff, skill section).
 func SlimReview(focus, diff, testLogs, agentReply, bugDir string, criteria []string, extra ...ReviewExtra) (string, error) {
-	jail, handoff, skill, _, _ := reviewExtras(extra)
-	return review(reviewData{
+	jail, handoff, skill, _, _, st := reviewExtras(extra)
+	d := reviewData{
 		Focus:              focus,
 		Diff:               diff,
 		TestLogs:           testLogs,
@@ -796,7 +836,11 @@ func SlimReview(focus, diff, testLogs, agentReply, bugDir string, criteria []str
 		TouchesJail:        jail.Touches,
 		JailSpec:           jail.Spec,
 		SkillInstructions:  skill.Instructions,
-	})
+	}
+	if st.Command != "" || st.Skipped {
+		d.SelfTest = &st
+	}
+	return review(d)
 }
 
 // rebuildData is rebuild.md's data.

@@ -7,8 +7,14 @@ build:
 
 test: test-coverage 
 
+# -race -count=1: identical semantics to master CI (`.github/workflows/
+# ci.yml` runs `go test -race -coverprofile=coverage.out ./...`). The
+# daedalus suite gate resolves through `make test` (detectedTestCommand),
+# so the gate's evidence is race-true and uncached — gate-green means
+# CI-green; a cached (count-default) pass is vacuous evidence and has
+# already let a -race-only failure land on master.
 test-coverage:
-	go test -coverprofile=coverage.out ./... 
+	go test -race -count=1 -coverprofile=coverage.out ./... 
 	go tool cover -func=coverage.out
 	@echo "coverage.out written; run 'go tool cover -html=coverage.out' for a browser view"
 

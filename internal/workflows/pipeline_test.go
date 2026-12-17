@@ -6631,3 +6631,218 @@ func TestFeatureDevWorkflowPreRenameReplaySchedulesLegacyActivity(t *testing.T) 
 	}
 	env.AssertExpectations(t)
 }
+
+// selfTestArmedPolicy is the policy input every self-run arming test runs
+// under: the 2026-12-16 ruling's flag, on.
+func selfTestArmedPolicy() PipelineInput {
+	in := baseInput()
+	in.ReviewerSelfTest = boolPtr(true)
+	return in
+}
+
+// TestFeatureDevWorkflowSelfRunArmsTesterAndReviewerRounds pins the
+// arming wiring end to end (2026-12-16 maintainer ruling): the gate
+// composition resolved by the phase's own suite round arms both legs — the
+// tester's fix round and the test reviewer's look execute the suite
+// themselves inside their activities. The first tester round is unarmed:
+// it opens before any suite resolution exists, so nothing can arm it yet
+// — and the arming never depends on the gate's own resolution, which
+// happens only in the phase-2 loop (suiteRound). The gate resolves its own
+// command but never arms: selfTestArm lives in suiteRound alone, so the
+// gate cannot fabricate an arm out of its not-yet-validated resolution.
+func TestFeatureDevWorkflowSelfRunArmsTesterAndReviewerRounds(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	// The red round's entry classification routes changes-requested (the
+	// zero verdict — an approved classification of a red suite parks the
+	// run as inconclusive); the stub approvals serve the code review and
+	// the green round's test review.
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{result: activities.ReviewResult{}},
+	}, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	// Red on the tester's first round (the arming's first resolution), then
+	// green everywhere — the fix round is the round the arm exists for.
+	_, suiteRec := stubTestPhase(env)
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBoom\nboom"}},
+	}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, selfTestArmedPolicy())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+
+	if len(rec.inputs) != 3 {
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, tests-fix)", len(rec.inputs))
+	}
+	// The recorder captures inputs before the activity appends the
+	// self-run appendix, so the workflow layer pins the arming face the
+	// workflow itself supplies: SelfTestCmd on the input. The appendix is
+	// pinned end to end by the activity test (see
+	// activities.TestRunJailedAgentActivitySelfRunAppendixPinsTesterLeg).
+	for _, in := range rec.inputs[:2] {
+		if in.SelfTestCmd != "" {
+			t.Errorf("round before the phase's first suite resolution armed SelfTestCmd = %q, want empty — the opener and first tester round run before any gate resolution", in.SelfTestCmd)
+		}
+	}
+	// The fix round is the round the arm exists for: SelfTestCmd carries
+	// the gate-resolved composition as the discovery mock returned it
+	// (raw here; ResolveTestCommandActivity ships it shell-quoted in
+	// production).
+	fix := rec.inputs[2]
+	if fix.SelfTestCmd != "go test ./..." {
+		t.Errorf("tests-fix SelfTestCmd = %q, want the gate-resolved composition", fix.SelfTestCmd)
+	}
+	if !strings.Contains(fix.Prompt, "Tests failed with output:") {
+		t.Errorf("tests-fix prompt %q lost the gate's red output the appendix complements", fix.Prompt)
+	}
+
+	// Both reviewer rounds see no SelfTest section except the test-review
+	// seat: the entry classification (round 0) is a triage framing with no
+	// SelfTest seat, the code review (round 1) carries none, and the green
+	// round's test review (round 2) carries the arm.
+	if len(rev.inputs) != 3 {
+		t.Fatalf("reviewer ran %d times, want 3 (triage, code, green test review)", len(rev.inputs))
+	}
+	if rev.inputs[1].SelfTest != nil {
+		t.Errorf("code review carried SelfTest %+v, want nil — only the test-review seat arms", rev.inputs[1].SelfTest)
+	}
+	testReview := rev.inputs[2]
+	if testReview.SelfTest == nil {
+		t.Fatal("green test review carried SelfTest nil, want the arm marker")
+	}
+	if testReview.SelfTestCmd != "go test ./..." {
+		t.Errorf("test review SelfTestCmd = %q, want the gate-resolved composition", testReview.SelfTestCmd)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowSelfRunOptOutPinsEverySeatUnarmed pins the policy
+// face: a run without the ruling's flag arms nothing — no round, any seat,
+// carries the self-run — so the cost of a second suite execution stays
+// opt-in.
+func TestFeatureDevWorkflowSelfRunOptOutPinsEverySeatUnarmed(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	// Same routing as the armed twin: the red round's entry classification
+	// is the zero verdict; the stub approvals serve the remaining reviews.
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{result: activities.ReviewResult{}},
+	}, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBoom\nboom"}},
+	}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+
+	if len(rec.inputs) != 3 {
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, tests-fix)", len(rec.inputs))
+	}
+	for i, in := range rec.inputs {
+		if strings.Contains(in.Prompt, "Daedalus test self-run") {
+			t.Errorf("agent round %d carried a self-run appendix with the policy off: %q", i, in.Prompt)
+		}
+	}
+	if len(rev.inputs) != 3 {
+		t.Fatalf("reviewer ran %d times, want 3 (triage, code, green test review)", len(rev.inputs))
+	}
+	for i, in := range rev.inputs {
+		if in.SelfTest != nil {
+			t.Errorf("review round %d carried SelfTest %+v with the policy off, want nil", i, in.SelfTest)
+		}
+	}
+	env.AssertExpectations(t)
+}
+
+// TestTestOnlyWorkflowSelfRunArmsThroughRedRounds pins the tester-dev
+// leg's arming face: the test-only opener runs before any loop resolution
+// (the preflight gate resolves but arms nothing — selfTestArm lives in the
+// loop's suiteRound), so the opener is unarmed; the loop's first resolution
+// arms the composition, and the red round's fix round rides its own suite
+// execution — as does the green round's test review.
+func TestTestOnlyWorkflowSelfRunArmsThroughRedRounds(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Red preflight baseline, red loop round (the fix's trigger); the green
+	// re-run after the fix falls back to the recorder's default.
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBoom\nboom"}},
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBoom\nboom"}},
+	}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+	// The test-only flow's AllowedPaths (the finalize scope check) is set,
+	// so the write-scope gate dispatches — the same-flow stub registers a
+	// recorder for it (TestSuiteQueueRouting's shape).
+	scope := &scopeRecorder{env: env}
+	scope.record()
+
+	in := selfTestArmedPolicy()
+	in.Flow = "test-only"
+	in.AllowedPaths = activities.TestPathPatterns
+	env.ExecuteWorkflow(TestOnlyWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+
+	if len(rec.inputs) != 2 {
+		t.Fatalf("agent ran %d times, want 2 (opener + one red-streak fix)", len(rec.inputs))
+	}
+	// Same capture ordering as the feature-dev twin: inputs land before
+	// the activity appends the appendix, so the arming face is pinned via
+	// SelfTestCmd — the opener runs before any loop resolution armed it.
+	if rec.inputs[0].SelfTestCmd != "" {
+		t.Errorf("test-only opener SelfTestCmd = %q, want empty — the opener runs before any loop resolution armed it", rec.inputs[0].SelfTestCmd)
+	}
+	fix := rec.inputs[1]
+	if fix.SelfTestCmd != "go test ./..." {
+		t.Errorf("tests-fix SelfTestCmd = %q, want the loop-resolved composition", fix.SelfTestCmd)
+	}
+	if len(rev.inputs) != 1 {
+		t.Fatalf("reviewer ran %d times, want 1 (the green test review)", len(rev.inputs))
+	}
+	if rev.inputs[0].SelfTest == nil || rev.inputs[0].SelfTestCmd != "go test ./..." {
+		t.Errorf("test review SelfTest=%v SelfTestCmd=%q, want the armed marker carrying the resolved composition",
+			rev.inputs[0].SelfTest, rev.inputs[0].SelfTestCmd)
+	}
+	env.AssertExpectations(t)
+}

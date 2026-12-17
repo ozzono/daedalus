@@ -53,7 +53,7 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("build tests prompt: %w", err)
 	}
-	testerReply, err := run.runAgent(initialPrompt, "tests", activities.RoleTest, &run.testSession)
+	testerReply, err := run.runAgent(initialPrompt, "tests", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
 	if err != nil {
 		return "", fmt.Errorf("initial agent run: %w", err)
 	}
@@ -63,6 +63,14 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 	lastCoverage := ""
 	for {
 		command, err := run.resolveTestCommand()
+		// The self-run arm (2026-12-16 ruling): the resolved composition
+		// feeds the tester's next round and the test reviewer's next look
+		// (both execute the suite themselves inside their activities); a
+		// resolution error leaves the previous arm standing, so the arm
+		// never regresses to no-suite from a discovery failure.
+		if err == nil {
+			run.selfTestArm(true, command)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -123,7 +131,7 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 				run.logger.Info("Operator guidance received, folding into fix prompt")
 				testFix = g + "\n\n" + testFix
 			}
-			fixResult, err := run.runAgent(testFix, "tests-fix", activities.RoleTest, &run.testSession)
+			fixResult, err := run.runAgent(testFix, "tests-fix", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
 			if err != nil {
 				return "", fmt.Errorf("test-fix agent run: %w", err)
 			}
@@ -142,7 +150,7 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 				run.logger.Info("Operator guidance received, folding into fix prompt")
 				testFix = g + "\n\n" + testFix
 			}
-			fixResult, err := run.runAgent(testFix, "tests-fix", activities.RoleTest, &run.testSession)
+			fixResult, err := run.runAgent(testFix, "tests-fix", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
 			if err != nil {
 				return "", fmt.Errorf("test-fix agent run: %w", err)
 			}

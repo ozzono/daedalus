@@ -528,8 +528,8 @@ func TestPromptSpecs(t *testing.T) {
 	}
 	wantReview := []string{
 		"AcceptanceCriteria", "AgentReply", "BugDir", "ClaimReview", "Diff",
-		"Focus", "Handoff", "JailSpec", "PlanReview", "ReproInScope", "SkillInstructions",
-		"TestLogs", "TestsInScope", "TouchesJail",
+		"Focus", "Handoff", "JailSpec", "PlanReview", "ReproInScope", "SelfTest",
+		"SkillInstructions", "TestLogs", "TestsInScope", "TouchesJail",
 	}
 	if !slices.Equal(byName["review"].Fields, wantReview) {
 		t.Errorf("review fields = %v, want the exact review-data vocabulary %v", byName["review"].Fields, wantReview)

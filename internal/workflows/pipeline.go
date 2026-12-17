@@ -130,6 +130,19 @@ type PipelineInput struct {
 	// deployment's worker may run the suite, and env would apply the
 	// wrong deployment's dir.
 	TestOutputDir string
+	// ReviewerSelfTest arms the jailed test reviewer's (and tester's) own
+	// scoped suite run (RunSelfTestActivity, executed inside
+	// RunJailedReviewerActivity on every test-review round): the
+	// maintainer ruling of 2026-12-16 — the reviewer verifies the suite
+	// itself, citing its own evidence, and the no-dead-testing guard
+	// renders a discovery-skip-with-tests-present as a finding. Resolved
+	// at submit (default true) like every policy field, so a run whose
+	// input predates the field replays with it off — the same
+	// frozen-at-start contract SkipPreflight carries; continue threads
+	// the recorded flag forward. Note the asymmetry with the host gate:
+	// the host suite run remains authoritative; the self-run is
+	// additional verification the verdicts cite (Q2 ruling, option A).
+	ReviewerSelfTest *bool
 	// Folders are the run's granted host folders (`run -folder/--folder`,
 	// plus the -f task file's folder; resolved to cleaned absolute paths at
 	// submit). Each is mounted read-write into the implementing rounds'
@@ -921,15 +934,26 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("build tests prompt: %w", err)
 	}
-	testerReply, err := run.runAgent(testsPrompt, "tests", activities.RoleTest, &run.testSession)
+	testerReply, err := run.runAgent(testsPrompt, "tests", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
 	if err != nil {
 		return "", fmt.Errorf("test-phase agent run: %w", err)
 	}
 
 	// suiteRound resolves the entrypoint and executes the suite once —
-	// the ground truth a review round is put against.
+	// the ground truth a review round is put against. A completed
+	// resolution arms the phase's self-runs (selfTestArm): the tester's
+	// next round and the test reviewer's next look execute the suite
+	// themselves (runSelfTest, inside their activities) when the run's
+	// ReviewerSelfTest policy is on, so their verdicts cite their own
+	// evidence (2026-12-16 maintainer ruling). A failed resolution arms
+	// nothing — the run fails here (a suite-less repo is the run error
+	// resolveTestCommand returns), so no seat ever sees a skip face
+	// fabricated out of a discovery failure.
 	suiteRound := func() (activities.TestResult, error) {
 		command, err := run.resolveTestCommand()
+		if err == nil {
+			run.selfTestArm(true, command)
+		}
 		if err != nil {
 			return activities.TestResult{}, err
 		}
@@ -959,7 +983,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 			run.logger.Info("Operator guidance received, folding into fix prompt")
 			testFix = g + "\n\n" + testFix
 		}
-		fixResult, err := run.runAgent(testFix, "tests-fix", activities.RoleTest, &run.testSession)
+		fixResult, err := run.runAgent(testFix, "tests-fix", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
 		if err != nil {
 			return fmt.Errorf("test-fix agent run: %w", err)
 		}
