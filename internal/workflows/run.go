@@ -1165,9 +1165,20 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	// revision — carrying the draft's verdict over the revised plan would
 	// skip the re-review the loop exists for.
 	if r.swiftProbe && !opts.claimReview && !opts.planReview && !opts.triage && r.lastVerdictBody[key] != "" {
+		// The probe carries the worktree's deliverable-base anchor when
+		// the run's worktree recorded one — the same collection the
+		// reviewer round runs — so a branch-diff round's digest names
+		// the branch diff and the swift-carry can never fire over an
+		// invisible change. Anchor-less runs dispatch the historical
+		// two-argument shape, byte-identical to every recorded history
+		// (the anchor rides the variadic tail; the activity's registered
+		// name is unchanged).
+		probeArgs := []any{r.worktree.WorktreePath}
+		if r.worktree.BaseDeliverableAnchor != "" {
+			probeArgs = append(probeArgs, r.worktree.BaseDeliverableAnchor)
+		}
 		var digest string
-		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity,
-			r.worktree.WorktreePath).Get(r.ctx, &digest); err != nil {
+		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity, probeArgs...).Get(r.ctx, &digest); err != nil {
 			return activities.ReviewResult{}, fmt.Errorf("review change probe (focus %q): %w", focus, err)
 		}
 		if digest != "" && digest == r.lastVerdictDigest[key] && opts.agentReply == r.lastVerdictReply[key] {
@@ -1233,6 +1244,10 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// The worktree's starting sha — the empty-diff detector's
 			// anchor (ReviewInput.BaseHead); empty when unrecorded.
 			BaseHead: r.worktree.BaseHead,
+			// The deliverable-base anchor — the review collection's
+			// branch-diff fallback (ReviewInput.BaseDeliverableAnchor);
+			// empty when unrecorded, which disables the fallback.
+			BaseDeliverableAnchor: r.worktree.BaseDeliverableAnchor,
 			// Api-error fresh start, latched by the exhaustion branch below.
 			FreshRetry: freshRetry,
 		}).Get(r.ctx, &result)
@@ -1344,6 +1359,17 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		// reviewer must not park in the quota heartbeat over output
 		// text it printed before dying.
 		killed := isAgentKilled(err)
+		if !killed && isUncollectableDiff(err) {
+			// The collection activity proved nothing is collectable for
+			// this review: the worktree diff against HEAD and the
+			// whole-branch diff against the recorded deliverable base are
+			// both empty while the round's inputs describe work. The
+			// failure is static — the same probe re-errors identically —
+			// so park on the existing path (reason carries the branch,
+			// the anchor, and the steps tried) instead of retrying or
+			// spending a reviewer round on nothing.
+			return result, r.park(fmt.Sprintf("review diff collection failed (focus %q): %v", focus, err))
+		}
 		if !killed && isAgentDetached(err) {
 			// Same detach-default park as the agent rounds: a reviewer
 			// round riding under its serve daemon when the worker stopped

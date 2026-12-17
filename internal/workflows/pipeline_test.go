@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/mock"
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
@@ -34,7 +36,6 @@ func registerPipelineActivities(env *testsuite.TestWorkflowEnvironment) {
 	env.RegisterActivity(activities.CreateWorktreeActivity)
 	env.RegisterActivity(activities.RunJailedAgentActivity)
 	env.RegisterActivity(activities.RunJailedReviewerActivity)
-	env.RegisterActivity(activities.DiffDigestActivity)
 	env.RegisterActivity(activities.ResolveTestCommandActivity)
 	env.RegisterActivity(activities.RunTestSuiteActivity)
 	env.RegisterActivity(activities.ReproFirstGateActivity)
@@ -333,13 +334,12 @@ type digestStep struct {
 
 // digestRecorder captures every DiffDigestActivity call — the swift
 // review's cheap change probe — and plays its script in order before
-// falling back to its default digest. The environment's mock answers
-// expectations in registration order, so there is exactly one recorder per
+// falling back to its default digest. probeRecorders keys one recorder per
 // environment — probeRecorderFor hands it to tests, whose field writes
-// shape the probes (the mock's closure reads the fields at dispatch).
+// shape the probes (the probe stub reads the fields at dispatch).
 type digestRecorder struct {
-	env *testsuite.TestWorkflowEnvironment
-	// probes holds one entry per probe dispatch — the worktree path asked.
+	// probes holds one entry per probe dispatch — the worktree path asked,
+	// plus the anchor whenever the dispatch carries one.
 	probes []string
 	script []digestStep
 	// digest is the default outcome once script (if any) is exhausted. The
@@ -355,33 +355,144 @@ type digestRecorder struct {
 // environments, which never outgrow the run.
 var probeRecorders sync.Map
 
+// probeTailDecoder is the environment's data converter: the stock JSON
+// converter everywhere except the one decode the stock converter cannot
+// express. The anchored swift probe dispatches DiffDigestActivity's
+// variadic tail as two plain payloads — worktree path, then the recorded
+// anchor (run.go's dispatch is byte-identical to every recorded history)
+// — and the stock decoder fills the activity's tail slice from the last
+// payload wholesale: a bare JSON string presented to a []interface{}
+// target, which stock decoding refuses ("unable to decode: json: cannot
+// unmarshal string into Go value of type []interface {}"). A real
+// worker's reflect-based decoder accepts that same wire against the
+// production activity's (worktreePath string, anchor ...string) — only
+// the test environment's generic slice decode lacks the unpacking.
+// FromPayload relays every decode to the stock converter and rescripts
+// exactly that shape: a non-array payload aimed at an interface-slice
+// target lands as the one-element slice the dispatch carried. No other
+// activity in the suite declares an interface-slice parameter, and a
+// payload stock decoding accepts is never intercepted, so no other
+// decode changes.
+type probeTailDecoder struct {
+	converter.DataConverter
+}
+
+func newProbeTailDecoder() *probeTailDecoder {
+	return &probeTailDecoder{DataConverter: converter.GetDefaultDataConverter()}
+}
+
+// FromPayload relays to the stock converter unless the decode is the
+// anchored probe tail's — an interface-slice target handed a payload
+// that is not the JSON array stock decoding requires — which lands as
+// the one-element slice the dispatch carried.
+func (d *probeTailDecoder) FromPayload(payload *commonpb.Payload, valuePtr any) error {
+	if slice, ok := valuePtr.(*[]interface{}); ok {
+		var raw any
+		if err := d.DataConverter.FromPayload(payload, &raw); err == nil {
+			if s, ok := raw.(string); ok {
+				*slice = []any{s}
+				return nil
+			}
+		}
+	}
+	return d.DataConverter.FromPayload(payload, valuePtr)
+}
+
+// FromPayloads relays to the stock converter unless the batch targets the
+// probe's interface-slice tail. Activity arguments decode through here —
+// the failure this file heals is stock FromPayloads reporting "payload
+// item 1: unable to decode: json: cannot unmarshal string into Go value
+// of type []interface {}" — and the stock loop calls its own FromPayload,
+// which the embedded field resolves, so promotion alone would route the
+// anchored probe's decode straight past the override above. Batches with
+// no interceptable target delegate wholesale; only the anomalous batch
+// walks per-payload through the overriding FromPayload.
+func (d *probeTailDecoder) FromPayloads(payloads *commonpb.Payloads, valuePtrs []any) error {
+	intercepts := false
+	for _, valuePtr := range valuePtrs {
+		if _, ok := valuePtr.(*[]interface{}); ok {
+			intercepts = true
+			break
+		}
+	}
+	if !intercepts {
+		return d.DataConverter.FromPayloads(payloads, valuePtrs)
+	}
+	wire := payloads.GetPayloads()
+	for i, valuePtr := range valuePtrs {
+		if i >= len(wire) {
+			break
+		}
+		if err := d.FromPayload(wire[i], valuePtr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // probeRecorderFor returns the environment's probe recorder, installing
-// the inert default (a Maybe mock — never required by AssertExpectations)
-// on first use. newTestEnv calls it so even non-scripting tests survive
-// the probe's dispatch, and scripting tests call it again to reach the
-// same recorder.
+// the probe's stub on first use. newTestEnv calls it so even non-scripting
+// tests survive the probe's dispatch, and scripting tests call it again to
+// reach the same recorder.
 func probeRecorderFor(env *testsuite.TestWorkflowEnvironment) *digestRecorder {
 	if v, ok := probeRecorders.Load(env); ok {
 		return v.(*digestRecorder)
 	}
-	r := &digestRecorder{env: env}
+	r := &digestRecorder{}
 	probeRecorders.Store(env, r)
-	r.env.OnActivity(activities.DiffDigestActivity, mock.Anything, mock.Anything).Maybe().
-		Run(func(args mock.Arguments) {
-			for _, a := range args {
-				if p, ok := a.(string); ok {
-					r.probes = append(r.probes, p)
+	// The anchored dispatch's variadic tail rides the wire as two plain
+	// payloads — worktree path, then anchor (run.go's dispatch) — and the
+	// stock tail decode refuses that last bare-string payload against the
+	// tail slice it builds, so the environment carries a decoder that
+	// accepts it (probeTailDecoder above). Every other payload decodes
+	// exactly as before.
+	env.SetDataConverter(newProbeTailDecoder())
+	// The probe is registered — not testify-mocked. The SDK validates a
+	// Return-function mock against the activity's exact signature but
+	// then presents a variadic activity's args to the closure packed as
+	// (ctx, worktreePath, []string{...}), which reflect.Call cannot bind
+	// — a variadic probe cannot carry a Return-function mock at all, so
+	// the recorder's fields drive a stub implementation instead. The stub's
+	// registration name must be the short function name "DiffDigestActivity":
+	// RegisterActivity(WithoutOptions) defaults to the short name and the
+	// workflow dispatches through the activities.DiffDigestActivity function
+	// reference, which resolves to that same short name (the dependency-stub
+	// registrations follow the same convention). A qualified-name registration
+	// leaves dispatch unable to find the activity. Reading the fields at call
+	// time (not registration time) keeps tests that mutate r after
+	// probeRecorderFor working.
+	env.RegisterActivityWithOptions(
+		func(_ context.Context, worktreePath string, tail ...any) (string, error) {
+			// The tail arrives per-element (unpacked dispatch) or as one
+			// packed slice — whichever the environment's decode produced —
+			// so every segment is flattened into the recorder's flat
+			// worktree/anchor shape the probe assertions read.
+			r.probes = append(r.probes, worktreePath)
+			for _, a := range tail {
+				switch v := a.(type) {
+				case string:
+					r.probes = append(r.probes, v)
+				case []string:
+					r.probes = append(r.probes, v...)
+				case []any:
+					for _, e := range v {
+						if s, ok := e.(string); ok {
+							r.probes = append(r.probes, s)
+						}
+					}
 				}
 			}
-		}).
-		Return(func(_ context.Context, _ string) (string, error) {
 			if len(r.script) > 0 {
 				step := r.script[0]
 				r.script = r.script[1:]
 				return step.digest, step.err
 			}
 			return r.digest, r.stubErr
-		})
+		},
+		activity.RegisterOptions{
+			Name: "DiffDigestActivity",
+		},
+	)
 	return r
 }
 
@@ -5368,6 +5479,59 @@ func TestFeatureDevWorkflowSwiftReviewDisputeParksOnIdenticalCap(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestFeatureDevWorkflowSwiftCarryRefusedOnFallbackDigest pins the digest
+// parity's consequence on the swift path (fix item 4): the probe's digest
+// names what the reviewer was shown. On an anchored run the workflow
+// dispatches the anchor-aware probe, and a probe answer that differs from
+// the standing verdict's digest — what a real branch-diff presentation
+// produces (the presented text carries the provenance label) — never
+// carries: the round pays the full reviewer.
+func TestFeatureDevWorkflowSwiftCarryRefusedOnFallbackDigest(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(continuedRunWorktreeOutput(), nil)
+
+	// Agent call order: implement, tests, the verdict round's fix.
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output"}},
+		{result: activities.AgentRunResult{Text: "wrote the test suite"}},
+		{result: activities.AgentRunResult{Text: "stub agent output"}},
+	}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
+		{Approved: false, Comments: "fix the dropped error path", DiffDigest: "d1"},
+		{Approved: true},
+		{Approved: true},
+	}}
+	rev.record()
+	// The probe answers a digest different from the standing verdict's —
+	// the real fallback substrate's shape, whose presented text carries
+	// the provenance label — so the carry must be refused even though the
+	// implementer's reply is unchanged.
+	probe := probeRecorderFor(env)
+	probe.script = []digestStep{{digest: "d1-fallback"}}
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if got := rev.devReviewCount(); got != 2 {
+		t.Errorf("dev review ran %d times, want 2 (the verdict round and the refused carry's full round)", got)
+	}
+	// One probe dispatch — the anchor-aware activity's worktree/anchor
+	// pair (the recorder logs every string argument) — and the approval
+	// cleared the standing verdict, so no probe after it.
+	if len(probe.probes) != 2 || probe.probes[0] != "/wt/issue-42" || probe.probes[1] != "anchor999" {
+		t.Errorf("change probe dispatched %v, want exactly one anchor-aware dispatch of (\"/wt/issue-42\", \"anchor999\")", probe.probes)
+	}
+	env.AssertExpectations(t)
+}
+
 // TestFeatureDevWorkflowConfidentVerdictlessSkipsStrike pins the confident
 // half of the verdictless strike reform: a marker-less round the repair
 // layer classified at or above the skip threshold is a real review with a
@@ -6843,6 +7007,169 @@ func TestTestOnlyWorkflowSelfRunArmsThroughRedRounds(t *testing.T) {
 	if rev.inputs[0].SelfTest == nil || rev.inputs[0].SelfTestCmd != "go test ./..." {
 		t.Errorf("test review SelfTest=%v SelfTestCmd=%q, want the armed marker carrying the resolved composition",
 			rev.inputs[0].SelfTest, rev.inputs[0].SelfTestCmd)
+	}
+	env.AssertExpectations(t)
+}
+
+// continuedRunWorktreeOutput is the CreateWorktreeActivity outcome of a
+// continued run whose worktree recorded its deliverable base: the anchor
+// rides the recorded worktree state the review loop threads into every
+// ReviewInput (run.go's BaseDeliverableAnchor).
+func continuedRunWorktreeOutput() activities.WorktreeOutput {
+	return activities.WorktreeOutput{
+		WorktreePath:          "/wt/issue-42",
+		BaseHead:              "preserved111",
+		BaseDeliverableAnchor: "anchor999",
+	}
+}
+
+// TestFeatureDevWorkflowContinuedRunThreadsAnchorIntoReviews pins the
+// anchor threading: a continued run whose worktree recorded a deliverable
+// base carries that anchor into every ReviewInput, beside the recorded
+// BaseHead the empty-diff detector already threads (flows_test.go pins
+// BaseHead; this is the fallback's half of the pair).
+func TestFeatureDevWorkflowContinuedRunThreadsAnchorIntoReviews(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(continuedRunWorktreeOutput(), nil)
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(rev.inputs) != 2 {
+		t.Fatalf("reviewer ran %d times, want 2 (code + tests)", len(rev.inputs))
+	}
+	for i, in := range rev.inputs {
+		if in.BaseDeliverableAnchor != "anchor999" {
+			t.Errorf("review %d BaseDeliverableAnchor = %q, want the worktree's recorded deliverable base (the branch-diff fallback's anchor)", i, in.BaseDeliverableAnchor)
+		}
+		if in.BaseHead != "preserved111" {
+			t.Errorf("review %d BaseHead = %q, want the worktree's recorded base", i, in.BaseHead)
+		}
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowUncollectableReviewParks pins the residual-error
+// park (brief AC#2's workflow half): a review collection that errors on
+// the uncollectable sentinel parks the run on the existing path — never a
+// workflow crash, never a retry storm, and never a reviewer round spent
+// on nothing. The classification travels by substring across the
+// worker→workflow boundary (isUncollectableDiff), like every other
+// sentinel here.
+func TestFeatureDevWorkflowUncollectableReviewParks(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(continuedRunWorktreeOutput(), nil)
+	rec := &agentRecorder{env: env}
+	rec.record()
+	var reviewCalls int
+	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+		Return(func(ctx context.Context, in activities.ReviewInput) (activities.ReviewResult, error) {
+			reviewCalls++
+			// The sentinel's exact production shape: the collection error
+			// returns bare from RunJailedReviewerActivity (no "review run:"
+			// wrap — that belongs to the jail-run path), and the workflow
+			// classifies it by substring (isUncollectableDiff).
+			return activities.ReviewResult{}, fmt.Errorf("%w: worktree /wt/issue-42 on branch feat/issue-42-123: the round collected an empty worktree diff against HEAD and an empty whole-branch diff against the deliverable base anchor999 (steps tried: git add -N -A; git diff HEAD; git diff anchor999...HEAD) — nothing is collectable for a reviewer round, so the run parks before spending one",
+				activities.ErrUncollectableDiff)
+		})
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked after an uncollectable review collection")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"review diff collection failed",
+		activities.ErrUncollectableDiff.Error(),
+		"anchor999...HEAD",
+		`focus "the implementation. The task:`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if reviewCalls != 1 {
+		t.Errorf("review calls = %d, want 1 — an uncollectable collection is static; the same probe re-errors identically and is never retried", reviewCalls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowAnchorRunDispatchesAnchorProbe pins the swift
+// probe's dispatch shape: an anchored run's unchanged-diff probe rides
+// DiffDigestActivity as a three-argument call — the worktree path with
+// the recorded anchor as its variadic tail, the same collection the
+// reviewer round runs — never the two-argument anchor-less shape (whose
+// digest on a branch-diff round would swift-carry a verdict over a diff
+// the reviewer never saw). The
+// matching digests carry the standing verdict forward to the cap and park,
+// exactly as the anchor-less trio pins — this test pins which activity the
+// probe rode.
+func TestFeatureDevWorkflowAnchorRunDispatchesAnchorProbe(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(continuedRunWorktreeOutput(), nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
+		{Approved: false, Comments: "fix the dropped error path", DiffDigest: "d1"},
+	}}
+	rev.record()
+	// Every probe answers the standing verdict's digest: two carried
+	// repeats, then the cap parks.
+	probe := probeRecorderFor(env)
+	probe.digest = "d1"
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	// If the cap regressed off the carried repeats, the loop would never
+	// park — bound the test so the regression fails fast instead of
+	// hanging until the go-test timeout.
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked at the identical-verdict cap on carried verdicts")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"consecutive identical review verdicts",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if len(rev.inputs) != 1 {
+		t.Errorf("reviewer ran %d times, want 1 (every later round is a carried verdict)", len(rev.inputs))
+	}
+	// Two probe dispatches (rounds two and three), each riding the
+	// anchor-aware activity's worktree/anchor pair — the recorder logs
+	// every string argument.
+	if len(probe.probes) != 4 {
+		t.Fatalf("probes = %v, want two worktree/anchor dispatch pairs", probe.probes)
+	}
+	for i := 0; i < len(probe.probes); i += 2 {
+		if probe.probes[i] != "/wt/issue-42" || probe.probes[i+1] != "anchor999" {
+			t.Errorf("probe dispatch %d = (%q, %q), want (\"/wt/issue-42\", \"anchor999\") — the probe must carry the recorded anchor",
+				i/2, probe.probes[i], probe.probes[i+1])
+		}
 	}
 	env.AssertExpectations(t)
 }

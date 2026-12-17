@@ -70,6 +70,24 @@ type WorktreeOutput struct {
 	// repo's unborn HEAD has no sha, and the empty-diff detector stays
 	// off — there is nothing there to be blind to.
 	BaseHead string
+	// BaseDeliverableAnchor is the deliverable base for the review
+	// collection's branch-diff fallback: the merge-base of this branch's
+	// tip against the repository's base branch tip (the main checkout's
+	// current branch at creation). On a continued run the branch starts
+	// from the aborted attempt's preserved tip — a commit the repo's base
+	// branch does not carry — so a no-edit round's empty worktree diff is
+	// ambiguous: the deliverable may live wholly in the preserved commits
+	// between the merge-base and the tip. The anchor names the bottom of
+	// that range (`git diff <anchor>...HEAD`), computed before the
+	// aborted ref is deleted and against the repo's base branch, which
+	// survives it. A fresh run's branch starts at repo HEAD, so its
+	// merge-base degenerates to BaseHead and the anchor is not recorded —
+	// the fallback would only ever re-read the same empty diff. Empty
+	// (fresh runs, a failed merge-base, legacy replays) disables the
+	// fallback: the review collection and the blind detector keep their
+	// pre-field behavior, the same unrecorded-anchor degrade the
+	// detector's empty BaseHead shares.
+	BaseDeliverableAnchor string
 }
 
 // commitAuthorArgs prefixes a git invocation with the forced "daedalus
@@ -579,6 +597,26 @@ func CreateWorktreeActivity(ctx context.Context, input WorktreeInput) (WorktreeO
 	if out, err := runGit(ctx, addArgs...); err != nil {
 		return WorktreeOutput{}, fmt.Errorf("git worktree add %s: %w: %s", worktreePath, err, out)
 	}
+	// The deliverable-base anchor, recorded before the aborted ref is
+	// deleted (the deleted ref is never the anchor — the merge-base is
+	// taken against the repository's base branch, which survives — but
+	// the branch tip the merge-base runs on is this worktree's HEAD,
+	// resolved now, at the point creation left it). Only a continued run
+	// records one: its branch starts from the preserved/aborted tip, so
+	// the deliverable may live in commits the repo's base branch does not
+	// carry, and a no-edit review round needs the branch range to see
+	// them. A fresh run's branch starts at repo HEAD — the merge-base
+	// would degenerate to the recorded BaseHead and the fallback to a
+	// re-read of the same empty diff — so none is recorded. Best-effort:
+	// a failed resolve (detached main checkout, unborn branch, a repo
+	// without a base branch tip) leaves the anchor empty and the review
+	// collection on its pre-field behavior, the same unrecorded-anchor
+	// degrade the detector's empty BaseHead takes; the creation itself
+	// never fails on this.
+	var deliverableAnchor string
+	if input.BaseBranch != "" {
+		deliverableAnchor = deliverableBaseAnchor(ctx, input.RepoPath, worktreePath)
+	}
 	if strings.HasPrefix(input.BaseBranch, abortedPrefix) {
 		// The aborted snapshot served its purpose: its commits now live on
 		// this run's in-flight branch.
@@ -601,7 +639,33 @@ func CreateWorktreeActivity(ctx context.Context, input WorktreeInput) (WorktreeO
 	if err != nil {
 		return WorktreeOutput{WorktreePath: worktreePath}, nil
 	}
-	return WorktreeOutput{WorktreePath: worktreePath, BaseHead: strings.TrimSpace(out)}, nil
+	return WorktreeOutput{WorktreePath: worktreePath, BaseHead: strings.TrimSpace(out), BaseDeliverableAnchor: deliverableAnchor}, nil
+}
+
+// deliverableBaseAnchor resolves the review collection's branch-diff
+// fallback base for a continued run's new worktree: the merge-base of the
+// worktree branch's tip against the main repository's checked-out branch
+// tip (the run's input RepoPath's current branch, read via symbolic-ref
+// through the worktree's own repo link). The three-dot diff from that
+// point is exactly the branch's committed deliverable the worktree was
+// created on top of, plus anything later rounds commit (the ban keeps
+// that empty). Any failure — a detached main checkout (no symbolic ref),
+// an unborn base branch, no common ancestor (unrelated histories) —
+// returns empty and disables the fallback; never an error.
+func deliverableBaseAnchor(ctx context.Context, repoPath, worktreePath string) string {
+	out, err := runGit(ctx, "-C", repoPath, "symbolic-ref", "-q", "--short", "HEAD")
+	if err != nil {
+		return ""
+	}
+	base := strings.TrimSpace(out)
+	if base == "" {
+		return ""
+	}
+	out, err = runGit(ctx, "-C", worktreePath, "merge-base", "HEAD", base)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
 }
 
 // FinalizeWorktreeActivity commits the approved work and renames the run's

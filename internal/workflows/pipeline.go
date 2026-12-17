@@ -492,7 +492,10 @@ func dependencyWakeupEnabled(ctx workflow.Context) bool {
 
 // swiftReviewChangeID gates the unchanged-diff swift review's diff probe
 // behind its own version marker, for the same replay reason as the
-// markers above: the probe dispatches a DiffDigestActivity command, and a
+// markers above: the probe dispatches a diff-digest command
+// (DiffDigestActivity, or its anchor-aware sibling when the run's
+// worktree recorded a deliverable base — the recorded CreateWorktree
+// result decides, so every replay re-derives the same choice), and a
 // review round replayed from history recorded before the marker must keep
 // issuing exactly the commands that history holds — a pre-marker replay
 // gets DefaultVersion and never probes, so those rounds run a full
@@ -1539,6 +1542,19 @@ func isSuiteRunnerMissing(err error) bool {
 // every case.
 func isSlotWait(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAgentSlotsBusy.Error())
+}
+
+// isUncollectableDiff reports whether err is the activities'
+// ErrUncollectableDiff — a review round whose diff cannot be collected at
+// all (the worktree diff against HEAD and the whole-branch diff against
+// the recorded deliverable base both came back empty). Same boundary note
+// as isAPIExhaustion: an activity error survives only as message text, so
+// a substring match covers the wrapped sentinel; the wording
+// ("review diff uncollectable") is daedalus-internal and collides with no
+// other classifier's markers. The workflow routes this face to a park —
+// the failure is static, never retried, never failed over.
+func isUncollectableDiff(err error) bool {
+	return err != nil && strings.Contains(err.Error(), activities.ErrUncollectableDiff.Error())
 }
 
 // isAgentKilled reports whether err is the activities' ErrAgentKilled —
