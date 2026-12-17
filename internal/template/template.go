@@ -788,6 +788,7 @@ func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir 
 	}
 	return review(d)
 }
+
 // ReviewRepro is Review's bug-fix framing: the diff's own tests are part of
 // its deliverable, and the reviewer must judge whether the repro actually
 // captures the reported bug — something the repro-first gate cannot. No

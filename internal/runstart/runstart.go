@@ -437,11 +437,11 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		// testing guard is on unless a future config knob turns it off.
 		ReviewerSelfTest: ReviewerSelfTest(cfg),
 		Folders:          mountFolders,
-		DependsOn:         req.Depends,
-		Dependency:        cfg.Dependency,
-		ReviewSkillList:   cfg.ReviewSkillList,
-		SkipPreflight:     req.SkipPreflight,
-		DepForce:          req.DepForce,
+		DependsOn:        req.Depends,
+		Dependency:       cfg.Dependency,
+		ReviewSkillList:  cfg.ReviewSkillList,
+		SkipPreflight:    req.SkipPreflight,
+		DepForce:         req.DepForce,
 	})
 	if err != nil {
 		return Run{}, fmt.Errorf("start workflow: %w", err)
