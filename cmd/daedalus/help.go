@@ -9,9 +9,9 @@ USAGE
 
 WORKFLOW COMMANDS
   run         Start an implementation pipeline for an issue
-              flags: -w -d -p -cli -folder -dep -f -a --skip-preflight
+              flags: -w -d -p -cli -folder -dep -task -f -a --skip-preflight
   continue    Resume a closed, failed, or parked session
-              flags: -d
+              flags: -d -cli
   guide       Send operator instructions to a running pipeline
               flags: none
   attach      Reconnect to an in-flight or completed pipeline
@@ -186,7 +186,7 @@ var commandHelp = map[string]string{
 	"run": `daedalus run — start an implementation pipeline for an issue.
 
 USAGE
-  daedalus [-c config.yaml] [-w workflow] run [-d] [-p prefix] [-cli agent] [-dep workflow-id] [--skip-preflight] <repo-path> <issue-id> "<prompt>"
+  daedalus [-c config.yaml] [-w workflow] run [-d] [-p prefix] [-cli agent] [-dep workflow-id] [-task path] [--skip-preflight] <repo-path> <issue-id> "<prompt>"
   daedalus [-c config.yaml] run -a <workflow-id> ["<prompt>"]   (append mode)
 
 ARGUMENTS
@@ -231,8 +231,9 @@ FLAGS
                           aider (deprecated), or codex. Overrides the
                           config's agent; travels with the run's workflow
                           input, so it applies on whichever worker serves
-                          the queue. Fresh runs only — rejected in append
-                          mode.
+                          the queue. Fresh runs and continue only — rejected
+                          in append mode; on continue it overrides the agent
+                          inherited from the original run.
   -folder, --folder <path>
                           Grant this run read-write access to a host folder
                           (repeatable). Each is mounted into the jailed
@@ -271,6 +272,13 @@ FLAGS
                           its gate and then fails at worktree creation with
                           a raw git error (its preserved branch exists only
                           in its own repo).
+                          Fresh runs only — rejected in append mode.
+  -task, --task <path>    Record the task file this run works from: the path
+                          travels with the run's workflow input and stamps
+                          the run's DaedalusTaskFile visibility attribute,
+                          so the run is queryable by its task doc. Record
+                          only — unlike -f/--file it never replaces the
+                          "<prompt>" argument and carries no folder grants.
                           Fresh runs only — rejected in append mode.
   -dep-force, --dep-force Release this one chain past a dependency that
                           already stopped without approval — parked, failed,
@@ -342,8 +350,14 @@ branch, becomes the new run's starting point, and that attempt's last
 review feedback is folded into the opening prompt.
 
 FLAGS
-  -d, --detach   Start the continued run and return immediately; without it,
-                 pressing d while the wait blocks detaches the same way.
+  -d, --detach        Start the continued run and return immediately; without it,
+                      pressing d while the wait blocks detaches the same way.
+  -cli, --cli <agent> Override the continued run's jailed agent. Without it
+                      the run keeps the agent the original attempt ran with —
+                      an unset original pins this config's agent, and the
+                      pinned choice travels with the run, so later continues
+                      inherit it instead of silently re-drifting with worker
+                      restarts.
 
 -p/--prefix does not apply: the continued run keeps the original run's
 branch prefix.
@@ -544,7 +558,7 @@ round-scoped relay capture (one per completed provider call), else the
 claimed session's transcript — claude's and pi's transcript files render
 continuously as the agent writes them; hands's mirrored stream file (its
 stdout stream's last text or delivery prose, kept in the worktree's
-.daedalus-hands/sessions dir) advances per text event with no relay
+.dh/sessions dir) advances per text event with no relay
 involved; codex, opencode, and aider carry only the per-call capture leg
 and stay on the previous CoT with the relay off until the round
 completes. Attribution is the claim, never a newest-file guess — with

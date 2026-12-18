@@ -125,9 +125,11 @@ func TestParseFlagsPrefix(t *testing.T) {
 
 // TestParseFlagsCLI covers both spellings of the run agent flag, that an
 // unknown agent is rejected at parse time (with the same error Load would
-// give), and that -cli is refused outside a fresh `run`: the worker no longer
-// takes it (the selection travels with the run, not the worker), and append
-// mode targets a pipeline whose agent is already fixed.
+// give), and the flag's scoping: it is a fresh-`run` option and a
+// `continue` option (the continue overrides the agent inherited from the
+// original run), refused everywhere else — the worker no longer takes it
+// (the selection travels with the run, not the worker), and append mode
+// targets a pipeline whose agent is already fixed.
 func TestParseFlagsCLI(t *testing.T) {
 	for _, c := range []struct {
 		args     []string
@@ -137,6 +139,11 @@ func TestParseFlagsCLI(t *testing.T) {
 		{[]string{"run", "-cli", "pi", "/repo", "42", "do it"}, "pi", []string{"run", "/repo", "42", "do it"}},
 		{[]string{"run", "--cli", "opencode", "/repo", "42", "do it"}, "opencode", []string{"run", "/repo", "42", "do it"}},
 		{[]string{"--cli=pi", "run", "/repo", "42", "do it"}, "pi", []string{"run", "/repo", "42", "do it"}},
+		// The continue override: a run may have flipped its agent mid-life
+		// (the hands→opencode silent switch the inheritance closes); the
+		// operator's explicit -cli names the agent the continued run uses.
+		{[]string{"continue", "-cli", "pi", "wf-1", "carry on"}, "pi", []string{"continue", "wf-1", "carry on"}},
+		{[]string{"continue", "--cli=opencode", "wf-1", "carry on"}, "opencode", []string{"continue", "wf-1", "carry on"}},
 	} {
 		f, rest, err := parseFlags(c.args)
 		if err != nil {
@@ -159,15 +166,72 @@ func TestParseFlagsCLI(t *testing.T) {
 		!strings.Contains(err.Error(), "unknown agent") {
 		t.Errorf("parseFlags(-cli cursor) err = %v, want an unknown-agent rejection", err)
 	}
-	// -cli names a run option; the worker would silently ignore it.
+	// -cli names a run/continue option; the worker would silently ignore it.
 	if _, _, err := parseFlags([]string{"worker", "start", "-cli", "pi"}); err == nil ||
-		!strings.Contains(err.Error(), "only applies to run") {
-		t.Errorf("parseFlags(worker -cli) err = %v, want a -cli-outside-run rejection", err)
+		!strings.Contains(err.Error(), "only applies to run and continue") {
+		t.Errorf("parseFlags(worker -cli) err = %v, want a -cli-outside-run-and-continue rejection", err)
 	}
 	// Append mode targets a pipeline whose agent is already fixed.
 	if _, _, err := parseFlags([]string{"run", "-a", "wf-1", "-cli", "pi", "steer it"}); err == nil ||
-		!strings.Contains(err.Error(), "only applies to run") {
+		!strings.Contains(err.Error(), "only applies to run and continue") {
 		t.Errorf("parseFlags(run -a -cli) err = %v, want a -cli-in-append-mode rejection", err)
+	}
+}
+
+// TestParseFlagsTask pins the -task/--task record's parse surface: it
+// parses on a fresh `run` in any argument position, in both spelling
+// forms (the = form included), and is a fresh-run option like -dep —
+// append mode steers a pipeline whose task doc is already fixed, and
+// `continue` inherits the original run's record, so neither accepts one.
+func TestParseFlagsTask(t *testing.T) {
+	for _, c := range []struct {
+		args     []string
+		want     string
+		wantRest []string
+	}{
+		{[]string{"run", "-task", "/tasks/brief.md", "/repo", "42", "do it"}, "/tasks/brief.md", []string{"run", "/repo", "42", "do it"}},
+		{[]string{"run", "--task", "/tasks/brief.md", "/repo", "42", "do it"}, "/tasks/brief.md", []string{"run", "/repo", "42", "do it"}},
+		{[]string{"run", "--task=/tasks/brief.md", "/repo", "42", "do it"}, "/tasks/brief.md", []string{"run", "/repo", "42", "do it"}},
+		{[]string{"--task=/tasks/brief.md", "run", "/repo", "42", "do it"}, "/tasks/brief.md", []string{"run", "/repo", "42", "do it"}},
+	} {
+		f, rest, err := parseFlags(c.args)
+		if err != nil {
+			t.Errorf("parseFlags(%v): %v", c.args, err)
+			continue
+		}
+		if f.taskPath != c.want {
+			t.Errorf("parseFlags(%v) taskPath = %q, want %q", c.args, f.taskPath, c.want)
+		}
+		if !reflect.DeepEqual(rest, c.wantRest) {
+			t.Errorf("parseFlags(%v) rest = %v, want %v", c.args, rest, c.wantRest)
+		}
+	}
+
+	if _, _, err := parseFlags([]string{"run", "-task"}); err == nil {
+		t.Error("-task without a value should error")
+	}
+	// The record is decided at submit; a worker command can never honor it.
+	if _, _, err := parseFlags([]string{"worker", "start", "-task", "/tasks/brief.md"}); err == nil ||
+		!strings.Contains(err.Error(), "only applies to a fresh run") {
+		t.Errorf("parseFlags(worker -task) err = %v, want a fresh-run-only rejection", err)
+	}
+	// Append mode steers a pipeline whose task doc is already fixed.
+	if _, _, err := parseFlags([]string{"run", "-a", "wf-1", "-task", "/tasks/brief.md", "steer it"}); err == nil ||
+		!strings.Contains(err.Error(), "only applies to a fresh run") {
+		t.Errorf("parseFlags(run -a -task) err = %v, want a fresh-run-only rejection", err)
+	}
+	// Continue inherits the original run's record — a second one is refused.
+	if _, _, err := parseFlags([]string{"continue", "-task", "/tasks/brief.md", "wf-1", "carry on"}); err == nil ||
+		!strings.Contains(err.Error(), "only applies to a fresh run") {
+		t.Errorf("parseFlags(continue -task) err = %v, want a fresh-run-only rejection", err)
+	}
+	// Absent, the record stays unset — a plain run parses no taskPath.
+	f, _, err := parseFlags([]string{"run", "/repo", "42", "do it"})
+	if err != nil {
+		t.Fatalf("parseFlags(plain run): %v", err)
+	}
+	if f.taskPath != "" {
+		t.Errorf("plain run taskPath = %q, want empty — empty parses as unset", f.taskPath)
 	}
 }
 

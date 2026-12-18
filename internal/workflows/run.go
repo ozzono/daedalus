@@ -192,8 +192,11 @@ type pipelineRun struct {
 	lastSuite    time.Time
 	suiteCommand string
 	// The test phase's self-run arm (selfTestArm / runAgentSelfTest /
-	// selfTestCmd): armed when the run's ReviewerSelfTest policy is on and
-	// the flow ran a suite resolution; the command is the resolved
+	// selfTestCmd): armed once the flow ran a suite resolution, regardless
+	// of the ReviewerSelfTest policy — the policy gates the reviewer leg
+	// (selfTestCmd) alone, while the tester leg arms on discovery (Q1's
+	// stamp: the tester must see its own suite face even where the
+	// reviewer's self-run policy is off). The command is the resolved
 	// composition (empty on a no-suite resolution — the self-run then
 	// decides the skip faces itself).
 	selfTestArmed  bool
@@ -553,6 +556,21 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 				workflow.UpsertSearchAttributes(ctx, map[string]interface{}{LastActivityAttr: at})
 			}
 		})
+	}
+	// Run-identity visibility stamps: DaedalusRepo names the repo the run
+	// works on (verbatim from the existing input — no new field), and
+	// DaedalusTaskFile names the -task task file the run was submitted
+	// with, stamped only when set (never an empty keyword). Behind the
+	// same visibilityChangeID gate as every upsert, and static values
+	// like DaedalusDependsOn's stamp: the upserts re-execute with the
+	// same values on replay. Literal maps like every other upsert site —
+	// the lockstep pin (TestSearchAttributeNamespaceLockstep) reads the
+	// source and refuses a computed key it cannot see.
+	if r.vis {
+		workflow.UpsertSearchAttributes(ctx, map[string]interface{}{DaedalusRepoAttr: input.RepoPath})
+		if input.TaskFile != "" {
+			workflow.UpsertSearchAttributes(ctx, map[string]interface{}{DaedalusTaskFileAttr: input.TaskFile})
+		}
 	}
 	if input.DependsOn != "" {
 		if err := r.awaitDependency(); err != nil {
@@ -949,6 +967,16 @@ func jailedAgentActivity(ctx workflow.Context) string {
 	return "RunJailedClaudeActivity"
 }
 
+// killedRetryBriefing is the killed-round retry briefing (Q2, stamped
+// 2026-12-17): appended to the continuation prompt runAgent builds when an
+// attempt was cut off mid-round, so the retry knows the attempt died
+// before finishing and its uncommitted edits may sit in the worktree —
+// read the touched files' current state before editing. It warns, it
+// never reaps (Q2 option B rejected: reverting destroys reconciliable
+// work). First attempts and slot-busy requeues never see it — the
+// briefing rides only this continuation path.
+const killedRetryBriefing = "\n\nNote: the previous attempt was killed mid-round before it finished — its uncommitted edits may already be in the worktree, so read the current state of any file you are about to edit before editing it."
+
 // runAgent executes one autonomous agent round in the given role's session,
 // resuming it when set, and returns the round's result — its reply text is
 // what a test phase relays to its reviewer, and a dev-role round's reply is
@@ -956,10 +984,12 @@ func jailedAgentActivity(ctx workflow.Context) string {
 // word for every implementation review. The role also scopes the
 // activity's recorded-session fallback, so a retry of a round killed at its
 // ceiling resumes that role's own conversation. selfTestCmd, when non-empty
-// (reviewerSelfTest armed and the gate's discovery completed — the suite
-// command, or empty for its native-tooling/skip faces), arms the round's
+// (runAgentSelfTest: a suite resolution completed — the discovery gate, no
+// policy gate for this tester leg), arms the round's
 // own scoped suite self-run inside the activity: the tester reads its own
-// suite's face and reports it (2026-12-16 ruling, tester-dev leg).
+// suite's face and reports it (2026-12-16 ruling, tester-dev leg), and the
+// activity's post-turn gate re-executes the suite after the round's edits
+// before delivery.
 func (r *pipelineRun) runAgent(prompt string, stage string, role activities.SessionRole, session *string, selfTestCmd ...string) (activities.AgentRunResult, error) {
 	// One per-call fallback when a resumed round fails outright (e.g. the
 	// session no longer exists under the jail's state dir): retry the
@@ -1153,7 +1183,11 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 		if ferr != nil {
 			return activities.AgentRunResult{}, fmt.Errorf("build timeout-continuation prompt (stage %q): %w", stage, ferr)
 		}
-		prompt = followUp
+		// The killed-round retry briefing (killedRetryBriefing): the retry
+		// must not treat the worktree as the state its predecessor left
+		// in its own context — the kill is external, the tree keeps the
+		// partial edits.
+		prompt = followUp + killedRetryBriefing
 	}
 }
 
@@ -1244,13 +1278,18 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		// the run's worktree recorded one — the same collection the
 		// reviewer round runs — so a branch-diff round's digest names
 		// the branch diff and the swift-carry can never fire over an
-		// invisible change. Anchor-less runs dispatch the historical
-		// two-argument shape, byte-identical to every recorded history
-		// (the anchor rides the variadic tail; the activity's registered
-		// name is unchanged).
+		// invisible change. The anchor rides as its own JSON-array
+		// payload ([]string{anchor}): a variadic activity parameter
+		// cannot be dispatched — the Temporal SDK worker's decoder packs
+		// the variadic tail as one []string value and executeFunction
+		// binds it with reflect.Call, which refuses a packed slice at
+		// the variadic position (the same mechanism DiffDigestActivity's
+		// slice parameter documents). Anchor-less runs dispatch the
+		// single-payload [worktreePath] shape, byte-identical to every
+		// recorded history.
 		probeArgs := []any{r.worktree.WorktreePath}
 		if r.worktree.BaseDeliverableAnchor != "" {
-			probeArgs = append(probeArgs, r.worktree.BaseDeliverableAnchor)
+			probeArgs = append(probeArgs, []string{r.worktree.BaseDeliverableAnchor})
 		}
 		var digest string
 		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity, probeArgs...).Get(r.ctx, &digest); err != nil {
@@ -1629,16 +1668,18 @@ func (r *pipelineRun) selfTestCmd(opts reviewOpts) *activities.SelfTestResult {
 }
 
 // selfTestArm records the arm state a test phase's self-runs read: armed
-// (the run's ReviewerSelfTest policy) once a suite resolution completed,
-// carrying the resolved composition as the command the self-run prefers.
-// Flows that never call it (no suite phase) leave it zero: the self-run
-// arms nowhere. resolved gates the arm — an unresolved resolution arms
-// nothing (the self-run never fabricates a skip face out of a failed
-// discovery); both callers arm exactly when resolveTestCommand completed
-// with a composition in hand (pipeline.go suiteRound, testonly.go's
-// resolution).
+// once a suite resolution completed, carrying the resolved composition as
+// the command the self-run prefers. Discovery is the only gate here — the
+// ReviewerSelfTest policy scopes the reviewer leg (selfTestCmd) alone and
+// never gates the tester leg (Q1's stamp: the tester round sees its own
+// suite face wherever a resolution completed). Flows that never call it
+// (no suite phase) leave it zero: the self-run arms nowhere. resolved
+// gates the arm — an unresolved resolution arms nothing (the self-run
+// never fabricates a skip face out of a failed discovery); both callers
+// arm exactly when resolveTestCommand completed with a composition in
+// hand (pipeline.go suiteRound, testonly.go's resolution).
 func (r *pipelineRun) selfTestArm(resolved bool, command string) {
-	if !r.reviewerSelfTest || !resolved {
+	if !resolved {
 		return
 	}
 	r.selfTestArmed = true
@@ -1646,11 +1687,12 @@ func (r *pipelineRun) selfTestArm(resolved bool, command string) {
 }
 
 // runAgentSelfTest is runAgent's variadic arm value for a tester round:
-// the resolved suite command when the run's self-run policy is armed and
-// a suite resolution completed; empty otherwise (never arms — the
-// zero-variadic face stays byte-identical to the pre-field behavior).
+// the resolved suite command once a suite resolution completed — the
+// discovery gate alone, no policy gate (Q1's stamp); empty otherwise
+// (never arms — the zero-variadic face stays byte-identical to the
+// pre-field behavior).
 func (r *pipelineRun) runAgentSelfTest() string {
-	if !r.reviewerSelfTest || !r.selfTestArmed {
+	if !r.selfTestArmed {
 		return ""
 	}
 	return r.selfTestCmdVal
@@ -1739,8 +1781,10 @@ func (r *pipelineRun) runSuite(command string) (activities.TestResult, error) {
 		// later approval can be compared against it. Same collection and
 		// dispatch the swift probe uses — the activity is registered on
 		// the workflow queue, not the suite queue, and the anchor rides
-		// the variadic tail so a branch-diff worktree digests the same
-		// diff its reviewer collects. Best-effort: a failed capture
+		// its slice payload so a branch-diff worktree digests the same
+		// diff its reviewer collects (a variadic activity parameter
+		// cannot be dispatched — see the swift probe's note). Best-effort:
+		// a failed capture
 		// leaves the baseline empty, and the approval stamp treats empty
 		// as no evidence (no stamp on approval) — the failure suppresses
 		// the stamp rather than guaranteeing the stale stamp that
@@ -1748,7 +1792,7 @@ func (r *pipelineRun) runSuite(command string) (activities.TestResult, error) {
 		if r.approvalLoopFix {
 			digestArgs := []any{r.worktree.WorktreePath}
 			if r.worktree.BaseDeliverableAnchor != "" {
-				digestArgs = append(digestArgs, r.worktree.BaseDeliverableAnchor)
+				digestArgs = append(digestArgs, []string{r.worktree.BaseDeliverableAnchor})
 			}
 			var digest string
 			if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity, digestArgs...).Get(r.ctx, &digest); err != nil {

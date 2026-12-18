@@ -1440,6 +1440,18 @@ func jailEgressHosts(env []string, agent string, captureEndpoint string) (hosts 
 	// endpoint: a malformed value skips rather than failing rounds that
 	// may not stage the relay at all (claude, codex).
 	_ = grant(envLookup(env, config.ToolRelayURLEnv), "slim tool relay", false)
+	// opencode fetches the models.dev catalog from models.opencode.ai at
+	// boot; the host rides no env URL (a hardcoded catalog endpoint), so
+	// the derivation above never names it. Ungranted, the fetch fails on
+	// the jail's DNS and opencode then retries it silently for ~24
+	// minutes before init — every jailed opencode round loses 24 of its
+	// budgeted minutes and tester rounds die on the consecutive-cut-off
+	// guard (daedalus-freshness-wedge 2026-12-18; verified live: the
+	// identical jailed round completes in seconds once the host is
+	// granted). Best-effort: opencode-only, other agents never dial it.
+	if agent == "opencode" {
+		addHost("models.opencode.ai")
+	}
 	// Best-effort: the go module proxy's every CSV entry that parses to a
 	// usable URL (a mid-round fallthrough from the head to a later mirror
 	// must not die on egress; direct/off and other non-URL segments skip)

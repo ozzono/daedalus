@@ -405,6 +405,27 @@ func selfTestPromptAppendix(st SelfTestResult) string {
 	return b.String()
 }
 
+// postTurnSuiteSteer renders the post-turn suite gate's failure face into
+// the relaunch prompt: the suite ran after the agent's turn — its own
+// edits included — and went red. The face names the command, the verdict,
+// and the complete-output path, and restates the delivery contract: fix
+// the failures and deliver again under the original task's delivery
+// contract. This is the round's one steered re-turn; a second red
+// delivers with the output attached, the external gate and ceiling
+// governing as before.
+func postTurnSuiteSteer(st SelfTestResult) string {
+	var b strings.Builder
+	b.WriteString("\n\n---\nDaedalus post-turn suite gate: your turn completed, but the worktree's test suite failed when re-run afterward (the round's own edits included). Fix the failures and deliver again under the original task's delivery contract — this is the round's one steered re-turn; a second red delivery carries the failure as-is.\n")
+	fmt.Fprintf(&b, "Command: %s (resolved from %s) — exit verdict: FAIL\n", st.Command, st.Discovery)
+	if st.DumpPath != "" {
+		fmt.Fprintf(&b, "Complete output: %s\n", st.DumpPath)
+	} else if st.LogPath != "" {
+		fmt.Fprintf(&b, "Complete output: %s\n", st.LogPath)
+	}
+	b.WriteString("Output:\n" + st.Output + "\n")
+	return b.String()
+}
+
 // RunJailedClaudeActivity is the jailed agent round under its pre-rename
 // type name — a distinct wrapper function, never an alias registration of
 // the renamed one. The SDK rewrites dispatch names through a map keyed on
@@ -598,6 +619,64 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 	// whose structured events never arrived, or never reported one), and
 	// the worker's name for per-worker aggregation.
 	thinking, text, session, usage := parseRoundOutput(agent, res.Stdout)
+	// The post-turn suite gate (Q1's assurance re-scope): the existing
+	// self-run is pre-launch only — it cannot see the round's own edits.
+	// With the self-run armed, the worker re-executes the suite here,
+	// after the agent's turn and before delivery: PASS delivers as
+	// today; FAIL relaunches the same conversation exactly once with the
+	// suite face as the newest prompt and the same delivery contract,
+	// then delivers whichever face results — a second FAIL delivers
+	// honestly with the suite output (the external gate and ceiling
+	// govern as today, unchanged). Bounded: worst case one tester round
+	// spans two agent turns and two suite executions inside this
+	// activity. Agent-agnostic relaunch channels — the existing
+	// machinery: hands resumes by session id on the serve wire's start
+	// frame, pi's steer rides the resume prompt, the other agents resume
+	// via the recorded-session machinery, and a dead session falls back
+	// fresh through the same broken-resume shape the round itself uses
+	// below-launch.
+	if input.SelfTestCmd != "" {
+		st, gerr := runSelfTest(ctx, input.WorktreePath, input.SelfTestCmd)
+		if gerr != nil {
+			activityLogger(ctx).Warn("Post-turn suite gate failed to run; delivering the round's result as-is",
+				"Error", gerr)
+		} else if !st.Passed {
+			gate := postTurnSuiteSteer(st)
+			// Resumed relaunch: the conversation already carries the task
+			// and its delivery contract, so the suite face arrives as the
+			// newest message (precomposed resume argv, no per-round
+			// extras — the same shapes the first launch used). A
+			// resume-less round (aider, or a session the turn never
+			// reported) relaunches fresh on the original prompt with the
+			// face appended.
+			gateResume := session
+			if gateResume == "" {
+				gateResume = resume
+			}
+			gatePrompt := prompt + gate
+			gateExtras := input.ExtraArgs
+			gateArgs := agentArgs
+			if gateResume != "" && canResume {
+				gatePrompt = gate
+				gateExtras = nil
+				gateArgs = agentResumeArgs(agent, gateResume, agentArgs)
+			}
+			activityLogger(ctx).Info("Post-turn suite gate: suite red after the agent's turn; relaunching once with the suite face",
+				"Role", string(input.Role), "SessionID", gateResume)
+			res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, gatePrompt, input.Folders, gateExtras, gateResume, gateArgs...)
+			if err != nil && gateResume != "" && canResume && brokenResume(err) {
+				// The resumed session died anyway — the fresh fallback,
+				// mirroring the below-launch shape: original prompt, the
+				// face appended, the mounts note a fresh conversation
+				// needs, no resume flag.
+				res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+gate+foldersNote, input.Folders, input.ExtraArgs, "", agentArgs...)
+			}
+			if err != nil {
+				return AgentRunResult{}, typedAPIError(err)
+			}
+			thinking, text, session, usage = parseRoundOutput(agent, res.Stdout)
+		}
+	}
 	if usage.Duration == 0 {
 		usage.Duration = time.Since(start).Round(time.Millisecond)
 	}
@@ -1398,16 +1477,21 @@ func diffDigest(ctx context.Context, worktreePath string, anchor ...string) (str
 // DiffDigestActivity runs diffDigest for the workflow's review step: the
 // cheap change probe that decides, before any reviewer round is paid for,
 // whether the worktree changed since the role's previous review round. It
-// runs no agent and reads nothing but git. anchor, when given, rides the
+// runs no agent and reads nothing but git. anchors, when given, rides the
 // deliverable-base fallback (the same collection the reviewer round runs
 // for an anchor-carrying worktree), so the probe hashes exactly what its
 // reviewer is shown — a branch-diff round digests the branch diff, never
 // the empty-diff hash, and no swift-carry can fire over an invisible
-// change. The two-argument shape is the historical dispatch every
-// recorded history (and every pre-anchor run) issues; the variadic keeps
-// the activity's registered name and wire shape stable.
-func DiffDigestActivity(ctx context.Context, worktreePath string, anchor ...string) (string, error) {
-	return diffDigest(ctx, worktreePath, anchor...)
+// change. The slice parameter decodes the historical single-payload
+// dispatch (nil tail) as well as the anchor-list payload, because the
+// Temporal SDK worker cannot dispatch a variadic activity at all: its
+// decoder packs the variadic tail as one []string value and executeFunction
+// binds it with reflect.Call, which refuses a packed slice at the variadic
+// position ("reflect: cannot use []string as type string in Call",
+// verified live on daedalus-freshness-wedge 2026-12-18). The registered
+// name is unchanged.
+func DiffDigestActivity(ctx context.Context, worktreePath string, anchors []string) (string, error) {
+	return diffDigest(ctx, worktreePath, anchors...)
 }
 
 // gitDiffAgainstHead runs `git diff HEAD` (plus any format flags) — the

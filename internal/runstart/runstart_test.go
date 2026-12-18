@@ -532,6 +532,37 @@ func TestStartDispatch(t *testing.T) {
 		}
 	})
 
+	t.Run("the -task record travels into the workflow input verbatim", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		fake := &fakeFrontend{}
+		cfg := startFake(t, fake)
+
+		req := valid(repo)
+		req.TaskPath = "/tasks/20261218-0944-pipeline-seed-landing.md"
+		if _, err := Start(cfg, req); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if in.TaskFile != req.TaskPath {
+			t.Errorf("input TaskFile = %q, want the -task record verbatim — the run stamps DaedalusTaskFile from this field", in.TaskFile)
+		}
+	})
+
+	t.Run("an unset -task record leaves the input's TaskFile empty", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		fake := &fakeFrontend{}
+		cfg := startFake(t, fake)
+
+		req := valid(repo)
+		if _, err := Start(cfg, req); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if in.TaskFile != "" {
+			t.Errorf("input TaskFile = %q, want empty — an unset record stamps no DaedalusTaskFile attribute at start", in.TaskFile)
+		}
+	})
+
 	t.Run("a forced chain resolves the fallback even with the section disabled", func(t *testing.T) {
 		// `run -dep-force` must release past a stop with somewhere to land,
 		// so the submit resolves the invocation branch whatever the section

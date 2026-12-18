@@ -736,7 +736,7 @@ func TestContinuePipelineSkipPreflightThreading(t *testing.T) {
 		fake := &continueFrontend{histories: map[string][]*historypb.HistoryEvent{"wf": history}}
 		cfg := serveContinueFakeConfig(t, fake, cfgYAML)
 		captureStdout(t, func() {
-			if err := continuePipeline(cfg, "wf", "carry on", true); err != nil {
+			if err := continuePipeline(cfg, "wf", "carry on", true, ""); err != nil {
 				t.Fatalf("continuePipeline: %v", err)
 			}
 		})
@@ -823,7 +823,7 @@ func TestContinuePipelinePlanReviewPolicyThreading(t *testing.T) {
 		fake := &continueFrontend{histories: map[string][]*historypb.HistoryEvent{"wf": {startedInputEvent(t, prior)}}}
 		cfg := serveContinueFakeConfig(t, fake, "")
 		captureStdout(t, func() {
-			if err := continuePipeline(cfg, "wf", "carry on", true); err != nil {
+			if err := continuePipeline(cfg, "wf", "carry on", true, ""); err != nil {
 				t.Fatalf("continuePipeline: %v", err)
 			}
 		})

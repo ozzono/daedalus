@@ -267,13 +267,15 @@ func issueIDGate(issueID string) error {
 // -cli/--cli, overrides the config's jailed agent for this run. Unless
 // detach is set, it then blocks until the pipeline finishes.
 func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt string, detach bool, branchPrefix, agent string) error {
-	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", detach, false, false, branchPrefix, agent, nil, "")
+	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", detach, false, false, branchPrefix, agent, nil, "")
 }
 
 // startPipelineFolders is startPipeline with the run's validated folder
 // grants (resolveFolderGrants), the -f task file those grants partly
 // derive from (Request.TaskFile; it feeds only the brief-origin wording of
-// the repo-root refusal), and, when set, the workflow id the run is
+// the repo-root refusal), the -task task-file record the run stamps into
+// its DaedalusTaskFile visibility attribute (Request.TaskPath), and, when
+// set, the workflow id the run is
 // chained behind (-dep/--depends). (Split so startPipeline's existing
 // signature — and the tests pinning it — stays untouched.) The dispatch
 // itself is internal/runstart.Start (htmx-ui pt2's Q4=C seam, shared with
@@ -283,7 +285,7 @@ func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueI
 // run instead of dead-ending on the seam's refusal — and the worker
 // daemon auto-start, in the same order the preflights always ran — repo
 // confirm before anything touches a daemon file.
-func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile string, detach, skipPreflight, depForce bool, branchPrefix, agent string, folders []string, depends string) error {
+func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath string, detach, skipPreflight, depForce bool, branchPrefix, agent string, folders []string, depends string) error {
 	// The cheap submit gates first, exactly where they always ran: a bad
 	// issue id or wire conflict must not cost a repo prompt or spawn a
 	// worker daemon.
@@ -293,6 +295,7 @@ func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath,
 		IssueID:       issueID,
 		Prompt:        prompt,
 		TaskFile:      taskFile,
+		TaskPath:      taskPath,
 		BranchPrefix:  branchPrefix,
 		Agent:         agent,
 		Folders:       folders,
@@ -636,12 +639,27 @@ func closedRunParkReason(c client.Client, workflowID, runID string) (bool, strin
 	return p.parked, p.reason
 }
 
+// continueAgent resolves a continued run's jailed agent: the explicit
+// -cli override wins; the original run's recorded agent carries; an unset
+// original pins the continue-time config's agent (see the input
+// construction in continuePipeline).
+func continueAgent(cliOverride, prevAgent, configAgent string) string {
+	if cliOverride != "" {
+		return cliOverride
+	}
+	if prevAgent != "" {
+		return prevAgent
+	}
+	return configAgent
+}
+
 // continuePipeline resumes a closed pipeline (canceled, failed — including
 // an API-exhaustion halt) under a new prompt: the aborted attempt's
 // preserved aborted/<issue> branch becomes the new run's starting point,
 // and the previous run's last review feedback is folded into the opening
-// prompt.
-func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool) error {
+// prompt. agentCLI, when set by -cli/--cli on the continue invocation,
+// overrides the agent the continued run inherits.
+func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool, agentCLI string) error {
 	c, err := newClient(cfg)
 	if err != nil {
 		return err
@@ -696,15 +714,17 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool)
 	}
 
 	// The wire-vs-agent gate applies here exactly as at start: the continued
-	// run carries prev.Agent against the CURRENT config's channels, and a
-	// deployment that flipped its served wire between the abort and this
-	// continue would otherwise launch rounds with no channel to their agent.
-	// A pre-field attempt's empty agent ran as the worker config's agent, so
-	// the effective-agent resolution mirrors the start path's.
-	effectiveAgent := prev.Agent
-	if effectiveAgent == "" {
-		effectiveAgent = cfg.Agent
-	}
+	// run carries the agent the dispatch below actually launches with — the
+	// same continueAgent resolution the input rides (an explicit -cli
+	// override, else the recorded prev.Agent, else the CURRENT config's
+	// agent) — against the CURRENT config's channels, and a deployment that
+	// flipped its served wire between the abort and this continue would
+	// otherwise launch rounds with no channel to their agent. The gate must
+	// see that resolution, not prev.Agent/cfg.Agent alone: gating the
+	// inherited agent would falsely refuse a continue whose servable
+	// -cli override clears the gate, and pass one overriding to an
+	// unservable agent to die at the first round instead of at submit.
+	effectiveAgent := continueAgent(agentCLI, prev.Agent, cfg.Agent)
 	if err := cfg.AgentWireConflict(effectiveAgent); err != nil {
 		return err
 	}
@@ -728,6 +748,12 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool)
 		IssueID:   prev.IssueID,
 		Prompt:    prompt,
 		Flow:      flow,
+		// The continued run inherits the aborted attempt's -task record,
+		// frozen at start like the policy fields below, so the continued
+		// run's DaedalusTaskFile attribute keeps naming the original run's
+		// task doc (`continue` inherits the original run's record, per the
+		// -task gate in flags.go).
+		TaskFile: prev.TaskFile,
 		// The continued run keeps the policy the aborted attempt started
 		// with — its contract, frozen at start.
 		AllowedPaths: prev.AllowedPaths,
@@ -736,8 +762,16 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool)
 		// like a fresh run: through the operator's current config.
 		BranchPrefix: resolveBranchPrefix(prev.BranchPrefix, cfg.BranchPrefix),
 		// The continued run keeps the agent the aborted attempt ran with —
-		// a pre-field attempt's empty value falls back to the worker's.
-		Agent: prev.Agent,
+		// an explicit -cli overrides. A pre-field or unset original (a run
+		// started without -cli, whose rounds rode the worker's
+		// DAEDALUS_AGENT) pins the continue-time config's agent here, so
+		// the value travels in this input and every later continue
+		// inherits the pinned choice instead of silently re-drifting with
+		// each worker restart: the hands→opencode switch across the
+		// freshness-wedge continuations is the live defect this closes
+		// (2026-12-18). The same first-set-wins shape the branch prefix
+		// above applies.
+		Agent: continueAgent(agentCLI, prev.Agent, cfg.Agent),
 		// The continued run keeps the aborted attempt's folder grants,
 		// frozen at start like its write-scope policy.
 		Folders: prev.Folders,

@@ -2066,7 +2066,7 @@ func TestRunJailedAgentActivityResumeOtherAgents(t *testing.T) {
 			t.Fatalf("ai-jail called %d times, want 1", len(calls))
 		}
 		assertArgs(t, calls[0].Args, slices.Concat(
-			[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
+			[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com", "--allow-host", "models.opencode.ai"},
 			roundEnvRiders(calls[0].Env),
 			[]string{"--mask", ".claude/settings.json", "--mask", ".claude/settings.local.json",
 				"--mask", homeClaudeMask(t)},
@@ -2225,7 +2225,7 @@ func TestRunJailedAgentActivityOpenCode(t *testing.T) {
 	// opencode dials the openai wire; with no openai URL staged the
 	// channel default fires.
 	assertArgs(t, calls[0].Args, slices.Concat(
-		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
+		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com", "--allow-host", "models.opencode.ai"},
 		roundEnvRiders(calls[0].Env),
 		[]string{"--mask",
 			".claude/settings.json",
@@ -2270,7 +2270,7 @@ func TestRunJailedAgentActivityAgentOverride(t *testing.T) {
 		t.Fatalf("ai-jail called %d times, want 1", len(calls))
 	}
 	assertArgs(t, calls[0].Args, slices.Concat(
-		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
+		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com", "--allow-host", "models.opencode.ai"},
 		roundEnvRiders(calls[0].Env),
 		[]string{"--mask",
 			".claude/settings.json",
@@ -2627,7 +2627,7 @@ exit 0`)
 		t.Fatalf("no ai-jail call among %d subprocess calls: %v", len(calls), calls)
 	}
 	assertArgs(t, calls[jail].Args, slices.Concat(
-		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
+		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com", "--allow-host", "models.opencode.ai"},
 		roundEnvRiders(calls[jail].Env),
 		[]string{"--mask",
 			".claude/settings.json",
@@ -3597,7 +3597,7 @@ func TestNativeTestsAIDiscoveryAgentOverride(t *testing.T) {
 		t.Fatalf("called %d times, want 2 (discovery + test run)", len(calls))
 	}
 	assertArgs(t, calls[0].Args, slices.Concat(
-		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
+		[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com", "--allow-host", "models.opencode.ai"},
 		roundEnvRiders(calls[0].Env),
 		[]string{"--mask",
 			".claude/settings.json",

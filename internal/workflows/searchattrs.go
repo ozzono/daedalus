@@ -14,7 +14,9 @@ import (
 
 // searchAttributes is the registration table: every search attribute the
 // pipeline upserts (the visibilityChangeID and dependencyWakeupChangeID
-// sites), keyed by the declared constants — a renamed constant fails to
+// sites — DaedalusTaskFile and DaedalusRepo ride startRun's run-identity
+// stamp behind the same visibilityChangeID gate), keyed by the declared
+// constants — a renamed constant fails to
 // compile here instead of wedging runs — and valued with the Temporal type
 // each upserted value carries. The pairs are the same ones the `make
 // custom-columns` operator script creates (the lockstep pin
@@ -27,6 +29,8 @@ var searchAttributes = map[string]enums.IndexedValueType{
 	LastActivityAttr:      enums.INDEXED_VALUE_TYPE_DATETIME,
 	DaedalusDependsOnAttr: enums.INDEXED_VALUE_TYPE_KEYWORD,
 	DaedalusStartedAtAttr: enums.INDEXED_VALUE_TYPE_DATETIME,
+	DaedalusTaskFileAttr:  enums.INDEXED_VALUE_TYPE_KEYWORD,
+	DaedalusRepoAttr:      enums.INDEXED_VALUE_TYPE_KEYWORD,
 }
 
 // searchAttributeNamespace is the namespace every registration targets:

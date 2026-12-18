@@ -323,7 +323,7 @@ func TestDiffDigestMatchesPresentedDiff(t *testing.T) {
 
 	t.Run("the anchor-aware activity is the same substrate", func(t *testing.T) {
 		wt, _, anchor := committedBranchFixture(t, deliverable)
-		viaActivity, err := DiffDigestActivity(ctx, wt, anchor)
+		viaActivity, err := DiffDigestActivity(ctx, wt, []string{anchor})
 		if err != nil {
 			t.Fatalf("DiffDigestActivity: %v", err)
 		}

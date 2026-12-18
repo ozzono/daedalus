@@ -533,10 +533,12 @@ func startFakeServe(t *testing.T, script ...[]handsServeStep) *fakeServeDaemon {
 
 // shortGitRepo is gitRepo rooted at a deliberately short temp path: the
 // daemon's socket nests four dirs deep under the worktree
-// (<wt>/.daedalus-hands/.config/hands/hands.sock), and a unix socket path
+// (<wt>/.dh/.config/hands/hands.sock), and a unix socket path
 // dies past the 108-byte sun_path limit — t.TempDir() under a subtest's
 // long name sails right past it, while the production worktree paths
-// (/home/.../worktrees/<queue>/<issue>) stay far under.
+// (/home/.../worktrees/<queue>/<issue>) stay far under. The scratch dir
+// name is handsScratchDir's ".dh" — three characters on purpose, the
+// socket-length pin below fixes that budget.
 func shortGitRepo(t *testing.T) string {
 	t.Helper()
 	base, err := os.MkdirTemp("", "hs")
@@ -692,7 +694,7 @@ func TestIsHandsServeArgv(t *testing.T) {
 	}{
 		{[]string{"ai-jail", "--worktree", "--", "hands", "serve"}, true},
 		{[]string{"hands", "serve"}, true},
-		{[]string{"--rw-map", "/w/.daedalus-hands/.config/hands:/home/x/.config/hands", "--", "hands", "serve"}, true},
+		{[]string{"--rw-map", "/w/.dh/.config/hands:/home/x/.config/hands", "--", "hands", "serve"}, true},
 		{[]string{"hands", "--verbose", "serve"}, false},
 		{[]string{"serve", "hands"}, false},
 		{[]string{"hands"}, false},
@@ -1751,5 +1753,34 @@ func TestMakefileTestCoverageRecipeRaceTrue(t *testing.T) {
 	}
 	if !strings.Contains(joined, "coverprofile=coverage.out") || !strings.Contains(joined, "./...") {
 		t.Errorf("test-coverage recipe %q is not the CI shape (go test -race -count=1 -coverprofile=coverage.out ./...)", joined)
+	}
+}
+
+// TestHandsServeSocketPathBudget pins the socket path-length budget (dev
+// item 9's length pin): handsScratchDir's ".dh" keeps a representative
+// production worktree's serve socket within the unix socket path limit
+// (sun_path holds 108 bytes including the NUL terminator, so 107 path
+// bytes is the hard ceiling). The fixture is a 34-character issue id
+// under a typical $HOME-shaped prefix — exactly the shape that shipped
+// the overflow with the previous 14-character scratch dir name (retired):
+// the ".dh" socket runs 103 bytes, the retired name's socket 115 (the
+// socket suffix grows 29 → 41 bytes) — past the ceiling — so this pin
+// fails on any revert to the longer name and passes with ".dh".
+func TestHandsServeSocketPathBudget(t *testing.T) {
+	issueID := "issue-freshness-wedge-continuation"
+	if len(issueID) < 30 {
+		t.Fatalf("fixture issue id %q is %d characters, want the 30+ class that overflowed", issueID, len(issueID))
+	}
+	wt := filepath.Join("/home/hugo", ".daedalus", "worktrees", "daedalus", issueID)
+	// The fixture must sit inside the bite window: short enough that the
+	// ".dh" socket stays under the ceiling, long enough that the retired
+	// name pushes it past (worktree bytes > 66 is the legacy overflow
+	// threshold; ≤ 78 is the ".dh" budget).
+	if len(wt) <= 66 || len(wt) > 78 {
+		t.Fatalf("fixture worktree path %q is %d bytes, want the (66, 78] bite window", wt, len(wt))
+	}
+	socket := handsServeSocketPath(wt)
+	if len(socket) > 107 {
+		t.Errorf("handsServeSocketPath(%q) = %q (%d bytes) — past the 107-byte unix socket path ceiling; every serve round on such a worktree fails to bind", wt, socket, len(socket))
 	}
 }

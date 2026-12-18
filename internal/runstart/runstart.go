@@ -89,7 +89,15 @@ type Request struct {
 	// field exists because resolveFolderGrants auto-grants the brief's
 	// folder, and a brief sitting in the repo root is a repo-root grant
 	// the operator never typed: the submit-time refusal names it as such.
-	TaskFile     string
+	TaskFile string
+	// TaskPath carries the -task/--task record a CLI run was submitted
+	// with — the task file the run works from, stamped verbatim into the
+	// DaedalusTaskFile visibility attribute at start. Optional
+	// pass-through, validated nowhere: pure metadata, deliberately
+	// distinct from TaskFile (the -f brief, whose folder-grant semantics
+	// must not reach a record-only path). The dashboard has no task-record
+	// input and leaves it empty.
+	TaskPath     string
 	BranchPrefix string
 	Agent        string
 	Folders      []string
@@ -442,6 +450,9 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		ReviewSkillList:  cfg.ReviewSkillList,
 		SkipPreflight:    req.SkipPreflight,
 		DepForce:         req.DepForce,
+		// The -task task-file record, verbatim; empty (unset) stamps no
+		// DaedalusTaskFile attribute at start.
+		TaskFile: req.TaskPath,
 	})
 	if err != nil {
 		return Run{}, fmt.Errorf("start workflow: %w", err)

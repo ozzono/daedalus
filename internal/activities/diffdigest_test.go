@@ -7,6 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 )
 
 // emptyDiffDigest is the digest of an empty diff — sha256 of the empty
@@ -164,7 +168,7 @@ func TestDiffDigest(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("edited\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		viaActivity, err := DiffDigestActivity(ctx, dir)
+		viaActivity, err := DiffDigestActivity(ctx, dir, nil)
 		if err != nil {
 			t.Fatalf("DiffDigestActivity: %v", err)
 		}
@@ -175,5 +179,81 @@ func TestDiffDigest(t *testing.T) {
 		if viaActivity != direct {
 			t.Errorf("DiffDigestActivity = %q, diffDigest = %q — the workflow's probe must hash what the reviewer hashes", viaActivity, direct)
 		}
+	})
+}
+
+// TestDiffDigestActivityDispatchShapes pins the activity's dispatch face
+// through the SDK's own decoder — the piece that cannot bind a variadic
+// activity (its executeFunction binds arguments with reflect.Call, which
+// refuses a packed slice at the variadic position). The non-variadic
+// anchors []string signature must dispatch successfully in both shapes the
+// workflow issues: the historical single payload [worktreePath] (anchors
+// decode nil — byte-identical to every recorded history) and the anchored
+// slice payload [worktreePath, []string{anchor}]. A revert to the variadic
+// signature fails here on the anchored dispatch with the reflect refusal,
+// in addition to the package's AST class guard.
+func TestDiffDigestActivityDispatchShapes(t *testing.T) {
+	ctx := context.Background()
+	editedRepo := func(t *testing.T) string {
+		t.Helper()
+		dir := gitRepoWithCommit(t, map[string]string{"README.md": "x\n"})
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("edited\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("the anchor-less dispatch is the historical single payload", func(t *testing.T) {
+		dir := editedRepo(t)
+		s := &testsuite.WorkflowTestSuite{}
+		env := s.NewTestWorkflowEnvironment()
+		env.RegisterActivity(DiffDigestActivity)
+		env.ExecuteWorkflow(func(ctx workflow.Context, path string) (string, error) {
+			// One argument only — the recorded wire shape every
+			// anchor-less history carries (run.go's anchor-less probeArgs).
+			var digest string
+			actCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+			err := workflow.ExecuteActivity(actCtx, DiffDigestActivity, path).Get(ctx, &digest)
+			return digest, err
+		}, dir)
+		var digest string
+		if err := env.GetWorkflowResult(&digest); err != nil {
+			t.Fatalf("single-payload dispatch: %v — the SDK worker must execute the digest probe", err)
+		}
+		direct, err := diffDigest(ctx, dir)
+		if err != nil {
+			t.Fatalf("diffDigest: %v", err)
+		}
+		if digest != direct {
+			t.Errorf("dispatched digest = %q, direct diffDigest = %q — the wire must deliver what the reviewer hashes", digest, direct)
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("the anchored dispatch rides its slice payload", func(t *testing.T) {
+		wt, _, anchor := committedBranchFixture(t, "package feature\n\nfunc Feature() {}\n")
+		s := &testsuite.WorkflowTestSuite{}
+		env := s.NewTestWorkflowEnvironment()
+		env.RegisterActivity(DiffDigestActivity)
+		env.ExecuteWorkflow(func(ctx workflow.Context, path string) (string, error) {
+			// The anchored probe's dispatch: the anchor rides as its own
+			// JSON-array payload (run.go's probeArgs append).
+			var digest string
+			actCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+			err := workflow.ExecuteActivity(actCtx, DiffDigestActivity, path, []string{anchor}).Get(ctx, &digest)
+			return digest, err
+		}, wt)
+		var digest string
+		if err := env.GetWorkflowResult(&digest); err != nil {
+			t.Fatalf("slice-payload dispatch: %v — the SDK worker must execute the anchored digest probe", err)
+		}
+		direct, err := diffDigest(ctx, wt, anchor)
+		if err != nil {
+			t.Fatalf("diffDigest: %v", err)
+		}
+		if digest != direct {
+			t.Errorf("dispatched digest = %q, direct diffDigest = %q — the anchored wire must deliver what the reviewer hashes", digest, direct)
+		}
+		env.AssertExpectations(t)
 	})
 }

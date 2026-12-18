@@ -4364,7 +4364,10 @@ func TestFeatureDevWorkflowTestsQuotaHeartbeatRecovers(t *testing.T) {
 // that gave up waiting for a concurrency slot is re-queued unchanged after
 // the backoff — the prompt must not become a timeout continuation, whose
 // "here's what you produced so far" framing would fabricate partial work
-// for a round that never launched.
+// for a round that never launched. The requeue also never carries the
+// killed-round retry briefing: that stamp rides the kill/timeout
+// continuation path alone (retry_briefing_test.go pins the first attempt
+// and the retries; the marker check below pins the requeue face directly).
 func TestFeatureDevWorkflowSlotWaitRetries(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -4408,6 +4411,9 @@ func TestFeatureDevWorkflowSlotWaitRetries(t *testing.T) {
 	}
 	if strings.Contains(inputs[1].Prompt, "timeout ceiling") {
 		t.Errorf("slot re-queue was answered as a timeout continuation: %q", inputs[1].Prompt)
+	}
+	if strings.Contains(inputs[1].Prompt, killedRetryBriefingMarker) {
+		t.Errorf("slot re-queue carries the killed-round briefing, but a requeue never launched and is no cut-off continuation: %q", inputs[1].Prompt)
 	}
 	// The slot-busy requeue is the one retry path that never launched an
 	// attempt, so it alone leaves the RetryAttempt latch untouched: a round
@@ -5880,7 +5886,7 @@ func TestFeatureDevWorkflowTestReviewRebuildLoopsThroughDevCycle(t *testing.T) {
 	// RoleTriage classification with no session, ruling on the rebuilt
 	// tree, instead of reaching the tester ungated.
 	triage := rev.inputs[2]
-if triage.Role != "dev-review" {
+	if triage.Role != "dev-review" {
 		t.Errorf("post-rebuild red Role/Triage = %q/%v, want the post-rebuild red does not re-arm the gate's Triage flag", triage.Role, triage.Triage)
 	}
 	if triage.SessionID != "code-sess" {
@@ -6950,11 +6956,17 @@ func TestFeatureDevWorkflowSelfRunArmsTesterAndReviewerRounds(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
-// TestFeatureDevWorkflowSelfRunOptOutPinsEverySeatUnarmed pins the policy
-// face: a run without the ruling's flag arms nothing — no round, any seat,
-// carries the self-run — so the cost of a second suite execution stays
-// opt-in.
-func TestFeatureDevWorkflowSelfRunOptOutPinsEverySeatUnarmed(t *testing.T) {
+// TestFeatureDevWorkflowSelfRunOptOutPinsReviewerLegUnarmed pins the
+// opt-out face the Q1a re-scope leaves the policy governing: the reviewer
+// leg alone keeps the policy gate, so a run without the ruling's flag
+// carries no SelfTest arm on any reviewer seat. The tester leg is out of
+// the policy's hands — it arms on suite discovery with the flag off
+// (TestFeatureDevWorkflowSelfRunArmsTesterWithoutPolicy) — so the agent
+// side here pins only the pre-resolution rounds' unarmed face: the opener
+// and the first tester round run before any suite resolution exists, and
+// the fix round's discovery-gated arm with the policy off is the
+// re-scope's own pin, not this test's.
+func TestFeatureDevWorkflowSelfRunOptOutPinsReviewerLegUnarmed(t *testing.T) {
 	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -6987,11 +6999,18 @@ func TestFeatureDevWorkflowSelfRunOptOutPinsEverySeatUnarmed(t *testing.T) {
 	if len(rec.inputs) != 3 {
 		t.Fatalf("agent ran %d times, want 3 (implement, tests, tests-fix)", len(rec.inputs))
 	}
-	for i, in := range rec.inputs {
-		if strings.Contains(in.Prompt, "Daedalus test self-run") {
-			t.Errorf("agent round %d carried a self-run appendix with the policy off: %q", i, in.Prompt)
+	// The workflow layer pins the arming face on SelfTestCmd, not the
+	// prompt: the recorder captures inputs before the activity appends the
+	// self-run appendix, so a prompt grep can never see it (the armed
+	// twin's note). The pre-resolution rounds stay unarmed — the discovery
+	// gate arms the tester leg, not the policy.
+	for _, i := range []int{0, 1} {
+		if rec.inputs[i].SelfTestCmd != "" {
+			t.Errorf("pre-resolution round %d armed SelfTestCmd = %q with the policy off, want empty — no suite resolution has completed, and the policy does not arm this leg", i, rec.inputs[i].SelfTestCmd)
 		}
 	}
+	// The reviewer leg keeps its policy gate: with the flag off, no seat —
+	// triage, code, or the green round's test review — carries the arm.
 	if len(rev.inputs) != 3 {
 		t.Fatalf("reviewer ran %d times, want 3 (triage, code, green test review)", len(rev.inputs))
 	}

@@ -21,7 +21,8 @@ test-coverage:
 # custom-columns registers the visibility search attributes the pipeline
 # upserts (internal/workflows visibilityChangeID: DaedalusStatus keyword,
 # LastActivityAt datetime, DaedalusDependsOn keyword; dependencyWakeupChangeID:
-# DaedalusStartedAt datetime) on the default namespace. The list-guard makes
+# DaedalusStartedAt datetime; startRun's run-identity stamp: DaedalusTaskFile
+# keyword, DaedalusRepo keyword) on the default namespace. The list-guard makes
 # the rule idempotent — an already-registered attribute is left alone rather
 # than erroring, so repeated calls are safe.
 custom-columns:
@@ -29,3 +30,5 @@ custom-columns:
 	@temporal operator search-attribute list --namespace default | grep -qw LastActivityAt || temporal operator search-attribute create --namespace default --name LastActivityAt --type Datetime
 	@temporal operator search-attribute list --namespace default | grep -qw DaedalusDependsOn || temporal operator search-attribute create --namespace default --name DaedalusDependsOn --type Keyword
 	@temporal operator search-attribute list --namespace default | grep -qw DaedalusStartedAt || temporal operator search-attribute create --namespace default --name DaedalusStartedAt --type Datetime
+	@temporal operator search-attribute list --namespace default | grep -qw DaedalusTaskFile || temporal operator search-attribute create --namespace default --name DaedalusTaskFile --type Keyword
+	@temporal operator search-attribute list --namespace default | grep -qw DaedalusRepo || temporal operator search-attribute create --namespace default --name DaedalusRepo --type Keyword

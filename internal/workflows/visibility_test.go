@@ -22,6 +22,10 @@ type visSnapshot struct {
 	HasStatus bool
 	LastAt    time.Time
 	HasLast   bool
+	TaskFile  string
+	HasTask   bool
+	Repo      string
+	HasRepo   bool
 }
 
 // readVis reads the attributes from the executing workflow's info — the
@@ -48,29 +52,41 @@ func readVis(ctx workflow.Context) visSnapshot {
 			s.LastAt, s.HasLast = v, true
 		}
 	}
+	if p, ok := fields[DaedalusTaskFileAttr]; ok {
+		var v string
+		if err := dc.FromPayload(p, &v); err == nil {
+			s.TaskFile, s.HasTask = v, true
+		}
+	}
+	if p, ok := fields[DaedalusRepoAttr]; ok {
+		var v string
+		if err := dc.FromPayload(p, &v); err == nil {
+			s.Repo, s.HasRepo = v, true
+		}
+	}
 	return s
 }
 
 // runVisProbe registers a probe workflow around flow — the same execution,
 // the way the worker's CompleteGreen registration wraps it — executes it
-// with the base input, and captures the attributes read after the flow
+// with the given input, and captures the attributes read after the flow
 // returned. The probe also serves the "vis" query mid-run, so tests can
 // observe the attributes while the run sleeps. The flow's own error still
 // fails the workflow; the capture is populated regardless.
-func runVisProbe(t *testing.T, env *testsuite.TestWorkflowEnvironment, flow func(workflow.Context, PipelineInput) (string, error)) *visSnapshot {
+func runVisProbe(t *testing.T, env *testsuite.TestWorkflowEnvironment, input PipelineInput, flow func(workflow.Context, PipelineInput) (string, error)) *visSnapshot {
 	t.Helper()
 	final := new(visSnapshot)
-	env.RegisterWorkflowWithOptions(func(ctx workflow.Context, input PipelineInput) (string, error) {
+	env.RegisterWorkflowWithOptions(func(ctx workflow.Context, in PipelineInput) (string, error) {
 		if err := workflow.SetQueryHandler(ctx, "vis", func() (visSnapshot, error) {
 			return readVis(ctx), nil
 		}); err != nil {
 			return "", err
 		}
-		branch, err := flow(ctx, input)
+		branch, err := flow(ctx, in)
 		*final = readVis(ctx)
 		return branch, err
 	}, workflow.RegisterOptions{Name: "visProbe"})
-	env.ExecuteWorkflow("visProbe", baseInput())
+	env.ExecuteWorkflow("visProbe", input)
 	return final
 }
 
@@ -103,7 +119,7 @@ func TestCompleteGreenStampsTerminalStatuses(t *testing.T) {
 		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
 			Return("daedalus/issue-42-1", nil).Once()
 
-		final := runVisProbe(t, env, CompleteGreen(FeatureDevWorkflow))
+		final := runVisProbe(t, env, baseInput(), CompleteGreen(FeatureDevWorkflow))
 
 		if err := env.GetWorkflowError(); err != nil {
 			t.Fatalf("workflow error: %v", err)
@@ -128,7 +144,7 @@ func TestCompleteGreenStampsTerminalStatuses(t *testing.T) {
 		rev.record()
 		stubTestPhase(env)
 
-		final := runVisProbe(t, env, CompleteGreen(FeatureDevWorkflow))
+		final := runVisProbe(t, env, baseInput(), CompleteGreen(FeatureDevWorkflow))
 
 		if err := env.GetWorkflowError(); err != nil {
 			t.Fatalf("workflow error: %v", err)
@@ -146,7 +162,7 @@ func TestCompleteGreenStampsTerminalStatuses(t *testing.T) {
 		rec.record()
 		stubTestPhase(env)
 
-		final := runVisProbe(t, env, CompleteGreen(FeatureDevWorkflow))
+		final := runVisProbe(t, env, baseInput(), CompleteGreen(FeatureDevWorkflow))
 
 		if err := env.GetWorkflowError(); err == nil {
 			t.Fatal("want the workflow to fail on the agent error")
@@ -174,7 +190,7 @@ func TestPipelineRunLeavesRunningStatus(t *testing.T) {
 	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
 		Return("daedalus/issue-42-1", nil).Once()
 
-	final := runVisProbe(t, env, FeatureDevWorkflow)
+	final := runVisProbe(t, env, baseInput(), FeatureDevWorkflow)
 
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
@@ -229,7 +245,7 @@ func TestQuotaHeartbeatStampsStarved(t *testing.T) {
 	}, 30*time.Minute)
 	env.RegisterDelayedCallback(func() { env.SignalWorkflow("wakeup", "") }, 45*time.Minute)
 
-	final := runVisProbe(t, env, FeatureDevWorkflow)
+	final := runVisProbe(t, env, baseInput(), FeatureDevWorkflow)
 
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
@@ -318,7 +334,7 @@ func TestCotProgressSignalAdvancesLastActivity(t *testing.T) {
 	}, 35*time.Minute)
 	env.RegisterDelayedCallback(func() { env.SignalWorkflow("wakeup", "") }, 45*time.Minute)
 
-	final := runVisProbe(t, env, FeatureDevWorkflow)
+	final := runVisProbe(t, env, baseInput(), FeatureDevWorkflow)
 
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
@@ -336,4 +352,69 @@ func TestCotProgressSignalAdvancesLastActivity(t *testing.T) {
 		t.Errorf("final LastActivityAt %v not after the mid-round advance %v — the boundary touch must refresh past it", final.LastAt, midGarbage.LastAt)
 	}
 	env.AssertExpectations(t)
+}
+
+// TestStartRunStampsRunIdentityAttributes pins the run-identity pair the
+// -task/--task surface feeds (the absorbed -0657 work): startRun stamps
+// DaedalusRepo with the input's RepoPath verbatim on every visible run,
+// and DaedalusTaskFile with the input's TaskFile verbatim — stamped only
+// when set, never an empty keyword — so an operator can query which task
+// doc a run came from across the namespace. Both stamps ride the same
+// visibilityChangeID gate as every upsert, behind the same static-value
+// replay contract as DaedalusDependsOn's.
+func TestStartRunStampsRunIdentityAttributes(t *testing.T) {
+	t.Run("a -task run stamps the task file and repo verbatim", func(t *testing.T) {
+		env := newTestEnv(t)
+		stubWorktree(t, env)
+		rec := &agentRecorder{env: env}
+		rec.record()
+		rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+		rev.record()
+		stubTestPhase(env)
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+
+		in := baseInput()
+		in.RepoPath = "/repos/daedalus"
+		in.TaskFile = "/tasks/20261218-0944-pipeline-seed-landing.md"
+		final := runVisProbe(t, env, in, FeatureDevWorkflow)
+
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if !final.HasRepo || final.Repo != "/repos/daedalus" {
+			t.Errorf("DaedalusRepo = %q (present %v), want the input's RepoPath verbatim", final.Repo, final.HasRepo)
+		}
+		if !final.HasTask || final.TaskFile != "/tasks/20261218-0944-pipeline-seed-landing.md" {
+			t.Errorf("DaedalusTaskFile = %q (present %v), want the -task value verbatim", final.TaskFile, final.HasTask)
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("an unset -task records no task-file attribute", func(t *testing.T) {
+		env := newTestEnv(t)
+		stubWorktree(t, env)
+		rec := &agentRecorder{env: env}
+		rec.record()
+		rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+		rev.record()
+		stubTestPhase(env)
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+
+		in := baseInput()
+		in.RepoPath = "/repos/daedalus"
+		final := runVisProbe(t, env, in, FeatureDevWorkflow)
+
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if final.HasTask {
+			t.Errorf("DaedalusTaskFile = %q, want absent — an unset -task never stamps an empty keyword", final.TaskFile)
+		}
+		if !final.HasRepo || final.Repo != "/repos/daedalus" {
+			t.Errorf("DaedalusRepo = %q (present %v), want the input's RepoPath verbatim — the repo stamp rides every visible run", final.Repo, final.HasRepo)
+		}
+		env.AssertExpectations(t)
+	})
 }

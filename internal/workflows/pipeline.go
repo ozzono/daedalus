@@ -92,6 +92,12 @@ type PipelineInput struct {
 	// for this run; empty — a run whose input predates the field, replayed
 	// by a newer worker — falls back to the worker's DAEDALUS_AGENT.
 	Agent string
+	// TaskFile records the task file the run was submitted with
+	// (-task/--task, verbatim). Empty — unset, or a run whose input
+	// predates the field — stamps no DaedalusTaskFile attribute at start.
+	// Pure metadata for visibility: nothing here reads the file, and the
+	// -f brief keeps its own folder-grant path (Request.TaskFile).
+	TaskFile string
 	// TestTimeout bounds one execution of the native test suite (config
 	// tests_timeout). Zero — a run whose input predates the field, replayed
 	// by a newer worker — falls back to config.DefaultTestsTimeout.
@@ -454,12 +460,17 @@ func IsParkedResult(result string) bool { return strings.HasPrefix(result, Parke
 // once when the dependency gate engages. DaedalusStartedAt is the run's
 // first moment of real work — the gate's release on an approved dependency —
 // which the list rendering prefers over the dispatch time so a dependency
-// wait is not billed as runtime.
+// wait is not billed as runtime. DaedalusTaskFile records the -task task
+// file the run was submitted with (stamped at start, absent when unset);
+// DaedalusRepo names the repo the run works on — the run-identity pair an
+// operator queries across the namespace.
 const (
 	DaedalusStatusAttr    = "DaedalusStatus"
 	LastActivityAttr      = "LastActivityAt"
 	DaedalusDependsOnAttr = "DaedalusDependsOn"
 	DaedalusStartedAtAttr = "DaedalusStartedAt"
+	DaedalusTaskFileAttr  = "DaedalusTaskFile"
+	DaedalusRepoAttr      = "DaedalusRepo"
 )
 
 // RunStatus is the value space of the DaedalusStatus keyword attribute.

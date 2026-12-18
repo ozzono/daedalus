@@ -2226,10 +2226,18 @@ func TestJailEgressHosts(t *testing.T) {
 			// staged dial targets a listener no env base URL names — the
 			// relay's own staged URL must forward its port beside whatever
 			// the env carries (the capture relay on a different loopback
-			// port here).
-			{"slim tool relay url forwards its port beside the env base url", "opencode", []string{"OPENAI_BASE_URL=http://127.0.0.1:7778/relay/daedalus/openai/api/v1", "OPENAI_API_KEY=sk", config.ToolRelayURLEnv + "=http://127.0.0.1:39429/relay/daedalus/openai/api/v1"}, nil, nil, []int{7778, 39429}},
+			// port here). An opencode round always carries the models.dev
+			// catalog host beside the derivation (the catalog host case
+			// below) — the old-contract re-pin keeps that pinned here.
+			{"slim tool relay url forwards its port beside the env base url", "opencode", []string{"OPENAI_BASE_URL=http://127.0.0.1:7778/relay/daedalus/openai/api/v1", "OPENAI_API_KEY=sk", config.ToolRelayURLEnv + "=http://127.0.0.1:39429/relay/daedalus/openai/api/v1"}, []string{"models.opencode.ai"}, nil, []int{7778, 39429}},
 			{"slim tool relay url alone forwards its port", "pi", []string{"OPENAI_BASE_URL=https://selfhost.example/v1", "OPENAI_API_KEY=sk", config.ToolRelayURLEnv + "=http://127.0.0.1:39429/relay/pi/openai/v1"}, []string{"selfhost.example"}, nil, []int{39429}},
 			{"malformed slim tool relay url skips silently", "claude", []string{"ANTHROPIC_API_KEY=sk", config.ToolRelayURLEnv + "=not-a-url"}, []string{"api.anthropic.com"}, nil, nil},
+			// The models.dev catalog host (dev item 7): opencode fetches it
+			// at boot from a hardcoded endpoint no env URL names, and an
+			// ungranted fetch stalls every jailed opencode round ~24
+			// minutes on jail DNS retries. Best-effort, opencode-only.
+			{"opencode grants the models.dev catalog host beside the serving defaults", "opencode", []string{"OPENAI_BASE_URL=https://selfhost.example/v1", "OPENAI_API_KEY=sk"}, []string{"selfhost.example", "models.opencode.ai"}, nil, nil},
+			{"claude does not grant the models.dev catalog host", "claude", []string{"ANTHROPIC_API_KEY=sk"}, []string{"api.anthropic.com"}, nil, nil},
 		}
 		for _, tc := range cases {
 			gotHosts, gotPrivate, gotPorts, err := jailEgressHosts(tc.env, tc.agent, "")
