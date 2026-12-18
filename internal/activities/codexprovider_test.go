@@ -15,19 +15,21 @@ func codexEnv(kv ...string) []string {
 // stagedCodexArgs returns the -c/-m overrides stageCodexProvider composes
 // for a url+model round — the argv the round-level pins expect after the
 // headless set. keyed adds the env_key pair (the key rides the env var
-// codex reads at request time, never argv).
+// codex reads at request time, never argv). The staged entry is named
+// nested (model_providers.<id>.name): a top-level `model_provider="<id>"`
+// override is a field codex ignores, and its config load then fails on the
+// unnamed staged entry with `provider name must not be empty`.
 func stagedCodexArgs(url string, keyed bool, model string) []string {
 	provider := "model_providers." + codexProviderID
 	args := []string{
+		"-c", provider + `.name="` + codexProviderID + `"`,
 		"-c", provider + `.base_url="` + url + `"`,
 		"-c", provider + `.wire_api="responses"`,
 	}
 	if keyed {
 		args = append(args, "-c", provider+`.env_key="OPENAI_API_KEY"`)
 	}
-	return append(args,
-		"-c", `model_provider="`+codexProviderID+`"`,
-		"-m", model)
+	return append(args, "-m", model)
 }
 
 // TestStageCodexProviderNoOpenaiVars pins the pass-through shape: a round
@@ -76,11 +78,12 @@ func TestStageCodexProviderUnbridgeableShapes(t *testing.T) {
 
 // TestStageCodexProviderStagesOverrides pins the happy bridge: a url+model
 // round returns the -c overrides selecting the staged daedalus provider —
-// base_url at the round's endpoint, wire_api pinned to codex's responses
-// wire, model_provider selecting the entry — plus -m for the model. With a
-// key the entry names the env var codex reads it from at request time (the
-// literal key value must never land in argv); without one the pair is
-// omitted entirely so a keyless backend gets no auth header.
+// the entry named nested (model_providers.<id>.name), base_url at the
+// round's endpoint, wire_api pinned to codex's responses wire — plus -m
+// for the model. With a key the entry names the env var codex reads it
+// from at request time (the literal key value must never land in argv);
+// without one the pair is omitted entirely so a keyless backend gets no
+// auth header.
 func TestStageCodexProviderStagesOverrides(t *testing.T) {
 	t.Run("keyed backend names the env var, never the key", func(t *testing.T) {
 		args, err := stageCodexProvider(codexEnv(
@@ -159,14 +162,51 @@ func TestStageCodexProviderQuotesURL(t *testing.T) {
 			}
 			provider := "model_providers." + codexProviderID
 			want := []string{
+				"-c", provider + `.name="` + codexProviderID + `"`,
 				"-c", provider + ".base_url=" + c.wantQuoted,
 				"-c", provider + `.wire_api="responses"`,
-				"-c", `model_provider="` + codexProviderID + `"`,
 				"-m", "glm",
 			}
 			if !slices.Equal(args, want) {
 				t.Errorf("args = %v, want %v", args, want)
 			}
 		})
+	}
+}
+
+// TestStageCodexProviderNamesProviderNested pins the staging bug's
+// regression record (the recorded codex failure: `Error loading
+// config.toml: model_providers.daedalus: provider name must not be
+// empty`): codex reads no top-level `model_provider` field, so the staged
+// entry must be selected by the nested model_providers.<id>.name override
+// — and no top-level model_provider override may ride the argv at all
+// (codex ignores it, its config load then fails on the unnamed staged
+// entry). This test is the fix's durable record; backlog/ is gitignored
+// local scratch, never a deliverable surface.
+func TestStageCodexProviderNamesProviderNested(t *testing.T) {
+	args, err := stageCodexProvider(codexEnv(
+		"OPENAI_BASE_URL=https://llm.example/v1",
+		"OPENAI_API_KEY=sk",
+		"OPENAI_MODEL=glm",
+	))
+	if err != nil {
+		t.Fatalf("stageCodexProvider: %v", err)
+	}
+	// The full -c override slice shape for a representative provider id:
+	// the entry's name, base_url, wire_api, and env_key, all nested under
+	// the entry, then the model selection.
+	want := stagedCodexArgs("https://llm.example/v1", true, "glm")
+	if !slices.Equal(args, want) {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+	// The nested name override is present and names the staged entry.
+	if !slices.Contains(args, "model_providers."+codexProviderID+`.name="`+codexProviderID+`"`) {
+		t.Errorf("args %v carry no nested model_providers.%s.name override — codex's config load fails on the unnamed staged entry", args, codexProviderID)
+	}
+	// The top-level selection codex ignores must never come back.
+	for _, a := range args {
+		if a == `model_provider="`+codexProviderID+`"` || strings.HasPrefix(a, "model_provider=") {
+			t.Errorf("args %v carry a top-level model_provider override — a field codex does not recognize", args)
+		}
 	}
 }

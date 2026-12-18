@@ -232,12 +232,30 @@ type ReviewInput struct {
 	// merely idle — when HEAD has moved past this base, because the work
 	// then lives in commits `git diff HEAD` cannot see (agent-committed
 	// work despite the ban, or a preservation commit the worktree was
-	// created on top of; record:
-	// backlog/bugs/stagediff-committed-work-empty-review-diff.md). Empty —
-	// a run whose worktree predates the field, an unborn HEAD, or a replay
-	// on an old worker — disables the detector: degrade to the ordinary
-	// review, never a false halt.
+	// created on top of; record: bugs/bug-index.md's
+	// stagediff-committed-work-empty-review-diff trail). Empty — a run
+	// whose worktree predates the field, an unborn HEAD, or a replay on an
+	// old worker — disables the detector: degrade to the ordinary review,
+	// never a false halt.
 	BaseHead string
+	// BaseDeliverableAnchor is the deliverable base recorded at worktree
+	// creation (WorktreeOutput.BaseDeliverableAnchor): the merge-base of
+	// the run's branch against the repository's base branch tip — the
+	// point a continued run's branch diverged from, carrying the aborted
+	// attempt's preserved commits. When the round's collected diff
+	// against HEAD is empty, collection falls back to the whole-branch
+	// diff `anchor...HEAD` (with the provenance label), so a deliverable
+	// held wholly in commits reaches the reviewer prompt instead of a
+	// NEEDS_MAINTAINER over an empty diff; when that branch diff is also
+	// empty the collection errors (ErrUncollectableDiff) and the workflow
+	// parks before spending a reviewer round. Empty — unrecorded, the
+	// fresh-run shape (the branch starts at repo HEAD, so the base IS
+	// BaseHead and the fallback would only ever re-read the empty diff)
+	// and legacy/pre-field worktrees alike — disables the fallback: the
+	// ordinary collection and the blind detector keep their pre-field
+	// behavior. Claim and plan reviews never receive it: their empty diff
+	// is the design.
+	BaseDeliverableAnchor string
 	// FreshRetry marks the retry after a review round died on a provider
 	// api error (the workflow's quota-heartbeat retry). Claude and pi
 	// reviewer rounds start a NEW session — the review prompt is
@@ -378,6 +396,27 @@ func selfTestPromptAppendix(st SelfTestResult) string {
 		verdict = "PASS"
 	}
 	fmt.Fprintf(&b, "Command: %s (resolved from %s) — exit verdict: %s\n", st.Command, st.Discovery, verdict)
+	if st.DumpPath != "" {
+		fmt.Fprintf(&b, "Complete output: %s\n", st.DumpPath)
+	} else if st.LogPath != "" {
+		fmt.Fprintf(&b, "Complete output: %s\n", st.LogPath)
+	}
+	b.WriteString("Output:\n" + st.Output + "\n")
+	return b.String()
+}
+
+// postTurnSuiteSteer renders the post-turn suite gate's failure face into
+// the relaunch prompt: the suite ran after the agent's turn — its own
+// edits included — and went red. The face names the command, the verdict,
+// and the complete-output path, and restates the delivery contract: fix
+// the failures and deliver again under the original task's delivery
+// contract. This is the round's one steered re-turn; a second red
+// delivers with the output attached, the external gate and ceiling
+// governing as before.
+func postTurnSuiteSteer(st SelfTestResult) string {
+	var b strings.Builder
+	b.WriteString("\n\n---\nDaedalus post-turn suite gate: your turn completed, but the worktree's test suite failed when re-run afterward (the round's own edits included). Fix the failures and deliver again under the original task's delivery contract — this is the round's one steered re-turn; a second red delivery carries the failure as-is.\n")
+	fmt.Fprintf(&b, "Command: %s (resolved from %s) — exit verdict: FAIL\n", st.Command, st.Discovery)
 	if st.DumpPath != "" {
 		fmt.Fprintf(&b, "Complete output: %s\n", st.DumpPath)
 	} else if st.LogPath != "" {
@@ -580,6 +619,64 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 	// whose structured events never arrived, or never reported one), and
 	// the worker's name for per-worker aggregation.
 	thinking, text, session, usage := parseRoundOutput(agent, res.Stdout)
+	// The post-turn suite gate (Q1's assurance re-scope): the existing
+	// self-run is pre-launch only — it cannot see the round's own edits.
+	// With the self-run armed, the worker re-executes the suite here,
+	// after the agent's turn and before delivery: PASS delivers as
+	// today; FAIL relaunches the same conversation exactly once with the
+	// suite face as the newest prompt and the same delivery contract,
+	// then delivers whichever face results — a second FAIL delivers
+	// honestly with the suite output (the external gate and ceiling
+	// govern as today, unchanged). Bounded: worst case one tester round
+	// spans two agent turns and two suite executions inside this
+	// activity. Agent-agnostic relaunch channels — the existing
+	// machinery: hands resumes by session id on the serve wire's start
+	// frame, pi's steer rides the resume prompt, the other agents resume
+	// via the recorded-session machinery, and a dead session falls back
+	// fresh through the same broken-resume shape the round itself uses
+	// below-launch.
+	if input.SelfTestCmd != "" {
+		st, gerr := runSelfTest(ctx, input.WorktreePath, input.SelfTestCmd)
+		if gerr != nil {
+			activityLogger(ctx).Warn("Post-turn suite gate failed to run; delivering the round's result as-is",
+				"Error", gerr)
+		} else if !st.Passed {
+			gate := postTurnSuiteSteer(st)
+			// Resumed relaunch: the conversation already carries the task
+			// and its delivery contract, so the suite face arrives as the
+			// newest message (precomposed resume argv, no per-round
+			// extras — the same shapes the first launch used). A
+			// resume-less round (aider, or a session the turn never
+			// reported) relaunches fresh on the original prompt with the
+			// face appended.
+			gateResume := session
+			if gateResume == "" {
+				gateResume = resume
+			}
+			gatePrompt := prompt + gate
+			gateExtras := input.ExtraArgs
+			gateArgs := agentArgs
+			if gateResume != "" && canResume {
+				gatePrompt = gate
+				gateExtras = nil
+				gateArgs = agentResumeArgs(agent, gateResume, agentArgs)
+			}
+			activityLogger(ctx).Info("Post-turn suite gate: suite red after the agent's turn; relaunching once with the suite face",
+				"Role", string(input.Role), "SessionID", gateResume)
+			res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, gatePrompt, input.Folders, gateExtras, gateResume, gateArgs...)
+			if err != nil && gateResume != "" && canResume && brokenResume(err) {
+				// The resumed session died anyway — the fresh fallback,
+				// mirroring the below-launch shape: original prompt, the
+				// face appended, the mounts note a fresh conversation
+				// needs, no resume flag.
+				res, err = runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt+gate+foldersNote, input.Folders, input.ExtraArgs, "", agentArgs...)
+			}
+			if err != nil {
+				return AgentRunResult{}, typedAPIError(err)
+			}
+			thinking, text, session, usage = parseRoundOutput(agent, res.Stdout)
+		}
+	}
 	if usage.Duration == 0 {
 		usage.Duration = time.Since(start).Round(time.Millisecond)
 	}
@@ -616,26 +713,34 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// under the jail mount (see mirrorToHost's SameFile guard).
 	defer mirrorToHost(ctx, input.WorktreePath,
 		os.Getenv(config.BugDirEnv), os.Getenv(config.BugMirrorEnv))
-	diff, handoff, err := stagedDiff(ctx, input.WorktreePath)
+	// The round's diff, collected in-activity: the worktree diff against
+	// HEAD, with the deliverable-base fallback when the worktree creation
+	// recorded an anchor and this round may legitimately have edited
+	// nothing (claim and plan reviews are exempt — their emptiness is the
+	// design, R4's carry-over). An uncollectable round — both diffs empty
+	// under a recorded anchor — errors out here, before any reviewer
+	// round is spent on nothing; the workflow parks on the sentinel.
+	anchor := ""
+	if !input.ClaimReview && !input.PlanReview {
+		anchor = input.BaseDeliverableAnchor
+	}
+	diff, handoff, err := collectReviewDiff(ctx, input.WorktreePath, anchor)
 	if err != nil {
 		return ReviewResult{}, err
 	}
-	// An empty collection is two different states, and only one may reach
-	// a reviewer: a round that genuinely changed nothing — the reviewer
-	// must see the empty diff and rule on it (CHANGES_REQUESTED per the
-	// prompt's NO-DIFF contract) — and a blind one, where the branch
-	// carries commits the diff against HEAD cannot see, so the work the
-	// prompt describes was never collected at all. Only the second halts,
-	// with the NEEDS_MAINTAINER verdict the prompt's contract routes a
-	// collection failure to — the park arms turn it into a maintainer
-	// halt without a reviewer round ever running on nothing. HEAD past
-	// the recorded base is the proof (agent-committed work despite the
-	// ban, or a preservation commit the worktree was created on top of —
-	// record: backlog/bugs/stagediff-committed-work-empty-review-diff.md);
-	// the hand-off confirmation is exempt, its empty diff being the claim
-	// under review, and an unrecorded base (a worktree predating the
-	// field, an unborn HEAD) disables the check rather than guess.
-	if diff == "" && handoff == nil && !input.ClaimReview && input.BaseHead != "" {
+	// A residual blind state with no fallback available: the branch's
+	// HEAD has moved past the recorded base while the collection is still
+	// empty — only reachable when no anchor is recorded (a worktree
+	// predating the anchor field; an anchored worktree's empty collection
+	// either surfaced the branch diff or already errored). The
+	// NEEDS_MAINTAINER verdict routes the state to the maintainer without
+	// a reviewer round on nothing (record: bugs/bug-index.md's
+	// stagediff-committed-work-empty-review-diff trail); the hand-off
+	// confirmation and plan reviews are exempt, their empty diff being the
+	// claim/plan under review, and an unrecorded base (a worktree
+	// predating the field, an unborn HEAD) disables the check rather than
+	// guess.
+	if diff == "" && handoff == nil && !input.ClaimReview && !input.PlanReview && input.BaseHead != "" {
 		blind, head, err := branchPastBase(ctx, input.WorktreePath, input.BaseHead)
 		if err != nil {
 			return ReviewResult{}, err
@@ -653,8 +758,10 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// The round's diff digest, collected before the reviewer runs so it
 	// names the diff under judgment (the verdict's provenance). Rides the
 	// result for the workflow's unchanged-diff swift path and strike
-	// reforms.
-	digest, err := diffDigest(ctx, input.WorktreePath)
+	// reforms. The same anchor-aware collection the prompt's diff used
+	// runs here, so a fallback round's digest hashes the presented branch
+	// diff — never a swift-carry over an invisible change.
+	digest, err := diffDigest(ctx, input.WorktreePath, anchor)
 	if err != nil {
 		return ReviewResult{}, err
 	}
@@ -823,6 +930,41 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		res, err = runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, "", agentArgs...)
 	}
 	if err != nil {
+		// A no-delivery kill with a salvageable capture is judged, not
+		// discarded: the stranded prose the kill wrapped (the salvage
+		// envelope, NoDeliveryCapturedText) is a complete review the
+		// deliver contract merely refused to route, so it rides the exact
+		// pipeline a completed marker-less round gets — parseReviewVerdict
+		// first (a capture whose last non-empty line is a marker parses
+		// with no endpoint call), then repairReviewVerdict on a NoVerdict
+		// parse (same classify-only call, same promotion rule, same
+		// annotation fields). The synthetic result keeps SessionID, Usage,
+		// Thinking, and DiffDigest zero: no round ran to completion, slim
+		// plan review never resumes reviewer sessions, and no-delivery
+		// rounds are already excluded from resume (brokenResume). The
+		// NoVerdict flag rides into the workflow untouched, so a
+		// repair-classified salvage counts against the verdictless strike
+		// budget exactly like a completed marker-less round — the bound
+		// that keeps a prose-never-parses reviewer from looping forever.
+		// Fail-open preserved verbatim: an empty or marker-colliding
+		// capture, an unconfigured or failing classify endpoint, or a
+		// budget-starved one all fall through to the wrap below — the
+		// park keeps the envelope, and with it the stranded prose, for
+		// the maintainer.
+		if errors.Is(err, ErrAgentNoDelivery) {
+			if text := NoDeliveryCapturedText(err); text != "" {
+				verdict := parseReviewVerdict(text)
+				if verdict.NoVerdict {
+					verdict = repairReviewVerdict(ctx, verdict)
+				}
+				if !verdict.NoVerdict || verdict.LikelyVerdict != "" {
+					activityLogger(ctx).Warn("Reviewer round killed on the deliver contract; salvaging the captured review prose",
+						"Chars", len(text), "NoVerdict", verdict.NoVerdict,
+						"Approved", verdict.Approved, "LikelyVerdict", verdict.LikelyVerdict)
+					return verdict, nil
+				}
+			}
+		}
 		// Same typed-kind ride as the agent rounds (see typedAPIError);
 		// the message text keeps its "review run: " prefix verbatim.
 		return ReviewResult{}, typedAPIError(fmt.Errorf("review run: %w", err))
@@ -1098,23 +1240,37 @@ func reviewDiffBudget() int {
 }
 
 // stagedDiff returns the reviewer's view of the worktree's diff against
-// HEAD, including new files. `add -N -A` (intent-to-add) makes new files
-// visible to the diff, and the diff itself is collected against HEAD —
-// not the index — so deletions and renames are covered too: an
-// intent-to-add entry has no removal form (add -A stages a deletion
-// fully), which once let a whole-module deletion drop out of the
-// reviewer's diff unheard (record: backlog/bugs/bug-index.md's
-// consolidation trail). An unborn
-// HEAD — a zero-commit repo's `worktree add -b` infers --orphan — has no
-// revision to diff against and would kill `diff HEAD` with exit 128; the
-// plain index diff is the whole change there (nothing precedes it), the
-// shape this function collected before the HEAD form existed. Above the
-// budget the digest is gathered before `git reset -q` restores the index
-// to HEAD — the reset drops the intent-to-add entries, and a brand-new
-// file is invisible to every plain `git diff` after it, so a digest
-// collected post-reset would contradict the diff file it summarizes
-// (backlog/bugs/stagediff-digest-after-reset-drops-new-files.md). The
-// reset drops the intent-to-add entries and any staged removals, so the
+// HEAD — the no-anchor shape of collectReviewDiff (see there): no
+// deliverable-base fallback, no provenance label, the pre-fallback
+// collection byte-for-byte.
+func stagedDiff(ctx context.Context, worktreePath string) (string, *template.DiffHandoff, error) {
+	diff, handoff, err := collectReviewDiff(ctx, worktreePath, "")
+	if err != nil {
+		return "", nil, err
+	}
+	if handoff != nil {
+		return "", handoff, nil
+	}
+	return diff, nil, nil
+}
+
+// collectReviewDiff returns the reviewer's view of the worktree's change,
+// including new files. `add -N -A` (intent-to-add)
+// makes new files visible to the diff, and the diff itself is collected
+// against HEAD — not the index — so deletions and renames are covered
+// too: an intent-to-add entry has no removal form (add -A stages a
+// deletion fully), which once let a whole-module deletion drop out of the
+// reviewer's diff unheard (record: bugs/bug-index.md's consolidation
+// trail). An unborn HEAD — a zero-commit repo's `worktree add -b` infers
+// --orphan — has no revision to diff against and would kill `diff HEAD`
+// with exit 128; the plain index diff is the whole change there (nothing
+// precedes it), the shape this function collected before the HEAD form
+// existed. Above the budget the digest is gathered before `git reset -q`
+// restores the index to HEAD — the reset drops the intent-to-add entries,
+// and a brand-new file is invisible to every plain `git diff` after it,
+// so a digest collected post-reset would contradict the diff file it
+// summarizes. The reset drops the intent-to-add entries and any staged
+// removals, so the
 // next agent round sees an unstaged worktree: modifications unstaged, new
 // files plain untracked, deletions unstaged. Nothing the work carried is
 // touched (a mixed reset moves the index only), and agent git writes are
@@ -1127,7 +1283,27 @@ func reviewDiffBudget() int {
 // counts the prompt builds its reading instructions on. The file lives in
 // git's blind spot (info/exclude), so no later round's diff or status,
 // and no preserved branch, ever sees it.
-func stagedDiff(ctx context.Context, worktreePath string) (string, *template.DiffHandoff, error) {
+//
+// The deliverable-base fallback: an empty HEAD diff is two different
+// states, and only one is a no-op round. On a continued run the worktree
+// branch is cut from the aborted attempt's preserved tip (a commit), so
+// the deliverable may live wholly in commits `git diff HEAD` cannot see —
+// the round edited nothing, HEAD sits at its base, and the collection
+// renders empty while real work exists on the branch. When anchor names
+// that deliverable base (the merge-base the worktree creation recorded
+// against the repository's base branch; empty — unrecorded — disables the
+// fallback), an empty HEAD diff is retried as the whole-branch diff
+// `anchor...HEAD`: branch commits plus the intent-to-add worktree overlay
+// compose into one deliverable, the oversized handoff path applies to it
+// identically, and the provenance label is prepended to whatever text is
+// presented (inline or handoff file alike), naming the round's own
+// contribution as none — the change is the branch's. If the
+// branch diff is also empty (HEAD == anchor), nothing is collectable at
+// all and the sentinel error names the branch, the anchor, and the steps
+// tried, so the workflow can park before a reviewer round runs on
+// nothing (the blind detector's conversion — no NEEDS_MAINTAINER verdict
+// where a diff could be collected).
+func collectReviewDiff(ctx context.Context, worktreePath, anchor string) (string, *template.DiffHandoff, error) {
 	if _, err := runGit(ctx, "-C", worktreePath, "add", "-N", "-A"); err != nil {
 		return "", nil, fmt.Errorf("stage intent-to-add: %w", err)
 	}
@@ -1136,11 +1312,33 @@ func stagedDiff(ctx context.Context, worktreePath string) (string, *template.Dif
 		return "", nil, fmt.Errorf("collect diff: %w", err)
 	}
 	var handoff *template.DiffHandoff
+	branchFallback := false
+	if out == "" && anchor != "" {
+		// No-edit round on a branch whose deliverable may live in commits:
+		// retry as the whole-branch diff before calling the collection
+		// empty. The provenance label rides the presented text (inline or
+		// handoff file alike) so the reviewer knows what it is judging.
+		branchOut, ferr := collectBranchDiff(ctx, worktreePath, anchor)
+		if ferr != nil {
+			// The sentinel error path must not skip the index restore: the
+			// worktree outlives this round (a park preserves it), and the
+			// collection leaves only its own intent-to-add entries behind
+			// — never a staged index for the next round to trip over.
+			if _, rerr := runGit(ctx, "-C", worktreePath, "reset", "-q"); rerr != nil {
+				return "", nil, fmt.Errorf("%v; restore index: %w", ferr, rerr)
+			}
+			return "", nil, ferr
+		}
+		out = branchOut
+		branchFallback = true
+		out = branchDiffProvenance(anchor) + out
+	}
 	if len(out) > reviewDiffBudget() {
 		// The digest rides with the diff text: both were collected against
 		// the same still-intent-to-add index, so the coverage contract the
-		// reviewer reads off the stat is the change the file holds.
-		stat, err := gitDiffAgainstHead(ctx, worktreePath, "--compact-summary")
+		// reviewer reads off the stat is the change the file holds. A
+		// fallback round's stat reads the same branch range its text read.
+		stat, err := diffStat(ctx, worktreePath, anchor, branchFallback)
 		if err != nil {
 			return "", nil, fmt.Errorf("diff digest: %w", err)
 		}
@@ -1168,34 +1366,132 @@ func stagedDiff(ctx context.Context, worktreePath string) (string, *template.Dif
 	return out, nil, nil
 }
 
-// diffDigest collects the worktree's review diff — the same git sequence
-// stagedDiff runs (intent-to-add staging, `git diff HEAD`, index restored)
-// so the two cannot disagree about what a round's diff is — and returns
-// its sha256 hex. It is the substrate of the workflow's unchanged-diff
+// collectBranchDiff gathers the whole-branch diff `anchor...HEAD` for a
+// no-edit round whose deliverable lives in branch commits, with the same
+// intent-to-add overlay the HEAD-diff collection runs — the overlay is
+// already staged by the caller, so this reads the composed diff. HEAD
+// moved past the anchor with the worktree diff empty is the
+// agent-committed-despite-the-ban shape the empty-diff detector used to
+// halt over: the same fallback now presents those commits as the change
+// under review instead. An empty branch diff means nothing is collectable
+// anywhere — the sentinel error surfaces that to the workflow's park path.
+func collectBranchDiff(ctx context.Context, worktreePath, anchor string) (string, error) {
+	out, err := gitDiffAgainstAnchor(ctx, worktreePath, anchor)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(out) == "" {
+		return "", uncollectableDiffError(ctx, worktreePath, anchor)
+	}
+	return out, nil
+}
+
+// branchDiffProvenance is the label prepended to a fallback-collected
+// branch diff: the reviewer prompt's diff section then names what the
+// change is (the round's own worktree edit was empty — the deliverable
+// is the branch's commits) and the exact commit range it covers.
+func branchDiffProvenance(anchor string) string {
+	return fmt.Sprintf("Note on this diff's provenance: this review round collected no worktree edits (the implementing round changed nothing in the working tree); the change under review is the branch's committed work, presented as the whole-branch diff %s..HEAD against the run's deliverable base. Read and judge it exactly as any diff.\n\n", anchor)
+}
+
+// ErrUncollectableDiff marks a review round whose diff cannot be
+// collected at all: the worktree diff against HEAD is empty AND the
+// whole-branch diff against the recorded deliverable base is empty too,
+// while the round's inputs describe work. The sentinel travels as error
+// text across the worker→workflow boundary (the boundary keeps only the
+// message), so the workflow classifies it by substring
+// (isUncollectableDiff) and parks instead of spending a reviewer round
+// on nothing. Its wording collides with no other classifier's markers
+// (no exhaustion, kill, stuck, detach, slot, no-suite, or prompt-overflow
+// phrase appears in it).
+var ErrUncollectableDiff = errors.New("review diff uncollectable")
+
+// uncollectableDiffError shapes the sentinel's message: branch name,
+// anchor, and the exact steps tried, so the park record carries the whole
+// collection story the maintainer would otherwise have to re-derive. The
+// caller restores the index before returning this, so a parked run's
+// preserved worktree never carries the collection's own staging.
+func uncollectableDiffError(ctx context.Context, worktreePath, anchor string) error {
+	head := "HEAD"
+	if out, err := runGit(ctx, "-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && strings.TrimSpace(out) != "" {
+		head = strings.TrimSpace(out)
+	}
+	return fmt.Errorf("%w: worktree %s on branch %s: the round collected an empty worktree diff against HEAD and an empty whole-branch diff against the deliverable base %s (steps tried: git add -N -A; git diff HEAD; git diff %s...HEAD) — nothing is collectable for a reviewer round, so the run parks before spending one",
+		ErrUncollectableDiff, worktreePath, head, anchor, anchor)
+}
+
+// diffStat is the compact summary the oversized handoff carries, over the
+// same range the diff text was collected against — the HEAD range for an
+// ordinary round, the branch range for a fallback round.
+func diffStat(ctx context.Context, worktreePath, anchor string, fromBranch bool) (string, error) {
+	if fromBranch {
+		return gitDiffAgainstAnchor(ctx, worktreePath, anchor, "--compact-summary")
+	}
+	return gitDiffAgainstHead(ctx, worktreePath, "--compact-summary")
+}
+
+// gitDiffAgainstAnchor runs `git diff <anchor>...HEAD` (plus any format
+// flags) — the whole-branch diff of a fallback round: the merge-base
+// three-dot form, so the deliverable is measured against the point the
+// branch diverged from the repository's base branch, never against a
+// stale tip. An anchor that no longer resolves (a rebased-away base) is
+// a git error the caller surfaces; the fallback never guesses a range.
+func gitDiffAgainstAnchor(ctx context.Context, worktreePath, anchor string, format ...string) (string, error) {
+	args := append([]string{"-C", worktreePath, "diff", anchor + "...HEAD"}, format...)
+	out, err := runGit(ctx, args...)
+	if err != nil {
+		return "", fmt.Errorf("collect branch diff against deliverable base %s: %w", anchor, err)
+	}
+	return out, nil
+}
+
+// diffDigest collects the worktree's review diff — the same collection
+// collectReviewDiff runs (HEAD diff, deliverable-base fallback when the
+// anchor is recorded and the HEAD diff is empty, index restored) so the
+// two cannot disagree about what a round's diff is — and returns its
+// sha256 hex. It is the substrate of the workflow's unchanged-diff
 // swift-review path and strike reforms: cheap to run (a git diff, no
 // provider), comparable across rounds, and blind to nothing the reviewer
-// would see.
-func diffDigest(ctx context.Context, worktreePath string) (string, error) {
-	if _, err := runGit(ctx, "-C", worktreePath, "add", "-N", "-A"); err != nil {
-		return "", fmt.Errorf("stage intent-to-add: %w", err)
+// would see. The digest covers what was presented: the provenance label
+// rides the fallback's diff text here too, so a branch-diff round and its
+// digest describe the same content (a digest of the bare empty diff would
+// let the next round swift-carry a verdict over a diff its reviewer never
+// saw). The no-anchor call keeps the pre-fallback behavior byte-for-byte;
+// the anchor rides variadically so the historical two-argument callsites
+// (and the digest tests) stay exactly as they are.
+func diffDigest(ctx context.Context, worktreePath string, anchor ...string) (string, error) {
+	base := ""
+	for _, a := range anchor {
+		if a != "" {
+			base = a
+		}
 	}
-	out, err := gitDiffAgainstHead(ctx, worktreePath)
+	diff, _, err := collectReviewDiff(ctx, worktreePath, base)
 	if err != nil {
-		return "", fmt.Errorf("collect diff: %w", err)
+		return "", err
 	}
-	if _, err := runGit(ctx, "-C", worktreePath, "reset", "-q"); err != nil {
-		return "", fmt.Errorf("restore index: %w", err)
-	}
-	sum := sha256.Sum256([]byte(out))
+	sum := sha256.Sum256([]byte(diff))
 	return hex.EncodeToString(sum[:]), nil
 }
 
 // DiffDigestActivity runs diffDigest for the workflow's review step: the
 // cheap change probe that decides, before any reviewer round is paid for,
 // whether the worktree changed since the role's previous review round. It
-// runs no agent and reads nothing but git.
-func DiffDigestActivity(ctx context.Context, worktreePath string) (string, error) {
-	return diffDigest(ctx, worktreePath)
+// runs no agent and reads nothing but git. anchors, when given, rides the
+// deliverable-base fallback (the same collection the reviewer round runs
+// for an anchor-carrying worktree), so the probe hashes exactly what its
+// reviewer is shown — a branch-diff round digests the branch diff, never
+// the empty-diff hash, and no swift-carry can fire over an invisible
+// change. The slice parameter decodes the historical single-payload
+// dispatch (nil tail) as well as the anchor-list payload, because the
+// Temporal SDK worker cannot dispatch a variadic activity at all: its
+// decoder packs the variadic tail as one []string value and executeFunction
+// binds it with reflect.Call, which refuses a packed slice at the variadic
+// position ("reflect: cannot use []string as type string in Call",
+// verified live on daedalus-freshness-wedge 2026-12-18). The registered
+// name is unchanged.
+func DiffDigestActivity(ctx context.Context, worktreePath string, anchors []string) (string, error) {
+	return diffDigest(ctx, worktreePath, anchors...)
 }
 
 // gitDiffAgainstHead runs `git diff HEAD` (plus any format flags) — the

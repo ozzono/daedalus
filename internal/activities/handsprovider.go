@@ -41,8 +41,14 @@ import (
 // and hands's session store (<dir>/.config/hands/); excludeAgentArtifacts
 // keeps it out of git's sight (same pattern as .daedalus-aider/ and
 // .daedalus-opencode/). The dot-name keeps the worktree root visually
-// clean and the name mirrors the mounted path inside the jail.
-const handsScratchDir = ".daedalus-hands"
+// clean, and the name is kept to three characters on purpose: the serve
+// daemon's socket rides <worktree>/<dir>/.config/hands/hands.sock, and a
+// unix socket path must stay within 107 bytes — the previous 14-character
+// name (.daedalus-hands) pushed that path past the limit on deep worktree
+// prefixes (a 30+-character issue id under a typical $HOME), failing every
+// serve round there. The legacy name survives only as handsserve.go's
+// reaping fallback.
+const handsScratchDir = ".dh"
 
 // handsStateHome returns the scratch dir that stands in for HOME where
 // hands's own state is read host-side (the session-staleness check): the
@@ -202,7 +208,7 @@ func slimSamplerFlags() []string {
 
 // handsJailMounts resolves the host paths a jailed hands round needs
 // mapped into the jail and returns them as ai-jail arguments: the staged
-// config dir (<worktree>/.daedalus-hands/.config/hands, written by
+// config dir (<worktree>/.dh/.config/hands, written by
 // stageHandsProvider before this runs) mounted read-write onto the real
 // ~/.config/hands, so the child reads its staged provider and its session
 // store lands back in the scratch dir — per-worktree resume state that

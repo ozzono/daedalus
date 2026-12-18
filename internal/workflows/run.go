@@ -165,6 +165,14 @@ type pipelineRun struct {
 	// commands on it and must stay off pre-marker replays (see vis).
 	slimScopeGate bool
 
+	// approvalLoopFix is the memoized suite-freshness-approval-loop-fix
+	// marker (see its pipeline.go const): the wedge fix's stamp gating,
+	// digest baseline, re-entry cap, and approval watchdog all read it.
+	// Memoized at startRun — the choke point every flow passes through
+	// before any of those sites can fire — so a pre-fix history replays
+	// with the marker unset and never issues a command its history lacks.
+	approvalLoopFix bool
+
 	// slimScopeAccepted accumulates the target files of every accepted
 	// slim sub-task. The gate's diff is against HEAD — nothing commits
 	// before finalize — so it is cumulative: each check compares against
@@ -184,17 +192,21 @@ type pipelineRun struct {
 	lastSuite    time.Time
 	suiteCommand string
 	// The test phase's self-run arm (selfTestArm / runAgentSelfTest /
-	// selfTestCmd): armed when the run's ReviewerSelfTest policy is on and
-	// the flow ran a suite resolution; the command is the resolved
+	// selfTestCmd): armed once the flow ran a suite resolution, regardless
+	// of the ReviewerSelfTest policy — the policy gates the reviewer leg
+	// (selfTestCmd) alone, while the tester leg arms on discovery (Q1's
+	// stamp: the tester must see its own suite face even where the
+	// reviewer's self-run policy is off). The command is the resolved
 	// composition (empty on a no-suite resolution — the self-run then
 	// decides the skip faces itself).
 	selfTestArmed  bool
 	selfTestCmdVal string
 
-	quotaHeartbeats     int
-	artifactRetries     int
-	consecutiveTimeouts int
-	reviewTimeouts      int
+	quotaHeartbeats         int
+	artifactRetries         int
+	consecutiveLiveBackoffs int
+	consecutiveTimeouts     int
+	reviewTimeouts          int
 	// testRebuilds counts the REBUILD rounds the test phase has spent
 	// against maxTestPhaseRebuilds (pipelineRun.rebuildRound, shared by
 	// every test-phase flow). Replayed history re-increments it
@@ -223,6 +235,43 @@ type pipelineRun struct {
 	// share one SessionRole).
 	lastVerdictBody   map[reviewerKey]string
 	identicalVerdicts map[reviewerKey]int
+
+	// identicalApprovals and identicalApprovalDigest are the approval
+	// watchdog (suiteFreshnessApprovalLoopFixChangeID): consecutive
+	// approving verdicts over a byte-identical diff, per reviewer key
+	// exactly like identicalVerdicts. The approval branch resets that
+	// counter because an approval ends the reviewer's loop — the fatal
+	// "progress by definition" assumption that let an approving reviewer
+	// wedge the freshness loop forever — so this is the one streak no
+	// existing counter can carry. The digest rides beside the count: a
+	// streak is consecutive only while the diff stays byte-identical, and
+	// a changed digest (or any non-approval) resets it. Workflow-local
+	// state like the maps above: replay re-derives it from recorded
+	// results.
+	identicalApprovals      map[reviewerKey]int
+	identicalApprovalDigest map[reviewerKey]string
+
+	// lastSuiteDigest is the worktree diff digest captured right after a
+	// successful suite execution (suiteFreshnessApprovalLoopFixChangeID,
+	// runSuite): the baseline the digest-gated approval stamp compares
+	// ReviewResult.DiffDigest against. An approval whose collected digest
+	// equals this baseline touched nothing the suite validated and stamps
+	// no lastEdit — the approval cannot re-arm the freshness gate against
+	// the suite that just passed — while a differing digest is evidence
+	// the reviewer edited the tree and stamps as before (the
+	// 2026-12-15 reviewer-edit guarantee). Empty — a capture that never
+	// ran (pre-marker replay) or failed — means no evidence: the stamp
+	// suppresses on approval rather than re-creating the loop through a
+	// guaranteed-stale stamp. Workflow-local like the digests above.
+	lastSuiteDigest string
+
+	// suiteRevalidations counts freshness-gate re-entries (suiteGate &&
+	// suiteStale() continues) across the whole run, shared by all three
+	// re-entry sites (both test-phase faces and the test-only flow): one
+	// counter for one loop, parked at maxSuiteRevalidations. Replayed
+	// history re-increments it deterministically — it rides recorded
+	// gate outcomes, like every workflow-local counter here.
+	suiteRevalidations int
 
 	// lastReviewDigest is each role's most recent review-round diff digest
 	// (ReviewResult.DiffDigest), the "changed since the previous review
@@ -433,6 +482,8 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		testExecCtx:             testExecCtx,
 		lastVerdictBody:         map[reviewerKey]string{},
 		identicalVerdicts:       map[reviewerKey]int{},
+		identicalApprovals:      map[reviewerKey]int{},
+		identicalApprovalDigest: map[reviewerKey]string{},
 		lastReviewDigest:        map[activities.SessionRole]string{},
 		lastVerdictDigest:       map[reviewerKey]string{},
 		lastVerdictReply:        map[reviewerKey]string{},
@@ -466,6 +517,12 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	r.relayPoolProbe = workflow.GetVersion(ctx, relayPoolLivenessChangeID, workflow.DefaultVersion, 1) == 1
 	r.suiteGate = suiteFreshnessEnabled(ctx)
 	r.swiftProbe = swiftReviewProbeEnabled(ctx)
+	// The suite-freshness wedge fix (digest-gated approval stamp,
+	// post-suite digest baseline, re-entry cap, approval watchdog), memoized
+	// at the choke point like the markers above: a pre-fix recorded history
+	// replays byte-identically, so its recorded suites collect no digest
+	// baseline and its recorded stamps stay unconditional.
+	r.approvalLoopFix = suiteFreshnessApprovalLoopFixEnabled(ctx)
 	// Reviewer/tester self-run (2026-12-16 ruling): submit-resolved like
 	// the input's other policy fields — nil (a pre-field input) keeps the
 	// self-run off, replay-safe by the same construction SkipPreflight
@@ -499,6 +556,21 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 				workflow.UpsertSearchAttributes(ctx, map[string]interface{}{LastActivityAttr: at})
 			}
 		})
+	}
+	// Run-identity visibility stamps: DaedalusRepo names the repo the run
+	// works on (verbatim from the existing input — no new field), and
+	// DaedalusTaskFile names the -task task file the run was submitted
+	// with, stamped only when set (never an empty keyword). Behind the
+	// same visibilityChangeID gate as every upsert, and static values
+	// like DaedalusDependsOn's stamp: the upserts re-execute with the
+	// same values on replay. Literal maps like every other upsert site —
+	// the lockstep pin (TestSearchAttributeNamespaceLockstep) reads the
+	// source and refuses a computed key it cannot see.
+	if r.vis {
+		workflow.UpsertSearchAttributes(ctx, map[string]interface{}{DaedalusRepoAttr: input.RepoPath})
+		if input.TaskFile != "" {
+			workflow.UpsertSearchAttributes(ctx, map[string]interface{}{DaedalusTaskFileAttr: input.TaskFile})
+		}
 	}
 	if input.DependsOn != "" {
 		if err := r.awaitDependency(); err != nil {
@@ -586,6 +658,28 @@ func (r *pipelineRun) parkRaw(reason string) error {
 // postdate the test phase's last look — is stale.
 func (r *pipelineRun) suiteStale() bool {
 	return r.lastEdit.After(r.lastSuite)
+}
+
+// suiteRevalidate is the one shared exit for every freshness-gate
+// re-entry continue (both test-phase faces and the test-only flow): it
+// counts the re-entry and reports whether the run may continue, parking
+// with a loop-naming reason once the re-entries exceed
+// maxSuiteRevalidations. The shared counter is the backstop cap on the
+// suite-freshness re-entry loop — the one loop exit in the file that
+// carried no counter, which let an approving reviewer cycle green,
+// green, approve forever. Under the digest-gated approval stamp the gate
+// fires only on real edits, so hitting the cap means an oscillating
+// reviewer (edit → approve → edit → …) that the loop cannot converge on.
+func (r *pipelineRun) suiteRevalidate() error {
+	if !r.approvalLoopFix {
+		return nil
+	}
+	r.suiteRevalidations++
+	if r.suiteRevalidations > maxSuiteRevalidations {
+		return r.park(fmt.Sprintf("test phase re-entered on the suite-freshness re-entry loop more than %d times (%d) — a reviewer keeps re-staling the tree after each revalidation, so the loop cannot converge; a maintainer must arbitrate",
+			maxSuiteRevalidations, r.suiteRevalidations))
+	}
+	return nil
 }
 
 // forceTerminalSuite runs the suite once for a terminal transition whose
@@ -715,12 +809,8 @@ func (r *pipelineRun) heartbeat(err error, stage string) error {
 // byte-identical to the pre-pool behavior — so this dispatch merges safely
 // ahead of the relay.
 //
-// Deliberately kept as an explicit forward contract until then —
-// relayPoolLive and poolLiveBackoff route nowhere today — the same
-// taxonomy-completes-first shape as activities.APIPoolConfig. When the real
-// read is wired it must reach the workflow through a replay-safe channel
-// (an activity result or query state), never a live in-process call inside
-// apiBackoff's dispatch: a decision not derived from recorded history can
+// The read is an activity result, never a live in-process relay call inside
+// apiBackoff's dispatch: a decision not derived from recorded history could
 // answer differently on replay and fork the commands the history holds.
 type relayPoolState int
 
@@ -730,20 +820,44 @@ const (
 	relayPoolDry
 )
 
-func relayPoolLiveness() relayPoolState { return relayPoolUnknown }
+const relayPoolLivenessChangeID = "relay-pool-live-backoff"
+
+func (r *pipelineRun) relayPoolLiveness() relayPoolState {
+	if !r.relayPoolProbe {
+		return relayPoolUnknown
+	}
+	var live bool
+	if err := workflow.ExecuteActivity(r.ctx, activities.RelayPoolLivenessActivity).Get(r.ctx, &live); err != nil {
+		return relayPoolUnknown
+	}
+	if live {
+		return relayPoolLive
+	}
+	return relayPoolDry
+}
 
 // apiBackoff absorbs one agent-API failure per its taxonomy kind — the
 // dispatch every isAPIExhaustion call site routes through. Pool config
 // parks fast (non-retriable config error: the model or pool entry named in
 // the error is a maintainer decision, no retry answers it — never the
-// heartbeat, never the transients). A generation artifact takes the short
-// capped re-run. Exhaustion asks the relay pool first — live capacity
-// retries short against a key that can serve, and everything else
-// (full-pool dry, or unknown while the relay's status extension has yet to
-// land) rides the hourly heartbeat unchanged. Errors whose kind predates
-// the typed channel — every history recorded before it existed — answer no
-// kind here and fall through to the heartbeat: the exact decisions their
-// history holds.
+// heartbeat, never the transients). An authentication/configuration
+// rejection parks the same way: the provider refused the request's
+// credentials or endpoint configuration (the recorded 401 "Missing
+// Authentication header" that previously entered this dispatch as
+// exhaustion and spent five hourly heartbeats teaching an operator the
+// wrong layer), and no retry, failover, or quota wait answers a wrong key
+// — the fix is the wire's configuration. A local-integration failure parks
+// the same way: a dead MCP transport, hook, or jailed ai-memory command is
+// the operator's host to fix, not a provider state to wait out or fail
+// over from (the 2026-11-15 codex run had exactly this enter the
+// exhaustion crawl and bench a healthy provider). A generation artifact
+// takes the short capped re-run. Exhaustion asks the relay pool first —
+// live capacity retries short against a key that can serve, and everything
+// else (full-pool dry, or unknown while the relay's status extension has
+// yet to land) rides the hourly heartbeat unchanged. Errors whose kind
+// predates the typed channel — every history recorded before it existed —
+// answer no kind here and fall through to the heartbeat: the exact
+// decisions their history holds.
 func (r *pipelineRun) apiBackoff(err error, stage string) error {
 	kind, typed := apiErrorKind(err)
 	switch {
@@ -752,9 +866,22 @@ func (r *pipelineRun) apiBackoff(err error, stage string) error {
 		// refused (its construction is the emitter's contract); the park
 		// carries it verbatim.
 		return r.park(fmt.Sprintf("agent pool config error (stage %q): %v", stage, err))
+	case typed && kind == activities.APIAuthConfig:
+		// The error text names the agent and the provider's rejection
+		// evidence, credentials redacted (redactSecrets, the emitter's
+		// contract); the park carries it verbatim and states the
+		// category's behavior — a configuration refusal is the operator's
+		// fix, never a capacity state to wait out.
+		return r.park(fmt.Sprintf("agent api authentication/configuration rejected (stage %q): %v — fix the provider credentials/endpoint configuration for this stage's agent; no retry or quota wait is scheduled", stage, err))
+	case typed && kind == activities.APIIntegrationSetup:
+		// The error text carries the captured round output (the
+		// integration's own diagnostic — what the MCP transport or hook
+		// actually said); the park preserves it verbatim for the operator
+		// who must fix the host side.
+		return r.park(fmt.Sprintf("agent local integration failed (stage %q): %v", stage, err))
 	case typed && kind == activities.APIGenerationArtifact:
 		return r.artifactBackoff(err, stage)
-	case typed && kind == activities.APIExhausted && relayPoolLiveness() == relayPoolLive:
+	case typed && kind == activities.APIExhausted && r.relayPoolLiveness() == relayPoolLive:
 		return r.poolLiveBackoff(stage)
 	}
 	return r.heartbeat(err, stage)
@@ -784,15 +911,19 @@ func (r *pipelineRun) artifactBackoff(err error, stage string) error {
 // poolLiveBackoff re-runs the round on a short timer when the exhausted
 // hit landed on a pool that still has live capacity — the relay redirects
 // the retry's request to a live key, so the hourly heartbeat budget is not
-// spent on a pool that can serve. Uncapped on purpose: the relay dry-marks
-// every key these retries keep failing, so a pool gone dry answers the
-// liveness check dry on the next exhausted hit and the dispatch falls back
-// to the heartbeat — the loop is self-limiting where the capacity state
-// actually lives. Unreachable until the relay's status extension answers
-// the check; until then only unknown exists and nothing routes here.
+// spent on a pool that can serve. When consecutive live backoffs reach
+// maxPoolLiveBackoffs the run parks on the same exhaustion budget as a dry
+// pool instead of looping 30s re-runs; the counter resets on any successful
+// round. If the activity cannot read a complete live summary, the unknown
+// result keeps the hourly heartbeat as the safe fallback.
 func (r *pipelineRun) poolLiveBackoff(stage string) error {
+	if r.consecutiveLiveBackoffs >= maxPoolLiveBackoffs {
+		return fmt.Errorf("consecutive live backoffs exhausted after %d; falling back to hourly quota heartbeat",
+			maxPoolLiveBackoffs)
+	}
 	r.logger.Warn("Relay pool still has live capacity; short retry before re-running the round",
 		"Stage", stage, "Backoff", poolLiveRetryInterval)
+	r.consecutiveLiveBackoffs++
 	r.setStatus(StatusWaiting)
 	if serr := workflow.Sleep(r.ctx, poolLiveRetryInterval); serr != nil {
 		return fmt.Errorf("pool live retry sleep (stage %q): %w", stage, serr)
@@ -836,6 +967,16 @@ func jailedAgentActivity(ctx workflow.Context) string {
 	return "RunJailedClaudeActivity"
 }
 
+// killedRetryBriefing is the killed-round retry briefing (Q2, stamped
+// 2026-12-17): appended to the continuation prompt runAgent builds when an
+// attempt was cut off mid-round, so the retry knows the attempt died
+// before finishing and its uncommitted edits may sit in the worktree —
+// read the touched files' current state before editing. It warns, it
+// never reaps (Q2 option B rejected: reverting destroys reconciliable
+// work). First attempts and slot-busy requeues never see it — the
+// briefing rides only this continuation path.
+const killedRetryBriefing = "\n\nNote: the previous attempt was killed mid-round before it finished — its uncommitted edits may already be in the worktree, so read the current state of any file you are about to edit before editing it."
+
 // runAgent executes one autonomous agent round in the given role's session,
 // resuming it when set, and returns the round's result — its reply text is
 // what a test phase relays to its reviewer, and a dev-role round's reply is
@@ -843,10 +984,12 @@ func jailedAgentActivity(ctx workflow.Context) string {
 // word for every implementation review. The role also scopes the
 // activity's recorded-session fallback, so a retry of a round killed at its
 // ceiling resumes that role's own conversation. selfTestCmd, when non-empty
-// (reviewerSelfTest armed and the gate's discovery completed — the suite
-// command, or empty for its native-tooling/skip faces), arms the round's
+// (runAgentSelfTest: a suite resolution completed — the discovery gate, no
+// policy gate for this tester leg), arms the round's
 // own scoped suite self-run inside the activity: the tester reads its own
-// suite's face and reports it (2026-12-16 ruling, tester-dev leg).
+// suite's face and reports it (2026-12-16 ruling, tester-dev leg), and the
+// activity's post-turn gate re-executes the suite after the round's edits
+// before delivery.
 func (r *pipelineRun) runAgent(prompt string, stage string, role activities.SessionRole, session *string, selfTestCmd ...string) (activities.AgentRunResult, error) {
 	// One per-call fallback when a resumed round fails outright (e.g. the
 	// session no longer exists under the jail's state dir): retry the
@@ -894,6 +1037,7 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			r.consecutiveTimeouts = 0
 			r.quotaHeartbeats = 0
 			r.artifactRetries = 0
+			r.consecutiveLiveBackoffs = 0
 			r.touch()
 			// Any agent round may have edited the worktree — this is the
 			// terminal freshness gate's edit timestamp (suiteStale).
@@ -1039,7 +1183,11 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 		if ferr != nil {
 			return activities.AgentRunResult{}, fmt.Errorf("build timeout-continuation prompt (stage %q): %w", stage, ferr)
 		}
-		prompt = followUp
+		// The killed-round retry briefing (killedRetryBriefing): the retry
+		// must not treat the worktree as the state its predecessor left
+		// in its own context — the kill is external, the tree keeps the
+		// partial edits.
+		prompt = followUp + killedRetryBriefing
 	}
 }
 
@@ -1126,14 +1274,37 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	// revision — carrying the draft's verdict over the revised plan would
 	// skip the re-review the loop exists for.
 	if r.swiftProbe && !opts.claimReview && !opts.planReview && !opts.triage && r.lastVerdictBody[key] != "" {
+		// The probe carries the worktree's deliverable-base anchor when
+		// the run's worktree recorded one — the same collection the
+		// reviewer round runs — so a branch-diff round's digest names
+		// the branch diff and the swift-carry can never fire over an
+		// invisible change. The anchor rides as its own JSON-array
+		// payload ([]string{anchor}): a variadic activity parameter
+		// cannot be dispatched — the Temporal SDK worker's decoder packs
+		// the variadic tail as one []string value and executeFunction
+		// binds it with reflect.Call, which refuses a packed slice at
+		// the variadic position (the same mechanism DiffDigestActivity's
+		// slice parameter documents). Anchor-less runs dispatch the
+		// single-payload [worktreePath] shape, byte-identical to every
+		// recorded history.
+		probeArgs := []any{r.worktree.WorktreePath}
+		if r.worktree.BaseDeliverableAnchor != "" {
+			probeArgs = append(probeArgs, []string{r.worktree.BaseDeliverableAnchor})
+		}
 		var digest string
-		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity,
-			r.worktree.WorktreePath).Get(r.ctx, &digest); err != nil {
+		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity, probeArgs...).Get(r.ctx, &digest); err != nil {
 			return activities.ReviewResult{}, fmt.Errorf("review change probe (focus %q): %w", focus, err)
 		}
 		if digest != "" && digest == r.lastVerdictDigest[key] && opts.agentReply == r.lastVerdictReply[key] {
 			body := r.lastVerdictBody[key]
 			r.identicalVerdicts[key]++
+			// A carried verdict is that reviewer's standing changes-requested
+			// re-delivered — it never sets Approved, so it is a non-approval
+			// to the watchdog: reset the identical-diff approval streak here
+			// too, since this return path bypasses the main loop's reset.
+			if r.approvalLoopFix {
+				r.identicalApprovals[key] = 0
+			}
 			r.logger.Info("Swift review: worktree unchanged since this reviewer's standing verdict; carrying it forward",
 				"Focus", focus, "Role", role, "Skill", key.skill, "CarriedRepeats", r.identicalVerdicts[key], "Of", maxIdenticalVerdicts)
 			result := activities.ReviewResult{
@@ -1194,6 +1365,10 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// The worktree's starting sha — the empty-diff detector's
 			// anchor (ReviewInput.BaseHead); empty when unrecorded.
 			BaseHead: r.worktree.BaseHead,
+			// The deliverable-base anchor — the review collection's
+			// branch-diff fallback (ReviewInput.BaseDeliverableAnchor);
+			// empty when unrecorded, which disables the fallback.
+			BaseDeliverableAnchor: r.worktree.BaseDeliverableAnchor,
 			// Api-error fresh start, latched by the exhaustion branch below.
 			FreshRetry: freshRetry,
 		}).Get(r.ctx, &result)
@@ -1207,8 +1382,26 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// reviews are excluded: their rounds iterate on the plan text,
 			// which never touches the worktree, so an unchanged tree is
 			// their normal state.
+			//
+			// Approvals are not unconditional (suiteFreshnessApprovalLoopFix
+			// ChangeID): an approval whose collected digest matches the
+			// post-suite baseline touched nothing the suite validated, so
+			// stamping would make suiteStale true against the very suite
+			// that just passed — the approve→stamp→stale→re-enter loop that
+			// wedged runs forever. The stamp fires on approval only with
+			// digest evidence of a real edit: both digests collected
+			// (empty on either side is no evidence — a failed collector
+			// must not re-create the loop through a guaranteed-stale
+			// stamp) and different. Non-approved non-plan rounds stamp
+			// unconditionally as before; pre-marker executions stamp
+			// unconditionally on every non-plan round, byte-identical to
+			// their recorded branch.
 			if !opts.planReview && reviewerStampEnabled(r.ctx) {
-				r.lastEdit = workflow.Now(r.ctx)
+				if !result.Approved || !r.approvalLoopFix {
+					r.lastEdit = workflow.Now(r.ctx)
+				} else if result.DiffDigest != "" && r.lastSuiteDigest != "" && result.DiffDigest != r.lastSuiteDigest {
+					r.lastEdit = workflow.Now(r.ctx)
+				}
 			}
 			// The previous round's digest is read before this round's
 			// overwrites it: the verdictless strike accounting below
@@ -1222,6 +1415,31 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			if !r.freshReviews {
 				*session = result.SessionID
 			}
+			// The approval watchdog (suiteFreshnessApprovalLoopFix
+			// ChangeID): "progress by definition" is exactly the assumption
+			// an approving reviewer weaponized to wedge the freshness loop —
+			// green, green, approve, re-enter, forever — and the approval
+			// branch resets every other streak, so this is the one count no
+			// existing counter can carry. Consecutive approvals over a
+			// byte-identical diff, per reviewer key like identicalVerdicts:
+			// a changed digest or any non-approval resets the streak (this
+			// block precedes the approval branch, so NoVerdict and
+			// changes-requested rounds both reset it), and empty digests are
+			// no evidence — the swift probe's discipline — so they never
+			// accumulate. Swift-carried rounds return Approved=false and
+			// reset like any non-approval: a carried verdict is the same
+			// changes-requested re-delivered, never an approval.
+			if r.approvalLoopFix {
+				switch {
+				case !result.Approved:
+					r.identicalApprovals[key] = 0
+				case result.DiffDigest != "" && r.identicalApprovalDigest[key] == result.DiffDigest:
+					r.identicalApprovals[key]++
+				default:
+					r.identicalApprovalDigest[key] = result.DiffDigest
+					r.identicalApprovals[key] = 1
+				}
+			}
 			// Approval is decided before the verdictless strike accounting:
 			// parseReviewVerdict never pairs Approved with NoVerdict, but the
 			// marker-less repair's promoted rounds do (Approved set over a
@@ -1234,6 +1452,13 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 				r.verdictlessReviews = 0
 				r.lastVerdictBody[key], r.identicalVerdicts[key] = "", 0
 				r.lastVerdictReply[key] = ""
+				if r.approvalLoopFix && r.identicalApprovals[key] >= maxIdenticalApprovals {
+					r.logger.Warn("Approval watchdog tripped: identical-diff approval streak without finalize",
+						"Focus", focus, "Role", role, "Skill", key.skill, "ConsecutiveApprovals", r.identicalApprovals[key],
+						"Of", maxIdenticalApprovals)
+					return result, r.park(fmt.Sprintf("run converged but cannot terminate: %d consecutive approvals over a byte-identical diff with no finalize — a maintainer must arbitrate",
+						r.identicalApprovals[key]))
+				}
 				return result, nil
 			}
 			if result.NoVerdict {
@@ -1305,6 +1530,17 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		// reviewer must not park in the quota heartbeat over output
 		// text it printed before dying.
 		killed := isAgentKilled(err)
+		if !killed && isUncollectableDiff(err) {
+			// The collection activity proved nothing is collectable for
+			// this review: the worktree diff against HEAD and the
+			// whole-branch diff against the recorded deliverable base are
+			// both empty while the round's inputs describe work. The
+			// failure is static — the same probe re-errors identically —
+			// so park on the existing path (reason carries the branch,
+			// the anchor, and the steps tried) instead of retrying or
+			// spending a reviewer round on nothing.
+			return result, r.park(fmt.Sprintf("review diff collection failed (focus %q): %v", focus, err))
+		}
 		if !killed && isAgentDetached(err) {
 			// Same detach-default park as the agent rounds: a reviewer
 			// round riding under its serve daemon when the worker stopped
@@ -1432,16 +1668,18 @@ func (r *pipelineRun) selfTestCmd(opts reviewOpts) *activities.SelfTestResult {
 }
 
 // selfTestArm records the arm state a test phase's self-runs read: armed
-// (the run's ReviewerSelfTest policy) once a suite resolution completed,
-// carrying the resolved composition as the command the self-run prefers.
-// Flows that never call it (no suite phase) leave it zero: the self-run
-// arms nowhere. resolved gates the arm — an unresolved resolution arms
-// nothing (the self-run never fabricates a skip face out of a failed
-// discovery); both callers arm exactly when resolveTestCommand completed
-// with a composition in hand (pipeline.go suiteRound, testonly.go's
-// resolution).
+// once a suite resolution completed, carrying the resolved composition as
+// the command the self-run prefers. Discovery is the only gate here — the
+// ReviewerSelfTest policy scopes the reviewer leg (selfTestCmd) alone and
+// never gates the tester leg (Q1's stamp: the tester round sees its own
+// suite face wherever a resolution completed). Flows that never call it
+// (no suite phase) leave it zero: the self-run arms nowhere. resolved
+// gates the arm — an unresolved resolution arms nothing (the self-run
+// never fabricates a skip face out of a failed discovery); both callers
+// arm exactly when resolveTestCommand completed with a composition in
+// hand (pipeline.go suiteRound, testonly.go's resolution).
 func (r *pipelineRun) selfTestArm(resolved bool, command string) {
-	if !r.reviewerSelfTest || !resolved {
+	if !resolved {
 		return
 	}
 	r.selfTestArmed = true
@@ -1449,11 +1687,12 @@ func (r *pipelineRun) selfTestArm(resolved bool, command string) {
 }
 
 // runAgentSelfTest is runAgent's variadic arm value for a tester round:
-// the resolved suite command when the run's self-run policy is armed and
-// a suite resolution completed; empty otherwise (never arms — the
-// zero-variadic face stays byte-identical to the pre-field behavior).
+// the resolved suite command once a suite resolution completed — the
+// discovery gate alone, no policy gate (Q1's stamp); empty otherwise
+// (never arms — the zero-variadic face stays byte-identical to the
+// pre-field behavior).
 func (r *pipelineRun) runAgentSelfTest() string {
-	if !r.reviewerSelfTest || !r.selfTestArmed {
+	if !r.selfTestArmed {
 		return ""
 	}
 	return r.selfTestCmdVal
@@ -1537,6 +1776,33 @@ func (r *pipelineRun) runSuite(command string) (activities.TestResult, error) {
 		// The terminal freshness gate's suite timestamp (suiteStale): an
 		// execution happened and produced a verdict, red or green.
 		r.lastSuite = workflow.Now(r.ctx)
+		// The digest baseline (suiteFreshnessApprovalLoopFixChangeID):
+		// what the tree looked like the moment the suite passed, so a
+		// later approval can be compared against it. Same collection and
+		// dispatch the swift probe uses — the activity is registered on
+		// the workflow queue, not the suite queue, and the anchor rides
+		// its slice payload so a branch-diff worktree digests the same
+		// diff its reviewer collects (a variadic activity parameter
+		// cannot be dispatched — see the swift probe's note). Best-effort:
+		// a failed capture
+		// leaves the baseline empty, and the approval stamp treats empty
+		// as no evidence (no stamp on approval) — the failure suppresses
+		// the stamp rather than guaranteeing the stale stamp that
+		// re-created the loop.
+		if r.approvalLoopFix {
+			digestArgs := []any{r.worktree.WorktreePath}
+			if r.worktree.BaseDeliverableAnchor != "" {
+				digestArgs = append(digestArgs, []string{r.worktree.BaseDeliverableAnchor})
+			}
+			var digest string
+			if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity, digestArgs...).Get(r.ctx, &digest); err != nil {
+				r.lastSuiteDigest = ""
+				r.logger.Warn("Could not capture the post-suite diff digest; approval stamps will not clear the freshness gate without digest evidence",
+					"Error", err)
+			} else {
+				r.lastSuiteDigest = digest
+			}
+		}
 		// The dump relay: wherever Logs already travels — every fix
 		// prompt and reviewer round — a successful dump adds one line
 		// naming the file (worktree-relative, so a jailed agent can open

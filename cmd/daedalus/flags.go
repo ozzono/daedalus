@@ -77,6 +77,12 @@ type flags struct {
 	// behind another workflow: the id travels with the run's workflow
 	// input and the gate inside it blocks until the dependency resolves.
 	depends string
+	// taskPath, set via -task/--task on `run`, records the task file the
+	// run works from: the path travels with the run's workflow input and
+	// stamps the DaedalusTaskFile visibility attribute, so an operator can
+	// query which task doc a run came from. Pure metadata — unlike -f it
+	// never replaces the prompt and carries no folder-grant semantics.
+	taskPath string
 	// skipPreflight, set via --skip-preflight on `run`, tells the run's
 	// preflight gate to open on a red baseline instead of parking: the
 	// suite still runs and the red result stays on record, but the run
@@ -163,6 +169,8 @@ var flagTable = map[string]flagSpec{
 	"--folder":         {name: "folder", value: true},
 	"-dep":             {name: "depends", value: true, candidates: liveWorkflowIDs},
 	"--depends":        {name: "depends", value: true, candidates: liveWorkflowIDs},
+	"-task":            {name: "task", value: true},
+	"--task":           {name: "task", value: true},
 	"-t":               {name: "type", value: true},
 	"--type":           {name: "type", value: true},
 	"-d":               {name: "detach"},
@@ -215,6 +223,8 @@ func parseFlags(args []string) (f flags, rest []string, err error) {
 			f.folders = append(f.folders, value)
 		case "depends":
 			f.depends = value
+		case "task":
+			f.taskPath = value
 		case "type":
 			if value != workerTypeDev && value != workerTypeTest {
 				return fmt.Errorf("unknown worker type %q (valid: %s, %s)", value, workerTypeDev, workerTypeTest)
@@ -318,10 +328,12 @@ parse:
 		return f, nil, errors.New("-p/--prefix only applies to run")
 	}
 	// Likewise -cli/--cli: the agent selection travels with a run's
-	// workflow input, so only a fresh `run` can honor it — append mode
-	// targets a pipeline whose agent is already fixed.
-	if f.agentCLI != "" && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
-		return f, nil, errors.New("-cli/--cli only applies to run")
+	// workflow input. A fresh `run` sets it; a `continue` may override the
+	// agent inherited from the original run (the inheritance below);
+	// append mode still refuses — a pipeline being steered has its agent
+	// already fixed.
+	if f.agentCLI != "" && len(rest) > 0 && ((rest[0] != "run" && rest[0] != "continue") || f.appendID != "") {
+		return f, nil, errors.New("-cli/--cli only applies to run and continue")
 	}
 	// Likewise -folder/--folder: the grants travel with a run's workflow
 	// input, so only a fresh `run` can honor them — append mode steers a
@@ -335,6 +347,13 @@ parse:
 	// already resolved or never existed.
 	if f.depends != "" && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
 		return f, nil, errors.New("-dep/--depends only applies to a fresh run")
+	}
+	// Likewise -task/--task: the task-file record travels with a fresh
+	// run's workflow input (DaedalusTaskFile visibility), so only a fresh
+	// `run` can carry one — append mode steers a pipeline whose task doc
+	// is already fixed, and `continue` inherits the original run's record.
+	if f.taskPath != "" && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+		return f, nil, errors.New("-task/--task only applies to a fresh run")
 	}
 	// Likewise -w/--workflow: the flow is decided at start and travels in
 	// the run's workflow input, so only a fresh `run` can honor it —

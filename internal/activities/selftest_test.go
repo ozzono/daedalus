@@ -538,10 +538,13 @@ func TestRunJailedAgentActivitySelfRunAppendixPinsTesterLeg(t *testing.T) {
 	}
 
 	calls := readCalls(t, log)
-	// Call 0: the self-run's suite command. Call 1: the stubbed daemon
-	// (the jail argv carries "hands serve" — the pid checks' cmdline tail).
-	if len(calls) != 2 {
-		t.Fatalf("%d stub calls, want 2 (the self-run, then the daemon-backed round)", len(calls))
+	// Calls 0 and 2: the armed leg's two suite executions — the pre-launch
+	// self-run and the post-turn gate (Q1's assurance re-scope: the gate
+	// re-executes the suite after the round's edits, and a green face
+	// delivers with no relaunch). Call 1: the stubbed daemon (the jail
+	// argv carries "hands serve" — the pid checks' cmdline tail).
+	if len(calls) != 3 {
+		t.Fatalf("%d stub calls, want 3 (the pre-launch self-run, the daemon-backed round, the post-turn gate)", len(calls))
 	}
 	if !samePath(calls[0].Cwd, wt) {
 		t.Errorf("self-run cwd = %q, want the worktree", calls[0].Cwd)

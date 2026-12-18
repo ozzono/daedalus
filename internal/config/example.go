@@ -44,7 +44,7 @@ const exampleBase1 = `# Daedalus configuration. Copy to config.yaml and edit; ev
 # standalone agentic harness — no host login state and no ambient config:
 # the worker stages a provider-only config (type, url, key, model, window,
 # output cap, thinking) from the provider sections into the worktree's
-# .daedalus-hands/ scratch dir and the jail mounts it onto ~/.config/hands,
+# .dh/ scratch dir and the jail mounts it onto ~/.config/hands,
 # the openai section winning when both are exported; sessions live in that
 # same per-worktree scratch, so fix rounds resume within their run. hands
 # has no exec surface — the phase prompts drop their in-round build/test

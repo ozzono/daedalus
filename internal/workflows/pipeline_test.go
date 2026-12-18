@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/mock"
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
@@ -34,7 +36,6 @@ func registerPipelineActivities(env *testsuite.TestWorkflowEnvironment) {
 	env.RegisterActivity(activities.CreateWorktreeActivity)
 	env.RegisterActivity(activities.RunJailedAgentActivity)
 	env.RegisterActivity(activities.RunJailedReviewerActivity)
-	env.RegisterActivity(activities.DiffDigestActivity)
 	env.RegisterActivity(activities.ResolveTestCommandActivity)
 	env.RegisterActivity(activities.RunTestSuiteActivity)
 	env.RegisterActivity(activities.ReproFirstGateActivity)
@@ -333,13 +334,12 @@ type digestStep struct {
 
 // digestRecorder captures every DiffDigestActivity call — the swift
 // review's cheap change probe — and plays its script in order before
-// falling back to its default digest. The environment's mock answers
-// expectations in registration order, so there is exactly one recorder per
+// falling back to its default digest. probeRecorders keys one recorder per
 // environment — probeRecorderFor hands it to tests, whose field writes
-// shape the probes (the mock's closure reads the fields at dispatch).
+// shape the probes (the probe stub reads the fields at dispatch).
 type digestRecorder struct {
-	env *testsuite.TestWorkflowEnvironment
-	// probes holds one entry per probe dispatch — the worktree path asked.
+	// probes holds one entry per probe dispatch — the worktree path asked,
+	// plus the anchor whenever the dispatch carries one.
 	probes []string
 	script []digestStep
 	// digest is the default outcome once script (if any) is exhausted. The
@@ -355,33 +355,144 @@ type digestRecorder struct {
 // environments, which never outgrow the run.
 var probeRecorders sync.Map
 
+// probeTailDecoder is the environment's data converter: the stock JSON
+// converter everywhere except the one decode the stock converter cannot
+// express. The anchored swift probe dispatches DiffDigestActivity's
+// variadic tail as two plain payloads — worktree path, then the recorded
+// anchor (run.go's dispatch is byte-identical to every recorded history)
+// — and the stock decoder fills the activity's tail slice from the last
+// payload wholesale: a bare JSON string presented to a []interface{}
+// target, which stock decoding refuses ("unable to decode: json: cannot
+// unmarshal string into Go value of type []interface {}"). A real
+// worker's reflect-based decoder accepts that same wire against the
+// production activity's (worktreePath string, anchor ...string) — only
+// the test environment's generic slice decode lacks the unpacking.
+// FromPayload relays every decode to the stock converter and rescripts
+// exactly that shape: a non-array payload aimed at an interface-slice
+// target lands as the one-element slice the dispatch carried. No other
+// activity in the suite declares an interface-slice parameter, and a
+// payload stock decoding accepts is never intercepted, so no other
+// decode changes.
+type probeTailDecoder struct {
+	converter.DataConverter
+}
+
+func newProbeTailDecoder() *probeTailDecoder {
+	return &probeTailDecoder{DataConverter: converter.GetDefaultDataConverter()}
+}
+
+// FromPayload relays to the stock converter unless the decode is the
+// anchored probe tail's — an interface-slice target handed a payload
+// that is not the JSON array stock decoding requires — which lands as
+// the one-element slice the dispatch carried.
+func (d *probeTailDecoder) FromPayload(payload *commonpb.Payload, valuePtr any) error {
+	if slice, ok := valuePtr.(*[]interface{}); ok {
+		var raw any
+		if err := d.DataConverter.FromPayload(payload, &raw); err == nil {
+			if s, ok := raw.(string); ok {
+				*slice = []any{s}
+				return nil
+			}
+		}
+	}
+	return d.DataConverter.FromPayload(payload, valuePtr)
+}
+
+// FromPayloads relays to the stock converter unless the batch targets the
+// probe's interface-slice tail. Activity arguments decode through here —
+// the failure this file heals is stock FromPayloads reporting "payload
+// item 1: unable to decode: json: cannot unmarshal string into Go value
+// of type []interface {}" — and the stock loop calls its own FromPayload,
+// which the embedded field resolves, so promotion alone would route the
+// anchored probe's decode straight past the override above. Batches with
+// no interceptable target delegate wholesale; only the anomalous batch
+// walks per-payload through the overriding FromPayload.
+func (d *probeTailDecoder) FromPayloads(payloads *commonpb.Payloads, valuePtrs ...any) error {
+	intercepts := false
+	for _, valuePtr := range valuePtrs {
+		if _, ok := valuePtr.(*[]interface{}); ok {
+			intercepts = true
+			break
+		}
+	}
+	if !intercepts {
+		return d.DataConverter.FromPayloads(payloads, valuePtrs...)
+	}
+	wire := payloads.GetPayloads()
+	for i, valuePtr := range valuePtrs {
+		if i >= len(wire) {
+			break
+		}
+		if err := d.FromPayload(wire[i], valuePtr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // probeRecorderFor returns the environment's probe recorder, installing
-// the inert default (a Maybe mock — never required by AssertExpectations)
-// on first use. newTestEnv calls it so even non-scripting tests survive
-// the probe's dispatch, and scripting tests call it again to reach the
-// same recorder.
+// the probe's stub on first use. newTestEnv calls it so even non-scripting
+// tests survive the probe's dispatch, and scripting tests call it again to
+// reach the same recorder.
 func probeRecorderFor(env *testsuite.TestWorkflowEnvironment) *digestRecorder {
 	if v, ok := probeRecorders.Load(env); ok {
 		return v.(*digestRecorder)
 	}
-	r := &digestRecorder{env: env}
+	r := &digestRecorder{}
 	probeRecorders.Store(env, r)
-	r.env.OnActivity(activities.DiffDigestActivity, mock.Anything, mock.Anything).Maybe().
-		Run(func(args mock.Arguments) {
-			for _, a := range args {
-				if p, ok := a.(string); ok {
-					r.probes = append(r.probes, p)
+	// The anchored dispatch's variadic tail rides the wire as two plain
+	// payloads — worktree path, then anchor (run.go's dispatch) — and the
+	// stock tail decode refuses that last bare-string payload against the
+	// tail slice it builds, so the environment carries a decoder that
+	// accepts it (probeTailDecoder above). Every other payload decodes
+	// exactly as before.
+	env.SetDataConverter(newProbeTailDecoder())
+	// The probe is registered — not testify-mocked. The SDK validates a
+	// Return-function mock against the activity's exact signature but
+	// then presents a variadic activity's args to the closure packed as
+	// (ctx, worktreePath, []string{...}), which reflect.Call cannot bind
+	// — a variadic probe cannot carry a Return-function mock at all, so
+	// the recorder's fields drive a stub implementation instead. The stub's
+	// registration name must be the short function name "DiffDigestActivity":
+	// RegisterActivity(WithoutOptions) defaults to the short name and the
+	// workflow dispatches through the activities.DiffDigestActivity function
+	// reference, which resolves to that same short name (the dependency-stub
+	// registrations follow the same convention). A qualified-name registration
+	// leaves dispatch unable to find the activity. Reading the fields at call
+	// time (not registration time) keeps tests that mutate r after
+	// probeRecorderFor working.
+	env.RegisterActivityWithOptions(
+		func(_ context.Context, worktreePath string, tail ...any) (string, error) {
+			// The tail arrives per-element (unpacked dispatch) or as one
+			// packed slice — whichever the environment's decode produced —
+			// so every segment is flattened into the recorder's flat
+			// worktree/anchor shape the probe assertions read.
+			r.probes = append(r.probes, worktreePath)
+			for _, a := range tail {
+				switch v := a.(type) {
+				case string:
+					r.probes = append(r.probes, v)
+				case []string:
+					r.probes = append(r.probes, v...)
+				case []any:
+					for _, e := range v {
+						if s, ok := e.(string); ok {
+							r.probes = append(r.probes, s)
+						}
+					}
 				}
 			}
-		}).
-		Return(func(_ context.Context, _ string) (string, error) {
 			if len(r.script) > 0 {
 				step := r.script[0]
 				r.script = r.script[1:]
 				return step.digest, step.err
 			}
 			return r.digest, r.stubErr
-		})
+		},
+		activity.RegisterOptions{
+			Name: "DiffDigestActivity",
+		},
+	)
 	return r
 }
 
@@ -1513,9 +1624,13 @@ func TestFeatureDevWorkflowTriageRebuildRearms(t *testing.T) {
 	}
 	// The classification never probes the swift path: a standing verdict
 	// from the first round must not carry a re-entry classification, even
-	// over an unchanged tree.
-	if len(probe.probes) != 0 {
-		t.Errorf("swift probe dispatched %d times, want 0 — a classification is fresh by contract, never carried", len(probe.probes))
+	// over an unchanged tree. The recorder's count is the digest-gate
+	// reality: it cannot distinguish a swift probe from a post-suite
+	// baseline capture on the wire, so the total is one capture per suite
+	// execution — five suites here — plus the zero swift probes the
+	// classification's swift exclusion demands.
+	if len(probe.probes) != 5 {
+		t.Errorf("swift probe dispatched %d times, want 5 — one post-suite baseline capture per suite execution (5 suites), and no swift probes (a classification is fresh by contract, never carried)", len(probe.probes))
 	}
 	env.AssertExpectations(t)
 }
@@ -3440,6 +3555,33 @@ var errPoolConfigStub error = temporal.NewApplicationError(
 	"relay pool refused the requested model: no pool entry matches glm-selfhost (pool state: pinned entry deleted)",
 	"", activities.APIPoolConfig)
 
+// errIntegrationStub is the local-integration face on the same typed
+// channel: the activities' integration label as the message (never the
+// exhaustion wording — isAPIExhaustion's text match must stay deaf to it)
+// with the captured round output carried verbatim, and the
+// integration-setup kind as the detail data.
+var errIntegrationStub error = temporal.NewApplicationError(
+	"agent local integration failed (not a provider error): codex round lost a local integration (mcp/hook/ai-memory): rmcp: http request failed for http://127.0.0.1:45921/mcp\nTransport channel closed",
+	"", activities.APIIntegrationSetup)
+
+// errAuthConfigStub is the auth/config face on the same typed channel: the
+// activities' authentication/configuration label as the message — the
+// recorded 401 "Missing Authentication header" refusal with its category,
+// behavior, and next diagnostic action (and no capacity wording) — with the
+// auth/config kind as the detail data. The error is the emitter's rendered
+// contract (credentials already redacted by redactSecrets at the source).
+var errAuthConfigStub error = temporal.NewApplicationError(
+	"agent api authentication/configuration rejected (non-retriable): claude round was refused by the provider (fix the provider credentials/endpoint configuration for this agent — no retry, failover, or quota wait answers a credential refusal): terminal_reason api_error: Failed to authenticate. API Error: 401 Missing Authentication header",
+	"", activities.APIAuthConfig)
+
+// errStaleSessionStub is the recorded test-review failure the FreshRetry
+// fix answers: a resumed round that never reached a model request and died
+// on claude's dead-session message. No marker set matches it — it must
+// answer no agent API kind and no exhaustion text, staying the ordinary
+// bounded failure (with its own fresh-start fallback) it is.
+var errStaleSessionStub = fmt.Errorf(
+	"run jailed: ai-jail agent run: exit status 1: No conversation found with session ID: da1bd429-dd6d-4b82-8551-dd28cab95072")
+
 // TestAPIErrorKindDecode pins the workflow-side kind reader: the kind
 // arrives as typed detail data on the application error and is decoded
 // against the known set — anything else (an unlisted value, no detail data
@@ -3456,6 +3598,8 @@ func TestAPIErrorKindDecode(t *testing.T) {
 		{"artifact kind", errArtifactStub, activities.APIGenerationArtifact, true},
 		{"exhausted kind", errTypedExhaustedStub, activities.APIExhausted, true},
 		{"pool-config kind", errPoolConfigStub, activities.APIPoolConfig, true},
+		{"integration kind", errIntegrationStub, activities.APIIntegrationSetup, true},
+		{"auth-config kind", errAuthConfigStub, activities.APIAuthConfig, true},
 		{"an unlisted detail value carries no kind", temporal.NewApplicationError("mystery", "", activities.APIErrorKind(99)), 0, false},
 		{"a zero detail value carries no kind", temporal.NewApplicationError("unset", "", activities.APIErrorKind(0)), 0, false},
 		{"no detail data carries no kind", temporal.NewApplicationError("plain application error", ""), 0, false},
@@ -3487,7 +3631,10 @@ func TestIsAgentAPIError(t *testing.T) {
 		{"typed artifact kind", errArtifactStub, true},
 		{"typed exhausted kind", errTypedExhaustedStub, true},
 		{"typed pool-config kind", errPoolConfigStub, true},
+		{"typed integration kind", errIntegrationStub, true},
+		{"typed auth-config kind", errAuthConfigStub, true},
 		{"pre-kind exhaustion text", errQuotaStub, true},
+		{"stale-session round failure", errStaleSessionStub, false},
 		{"stuck round", errStuckStub, false},
 		{"killed round", errKilledStub, false},
 		{"slot wait", errSlotStub, false},
@@ -3630,7 +3777,9 @@ func TestFeatureDevWorkflowGenerationArtifactStreakResets(t *testing.T) {
 			return activities.AgentRunResult{Text: "done"}, nil
 		})
 
-	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	// The artifact cap parks at the tests stage, ahead of the first green
+	// pass, so no reviewer dispatches — the registration is optional.
+	rev := &reviewerRecorder{env: env, maybe: true, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 	stubTestPhase(env)
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
@@ -3734,12 +3883,189 @@ func TestFeatureDevWorkflowPoolConfigParksFast(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestIsAPIExhaustionExcludesIntegrationFace pins the text-match boundary
+// the integration face depends on: isAPIExhaustion reads the boundary
+// message (the only thing an activity error survives as), and the
+// integration label deliberately never carries the exhaustion text — an
+// MCP transport or hook death joins no provider remediation family, while
+// both typed and pre-kind exhaustion faces keep matching.
+func TestIsAPIExhaustionExcludesIntegrationFace(t *testing.T) {
+	if isAPIExhaustion(errIntegrationStub) {
+		t.Errorf("isAPIExhaustion(%v) = true, want false — the integration label never speaks the exhaustion wording", errIntegrationStub)
+	}
+	if !isAPIExhaustion(errTypedExhaustedStub) {
+		t.Errorf("isAPIExhaustion(%v) = false, want true — the typed exhausted face carries the historical wrap verbatim", errTypedExhaustedStub)
+	}
+	if !isAPIExhaustion(errQuotaStub) {
+		t.Errorf("isAPIExhaustion(%v) = false, want true — pre-kind exhaustion history travels as text alone", errQuotaStub)
+	}
+}
+
+// TestIsAPIExhaustionExcludesAuthConfigFace pins the same text-match
+// boundary for the auth/config face: the credential-refusal label
+// deliberately never carries the exhaustion text — a 401 is a
+// configuration state no quota wait answers, and a text match routing it
+// into the hourly heartbeat is exactly the recorded mis-diagnosis.
+func TestIsAPIExhaustionExcludesAuthConfigFace(t *testing.T) {
+	if isAPIExhaustion(errAuthConfigStub) {
+		t.Errorf("isAPIExhaustion(%v) = true, want false — the auth/config label never speaks the exhaustion wording", errAuthConfigStub)
+	}
+}
+
+// TestFeatureDevWorkflowIntegrationParksFast pins the integration face's
+// routing: a round that lost a local integration (its MCP transport, a
+// hook, the jailed ai-memory command) is the operator's host to fix, not a
+// provider state to wait out or fail over from — the run parks in one step
+// (no hourly heartbeat, no short re-run, no fresh-session spend) with the
+// captured diagnostic carried verbatim for whoever must repair the host.
+func TestFeatureDevWorkflowIntegrationParksFast(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(activities.AgentRunResult{}, errIntegrationStub)
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	// The cancel 10 minutes in is the heartbeat discriminator: the park
+	// must land before it — an hourly backoff would still be sleeping and
+	// the run would die cancelled instead of parked.
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked on the integration failure")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent local integration failed",
+		`stage "implement"`,
+		"not a provider error",
+		"Transport channel closed",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("agent calls = %d, want 1 — a dead integration is answered once, never retried", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowAuthConfigParksFast pins the auth/config face's
+// routing: a round refused on its credentials or endpoint configuration is
+// the operator's wire to fix — the run parks in one step (no hourly
+// heartbeat, no short re-run, no failover dispatch) with the category, the
+// provider's evidence, and the next diagnostic action carried verbatim,
+// and the park never wears the exhaustion wording whose hourly crawl once
+// absorbed the recorded 401. The cancel 10 minutes in is the heartbeat
+// discriminator, same as the integration site's.
+func TestFeatureDevWorkflowAuthConfigParksFast(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(activities.AgentRunResult{}, errAuthConfigStub)
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked on the auth/config rejection")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent api authentication/configuration rejected",
+		`stage "implement"`,
+		"401 Missing Authentication header",
+		"fix the provider credentials/endpoint configuration for this stage's agent",
+		"no retry or quota wait is scheduled",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "still exhausted") {
+		t.Errorf("auth/config park %q must never wear the exhaustion wording", err)
+	}
+	if calls != 1 {
+		t.Errorf("agent calls = %d, want 1 — a credential refusal is answered once, never retried, never failed over, never waited out", calls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowReviewerAuthConfigParksFast pins the same routing
+// on the review call site: a reviewer round refused on its credentials
+// parks the run in one step — the review path routes through the same
+// backoff dispatch, and no quota wait, failover, or re-run answers a
+// credential refusal there either.
+func TestFeatureDevWorkflowReviewerAuthConfigParksFast(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	var reviewCalls int
+	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+		Return(func(ctx context.Context, in activities.ReviewInput) (activities.ReviewResult, error) {
+			reviewCalls++
+			return activities.ReviewResult{}, errAuthConfigStub
+		})
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 10*time.Minute)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked on the reviewer's auth/config rejection")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"agent api authentication/configuration rejected",
+		`stage "review"`,
+		"401 Missing Authentication header",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if reviewCalls != 1 {
+		t.Errorf("review calls = %d, want 1 — a credential refusal is answered once on the review path too", reviewCalls)
+	}
+	env.AssertExpectations(t)
+}
+
 // TestFeatureDevWorkflowReviewerGenerationArtifactRetries pins the review
 // call site: an artifact-killed reviewer round re-runs after the short
 // timer and the verdict then flows normally. The cancel 10 minutes in is
-// the hourly-heartbeat discriminator, same as the agent site's.
+// the hourly-heartbeat discriminator, same as the agent site's. The
+// terminal freshness gate is armed: under the digest gate the re-queue's
+// approving verdict carries no DiffDigest, so its completion stamps no
+// edit — the run converges on the re-run's approval without the
+// freshness re-entry the pre-digest unconditional stamp forced.
 func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
 	env := newTestEnv(t)
+	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
 
@@ -3762,8 +4088,13 @@ func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v — the artifact re-run must land before a 10-minute cancel (an hourly heartbeat would still be sleeping)", err)
 	}
+	// Two code-review rounds — the artifacted round and its re-run. The
+	// freshness re-entry leg the pre-digest pin counted is gone: this run
+	// arms no stamping reviewer (and the digest gate refuses a bare
+	// approval's stamp regardless), so the re-queue's approval stales
+	// nothing — no re-entry fires, and the suite review closes the run.
 	if got := rev.devReviewCount(); got != 2 {
-		t.Errorf("code-review rounds = %d, want 2 (the artifacted round, then its re-run)", got)
+		t.Errorf("code-review rounds = %d, want 2 (the artifacted round, its re-run — the approval stamps nothing, so no freshness re-entry)", got)
 	}
 	if rev.inputs[0].FreshRetry {
 		t.Error("first review carries FreshRetry; only a retried artifact may latch it")
@@ -3800,11 +4131,11 @@ func TestFeatureDevWorkflowDiscoveryGenerationArtifactRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 3 {
-		t.Errorf("discovery ran %d times, want 3 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
+	if len(disc.agents) != 4 {
+		t.Errorf("discovery ran %d times, want 4 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
 	}
-	if len(suiteRec.runs) != 2 {
-		t.Errorf("suite ran %d times, want 2 (the gate's baseline after the re-run, then phase 2)", len(suiteRec.runs))
+	if len(suiteRec.runs) != 3 {
+		t.Errorf("suite ran %d times, want 3 (the gate's baseline after the re-run, phase 2, the gate's re-validation)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
@@ -3929,12 +4260,11 @@ func TestFeatureDevWorkflowQuotaRetryLatchesFresh(t *testing.T) {
 
 // TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers pins the review
 // call site: an exhausted reviewer round heartbeats and retries, and the
-// verdict then flows normally. The terminal freshness gate is armed: the
-// exhausted-and-retried round is the opener green pass's code gate, whose
-// retry stamps an edit past that pass's suite execution — the approval
-// transition re-enters the test phase ahead of the suite review, and the
-// re-entry's re-opened gate is the third call (a new review loop: no
-// latched FreshRetry) with the test review the fourth.
+// verdict then flows normally. The terminal freshness gate is armed: under
+// the digest gate the retried verdict carries no DiffDigest, so its
+// completion stamps no edit — the run converges through the suite review
+// without the freshness re-entry the pre-digest unconditional stamp
+// forced.
 func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
@@ -3972,16 +4302,17 @@ func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	// The retried gate's round stamped an edit past the opener pass's
-	// suite execution: the approval transition re-enters the test phase
-	// ahead of the suite review, and the re-entry's re-opened gate is the
-	// third call, the test review the fourth.
-	if reviewCalls != 4 {
-		t.Fatalf("review calls = %d, want 4 (exhausted code review, retry, the freshness re-entry's code gate, test review)", reviewCalls)
+	// Digest-gate counts: this run arms no stamping reviewer (the
+	// reviewer-stamp marker rides DefaultVersion here; the digest gate
+	// refuses a bare approval's stamp regardless), so no re-entry runs —
+	// the exhausted code review, its retry, and the test review. The third
+	// leg the pre-digest pin counted (the re-entry's re-opened gate) rode
+	// a stamping approval this scenario does not carry.
+	if reviewCalls != 3 {
+		t.Fatalf("review calls = %d, want 3 (exhausted code review, its retry, the test review — the approval stamps nothing, so no re-entry)", reviewCalls)
 	}
 	// The exhausted review's retry carries the api-error fresh-start flag;
-	// the re-entry's code gate and the later test review are new review
-	// loops and a new phase, and start resumed again.
+	// the later test review is a new phase and starts resumed again.
 	if reviewInputs[0].FreshRetry {
 		t.Error("first review carries FreshRetry; only a retried exhaustion may latch it")
 	}
@@ -3989,9 +4320,6 @@ func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 		t.Error("the review retry must run fresh (ReviewInput.FreshRetry)")
 	}
 	if reviewInputs[2].FreshRetry {
-		t.Error("the re-entry's code gate carries FreshRetry; the latch must not cross review loops")
-	}
-	if reviewInputs[3].FreshRetry {
 		t.Error("the test review carries FreshRetry; the latch must not cross phases")
 	}
 	env.AssertExpectations(t)
@@ -4036,7 +4364,10 @@ func TestFeatureDevWorkflowTestsQuotaHeartbeatRecovers(t *testing.T) {
 // that gave up waiting for a concurrency slot is re-queued unchanged after
 // the backoff — the prompt must not become a timeout continuation, whose
 // "here's what you produced so far" framing would fabricate partial work
-// for a round that never launched.
+// for a round that never launched. The requeue also never carries the
+// killed-round retry briefing: that stamp rides the kill/timeout
+// continuation path alone (retry_briefing_test.go pins the first attempt
+// and the retries; the marker check below pins the requeue face directly).
 func TestFeatureDevWorkflowSlotWaitRetries(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -4081,6 +4412,9 @@ func TestFeatureDevWorkflowSlotWaitRetries(t *testing.T) {
 	if strings.Contains(inputs[1].Prompt, "timeout ceiling") {
 		t.Errorf("slot re-queue was answered as a timeout continuation: %q", inputs[1].Prompt)
 	}
+	if strings.Contains(inputs[1].Prompt, killedRetryBriefingMarker) {
+		t.Errorf("slot re-queue carries the killed-round briefing, but a requeue never launched and is no cut-off continuation: %q", inputs[1].Prompt)
+	}
 	// The slot-busy requeue is the one retry path that never launched an
 	// attempt, so it alone leaves the RetryAttempt latch untouched: a round
 	// that lands straight into a busy slot must not inherit another phase's
@@ -4096,11 +4430,10 @@ func TestFeatureDevWorkflowSlotWaitRetries(t *testing.T) {
 // TestFeatureDevWorkflowReviewerSlotWaitRetries pins the review call site:
 // a reviewer round that never got a slot is retried with the same focus,
 // and the verdict then flows normally. The terminal freshness gate is
-// armed: the slot-busy round is the opener green pass's code gate, and the
-// backoff sleep stamps its re-queue past that pass's suite execution —
-// the approval transition re-enters the test phase before the suite
-// review, and the re-entry's own gate repeats the same-focus re-queue the
-// count pins.
+// armed: under the digest gate the re-queue's approving verdict carries no
+// DiffDigest, so the backoff-delayed completion stamps no edit — the run
+// converges through the suite review without the freshness re-entry the
+// pre-digest unconditional stamp forced.
 func TestFeatureDevWorkflowReviewerSlotWaitRetries(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
@@ -4124,19 +4457,17 @@ func TestFeatureDevWorkflowReviewerSlotWaitRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	// The recorded dispatches: the opener's slot-busy code gate, its
-	// same-focus re-queue (approves), then the approval transition's
-	// freshness re-entry — its code gate and the suite review.
-	if len(rev.inputs) != 4 {
-		t.Fatalf("review calls = %d, want 4 (slot-busy code review, re-queue, the freshness re-entry's code gate, test review)", len(rev.inputs))
+	// Digest-gate counts: this run arms no stamping reviewer (the
+	// reviewer-stamp marker rides DefaultVersion here; the digest gate
+	// refuses a bare approval's stamp regardless), so no re-entry runs —
+	// the slot-busy code gate, its re-queue, and the suite review. The
+	// re-entry leg the pre-digest pin counted rode a stamping approval
+	// this scenario does not carry.
+	if len(rev.inputs) != 3 {
+		t.Fatalf("review calls = %d, want 3 (slot-busy code review, re-queue, test review — the approval stamps nothing, so no re-entry)", len(rev.inputs))
 	}
 	if rev.inputs[1].Focus != rev.inputs[0].Focus {
 		t.Errorf("slot re-queue changed the review focus: %q != %q", rev.inputs[1].Focus, rev.inputs[0].Focus)
-	}
-	// The re-entry's gate re-queues the same focus on a freshly validated
-	// tree — the round the stamp adds before the suite review closes.
-	if rev.inputs[2].Focus != rev.inputs[1].Focus {
-		t.Errorf("the freshness re-entry changed the review focus: %q != %q", rev.inputs[2].Focus, rev.inputs[1].Focus)
 	}
 	env.AssertExpectations(t)
 }
@@ -4890,7 +5221,10 @@ func TestFeatureDevWorkflowSwiftReviewCarriesVerdictOnUnchangedDiff(t *testing.T
 	rev.record()
 	// probeRecorderFor hands the environment's one recorder out; the field
 	// write lands before execution and the mock's closure reads it at each
-	// dispatch — every probe answers the unchanged digest "d1".
+	// dispatch — every probe answers the unchanged digest "d1". The
+	// digest gate's post-suite baseline captures ride the same recorder
+	// and answer "d1" too: inert here, since the park precedes any
+	// approval that could compare a baseline.
 	probe := probeRecorderFor(env)
 	probe.digest = "d1"
 
@@ -4919,8 +5253,12 @@ func TestFeatureDevWorkflowSwiftReviewCarriesVerdictOnUnchangedDiff(t *testing.T
 	if len(rev.inputs) != 1 {
 		t.Errorf("reviewer ran %d times, want 1 (every later round is a carried verdict on an unchanged diff)", len(rev.inputs))
 	}
-	if len(probe.probes) != 2 {
-		t.Errorf("change probe ran %d times, want 2 (rounds two and three)", len(probe.probes))
+	// The recorder cannot tell a swift probe from a post-suite baseline
+	// capture on the wire — one dispatch each — so the total is the
+	// digest-gate reality: 5 baseline captures (one per suite execution)
+	// plus the swift probes of rounds two and three.
+	if len(probe.probes) != 7 {
+		t.Errorf("change probe ran %d times, want 7 (5 baseline captures, one per suite execution, + rounds two and three's swift probes)", len(probe.probes))
 	}
 	// The tests round opens before the code gate, so the real verdict's fix
 	// round is the third input and the carried verdict's fix the fourth.
@@ -4946,8 +5284,10 @@ func TestFeatureDevWorkflowSwiftReviewCarriesVerdictOnUnchangedDiff(t *testing.T
 
 // TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenDiffChanged pins the
 // probe's exit: a changed diff never carries — the round pays the full
-// reviewer, whose fresh verdict supersedes the standing one, and the run
-// completes when it approves.
+// reviewer. Round two's probe answers the standing digest (unchanged) and
+// carries the verdict, whose fix runs; round three's probe answers the
+// changed digest and pays the full reviewer, whose approval converges the
+// run.
 func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenDiffChanged(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -4962,10 +5302,22 @@ func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenDiffChanged(t *testing.T)
 	}}
 	rev.record()
 	// The scripted digests ride the environment's one recorder, consumed
-	// one per probe dispatch.
+	// one per dispatch in activity order — and the digest gate's
+	// post-suite baseline captures dispatch through that same recorder,
+	// ahead of each round's swift probe (the fix round's suite runs
+	// before the next review's probe). A capture answering the standing
+	// verdict's d1 sits inert (nothing compares a bare capture), so every
+	// capture answers "d2"; the round-two probe answers d1 (unchanged —
+	// carry) and round three's answers d2 (the carried fix landed — a
+	// full round that approves and converges).
 	probe := probeRecorderFor(env)
 	probe.script = []digestStep{
+		{digest: "d2"}, // preflight baseline capture — inert against d1.
+		{digest: "d2"}, // opener's pass capture — inert.
+		{digest: "d2"}, // the gate's re-validation capture — inert.
+		{digest: "d2"}, // the round-one fix's baseline capture — inert.
 		{digest: "d1"}, // round two: unchanged — carry.
+		{digest: "d2"}, // the carried fix round's baseline capture — inert.
 		{digest: "d2"}, // round three: the fix landed — a full round.
 	}
 
@@ -4986,14 +5338,15 @@ func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenDiffChanged(t *testing.T)
 	if branch != "daedalus/issue-42-1" {
 		t.Errorf("workflow result = %q, want the preserved branch name", branch)
 	}
-	// Two dev-review rounds — the first and the post-fix full round; the
-	// middle round carried. The recorder also sees phase 2's test review,
-	// which the count answers only through the role filter.
+	// Two full dev-review rounds — the first and the post-fix round; the
+	// middle round carried (its reviewer dispatch rides the swift probe,
+	// never the reviewer recorder). The recorder also sees phase 2's test
+	// review, which the count answers only through the role filter.
 	if got := rev.devReviewCount(); got != 2 {
-		t.Errorf("dev review ran %d times, want 2 (the first round and the post-fix full round; the middle round carried)", got)
+		t.Errorf("dev review ran %d times, want 2 (the first round and the post-fix round; the middle round carried)", got)
 	}
 	if len(rec.inputs) != 4 {
-		t.Errorf("agent ran %d times, want 4 (implement, the carried round's fix, the full round's fix, tests)", len(rec.inputs))
+		t.Errorf("agent ran %d times, want 4 (implement, tests, the round-one verdict's fix, the carried round's fix; the post-fix round approves, no fix after it)", len(rec.inputs))
 	}
 	env.AssertExpectations(t)
 }
@@ -5027,8 +5380,19 @@ func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenReplyChanged(t *testing.T
 	rev.record()
 	// Round two probes a byte-identical diff — only the reply differs from
 	// the one the standing verdict answered, so the carry must be refused.
+	// The post-suite baseline captures ride the same recorder and must not
+	// answer d1 either (a capture answering d1 would sit inert on the
+	// wire, but the discipline keeps captures off the verdict's digest),
+	// so every capture answers "d2" and the round-two probe answers d1 —
+	// the digest matches, and only the reply key refuses.
 	probe := probeRecorderFor(env)
-	probe.script = []digestStep{{digest: "d1"}}
+	probe.script = []digestStep{
+		{digest: "d2"}, // preflight baseline capture — inert against d1.
+		{digest: "d2"}, // opener's pass capture — inert.
+		{digest: "d2"}, // the gate's re-validation capture — inert.
+		{digest: "d2"}, // the dispute round's baseline capture — inert.
+		{digest: "d1"}, // round two: byte-identical diff, changed reply — refuse.
+	}
 
 	stubTestPhase(env)
 	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
@@ -5058,8 +5422,12 @@ func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenReplyChanged(t *testing.T
 	if got := rev.inputs[1].AgentReply; got != dispute {
 		t.Errorf("dispute round reply = %q, want the implementer's changed reply", got)
 	}
-	if len(probe.probes) != 1 {
-		t.Errorf("change probe ran %d times, want 1 (the dispute round only — the approval cleared the standing verdict)", len(probe.probes))
+	// One swift probe (the dispute round; the approval cleared the standing
+	// verdict) plus four post-suite baseline captures — one per suite
+	// execution. The recorder cannot tell a capture from a probe on the
+	// wire.
+	if len(probe.probes) != 5 {
+		t.Errorf("change probe ran %d times, want 5 (4 baseline captures, one per suite execution, + the dispute round's swift probe)", len(probe.probes))
 	}
 	if len(rec.inputs) != 3 {
 		t.Errorf("agent ran %d times, want 3 (implement, the dispute fix, tests)", len(rec.inputs))
@@ -5120,8 +5488,12 @@ func TestFeatureDevWorkflowSwiftReviewDisputeParksOnIdenticalCap(t *testing.T) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	// Three dev-review rounds — every round paid the full reviewer; a
-	// carry anywhere would leave the count short.
+	// Three full dev-review rounds — the changed reply never carries: the
+	// carry key's reply is the one the standing verdict FIRST answered (a
+	// repeated verdict body never re-keys it), so the dispute reply differs
+	// from it every round and the carry is refused round after round. The
+	// reviewer re-affirming over disputing replies is the not-acting park
+	// the identical-verdict cap terminates at three.
 	if got := rev.devReviewCount(); got != 3 {
 		t.Errorf("dev review ran %d times, want 3 (a changed reply never carries, even on a frozen diff)", got)
 	}
@@ -5130,8 +5502,12 @@ func TestFeatureDevWorkflowSwiftReviewDisputeParksOnIdenticalCap(t *testing.T) {
 			t.Errorf("dispute round %d reply = %q, want the implementer's changed reply", i, got)
 		}
 	}
-	if len(probe.probes) != 2 {
-		t.Errorf("change probe ran %d times, want 2 (rounds two and three)", len(probe.probes))
+	// The recorder cannot tell a swift probe from a post-suite baseline
+	// capture on the wire — one dispatch each — so the total is the
+	// digest-gate reality: 5 baseline captures (one per suite execution)
+	// plus rounds two and three's swift probes.
+	if len(probe.probes) != 7 {
+		t.Errorf("change probe ran %d times, want 7 (5 baseline captures, one per suite execution, + rounds two and three's swift probes)", len(probe.probes))
 	}
 	// The tests round opens before the code gate: implement, tests, the
 	// verdict round's fix, the first dispute round's fix — the park
@@ -5144,6 +5520,77 @@ func TestFeatureDevWorkflowSwiftReviewDisputeParksOnIdenticalCap(t *testing.T) {
 		t.Errorf("second fix prompt = %q, want the repeated verdict's comments", got)
 	} else if strings.Contains(got, unchangedDiffNote) {
 		t.Errorf("second fix prompt = %q, want no unchanged-diff re-prompt (it follows a full round, not a carry)", got)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowSwiftCarryRefusedOnFallbackDigest pins the digest
+// parity's consequence on the swift path (fix item 4): the probe's digest
+// names what the reviewer was shown. On an anchored run the workflow
+// dispatches the anchor-aware probe, and a probe answer that differs from
+// the standing verdict's digest — what a real branch-diff presentation
+// produces (the presented text carries the provenance label) — never
+// carries: the round pays the full reviewer.
+func TestFeatureDevWorkflowSwiftCarryRefusedOnFallbackDigest(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(continuedRunWorktreeOutput(), nil)
+
+	// Agent call order: implement, tests, the verdict round's fix.
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output"}},
+		{result: activities.AgentRunResult{Text: "wrote the test suite"}},
+		{result: activities.AgentRunResult{Text: "stub agent output"}},
+	}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
+		{Approved: false, Comments: "fix the dropped error path", DiffDigest: "d1"},
+		{Approved: true},
+		{Approved: true},
+	}}
+	rev.record()
+	// The probe answers a digest different from the standing verdict's —
+	// the real fallback substrate's shape, whose presented text carries
+	// the provenance label — so the carry must be refused even though the
+	// implementer's reply is unchanged. The post-suite baseline captures
+	// ride the same recorder, one per suite execution; each answers the
+	// same non-standing digest, inert for the carry's comparison (only a
+	// probe equal to the verdict's d1 would carry).
+	probe := probeRecorderFor(env)
+	probe.script = []digestStep{
+		{digest: "d1-fallback"}, // preflight baseline capture.
+		{digest: "d1-fallback"}, // opener's pass capture.
+		{digest: "d1-fallback"}, // the gate's re-validation capture.
+		{digest: "d1-fallback"}, // the fix round's baseline capture.
+		{digest: "d1-fallback"}, // round two: the refused carry's swift probe.
+	}
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if got := rev.devReviewCount(); got != 2 {
+		t.Errorf("dev review ran %d times, want 2 (the verdict round and the refused carry's full round)", got)
+	}
+	// Five dispatches — the recorder cannot tell a swift probe from a
+	// post-suite baseline capture on the wire, and both ride the same
+	// anchor-aware activity here: 4 baseline captures (one per suite
+	// execution) plus round two's refused-carry swift probe, each the
+	// anchor-aware worktree/anchor pair (the recorder logs every string
+	// argument).
+	if len(probe.probes) != 10 {
+		t.Fatalf("change probe dispatched %v, want 5 anchor-aware dispatch pairs (4 baseline captures + the refused carry's probe)", probe.probes)
+	}
+	for i := 0; i < len(probe.probes); i += 2 {
+		if probe.probes[i] != "/wt/issue-42" || probe.probes[i+1] != "anchor999" {
+			t.Errorf("change probe dispatch %d = (%q, %q), want (\"/wt/issue-42\", \"anchor999\") — every dispatch must carry the recorded anchor",
+				i/2, probe.probes[i], probe.probes[i+1])
+		}
 	}
 	env.AssertExpectations(t)
 }
@@ -5439,7 +5886,7 @@ func TestFeatureDevWorkflowTestReviewRebuildLoopsThroughDevCycle(t *testing.T) {
 	// RoleTriage classification with no session, ruling on the rebuilt
 	// tree, instead of reaching the tester ungated.
 	triage := rev.inputs[2]
-if triage.Role != "dev-review" {
+	if triage.Role != "dev-review" {
 		t.Errorf("post-rebuild red Role/Triage = %q/%v, want the post-rebuild red does not re-arm the gate's Triage flag", triage.Role, triage.Triage)
 	}
 	if triage.SessionID != "code-sess" {
@@ -6509,11 +6956,17 @@ func TestFeatureDevWorkflowSelfRunArmsTesterAndReviewerRounds(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
-// TestFeatureDevWorkflowSelfRunOptOutPinsEverySeatUnarmed pins the policy
-// face: a run without the ruling's flag arms nothing — no round, any seat,
-// carries the self-run — so the cost of a second suite execution stays
-// opt-in.
-func TestFeatureDevWorkflowSelfRunOptOutPinsEverySeatUnarmed(t *testing.T) {
+// TestFeatureDevWorkflowSelfRunOptOutPinsReviewerLegUnarmed pins the
+// opt-out face the Q1a re-scope leaves the policy governing: the reviewer
+// leg alone keeps the policy gate, so a run without the ruling's flag
+// carries no SelfTest arm on any reviewer seat. The tester leg is out of
+// the policy's hands — it arms on suite discovery with the flag off
+// (TestFeatureDevWorkflowSelfRunArmsTesterWithoutPolicy) — so the agent
+// side here pins only the pre-resolution rounds' unarmed face: the opener
+// and the first tester round run before any suite resolution exists, and
+// the fix round's discovery-gated arm with the policy off is the
+// re-scope's own pin, not this test's.
+func TestFeatureDevWorkflowSelfRunOptOutPinsReviewerLegUnarmed(t *testing.T) {
 	t.Setenv(config.BugDirEnv, "")
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -6546,11 +6999,18 @@ func TestFeatureDevWorkflowSelfRunOptOutPinsEverySeatUnarmed(t *testing.T) {
 	if len(rec.inputs) != 3 {
 		t.Fatalf("agent ran %d times, want 3 (implement, tests, tests-fix)", len(rec.inputs))
 	}
-	for i, in := range rec.inputs {
-		if strings.Contains(in.Prompt, "Daedalus test self-run") {
-			t.Errorf("agent round %d carried a self-run appendix with the policy off: %q", i, in.Prompt)
+	// The workflow layer pins the arming face on SelfTestCmd, not the
+	// prompt: the recorder captures inputs before the activity appends the
+	// self-run appendix, so a prompt grep can never see it (the armed
+	// twin's note). The pre-resolution rounds stay unarmed — the discovery
+	// gate arms the tester leg, not the policy.
+	for _, i := range []int{0, 1} {
+		if rec.inputs[i].SelfTestCmd != "" {
+			t.Errorf("pre-resolution round %d armed SelfTestCmd = %q with the policy off, want empty — no suite resolution has completed, and the policy does not arm this leg", i, rec.inputs[i].SelfTestCmd)
 		}
 	}
+	// The reviewer leg keeps its policy gate: with the flag off, no seat —
+	// triage, code, or the green round's test review — carries the arm.
 	if len(rev.inputs) != 3 {
 		t.Fatalf("reviewer ran %d times, want 3 (triage, code, green test review)", len(rev.inputs))
 	}
@@ -6623,6 +7083,173 @@ func TestTestOnlyWorkflowSelfRunArmsThroughRedRounds(t *testing.T) {
 	if rev.inputs[0].SelfTest == nil || rev.inputs[0].SelfTestCmd != "go test ./..." {
 		t.Errorf("test review SelfTest=%v SelfTestCmd=%q, want the armed marker carrying the resolved composition",
 			rev.inputs[0].SelfTest, rev.inputs[0].SelfTestCmd)
+	}
+	env.AssertExpectations(t)
+}
+
+// continuedRunWorktreeOutput is the CreateWorktreeActivity outcome of a
+// continued run whose worktree recorded its deliverable base: the anchor
+// rides the recorded worktree state the review loop threads into every
+// ReviewInput (run.go's BaseDeliverableAnchor).
+func continuedRunWorktreeOutput() activities.WorktreeOutput {
+	return activities.WorktreeOutput{
+		WorktreePath:          "/wt/issue-42",
+		BaseHead:              "preserved111",
+		BaseDeliverableAnchor: "anchor999",
+	}
+}
+
+// TestFeatureDevWorkflowContinuedRunThreadsAnchorIntoReviews pins the
+// anchor threading: a continued run whose worktree recorded a deliverable
+// base carries that anchor into every ReviewInput, beside the recorded
+// BaseHead the empty-diff detector already threads (flows_test.go pins
+// BaseHead; this is the fallback's half of the pair).
+func TestFeatureDevWorkflowContinuedRunThreadsAnchorIntoReviews(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(continuedRunWorktreeOutput(), nil)
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("daedalus/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(rev.inputs) != 2 {
+		t.Fatalf("reviewer ran %d times, want 2 (code + tests)", len(rev.inputs))
+	}
+	for i, in := range rev.inputs {
+		if in.BaseDeliverableAnchor != "anchor999" {
+			t.Errorf("review %d BaseDeliverableAnchor = %q, want the worktree's recorded deliverable base (the branch-diff fallback's anchor)", i, in.BaseDeliverableAnchor)
+		}
+		if in.BaseHead != "preserved111" {
+			t.Errorf("review %d BaseHead = %q, want the worktree's recorded base", i, in.BaseHead)
+		}
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowUncollectableReviewParks pins the residual-error
+// park (brief AC#2's workflow half): a review collection that errors on
+// the uncollectable sentinel parks the run on the existing path — never a
+// workflow crash, never a retry storm, and never a reviewer round spent
+// on nothing. The classification travels by substring across the
+// worker→workflow boundary (isUncollectableDiff), like every other
+// sentinel here.
+func TestFeatureDevWorkflowUncollectableReviewParks(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(continuedRunWorktreeOutput(), nil)
+	rec := &agentRecorder{env: env}
+	rec.record()
+	var reviewCalls int
+	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+		Return(func(ctx context.Context, in activities.ReviewInput) (activities.ReviewResult, error) {
+			reviewCalls++
+			// The sentinel's exact production shape: the collection error
+			// returns bare from RunJailedReviewerActivity (no "review run:"
+			// wrap — that belongs to the jail-run path), and the workflow
+			// classifies it by substring (isUncollectableDiff).
+			return activities.ReviewResult{}, fmt.Errorf("%w: worktree /wt/issue-42 on branch feat/issue-42-123: the round collected an empty worktree diff against HEAD and an empty whole-branch diff against the deliverable base anchor999 (steps tried: git add -N -A; git diff HEAD; git diff anchor999...HEAD) — nothing is collectable for a reviewer round, so the run parks before spending one",
+				activities.ErrUncollectableDiff)
+		})
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked after an uncollectable review collection")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"review diff collection failed",
+		activities.ErrUncollectableDiff.Error(),
+		"anchor999...HEAD",
+		`focus "the implementation. The task:`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if reviewCalls != 1 {
+		t.Errorf("review calls = %d, want 1 — an uncollectable collection is static; the same probe re-errors identically and is never retried", reviewCalls)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowAnchorRunDispatchesAnchorProbe pins the swift
+// probe's dispatch shape: an anchored run's unchanged-diff probe rides
+// DiffDigestActivity as a three-argument call — the worktree path with
+// the recorded anchor as its variadic tail, the same collection the
+// reviewer round runs — never the two-argument anchor-less shape (whose
+// digest on a branch-diff round would swift-carry a verdict over a diff
+// the reviewer never saw). The
+// matching digests carry the standing verdict forward to the cap and park,
+// exactly as the anchor-less trio pins — this test pins which activity the
+// probe rode.
+func TestFeatureDevWorkflowAnchorRunDispatchesAnchorProbe(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(continuedRunWorktreeOutput(), nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{
+		{Approved: false, Comments: "fix the dropped error path", DiffDigest: "d1"},
+	}}
+	rev.record()
+	// Every probe answers the standing verdict's digest: two carried
+	// repeats, then the cap parks. The digest gate's post-suite baseline
+	// captures ride the same recorder and answer "d1" too — inert here,
+	// since the park precedes any approval that could compare a baseline.
+	probe := probeRecorderFor(env)
+	probe.digest = "d1"
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	// If the cap regressed off the carried repeats, the loop would never
+	// park — bound the test so the regression fails fast instead of
+	// hanging until the go-test timeout.
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked at the identical-verdict cap on carried verdicts")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"consecutive identical review verdicts",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if len(rev.inputs) != 1 {
+		t.Errorf("reviewer ran %d times, want 1 (every later round is a carried verdict)", len(rev.inputs))
+	}
+	// Seven dispatches (the recorder cannot tell a swift probe from a
+	// post-suite baseline capture on the wire): 5 baseline captures — one
+	// per suite execution — plus rounds two and three's swift probes, each
+	// riding the anchor-aware activity's worktree/anchor pair (the
+	// recorder logs every string argument).
+	if len(probe.probes) != 14 {
+		t.Fatalf("probes = %v, want 7 worktree/anchor dispatch pairs (5 baseline captures + rounds two and three's swift probes)", probe.probes)
+	}
+	for i := 0; i < len(probe.probes); i += 2 {
+		if probe.probes[i] != "/wt/issue-42" || probe.probes[i+1] != "anchor999" {
+			t.Errorf("probe dispatch %d = (%q, %q), want (\"/wt/issue-42\", \"anchor999\") — the probe must carry the recorded anchor",
+				i/2, probe.probes[i], probe.probes[i+1])
+		}
 	}
 	env.AssertExpectations(t)
 }

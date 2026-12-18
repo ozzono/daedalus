@@ -402,6 +402,35 @@ func handsServeDir(worktreePath string) string {
 	return filepath.Join(handsStateHome(worktreePath), ".config", "hands")
 }
 
+// legacyHandsScratchDir is the pre-rename scratch dir name
+// (handsScratchDir's former spelling, retired for the unix socket
+// path-length limit). Daemons spawned by a pre-upgrade worker keep their
+// pid record and socket under it; the lifecycle paths consult the new .dh
+// dir first and this one second — for reaping only. A fresh daemon always
+// spawns in the new dir, and worktrees are per-run and ephemeral, so there
+// is no store migration.
+const legacyHandsScratchDir = ".daedalus-hands"
+
+// handsLegacyServePidPath names the pid record a pre-upgrade worker wrote
+// into the legacy scratch dir — the reaping fallback's only read.
+func handsLegacyServePidPath(worktreePath string) string {
+	return filepath.Join(worktreePath, legacyHandsScratchDir, ".config", "hands", "serve.pid")
+}
+
+// stopLegacyHandsServeDaemon reaps a daemon recorded by a pre-upgrade
+// worker in the legacy scratch dir. Returns whether a recorded, live
+// hands-serve daemon was stopped; a missing record, a recycled pid, or a
+// survivor (the orphan sweep's business) reports false.
+func stopLegacyHandsServeDaemon(worktreePath string) bool {
+	rec, ok := readHandsServeRecord(handsLegacyServePidPath(worktreePath))
+	if !ok || !isHandsServeDaemon(rec.PID) {
+		return false
+	}
+	stopDaemonPid(rec.PID, handsServeStopGrace)
+	_ = os.Remove(handsLegacyServePidPath(worktreePath))
+	return !processAlive(rec.PID)
+}
+
 func handsServeSocketPath(worktreePath string) string {
 	return filepath.Join(handsServeDir(worktreePath), "hands.sock")
 }
@@ -711,7 +740,13 @@ func StopHandsServeDaemon(worktreePath string) (bool, error) {
 	pidFile := handsServePidPath(worktreePath)
 	rec, ok := readHandsServeRecord(pidFile)
 	if !ok {
-		return sweepStaleHandsServeDaemon(context.Background(), worktreePath) > 0, nil
+		// No record in the new .dh dir: reap a daemon the pre-upgrade
+		// worker recorded in the legacy .daedalus-hands dir first, then
+		// the pid-less orphan sweep (which also absorbs a legacy survivor
+		// — its cmdline match is dir-independent).
+		stopped := stopLegacyHandsServeDaemon(worktreePath)
+		swept := sweepStaleHandsServeDaemon(context.Background(), worktreePath) > 0
+		return stopped || swept, nil
 	}
 	os.Remove(pidFile)
 	if !isHandsServeDaemon(rec.PID) {

@@ -38,7 +38,7 @@ func TestContinuePipelineWindowGate(t *testing.T) {
 		// leaves the output budget at or below the floor the gate refuses.
 		cfg.Provider = &config.ProviderConfig{Type: config.FallbackTypeAnthropic, ContextTokens: 4096}
 
-		err := continuePipeline(cfg, "wf", prompt, true)
+		err := continuePipeline(cfg, "wf", prompt, true, "")
 		if err == nil {
 			t.Fatal("continuePipeline = nil error, want the window gate's refusal")
 		}
@@ -76,7 +76,7 @@ func TestContinuePipelineWindowGate(t *testing.T) {
 		cfg.Provider = &config.ProviderConfig{Type: config.FallbackTypeAnthropic, ContextTokens: 200000}
 
 		captureStdout(t, func() {
-			if err := continuePipeline(cfg, "wf", prompt, true); err != nil {
+			if err := continuePipeline(cfg, "wf", prompt, true, ""); err != nil {
 				t.Fatalf("continuePipeline: %v", err)
 			}
 		})

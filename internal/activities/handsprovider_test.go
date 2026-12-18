@@ -1441,12 +1441,12 @@ func TestHandsRoundTransient409ReclassifiesToRescue(t *testing.T) {
 func TestHandsRoundGenerationArtifactRidesTypedKind(t *testing.T) {
 	resetProviderState(t)
 	handsNoDeliveryRoundEnv(t)
-	wt := gitRepo(t)
-	newStubLog(t)
-	stubBin(t, "ai-jail", `printf '%s\n' \
-  '{"round_id":"r-1","seq":0,"kind":"started","payload":{"session":"conv-artifact"}}' \
-  '{"round_id":"r-1","seq":1,"kind":"failed","payload":{"class":"retriable","reason":"incomplete_tool_call: the tool call arrived truncated"}}'
-exit 1`)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	stubHandsServeDaemon(t, handsServeScriptOf(round(
+		serveStarted(0, "conv-artifact").step(),
+		serveFailed(1, "retriable", "incomplete_tool_call: the tool call arrived truncated").step(),
+	)))
 
 	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
 		WorktreePath: wt,
@@ -1481,4 +1481,59 @@ exit 1`)
 	if strings.Contains(appErr.Error(), "api exhausted") {
 		t.Errorf("artifact label %q must never say \"api exhausted\"", appErr.Error())
 	}
+}
+
+// TestHandsRoundDropsPerRoundExtraArgs pins ruling D4 at the round
+// boundary: the hands-only extras (the slim planner's pinned
+// `--skip-tool-check` staging) ride the other agents' ai-jail argv and are
+// dropped on the serve path — the wire has no channel for them, and
+// --skip-tool-check is a parsed-but-never-consumed flag in hands (the
+// no-tool-call tolerance applies regardless), so dropping it loses
+// nothing. A staged set therefore neither fails the serve round nor
+// surfaces on the start frame. The drop must never reach a non-hands CLI:
+// an unknown flag would fail those rounds at launch, so their argv keeps
+// the extras off.
+func TestHandsRoundDropsPerRoundExtraArgs(t *testing.T) {
+	t.Run("the hands extras never ride the serve frame", func(t *testing.T) {
+		handsServeRoundEnv(t)
+		wt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(wt) })
+		transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "sess-xa-serve").step(),
+			serveDelivered(1, "delivered without the extras").step(),
+		)))
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: wt,
+			Prompt:       "plan the work",
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		assertNoArgvTransport(t, transport)
+	})
+
+	t.Run("a non-hands CLI drops the extras", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		t.Setenv("DAEDALUS_AGENT", "claude")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: t.TempDir(),
+			Prompt:       "fix the bug",
+			ExtraArgs:    []string{"--skip-tool-check"},
+		}); err != nil {
+			t.Fatalf("RunJailedAgentActivity: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if contains(calls[0].Args, "--skip-tool-check") {
+			t.Errorf("claude argv %v carries the hands-only extras — an unknown flag would fail the round at launch", calls[0].Args)
+		}
+	})
 }

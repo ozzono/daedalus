@@ -31,6 +31,8 @@ var searchAttrTypes = []struct {
 	{"LastActivityAttr", LastActivityAttr, "Datetime"},
 	{"DaedalusDependsOnAttr", DaedalusDependsOnAttr, "Keyword"},
 	{"DaedalusStartedAtAttr", DaedalusStartedAtAttr, "Datetime"},
+	{"DaedalusTaskFileAttr", DaedalusTaskFileAttr, "Keyword"},
+	{"DaedalusRepoAttr", DaedalusRepoAttr, "Keyword"},
 }
 
 // repoRoot walks up from the package dir to the module root — the Makefile

@@ -18,6 +18,42 @@ import (
 // call has not overwritten shows instead — and the overlay ends with the
 // forward, error exits included.
 
+// holdStall bounds both of the overlay tests' unattended waits: how long
+// holdOpenUpstream's stream stays open with no release (the stall that
+// lets the mid-call polls run against a still-growing tee), and how long
+// forwardInBackground's client may hold a forward (the bound that turns a
+// dead relay goroutine into a bounded transport error instead of a
+// forever-leaked round). Long enough that every test path reaches its
+// close(release) well inside it, and strictly longer than waitForCapture's
+// poll deadline, so a scheduler-starved relay goroutine cannot out-wait
+// the poll loop while it still owes a filing. 60s keeps that margin wide
+// under a loaded -race full-package run (`go test ./...` runs package
+// binaries concurrently; the 230s cmd/daedalus run hammers the same
+// cores), while a worst-case leak still costs a couple of stalls —
+// minutes, not the 10m package timeout. (The three red runs — 15:23,
+// 16:08, 16:53 — were not this starvation: their waits expired against
+// records filed early and wrong, which awaitHeldThrough's whole-stream
+// witness now fails at the release line.)
+const holdStall = 60 * time.Second
+
+// releaseInCleanup registers the subtest's release channel for cleanup —
+// the leak the full-package run exposed: a subtest that aborts mid-flight
+// (a failed poll) left its held-open upstream stalled, and the deferred
+// Server.Close then blocked on the outstanding request for the whole
+// stall, serializing that stall into every following test. Closing the
+// release at cleanup ends the stall immediately — the forward completes,
+// Close returns, and the wedge is gone. Idempotent: a subtest that closed
+// its own release already finds it drained.
+func releaseInCleanup(t *testing.T, release chan struct{}) {
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+}
+
 // holdOpenUpstream records every request and streams an SSE body in two
 // movements: pre is written and flushed at once, post only after release
 // fires (or the request's context dies, or the stall clock runs out). The
@@ -40,7 +76,7 @@ func holdOpenUpstream(rec *recorder, pre, post []byte, release chan struct{}) *h
 		case <-release:
 		case <-r.Context().Done():
 			return
-		case <-time.After(10 * time.Second):
+		case <-time.After(holdStall):
 			return
 		}
 		w.Write(post)
@@ -66,27 +102,56 @@ func toolCallDelta() string {
 	return "data: " + `{"choices":[{"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"shell","arguments":"ls"}}]}}]}` + "\n\n"
 }
 
+// backgroundForward is one held-open forward's final report: the response
+// status (-1 for a transport error) and the verbatim body bytes the client
+// streamed through before EOF. The overlay's held calls re-chunk, so the
+// byte count carries no framing — the relay forwards the upstream body's
+// bytes as it received them, and the probe uses that below to tell a whole
+// stream from one that ended short of the post movement.
+type backgroundForward struct {
+	status int
+	body   []byte
+}
+
 // forwardInBackground POSTs body to rawURL under header from a goroutine —
 // the caller holds the forward mid-stream while polling the capture
-// endpoints — and reports the response status on the returned channel (-1
-// for a transport error).
-func forwardInBackground(rawURL string, header http.Header, body []byte) <-chan int {
-	done := make(chan int, 1)
+// endpoints — and reports the outcome on the returned channel.
+func forwardInBackground(rawURL string, header http.Header, body []byte) <-chan backgroundForward {
+	done := make(chan backgroundForward, 1)
 	go func() {
 		req, err := http.NewRequest(http.MethodPost, rawURL, bytes.NewReader(body))
 		if err != nil {
-			done <- -1
+			done <- backgroundForward{status: -1}
 			return
 		}
 		req.Header = header
-		resp, err := http.DefaultClient.Do(req)
+		// A per-round client with the same stall bound the upstream stub
+		// carries: the shared DefaultClient has no timeout, so a round
+		// whose relay goroutine died mid-forward (the leaked-state shape
+		// that wedged full-package runs) would hold the response open
+		// forever and the test would block on <-done past the package
+		// deadline. Bounded here, a dead round reports -1 and the failure
+		// lands at the test's own assertion.
+		client := &http.Client{Timeout: holdStall}
+		resp, err := client.Do(req)
 		if err != nil {
-			done <- -1
+			done <- backgroundForward{status: -1}
 			return
 		}
-		io.Copy(io.Discard, resp.Body)
+		b, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		done <- resp.StatusCode
+		if err != nil {
+			// The tear happened after the response headers: the round is
+			// dead exactly as a pre-header failure is, and reporting the
+			// short body under status 200 would break the contract — the
+			// failure must land at the test's own assertion, naming a
+			// transport-level end (status -1), with the body comparison
+			// left as the second net for a stream that ended whole-but-
+			// short without any read error at all.
+			done <- backgroundForward{status: -1}
+			return
+		}
+		done <- backgroundForward{status: resp.StatusCode, body: b}
 	}()
 	return done
 }
@@ -105,13 +170,45 @@ func awaitUpstreamRequest(t *testing.T, rec *recorder, n int) {
 	}
 }
 
+// awaitHeldThrough closes release and blocks until the held-open forward
+// ends whole: 200, and the streamed body carrying pre and post back to
+// back — the byte count the two-movement stream must produce. This is the
+// release's proof of arrival, not an arrival bound: the handshake takes as
+// long as the forward needs. Its witness matters because a held round that
+// ends without its post files its stored record from the pre movement
+// alone — a face the later stored-record poll can then refuse forever (the
+// shape the 15:23, 16:08, and 16:53 runs each turned a different member of
+// this pair into: the `recorded` log line landing early while the wait
+// starves on a partial record). A short stream fails here, at the line
+// that released the hold, instead of as a poll that can never be served.
+// The mid-call polls stay ahead of it — the call is held while they run.
+func awaitHeldThrough(t *testing.T, done <-chan backgroundForward, release chan struct{}, pre, post []byte, name string) {
+	t.Helper()
+	close(release)
+	f := <-done
+	if f.status != http.StatusOK {
+		t.Fatalf("the %s forward = %d, want the stream through", name, f.status)
+	}
+	whole := append(append([]byte{}, pre...), post...)
+	if !bytes.Equal(f.body, whole) {
+		t.Fatalf("the %s forward streamed %d bytes, want the whole %d-byte body (pre+post) — a short stream files a partial record no poll can serve", name, len(f.body), len(whole))
+	}
+}
+
 // waitForCapture GETs url until it answers 200 with a record whose response
 // equals want, failing the test at the deadline — the poll loop the
 // mid-call and just-landed faces both ride, tolerant of the store filing
-// a hair after the client's stream ends.
+// a hair after the client's stream ends. The deadline sits strictly
+// inside holdStall by design: a scheduler-starved relay goroutine delays
+// the record's arrival, and the poll loop must out-wait that starvation —
+// an arrival bound, never a weakened assertion: the record itself is
+// still required, byte-exact, before the test passes. (A record filed
+// early but wrong — a held round that ended short of its post movement —
+// cannot be fixed by any deadline; awaitHeldThrough witnesses the whole
+// stream before every just-landed wait below.)
 func waitForCapture(t *testing.T, url, want string) CapturedRound {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		resp, err := http.Get(url)
 		if err == nil {
@@ -146,12 +243,19 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 		rec := &recorder{}
 		release := make(chan struct{})
 		up := holdOpenUpstream(rec, []byte(openThinkDelta("partial thoughts")), []byte(openDelta("tail text")+"data: [DONE]\n\n"), release)
-		defer up.Close()
+		// Cleanup-ordered teardown (LIFO): the release lands before the
+		// server's Close, so an aborted subtest's Close finds the handler
+		// already released instead of blocking on it for the whole stall —
+		// the ordering the helper's mechanism depends on.
+		t.Cleanup(func() { up.Close() })
+		releaseInCleanup(t, release)
 
 		_, root := startRelay(t, &Ledger{}, NewRegistry(time.Minute))
 		registerRelay(t, root, "w", map[string]string{"openai": up.URL + "/v1"}, nil, nil)
 		stagedURL := staged(root, "w", WireOpenAI, up.URL+"/v1") + "/chat/completions"
 		prompt := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+		pre := []byte(openThinkDelta("partial thoughts"))
+		post := []byte(openDelta("tail text") + "data: [DONE]\n\n")
 
 		done := forwardInBackground(stagedURL, stagedKey("if1", "dev", "1", "cafe1"), prompt)
 		awaitUpstreamRequest(t, rec, 1)
@@ -164,10 +268,12 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 			t.Errorf("live prompt = %q, want the request body the tee caught", live.Prompt)
 		}
 
-		close(release)
-		if code := <-done; code != http.StatusOK {
-			t.Fatalf("the held-open forward = %d, want the stream through", code)
-		}
+		// The hold ends only after the mid-call face passed, and the
+		// helper proves the whole stream arrived (pre+post) — see
+		// awaitHeldThrough; a short stream files a partial record and
+		// fails here, not in the stored poll below.
+		awaitHeldThrough(t, done, release, pre, post, "held-open")
+
 		// The overlay ended with the call: the stored record — the whole
 		// stream's extraction — is the face now.
 		cr := waitForCapture(t, root+"/capture?task=if1&role=dev&round=1&run=cafe1", "partial thoughts\n\ntail text")
@@ -191,7 +297,8 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 
 		release := make(chan struct{})
 		up := holdOpenUpstream(rec, []byte(toolCallDelta()), []byte("data: [DONE]\n\n"), release)
-		defer up.Close()
+		t.Cleanup(func() { up.Close() })
+		releaseInCleanup(t, release)
 		registerRelay(t, root, "w", map[string]string{"openai": up.URL + "/v1"}, nil, nil)
 		done := forwardInBackground(staged(root, "w", WireOpenAI, up.URL+"/v1")+"/chat/completions", h, []byte(`{"model":"m","messages":[{"role":"user","content":"run the tests"}]}`))
 		awaitUpstreamRequest(t, rec, 2)
@@ -201,10 +308,7 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 		waitForCapture(t, root+"/capture?task=if2&role=dev&round=1&run=cafe2", "the stored answer")
 		waitForCapture(t, root+"/capture/latest?task=if2", "the stored answer")
 
-		close(release)
-		if code := <-done; code != http.StatusOK {
-			t.Fatalf("the held-open forward = %d, want the stream through", code)
-		}
+		awaitHeldThrough(t, done, release, []byte(toolCallDelta()), []byte("data: [DONE]\n\n"), "held-open")
 		// The empty turn filed nothing over the prose (the store's own
 		// guard); the prose is still the face.
 		waitForCapture(t, root+"/capture?task=if2&role=dev&round=1&run=cafe2", "the stored answer")
@@ -215,9 +319,13 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 		release1 := make(chan struct{})
 		release2 := make(chan struct{})
 		up1 := holdOpenUpstream(rec, []byte(openDelta("first run's words")), []byte(openThinkDelta("done")+"data: [DONE]\n\n"), release1)
-		defer up1.Close()
 		up2 := holdOpenUpstream(rec, []byte(openDelta("second run's words")), []byte(openThinkDelta("done")+"data: [DONE]\n\n"), release2)
-		defer up2.Close()
+		// Both Closes registered before both releases: the LIFO cleanup
+		// order releases the stalled handlers first, so an aborted subtest
+		// never blocks a Close on its own stall.
+		t.Cleanup(func() { up1.Close(); up2.Close() })
+		releaseInCleanup(t, release1)
+		releaseInCleanup(t, release2)
 
 		_, root := startRelay(t, &Ledger{}, NewRegistry(time.Minute))
 		registerRelay(t, root, "w", map[string]string{"openai": up1.URL + "/v1"}, nil, nil)
@@ -248,14 +356,12 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 			t.Errorf("GET an unknown run mid-call = %d, want 404", code)
 		}
 
-		close(release1)
-		close(release2)
-		if c := <-done1; c != http.StatusOK {
-			t.Fatalf("the first forward = %d, want the stream through", c)
-		}
-		if c := <-done2; c != http.StatusOK {
-			t.Fatalf("the second forward = %d, want the stream through", c)
-		}
+		// Both holds end only after the mid-call faces passed, and the
+		// helper proves each stream whole (pre+post) — see
+		// awaitHeldThrough. Releasing both together keeps the release
+		// handshake (the helpers block on <-done) off the polled paths.
+		awaitHeldThrough(t, done1, release1, []byte(openDelta("first run's words")), []byte(openThinkDelta("done")+"data: [DONE]\n\n"), "first")
+		awaitHeldThrough(t, done2, release2, []byte(openDelta("second run's words")), []byte(openThinkDelta("done")+"data: [DONE]\n\n"), "second")
 		// Landed, the two records file under their own runs.
 		waitForCapture(t, root+"/capture?task=if3&role=dev&round=1&run=aaaa1", "first run's words\n\ndone")
 		waitForCapture(t, root+"/capture?task=if3&role=dev&round=1&run=aaaa2", "second run's words\n\ndone")
@@ -267,7 +373,8 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 		// The upstream accepts the call and holds before writing anything:
 		// the pure prefill window with nothing stored under the key.
 		up := holdOpenUpstream(rec, nil, []byte(openDelta("late words")+"data: [DONE]\n\n"), release)
-		defer up.Close()
+		t.Cleanup(func() { up.Close() })
+		releaseInCleanup(t, release)
 
 		_, root := startRelay(t, &Ledger{}, NewRegistry(time.Minute))
 		registerRelay(t, root, "w", map[string]string{"openai": up.URL + "/v1"}, nil, nil)
@@ -289,10 +396,7 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 			}
 		}
 
-		close(release)
-		if code := <-done; code != http.StatusOK {
-			t.Fatalf("the held-open forward = %d, want the stream through", code)
-		}
+		awaitHeldThrough(t, done, release, nil, []byte(openDelta("late words")+"data: [DONE]\n\n"), "held-open")
 		// Landed, the call's own record files and serves.
 		waitForCapture(t, root+"/capture?task=if4&role=dev&round=1&run=cafe4", "late words")
 	})
@@ -305,8 +409,11 @@ func TestProxyInflightCaptureOverlay(t *testing.T) {
 func TestManagedProxyInflightCaptureOverlay(t *testing.T) {
 	rec := &recorder{}
 	release := make(chan struct{})
-	up := holdOpenUpstream(rec, []byte(openThinkDelta("live managed thoughts")), []byte(openDelta("landing words")+"data: [DONE]\n\n"), release)
-	defer up.Close()
+	pre := []byte(openThinkDelta("live managed thoughts"))
+	post := []byte(openDelta("landing words") + "data: [DONE]\n\n")
+	up := holdOpenUpstream(rec, pre, post, release)
+	t.Cleanup(func() { up.Close() })
+	releaseInCleanup(t, release)
 
 	s := openTempStore(t, 0)
 	mustPutKey(t, s, poolKey("k-a", WireOpenAI, up.URL))
@@ -321,10 +428,12 @@ func TestManagedProxyInflightCaptureOverlay(t *testing.T) {
 	waitForCapture(t, root+"/capture?task=w1&role=dev&round=1", "live managed thoughts")
 	waitForCapture(t, root+"/capture/latest?task=w1", "live managed thoughts")
 
-	close(release)
-	if code := <-done; code != http.StatusOK {
-		t.Fatalf("the managed forward = %d, want the stream through", code)
-	}
+	// The hold ends only after the mid-call faces passed, and the helper
+	// proves the whole stream arrived (pre+post) — see awaitHeldThrough;
+	// a short stream files a partial record and fails here, not in the
+	// stored poll below.
+	awaitHeldThrough(t, done, release, pre, post, "managed")
+
 	// Landed: the stored record serves and the ledger row filed.
 	waitForCapture(t, root+"/capture?task=w1&role=dev&round=1", "live managed thoughts\n\nlanding words")
 	if entries, total, _ := ledger.Query("", 1, 10); total != 1 || len(entries) != 1 {

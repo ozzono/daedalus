@@ -516,7 +516,12 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 			[]string{"--worktree",
 				"--no-save-config",
 				"--allow-host",
-				"selfhost.example"},
+				"selfhost.example",
+				"--allow-host",
+				// The models.dev catalog host: opencode fetches it at boot from
+				// a hardcoded endpoint, so every jailed opencode round carries
+				// the grant beside the derivation's own.
+				"models.opencode.ai"},
 			// OPENCODE_CONFIG is staged after composition — the bridge's
 			// own --env below carries it — so it is not a composition rider.
 			roundEnvRiders(calls[0].Env, "OPENCODE_CONFIG"),
@@ -580,7 +585,7 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 		// opencode dials the openai wire; with no openai URL staged the
 		// channel default fires.
 		assertArgs(t, calls[0].Args, slices.Concat(
-			[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com"},
+			[]string{"--worktree", "--no-save-config", "--allow-host", "api.openai.com", "--allow-host", "models.opencode.ai"},
 			roundEnvRiders(calls[0].Env),
 			[]string{"--mask",
 				".claude/settings.json",
@@ -623,7 +628,12 @@ func TestOpencodeRoundStagesProvider(t *testing.T) {
 			[]string{"--worktree",
 				"--no-save-config",
 				"--allow-host",
-				"selfhost.example"},
+				"selfhost.example",
+				"--allow-host",
+				// The models.dev catalog host: opencode fetches it at boot from
+				// a hardcoded endpoint, so every jailed opencode round carries
+				// the grant beside the derivation's own.
+				"models.opencode.ai"},
 			// OPENCODE_CONFIG is staged after composition — the bridge's
 			// own --env below carries it — so it is not a composition rider.
 			roundEnvRiders(calls[0].Env, "OPENCODE_CONFIG"),

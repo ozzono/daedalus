@@ -38,11 +38,25 @@ type orderRecorder struct {
 	verdicts []activities.ReviewResult
 	suite    []suiteStep
 	replies  []agentStep
+	// reviewInputs captures every reviewer input beside the event labels,
+	// for tests that pin an input field on a specific round (the claim
+	// exemption's anchor absence).
+	reviewInputs []activities.ReviewInput
+	// worktree overrides CreateWorktreeActivity's stub outcome (a
+	// continued run's recorded base and deliverable anchor); zero keeps
+	// the plain path-only shape the order tests need.
+	worktree activities.WorktreeOutput
 }
 
 func (o *orderRecorder) record() {
 	o.env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
-		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+		Return(func(ctx context.Context, in activities.WorktreeInput) (activities.WorktreeOutput, error) {
+			out := o.worktree
+			if out.WorktreePath == "" {
+				out.WorktreePath = "/wt/issue-42"
+			}
+			return out, nil
+		})
 	o.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) { o.events = append(o.events, "disc") }).
 		Return(func(ctx context.Context, path, agent string) (string, error) {
@@ -82,6 +96,7 @@ func (o *orderRecorder) record() {
 		Run(func(args mock.Arguments) {
 			for _, a := range args {
 				if in, ok := a.(activities.ReviewInput); ok {
+					o.reviewInputs = append(o.reviewInputs, in)
 					switch {
 					case in.ClaimReview:
 						o.events = append(o.events, "claim")
@@ -281,6 +296,68 @@ func TestFeatureDevHandoffZeroRebuildsSkipsCodeGate(t *testing.T) {
 			t.Fatalf("implementation review scheduled on a handoff run with zero rebuilds: %v", o.events)
 		}
 	}
+}
+
+// TestFeatureDevContinuedRunClaimReviewThreadsAnchor pins the anchor
+// threading's reach at the workflow level: a continued run's hand-off
+// claim round carries the recorded deliverable anchor and BaseHead exactly
+// like every other round (run.go threads the recorded worktree state into
+// every ReviewInput unconditionally). The R4 exemption — a claim's empty
+// diff is the claim under review, so the branch-diff fallback must stay
+// out of it — lives inside the collection activity, which drops the
+// anchor for claim and plan rounds (activities_test pins that face); this
+// test pins the workflow's own half: never a per-round rewrite that would
+// make replay re-derive it differently.
+func TestFeatureDevContinuedRunClaimReviewThreadsAnchor(t *testing.T) {
+	env := newTestEnv(t)
+	o := &orderRecorder{
+		env: env,
+		worktree: activities.WorktreeOutput{
+			WorktreePath:          "/wt/issue-42",
+			BaseHead:              "preserved111",
+			BaseDeliverableAnchor: "anchor999",
+		},
+		replies: []agentStep{
+			{result: activities.AgentRunResult{Text: "only tests are needed\n" + template.TestOnlyHandoff}},
+			// The tests opener falls back to "ok".
+		},
+	}
+	o.record()
+	o.verdicts = []activities.ReviewResult{
+		{Approved: true}, // the claim confirmation
+		{Approved: true}, // the suite review (the stub repeats)
+	}
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	o.assertOrder(t, []string{
+		"disc", "suite", // preflight gate
+		"dev",           // implement — declares test-only
+		"claim",         // the hand-off confirmation
+		"test",          // the tests opener
+		"disc", "suite", // green pass
+		"test-review",   // the suite review
+		"finalize",
+	})
+	var claimSeen bool
+	for _, a := range o.reviewInputs {
+		if !a.ClaimReview {
+			continue
+		}
+		claimSeen = true
+		if a.BaseDeliverableAnchor != "anchor999" {
+			t.Errorf("claim round BaseDeliverableAnchor = %q, want the worktree's recorded deliverable base — the workflow threads the same anchor into every round (the R4 exemption is the collection activity's own drop)", a.BaseDeliverableAnchor)
+		}
+		if a.BaseHead != "preserved111" {
+			t.Errorf("claim round BaseHead = %q, want the recorded base threaded beside it", a.BaseHead)
+		}
+	}
+	if !claimSeen {
+		t.Fatalf("no claim review round among %v", o.events)
+	}
+	env.AssertExpectations(t)
 }
 
 // TestFeatureDevHandoffRebuildOpensCodeGateOnGreen pins the carve-out's

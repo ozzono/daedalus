@@ -211,28 +211,25 @@ func parkOnStuckPlanRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agen
 	return env, agents, reviews, suites
 }
 
-// TestReviewerCompletionStampsSuiteGate pins the defect class the reviewer
-// stamp closes: a non-plan reviewer round whose completion postdates the
-// last suite execution (here: the code gate's first attempt re-queued once
-// past a busy slot, the corpus's stand-in for the real clock the mock
-// environment's back-to-back completions collapse) must stale the terminal
-// freshness gate, so the approval transition re-enters the test phase for
-// fresh suite executions instead of finalizing the reviewer-edited tree
-// unvalidated — the hodlbook reviewer-edit shape, ending validated.
+// TestReviewerCompletionStampsSuiteGate pins the defect class the
+// digest-gated stamp closes: a non-plan reviewer round whose completion
+// postdates the last suite execution stales the terminal freshness gate
+// only on digest evidence of a real edit. Here the code gate's first
+// attempt re-queues once past a busy slot (the corpus's stand-in for the
+// real clock the mock environment's back-to-back completions collapse)
+// and its approving verdict carries no DiffDigest — the bare stub — so no
+// stamp fires and the run finalizes on the first green pass: the same
+// reviewer completion postdating the suite would have staled the gate
+// under the pre-digest unconditional stamp, and the digest contract is
+// what keeps it from doing so.
 //
 // Pinned by counts, not the full dispatch journal (that is the
-// gateorder corpus's craft): without the stamp the run finalizes on the
-// first green pass — three suite executions, three reviewer rounds; with
-// it, the approval transition re-enters the phase BEFORE the suite
-// reviewer is consulted, whose green branch re-validates the tree and
-// re-opens the implementation gate — five suite executions, four reviewer
-// dispatches (the slot-busy code gate plus its re-queue, the re-entry's
-// code gate and suite reviewer), one finalize either way. The re-entry's
-// second suite execution is the gate working as designed: the re-opened
-// gate's approval is itself a non-plan reviewer round, so its completion
-// must sit behind a fresh validation too — and here the freshness holds
-// at the re-entry's second approve check, so one phase pass runs, not a
-// second re-entry.
+// gateorder corpus's craft): three suite executions (preflight, the
+// opener's green pass, the code gate's re-validation), three reviewer
+// dispatches (the slot-busy code gate plus its re-queue, then the suite
+// reviewer), one finalize. The re-entry legs the pre-digest pin counted
+// (fresh pass, re-opened gate's validation) ride digest evidence this
+// scenario does not carry.
 func TestReviewerCompletionStampsSuiteGate(t *testing.T) {
 	env := newTestEnv(t)
 	// Arm the terminal freshness gate: the re-entry under test rides it.
@@ -259,35 +256,36 @@ func TestReviewerCompletionStampsSuiteGate(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	// Three executions without the stamp (preflight, the opener's green
-	// pass, the code gate's re-validation), five with it (plus the
-	// re-entry's fresh pass and the re-opened gate's validation).
-	if len(suiteRec.runs) != 5 {
-		t.Fatalf("suite ran %d times, want 5 — a reviewer completion postdating the last suite must stale the gate: the approval transition re-enters the test phase (one fresh pass) and the re-opened code gate re-validates before its review", len(suiteRec.runs))
+	// Digest-gate counts: this run arms no stamping reviewer (the
+	// reviewer-stamp marker rides DefaultVersion here), and under the
+	// digest gate a bare approval would stamp nothing anyway — either way
+	// the late completion stales no gate, the run never re-enters, and it
+	// finalizes on the first green pass: three suite executions
+	// (preflight, the opener's pass, the code gate's re-validation), three
+	// reviewer dispatches (the slot-busy attempt, its approving re-queue,
+	// the suite review), one finalize. The re-entry legs the pre-digest
+	// pins counted exist only on a stamping approval, which this scenario
+	// does not carry.
+	if len(suiteRec.runs) != 3 {
+		t.Fatalf("suite ran %d times, want 3 — the completion stamps nothing (no stamping reviewer armed; the digest gate refuses a bare approval regardless): no re-entry, the run finalizes on the first green pass", len(suiteRec.runs))
 	}
-	if len(disc.agents) != 5 {
-		t.Errorf("discovery ran %d times, want 5 (one per suite round)", len(disc.agents))
+	if len(disc.agents) != 3 {
+		t.Errorf("discovery ran %d times, want 3 (one per suite round)", len(disc.agents))
 	}
-	// The recorded dispatches: the slot-busy code gate plus its same-focus
-	// re-queue (approved), and the re-entry's green branch — its code gate
-	// (approved) and its suite reviewer (approved, the stub's repeat).
-	// Four rounds: the seeded failure is the code gate's, the approve-side
-	// check fires before any suite reviewer, and the re-entry's second
-	// approve check holds fresh — the run finalizes behind it, no second
-	// re-entry.
-	if len(rev.inputs) != 4 {
-		t.Errorf("reviewer rounds = %d, want 4 (the slot-busy code gate plus its re-queue, the re-entry's code gate and suite reviewer)", len(rev.inputs))
+	// The recorded dispatches: the slot-busy code gate, its same-focus
+	// re-queue (approved — but carrying no digest, so no stamp), and the
+	// suite reviewer. Three rounds.
+	if len(rev.inputs) != 3 {
+		t.Errorf("reviewer rounds = %d, want 3 (the slot-busy code gate plus its re-queue, the suite reviewer)", len(rev.inputs))
 	}
-	if rev.inputs[1].Focus != rev.inputs[2].Focus {
-		t.Errorf("slot re-queue changed the review focus: %q != %q", rev.inputs[2].Focus, rev.inputs[1].Focus)
+	if len(rev.inputs) < 2 || rev.inputs[1].Focus != rev.inputs[0].Focus {
+		t.Errorf("slot re-queue changed the review focus: %v", rev.inputs)
 	}
-	// The re-entry's second approve check holds fresh, so its green branch
-	// closes on the suite reviewer — the run's only suite-review round,
-	// never a third code-gate repeat. Indexed only when the count above
-	// held: the sans-stamp flow stops at three rounds and the pin has
-	// already failed by then.
-	if len(rev.inputs) == 4 && rev.inputs[3].Focus == rev.inputs[0].Focus {
-		t.Errorf("the fourth reviewer round is the suite review, not a code-gate repeat: %q", rev.inputs[3].Focus)
+	// The final dispatch is the suite review — the run's only suite-review
+	// round, no re-entry's code gate ahead of it. Indexed only when the
+	// count above held.
+	if len(rev.inputs) == 3 && rev.inputs[2].Focus == rev.inputs[0].Focus {
+		t.Errorf("the third reviewer round is the suite review, not a code-gate repeat: %q", rev.inputs[2].Focus)
 	}
 	// The reviewer-edited tree reached exactly one validated finalize.
 	if finalizeCalls != 1 {
@@ -340,7 +338,7 @@ func TestPlanReviewDoesNotStaleSuiteGate(t *testing.T) {
 	// edit, so no force-run rides the park — exactly the preflight
 	// execution, nothing attributable to the plan review or the park.
 	if len(suites.runs) != 1 {
-		t.Errorf("suite ran %d times, want 1 (the preflight baseline alone; a late plan review stales no gate)", len(suites.runs))
+		t.Fatalf("suite ran %d times, want 1 (the preflight baseline alone; a late plan review stales no gate)", len(suites.runs))
 	}
 	if got := suites.runs[0]; got.Command != "go test ./..." || got.WorktreePath != "/wt/issue-42" {
 		t.Errorf("suite run = %+v, want the resolved command in the run's worktree", got)

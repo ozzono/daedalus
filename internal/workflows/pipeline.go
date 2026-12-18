@@ -92,6 +92,12 @@ type PipelineInput struct {
 	// for this run; empty — a run whose input predates the field, replayed
 	// by a newer worker — falls back to the worker's DAEDALUS_AGENT.
 	Agent string
+	// TaskFile records the task file the run was submitted with
+	// (-task/--task, verbatim). Empty — unset, or a run whose input
+	// predates the field — stamps no DaedalusTaskFile attribute at start.
+	// Pure metadata for visibility: nothing here reads the file, and the
+	// -f brief keeps its own folder-grant path (Request.TaskFile).
+	TaskFile string
 	// TestTimeout bounds one execution of the native test suite (config
 	// tests_timeout). Zero — a run whose input predates the field, replayed
 	// by a newer worker — falls back to config.DefaultTestsTimeout.
@@ -295,6 +301,17 @@ const unchangedDiffNote = "\n\n---\nDaedalus note: the worktree has not changed 
 // resets its streak) before it could ever park.
 const maxIdenticalVerdicts = 3
 
+// maxIdenticalApprovals caps consecutive approving verdicts over a
+// byte-identical diff, per reviewer key, before the run parks: the
+// approval watchdog behind suiteFreshnessApprovalLoopFixChangeID. An
+// approval resets the identical-verdict streak and ends the reviewer's
+// loop, but the run's loop is not the reviewer's loop — approvals that
+// never lead to finalize (the suite-freshness wedge: green, green,
+// approve, re-enter) are non-convergence, not progress, and this is the
+// runtime net that parks them instead of cycling until a maintainer
+// kills the run.
+const maxIdenticalApprovals = 3
+
 // quotaHeartbeatInterval is how long a run sleeps when the agent API is
 // exhausted (hard cap, rate limit, overload) before retrying the same
 // round unchanged.
@@ -311,6 +328,17 @@ const artifactBackoffInterval = 30 * time.Second
 // maxArtifactRetries caps the short artifact re-runs; past it the run
 // parks instead of looping on a generation that never comes back whole.
 const maxArtifactRetries = 3
+
+// maxSuiteRevalidations caps how many times the terminal freshness gate
+// may re-enter a test phase it just validated: an agent round (a dev
+// fix, a reviewer edit) after the suite stamps lastEdit, so the gate's
+// continue is sound — but a reviewer that edits then approves on every
+// round oscillates edit→approve forever, and every other loop exit in
+// the file is capped while this one was not. Under the digest-gated
+// approval stamp (suiteFreshnessApprovalLoopFixChangeID) only real edits
+// re-enter, so the cap is insurance against an oscillating reviewer, not
+// the loop's normal exit.
+const maxSuiteRevalidations = 3
 
 // poolLiveRetryInterval is the exhausted backoff's short wait when the
 // relay pool still reports live capacity: the relay redirects the retry's
@@ -432,12 +460,17 @@ func IsParkedResult(result string) bool { return strings.HasPrefix(result, Parke
 // once when the dependency gate engages. DaedalusStartedAt is the run's
 // first moment of real work — the gate's release on an approved dependency —
 // which the list rendering prefers over the dispatch time so a dependency
-// wait is not billed as runtime.
+// wait is not billed as runtime. DaedalusTaskFile records the -task task
+// file the run was submitted with (stamped at start, absent when unset);
+// DaedalusRepo names the repo the run works on — the run-identity pair an
+// operator queries across the namespace.
 const (
 	DaedalusStatusAttr    = "DaedalusStatus"
 	LastActivityAttr      = "LastActivityAt"
 	DaedalusDependsOnAttr = "DaedalusDependsOn"
 	DaedalusStartedAtAttr = "DaedalusStartedAt"
+	DaedalusTaskFileAttr  = "DaedalusTaskFile"
+	DaedalusRepoAttr      = "DaedalusRepo"
 )
 
 // RunStatus is the value space of the DaedalusStatus keyword attribute.
@@ -492,7 +525,10 @@ func dependencyWakeupEnabled(ctx workflow.Context) bool {
 
 // swiftReviewChangeID gates the unchanged-diff swift review's diff probe
 // behind its own version marker, for the same replay reason as the
-// markers above: the probe dispatches a DiffDigestActivity command, and a
+// markers above: the probe dispatches a diff-digest command
+// (DiffDigestActivity, or its anchor-aware sibling when the run's
+// worktree recorded a deliverable base — the recorded CreateWorktree
+// result decides, so every replay re-derives the same choice), and a
 // review round replayed from history recorded before the marker must keep
 // issuing exactly the commands that history holds — a pre-marker replay
 // gets DefaultVersion and never probes, so those rounds run a full
@@ -560,6 +596,28 @@ const reviewerStampChangeID = "reviewer-completion-lastedit-stamp"
 
 func reviewerStampEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, reviewerStampChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// suiteFreshnessApprovalLoopFixChangeID gates the suite-freshness wedge
+// fix behind its own version marker, for the same replay reason as the
+// markers above. Everything it carries feeds branch decisions at or
+// near terminal transitions: the digest-gated approval stamp and the
+// post-suite digest baseline feed suiteStale (the terminal gate and
+// park gate both read it), the re-entry cap turns a recorded continue
+// into a park, and the approval watchdog turns a recorded return into a
+// park — an unmarked behavior change would flip the recorded branch in
+// gate-era replays at the next worker upgrade, wedging them with a
+// nondeterminism failure. Its own marker, not reviewerStampChangeID's:
+// stamp-era histories already carry that marker at 1, and new behavior
+// in their replays would re-create the same class of flip this marker
+// prevents. Old executions replay the old branch byte-identically —
+// including the approval-stamp-then-re-enter loop, which is the
+// documented reason this marker exists; new executions record it and
+// get the fix.
+const suiteFreshnessApprovalLoopFixChangeID = "suite-freshness-approval-loop-fix"
+
+func suiteFreshnessApprovalLoopFixEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, suiteFreshnessApprovalLoopFixChangeID, workflow.DefaultVersion, 1) == 1
 }
 
 func setRunStatus(ctx workflow.Context, s RunStatus) {
@@ -1136,6 +1194,9 @@ testPhase:
 					return "", err
 				}
 				if run.suiteGate && run.suiteStale() {
+					if err := run.suiteRevalidate(); err != nil {
+						return "", err
+					}
 					continue testPhase
 				}
 			}
@@ -1227,6 +1288,9 @@ testPhase:
 					}
 				}
 				if run.suiteGate && run.suiteStale() {
+					if err := run.suiteRevalidate(); err != nil {
+						return "", err
+					}
 					run.logger.Info("Suite stale at approval (agent rounds ran after the last suite execution); re-entering the test phase")
 					continue testPhase
 				}
@@ -1467,11 +1531,13 @@ func isPromptOverflow(err error) bool {
 // Crossing the worker→workflow boundary an activity error survives only as
 // the application error's message text, and the activities wrap the
 // sentinel with %w (directly in runJailed, nested inside test-command
-// discovery), so a plain substring match covers every case. One taxonomy
-// face deliberately does not match: the activities' generation-artifact
+// discovery), so a plain substring match covers every case. Two taxonomy
+// faces deliberately do not match: the activities' generation-artifact
 // errors carry their own label — "generation artifact", never "api
-// exhausted" — and their kind travels as typed detail data (apiErrorKind),
-// so the backoff dispatch reads the kind, never this match.
+// exhausted" — and so do the local-integration errors ("agent local
+// integration failed", never the provider's name for anything); both
+// kinds travel as typed detail data (apiErrorKind), so the backoff
+// dispatch reads the kind, never this match.
 func isAPIExhaustion(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAPIExhausted.Error())
 }
@@ -1495,7 +1561,7 @@ func apiErrorKind(err error) (activities.APIErrorKind, bool) {
 		return 0, false
 	}
 	switch k {
-	case activities.APIExhausted, activities.APIGenerationArtifact, activities.APIPoolConfig:
+	case activities.APIExhausted, activities.APIGenerationArtifact, activities.APIPoolConfig, activities.APIIntegrationSetup, activities.APIAuthConfig:
 		return k, true
 	}
 	return 0, false
@@ -1537,6 +1603,19 @@ func isSuiteRunnerMissing(err error) bool {
 // every case.
 func isSlotWait(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAgentSlotsBusy.Error())
+}
+
+// isUncollectableDiff reports whether err is the activities'
+// ErrUncollectableDiff — a review round whose diff cannot be collected at
+// all (the worktree diff against HEAD and the whole-branch diff against
+// the recorded deliverable base both came back empty). Same boundary note
+// as isAPIExhaustion: an activity error survives only as message text, so
+// a substring match covers the wrapped sentinel; the wording
+// ("review diff uncollectable") is daedalus-internal and collides with no
+// other classifier's markers. The workflow routes this face to a park —
+// the failure is static, never retried, never failed over.
+func isUncollectableDiff(err error) bool {
+	return err != nil && strings.Contains(err.Error(), activities.ErrUncollectableDiff.Error())
 }
 
 // isAgentKilled reports whether err is the activities' ErrAgentKilled —

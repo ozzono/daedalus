@@ -50,6 +50,7 @@ package metricsrelay
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -1344,13 +1345,37 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	// A keyed, inspected round's request body tees into the capture on its
 	// way upstream — the prompt side -cot renders. The tee never errors
 	// the forward: cappedBuffer discards past its bound.
+	//
+	// The forward is full duplex by shape: the upstream transport reads
+	// this request body from its own write goroutine while the response
+	// streams back. Without EnableFullDuplex, the server's chunkWriter
+	// writeHeader — the first flush of the response — discards-and-closes
+	// the not-yet-EOF request body, the write goroutine's next read fails
+	// with "http: invalid Read on closed Body", and the transport closes
+	// its fresh connection mid-response: a clean-truncation tear of the
+	// client's SSE stream with no error surfaced to either side (the
+	// shape the inflight overlay tests' held streams caught). A failure
+	// here leaves the legacy discard behavior in place — the call is
+	// best-effort hardening, never a reason to refuse the round.
+	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+		log.Printf("metricsrelay: full-duplex forward unavailable: %v", err)
+	}
 	var reqCap *cappedBuffer
 	var body io.Reader = req.Body
 	if inspect && keyed {
 		reqCap = newCappedBuffer(contentCap)
 		body = io.TeeReader(req.Body, reqCap)
 	}
-	up, err := http.NewRequestWithContext(req.Context(), req.Method, forward, body)
+	// The upstream leg rides the detached context (forwardContext): the
+	// inbound connection's post-upload half-close must not cancel the
+	// forward mid-stream (the truncated-SSE tear forwardContext
+	// documents), and the deferred cancel releases the leg whatever exit
+	// this handler takes — every error return below already wrote its
+	// response, and the plain returns happen only after stream() has
+	// ended both legs.
+	upCtx, cancelUp := forwardContext(req)
+	defer cancelUp()
+	up, err := http.NewRequestWithContext(upCtx, req.Method, forward, body)
 	if err != nil {
 		http.Error(w, "metricsrelay: build upstream request: "+err.Error(), http.StatusBadGateway)
 		return
@@ -1683,7 +1708,25 @@ func entryForward(k *ManagedKey, upstreamPath, rawQuery string) (string, bool) {
 // false when the forward never happened — the error response is already
 // written.
 func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward string, body io.Reader, wire, key string, inspect bool, respCap *cappedBuffer) (forwardResult, bool) {
-	up, err := http.NewRequestWithContext(req.Context(), req.Method, forward, body)
+	// The upstream leg rides the detached context (forwardContext), same
+	// as the legacy path: the inbound connection's post-upload half-close
+	// must not cancel the forward mid-stream (the truncated-SSE tear
+	// forwardContext documents), and the deferred cancel releases the leg
+	// whatever exit this handler takes — forwardManaged answers 502 on
+	// its error exits and streams to completion before the observer runs.
+	// The forward is also full duplex by shape (the legacy path's
+	// EnableFullDuplex comment carries the tear this prevents): without
+	// it the server closes the still-unread request-body remainder at the
+	// response's first flush, the transport's write goroutine dies on the
+	// closed-body read, and the fresh upstream connection tears down
+	// mid-response. A failure leaves the legacy behavior — best-effort
+	// hardening, never a reason to refuse the round.
+	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+		log.Printf("metricsrelay: full-duplex forward unavailable: %v", err)
+	}
+	upCtx, cancelUp := forwardContext(req)
+	defer cancelUp()
+	up, err := http.NewRequestWithContext(upCtx, req.Method, forward, body)
 	if err != nil {
 		http.Error(w, "metricsrelay: build upstream request: "+err.Error(), http.StatusBadGateway)
 		return forwardResult{}, false
@@ -2036,6 +2079,26 @@ func stream(w http.ResponseWriter, body io.Reader) {
 var hopHeaders = []string{
 	"Connection", "Proxy-Connection", "Keep-Alive", "TE", "Trailer",
 	"Transfer-Encoding", "Upgrade",
+}
+
+// forwardContext detaches the upstream leg from the inbound request's
+// exact context: it carries the client's cancellation values but not the
+// inbound connection's cancellation or deadline — the relay cancels it
+// itself, when its own serving leg ends. Binding the upstream leg to
+// req.Context() lets a reverse-proxy client's legitimate post-upload
+// TCP half-close (the documented behavior of Go's own transport, RFC
+// 9110 §8.6: a request with a fully-read body may close its direction
+// while still reading the response) cancel the upstream mid-stream, so
+// the client sees a truncated SSE body that just stops after the bytes
+// already flushed — a wedge-shaped tear with no error reported to
+// either side. The relay is never a pass-through that relies on client
+// teardown: every path that stops a forward calls the relay back to
+// write 502 into w or returns from the handler, and the deferred
+// resp.Body.Close ends the upstream leg. The cancel is unconditional —
+// a per-request value is never retained beyond its handler.
+func forwardContext(req *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(req.Context()))
+	return ctx, cancel
 }
 
 func cloneHeaders(h http.Header) http.Header {

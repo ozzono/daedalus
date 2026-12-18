@@ -20,9 +20,13 @@ const codexProviderID = "daedalus"
 // model_providers.<id>.base_url is the endpoint, env_key names the env var
 // codex reads the key from at request time (so the key value itself never
 // lands in argv or on disk — omitted entirely for a keyless backend, which
-// then gets no auth header), wire_api pins codex's only wire, -c
-// model_provider selects the staged entry, and -m selects the model. The
-// bridge exists because codex reads no OPENAI_* env var natively — without
+// then gets no auth header), wire_api pins codex's only wire,
+// model_providers.<id>.name names the staged entry so codex selects it
+// (nested — a top-level -c model_provider override is a field codex does
+// not recognize, and without the nested name its config load fails on the
+// staged entry with `provider name must not be empty`), and -m selects the
+// model. The bridge exists because codex reads no OPENAI_* env var
+// natively — without
 // it the section would be silently inert and the round would dial whatever
 // the host's ~/.codex/config.toml says. With none of the openai vars set,
 // nothing is staged and no flag is added — codex follows its own host
@@ -64,15 +68,18 @@ func stageCodexProvider(env []string) ([]string, error) {
 	// never terminates the override early.
 	provider := "model_providers." + codexProviderID
 	args := []string{
+		// The name rides nested beside the other entry fields: a top-level
+		// `model_provider="<id>"` override is a field codex ignores, and
+		// its config load then fails on the unnamed staged entry
+		// (`model_providers.daedalus: provider name must not be empty`).
+		"-c", provider + ".name=" + tomlQuote(codexProviderID),
 		"-c", provider + `.base_url=` + tomlQuote(url),
 		"-c", provider + `.wire_api="responses"`,
 	}
 	if key != "" {
 		args = append(args, "-c", provider+`.env_key="OPENAI_API_KEY"`)
 	}
-	return append(args,
-		"-c", `model_provider="`+codexProviderID+`"`,
-		"-m", model), nil
+	return append(args, "-m", model), nil
 }
 
 // tomlQuote renders s as one TOML basic string: backslash and quote
