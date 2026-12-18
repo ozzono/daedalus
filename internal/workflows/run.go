@@ -165,6 +165,14 @@ type pipelineRun struct {
 	// commands on it and must stay off pre-marker replays (see vis).
 	slimScopeGate bool
 
+	// approvalLoopFix is the memoized suite-freshness-approval-loop-fix
+	// marker (see its pipeline.go const): the wedge fix's stamp gating,
+	// digest baseline, re-entry cap, and approval watchdog all read it.
+	// Memoized at startRun — the choke point every flow passes through
+	// before any of those sites can fire — so a pre-fix history replays
+	// with the marker unset and never issues a command its history lacks.
+	approvalLoopFix bool
+
 	// slimScopeAccepted accumulates the target files of every accepted
 	// slim sub-task. The gate's diff is against HEAD — nothing commits
 	// before finalize — so it is cumulative: each check compares against
@@ -224,6 +232,43 @@ type pipelineRun struct {
 	// share one SessionRole).
 	lastVerdictBody   map[reviewerKey]string
 	identicalVerdicts map[reviewerKey]int
+
+	// identicalApprovals and identicalApprovalDigest are the approval
+	// watchdog (suiteFreshnessApprovalLoopFixChangeID): consecutive
+	// approving verdicts over a byte-identical diff, per reviewer key
+	// exactly like identicalVerdicts. The approval branch resets that
+	// counter because an approval ends the reviewer's loop — the fatal
+	// "progress by definition" assumption that let an approving reviewer
+	// wedge the freshness loop forever — so this is the one streak no
+	// existing counter can carry. The digest rides beside the count: a
+	// streak is consecutive only while the diff stays byte-identical, and
+	// a changed digest (or any non-approval) resets it. Workflow-local
+	// state like the maps above: replay re-derives it from recorded
+	// results.
+	identicalApprovals      map[reviewerKey]int
+	identicalApprovalDigest map[reviewerKey]string
+
+	// lastSuiteDigest is the worktree diff digest captured right after a
+	// successful suite execution (suiteFreshnessApprovalLoopFixChangeID,
+	// runSuite): the baseline the digest-gated approval stamp compares
+	// ReviewResult.DiffDigest against. An approval whose collected digest
+	// equals this baseline touched nothing the suite validated and stamps
+	// no lastEdit — the approval cannot re-arm the freshness gate against
+	// the suite that just passed — while a differing digest is evidence
+	// the reviewer edited the tree and stamps as before (the
+	// 2026-12-15 reviewer-edit guarantee). Empty — a capture that never
+	// ran (pre-marker replay) or failed — means no evidence: the stamp
+	// suppresses on approval rather than re-creating the loop through a
+	// guaranteed-stale stamp. Workflow-local like the digests above.
+	lastSuiteDigest string
+
+	// suiteRevalidations counts freshness-gate re-entries (suiteGate &&
+	// suiteStale() continues) across the whole run, shared by all three
+	// re-entry sites (both test-phase faces and the test-only flow): one
+	// counter for one loop, parked at maxSuiteRevalidations. Replayed
+	// history re-increments it deterministically — it rides recorded
+	// gate outcomes, like every workflow-local counter here.
+	suiteRevalidations int
 
 	// lastReviewDigest is each role's most recent review-round diff digest
 	// (ReviewResult.DiffDigest), the "changed since the previous review
@@ -434,6 +479,8 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		testExecCtx:             testExecCtx,
 		lastVerdictBody:         map[reviewerKey]string{},
 		identicalVerdicts:       map[reviewerKey]int{},
+		identicalApprovals:      map[reviewerKey]int{},
+		identicalApprovalDigest: map[reviewerKey]string{},
 		lastReviewDigest:        map[activities.SessionRole]string{},
 		lastVerdictDigest:       map[reviewerKey]string{},
 		lastVerdictReply:        map[reviewerKey]string{},
@@ -467,6 +514,12 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	r.relayPoolProbe = workflow.GetVersion(ctx, relayPoolLivenessChangeID, workflow.DefaultVersion, 1) == 1
 	r.suiteGate = suiteFreshnessEnabled(ctx)
 	r.swiftProbe = swiftReviewProbeEnabled(ctx)
+	// The suite-freshness wedge fix (digest-gated approval stamp,
+	// post-suite digest baseline, re-entry cap, approval watchdog), memoized
+	// at the choke point like the markers above: a pre-fix recorded history
+	// replays byte-identically, so its recorded suites collect no digest
+	// baseline and its recorded stamps stay unconditional.
+	r.approvalLoopFix = suiteFreshnessApprovalLoopFixEnabled(ctx)
 	// Reviewer/tester self-run (2026-12-16 ruling): submit-resolved like
 	// the input's other policy fields — nil (a pre-field input) keeps the
 	// self-run off, replay-safe by the same construction SkipPreflight
@@ -587,6 +640,28 @@ func (r *pipelineRun) parkRaw(reason string) error {
 // postdate the test phase's last look — is stale.
 func (r *pipelineRun) suiteStale() bool {
 	return r.lastEdit.After(r.lastSuite)
+}
+
+// suiteRevalidate is the one shared exit for every freshness-gate
+// re-entry continue (both test-phase faces and the test-only flow): it
+// counts the re-entry and reports whether the run may continue, parking
+// with a loop-naming reason once the re-entries exceed
+// maxSuiteRevalidations. The shared counter is the backstop cap on the
+// suite-freshness re-entry loop — the one loop exit in the file that
+// carried no counter, which let an approving reviewer cycle green,
+// green, approve forever. Under the digest-gated approval stamp the gate
+// fires only on real edits, so hitting the cap means an oscillating
+// reviewer (edit → approve → edit → …) that the loop cannot converge on.
+func (r *pipelineRun) suiteRevalidate() error {
+	if !r.approvalLoopFix {
+		return nil
+	}
+	r.suiteRevalidations++
+	if r.suiteRevalidations > maxSuiteRevalidations {
+		return r.park(fmt.Sprintf("test phase re-entered on the suite-freshness re-entry loop more than %d times (%d) — a reviewer keeps re-staling the tree after each revalidation, so the loop cannot converge; a maintainer must arbitrate",
+			maxSuiteRevalidations, r.suiteRevalidations))
+	}
+	return nil
 }
 
 // forceTerminalSuite runs the suite once for a terminal transition whose
@@ -1184,6 +1259,13 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		if digest != "" && digest == r.lastVerdictDigest[key] && opts.agentReply == r.lastVerdictReply[key] {
 			body := r.lastVerdictBody[key]
 			r.identicalVerdicts[key]++
+			// A carried verdict is that reviewer's standing changes-requested
+			// re-delivered — it never sets Approved, so it is a non-approval
+			// to the watchdog: reset the identical-diff approval streak here
+			// too, since this return path bypasses the main loop's reset.
+			if r.approvalLoopFix {
+				r.identicalApprovals[key] = 0
+			}
 			r.logger.Info("Swift review: worktree unchanged since this reviewer's standing verdict; carrying it forward",
 				"Focus", focus, "Role", role, "Skill", key.skill, "CarriedRepeats", r.identicalVerdicts[key], "Of", maxIdenticalVerdicts)
 			result := activities.ReviewResult{
@@ -1261,8 +1343,26 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// reviews are excluded: their rounds iterate on the plan text,
 			// which never touches the worktree, so an unchanged tree is
 			// their normal state.
+			//
+			// Approvals are not unconditional (suiteFreshnessApprovalLoopFix
+			// ChangeID): an approval whose collected digest matches the
+			// post-suite baseline touched nothing the suite validated, so
+			// stamping would make suiteStale true against the very suite
+			// that just passed — the approve→stamp→stale→re-enter loop that
+			// wedged runs forever. The stamp fires on approval only with
+			// digest evidence of a real edit: both digests collected
+			// (empty on either side is no evidence — a failed collector
+			// must not re-create the loop through a guaranteed-stale
+			// stamp) and different. Non-approved non-plan rounds stamp
+			// unconditionally as before; pre-marker executions stamp
+			// unconditionally on every non-plan round, byte-identical to
+			// their recorded branch.
 			if !opts.planReview && reviewerStampEnabled(r.ctx) {
-				r.lastEdit = workflow.Now(r.ctx)
+				if !result.Approved || !r.approvalLoopFix {
+					r.lastEdit = workflow.Now(r.ctx)
+				} else if result.DiffDigest != "" && r.lastSuiteDigest != "" && result.DiffDigest != r.lastSuiteDigest {
+					r.lastEdit = workflow.Now(r.ctx)
+				}
 			}
 			// The previous round's digest is read before this round's
 			// overwrites it: the verdictless strike accounting below
@@ -1276,6 +1376,31 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			if !r.freshReviews {
 				*session = result.SessionID
 			}
+			// The approval watchdog (suiteFreshnessApprovalLoopFix
+			// ChangeID): "progress by definition" is exactly the assumption
+			// an approving reviewer weaponized to wedge the freshness loop —
+			// green, green, approve, re-enter, forever — and the approval
+			// branch resets every other streak, so this is the one count no
+			// existing counter can carry. Consecutive approvals over a
+			// byte-identical diff, per reviewer key like identicalVerdicts:
+			// a changed digest or any non-approval resets the streak (this
+			// block precedes the approval branch, so NoVerdict and
+			// changes-requested rounds both reset it), and empty digests are
+			// no evidence — the swift probe's discipline — so they never
+			// accumulate. Swift-carried rounds return Approved=false and
+			// reset like any non-approval: a carried verdict is the same
+			// changes-requested re-delivered, never an approval.
+			if r.approvalLoopFix {
+				switch {
+				case !result.Approved:
+					r.identicalApprovals[key] = 0
+				case result.DiffDigest != "" && r.identicalApprovalDigest[key] == result.DiffDigest:
+					r.identicalApprovals[key]++
+				default:
+					r.identicalApprovalDigest[key] = result.DiffDigest
+					r.identicalApprovals[key] = 1
+				}
+			}
 			// Approval is decided before the verdictless strike accounting:
 			// parseReviewVerdict never pairs Approved with NoVerdict, but the
 			// marker-less repair's promoted rounds do (Approved set over a
@@ -1288,6 +1413,13 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 				r.verdictlessReviews = 0
 				r.lastVerdictBody[key], r.identicalVerdicts[key] = "", 0
 				r.lastVerdictReply[key] = ""
+				if r.approvalLoopFix && r.identicalApprovals[key] >= maxIdenticalApprovals {
+					r.logger.Warn("Approval watchdog tripped: identical-diff approval streak without finalize",
+						"Focus", focus, "Role", role, "Skill", key.skill, "ConsecutiveApprovals", r.identicalApprovals[key],
+						"Of", maxIdenticalApprovals)
+					return result, r.park(fmt.Sprintf("run converged but cannot terminate: %d consecutive approvals over a byte-identical diff with no finalize — a maintainer must arbitrate",
+						r.identicalApprovals[key]))
+				}
 				return result, nil
 			}
 			if result.NoVerdict {
@@ -1602,6 +1734,31 @@ func (r *pipelineRun) runSuite(command string) (activities.TestResult, error) {
 		// The terminal freshness gate's suite timestamp (suiteStale): an
 		// execution happened and produced a verdict, red or green.
 		r.lastSuite = workflow.Now(r.ctx)
+		// The digest baseline (suiteFreshnessApprovalLoopFixChangeID):
+		// what the tree looked like the moment the suite passed, so a
+		// later approval can be compared against it. Same collection and
+		// dispatch the swift probe uses — the activity is registered on
+		// the workflow queue, not the suite queue, and the anchor rides
+		// the variadic tail so a branch-diff worktree digests the same
+		// diff its reviewer collects. Best-effort: a failed capture
+		// leaves the baseline empty, and the approval stamp treats empty
+		// as no evidence (no stamp on approval) — the failure suppresses
+		// the stamp rather than guaranteeing the stale stamp that
+		// re-created the loop.
+		if r.approvalLoopFix {
+			digestArgs := []any{r.worktree.WorktreePath}
+			if r.worktree.BaseDeliverableAnchor != "" {
+				digestArgs = append(digestArgs, r.worktree.BaseDeliverableAnchor)
+			}
+			var digest string
+			if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity, digestArgs...).Get(r.ctx, &digest); err != nil {
+				r.lastSuiteDigest = ""
+				r.logger.Warn("Could not capture the post-suite diff digest; approval stamps will not clear the freshness gate without digest evidence",
+					"Error", err)
+			} else {
+				r.lastSuiteDigest = digest
+			}
+		}
 		// The dump relay: wherever Logs already travels — every fix
 		// prompt and reviewer round — a successful dump adds one line
 		// naming the file (worktree-relative, so a jailed agent can open

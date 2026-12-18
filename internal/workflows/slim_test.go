@@ -1273,10 +1273,13 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
 			Return("daedalus/issue-42-1", nil).Once()
 		// The probe answers every digest question with the plan round's own
-		// digest: the worktree never changes between plan rounds, so a
-		// swift-carry regression would answer the re-review without
-		// dispatching it — and this run would park on the repeated verdict
-		// instead of finalizing.
+		// digest — the swift-carry keying's input, kept armed so a carry
+		// regression over plan rounds would still fire (the worktree never
+		// changes between plan rounds): the re-review would be skipped and
+		// the reviewer-count pin below would catch it. Plan rounds are
+		// swift-excluded outright, so the probe total here is the digest
+		// gate's baseline captures alone — the recorder cannot tell a
+		// capture from a swift probe on the wire.
 		probeRecorderFor(env).digest = "plan-diff"
 
 		if _, err := runSlim(t, env); err != nil {
@@ -1291,8 +1294,12 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		if got := reviews.inputs[1].Focus; !strings.Contains(got, revisedPlan) {
 			t.Errorf("re-review Focus = %q, want the revised plan under judgment", got)
 		}
-		if probes := probeRecorderFor(env).probes; len(probes) != 0 {
-			t.Errorf("the swift digest probe dispatched %d times, want 0 — plan rounds iterate on the plan text, never the worktree, so a digest carry could only skip the re-review", len(probes))
+		// No swift probes (plan rounds iterate on the plan text, never the
+		// worktree, so a digest carry could only skip the re-review) but one
+		// post-suite baseline capture per suite execution: the preflight
+		// baseline and the sub-task suite — two dispatches.
+		if probes := probeRecorderFor(env).probes; len(probes) != 2 {
+			t.Errorf("the swift digest probe dispatched %d times, want 2 — no swift probes (plan rounds are swift-excluded), but one post-suite baseline capture per suite execution (the preflight baseline and the sub-task suite)", len(probes))
 		}
 		if len(agents.inputs) != 4 {
 			t.Fatalf("agent ran %d times, want 4 (plan, re-plan, parse, step)", len(agents.inputs))

@@ -576,13 +576,15 @@ func TestFeatureDevWorkflowRedSuiteInSkillChainSkipsReviews(t *testing.T) {
 	if len(suiteRec.runs) != 8 {
 		t.Errorf("suite ran %d times, want 8 (baseline, phase 2, the two gate-chain suites, the red round, the post-red green, the re-entry's two gate-chain suites)", len(suiteRec.runs))
 	}
-	// Exactly one swift probe: /one's approval round probes its standing
-	// fix-request verdict (the fix rounds moved the tree, so the probe's
-	// digest differs and the full round runs). The classification dispatches
-	// no probe — it is fresh by contract, swift-excluded — and the
-	// re-entry's reviewers carry no standing verdicts to probe.
-	if len(probe.probes) != 1 {
-		t.Errorf("swift probe dispatched %d times, want 1 (/one's approval round only — the classification and the re-entry dispatch no probe)", len(probe.probes))
+	// The recorder cannot tell a swift probe from a post-suite baseline
+	// capture on the wire — one dispatch each — so the total is the
+	// digest-gate reality: 8 baseline captures (one per suite execution —
+	// baseline, phase 2, the two gate-chain suites, the red round, the
+	// post-red green, and the re-entry's two gate-chain suites) plus
+	// /one's single swift probe. The classification dispatches no swift
+	// probe, and the re-entry's gate approval carries no digest.
+	if len(probe.probes) != 9 {
+		t.Errorf("swift probe dispatched %d times, want 9 (8 baseline captures, one per suite execution, + /one's approval round only — the classification dispatches no swift probe and the re-entry's gate approval is digest-less)", len(probe.probes))
 	}
 	env.AssertExpectations(t)
 }

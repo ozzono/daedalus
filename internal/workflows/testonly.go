@@ -94,6 +94,9 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 					return "", err
 				}
 				if run.suiteGate && run.suiteStale() {
+					if err := run.suiteRevalidate(); err != nil {
+						return "", err
+					}
 					continue
 				}
 			}

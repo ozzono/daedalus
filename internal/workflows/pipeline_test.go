@@ -1624,9 +1624,13 @@ func TestFeatureDevWorkflowTriageRebuildRearms(t *testing.T) {
 	}
 	// The classification never probes the swift path: a standing verdict
 	// from the first round must not carry a re-entry classification, even
-	// over an unchanged tree.
-	if len(probe.probes) != 0 {
-		t.Errorf("swift probe dispatched %d times, want 0 — a classification is fresh by contract, never carried", len(probe.probes))
+	// over an unchanged tree. The recorder's count is the digest-gate
+	// reality: it cannot distinguish a swift probe from a post-suite
+	// baseline capture on the wire, so the total is one capture per suite
+	// execution — five suites here — plus the zero swift probes the
+	// classification's swift exclusion demands.
+	if len(probe.probes) != 5 {
+		t.Errorf("swift probe dispatched %d times, want 5 — one post-suite baseline capture per suite execution (5 suites), and no swift probes (a classification is fresh by contract, never carried)", len(probe.probes))
 	}
 	env.AssertExpectations(t)
 }
@@ -4055,11 +4059,10 @@ func TestFeatureDevWorkflowReviewerAuthConfigParksFast(t *testing.T) {
 // call site: an artifact-killed reviewer round re-runs after the short
 // timer and the verdict then flows normally. The cancel 10 minutes in is
 // the hourly-heartbeat discriminator, same as the agent site's. The
-// terminal freshness gate is armed: the artifacted round is the opener
-// green pass's code gate, and its re-queue stamps an edit past that
-// pass's suite execution — the approval transition re-enters the test
-// phase (fresh pass, re-opened gate) before the suite review, the third
-// code-review round the count pins.
+// terminal freshness gate is armed: under the digest gate the re-queue's
+// approving verdict carries no DiffDigest, so its completion stamps no
+// edit — the run converges on the re-run's approval without the
+// freshness re-entry the pre-digest unconditional stamp forced.
 func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
@@ -4085,22 +4088,19 @@ func TestFeatureDevWorkflowReviewerGenerationArtifactRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v — the artifact re-run must land before a 10-minute cancel (an hourly heartbeat would still be sleeping)", err)
 	}
-	// The re-queue's round stamped an edit past the opener pass's suite
-	// execution, so the flow runs: gate (artifacted), re-queue (approves),
-	// re-entry's code gate, suite review — three code-review rounds. The
-	// re-entry's gate runs fresh: only the artifacted attempt latched
-	// freshRetry, and the latch dies with that review loop.
-	if got := rev.devReviewCount(); got != 3 {
-		t.Errorf("code-review rounds = %d, want 3 (the artifacted round, its re-run, then the freshness re-entry's code gate)", got)
+	// Two code-review rounds — the artifacted round and its re-run. The
+	// freshness re-entry leg the pre-digest pin counted is gone: this run
+	// arms no stamping reviewer (and the digest gate refuses a bare
+	// approval's stamp regardless), so the re-queue's approval stales
+	// nothing — no re-entry fires, and the suite review closes the run.
+	if got := rev.devReviewCount(); got != 2 {
+		t.Errorf("code-review rounds = %d, want 2 (the artifacted round, its re-run — the approval stamps nothing, so no freshness re-entry)", got)
 	}
 	if rev.inputs[0].FreshRetry {
 		t.Error("first review carries FreshRetry; only a retried artifact may latch it")
 	}
 	if !rev.inputs[1].FreshRetry {
 		t.Error("the review re-run must run fresh (ReviewInput.FreshRetry)")
-	}
-	if rev.inputs[2].FreshRetry {
-		t.Error("the re-entry's gate carries FreshRetry; the latch must not cross review loops")
 	}
 	env.AssertExpectations(t)
 }
@@ -4260,12 +4260,11 @@ func TestFeatureDevWorkflowQuotaRetryLatchesFresh(t *testing.T) {
 
 // TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers pins the review
 // call site: an exhausted reviewer round heartbeats and retries, and the
-// verdict then flows normally. The terminal freshness gate is armed: the
-// exhausted-and-retried round is the opener green pass's code gate, whose
-// retry stamps an edit past that pass's suite execution — the approval
-// transition re-enters the test phase ahead of the suite review, and the
-// re-entry's re-opened gate is the third call (a new review loop: no
-// latched FreshRetry) with the test review the fourth.
+// verdict then flows normally. The terminal freshness gate is armed: under
+// the digest gate the retried verdict carries no DiffDigest, so its
+// completion stamps no edit — the run converges through the suite review
+// without the freshness re-entry the pre-digest unconditional stamp
+// forced.
 func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
@@ -4303,16 +4302,17 @@ func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	// The retried gate's round stamped an edit past the opener pass's
-	// suite execution: the approval transition re-enters the test phase
-	// ahead of the suite review, and the re-entry's re-opened gate is the
-	// third call, the test review the fourth.
-	if reviewCalls != 4 {
-		t.Fatalf("review calls = %d, want 4 (exhausted code review, retry, the freshness re-entry's code gate, test review)", reviewCalls)
+	// Digest-gate counts: this run arms no stamping reviewer (the
+	// reviewer-stamp marker rides DefaultVersion here; the digest gate
+	// refuses a bare approval's stamp regardless), so no re-entry runs —
+	// the exhausted code review, its retry, and the test review. The third
+	// leg the pre-digest pin counted (the re-entry's re-opened gate) rode
+	// a stamping approval this scenario does not carry.
+	if reviewCalls != 3 {
+		t.Fatalf("review calls = %d, want 3 (exhausted code review, its retry, the test review — the approval stamps nothing, so no re-entry)", reviewCalls)
 	}
 	// The exhausted review's retry carries the api-error fresh-start flag;
-	// the re-entry's code gate and the later test review are new review
-	// loops and a new phase, and start resumed again.
+	// the later test review is a new phase and starts resumed again.
 	if reviewInputs[0].FreshRetry {
 		t.Error("first review carries FreshRetry; only a retried exhaustion may latch it")
 	}
@@ -4320,9 +4320,6 @@ func TestFeatureDevWorkflowReviewerQuotaHeartbeatRecovers(t *testing.T) {
 		t.Error("the review retry must run fresh (ReviewInput.FreshRetry)")
 	}
 	if reviewInputs[2].FreshRetry {
-		t.Error("the re-entry's code gate carries FreshRetry; the latch must not cross review loops")
-	}
-	if reviewInputs[3].FreshRetry {
 		t.Error("the test review carries FreshRetry; the latch must not cross phases")
 	}
 	env.AssertExpectations(t)
@@ -4427,11 +4424,10 @@ func TestFeatureDevWorkflowSlotWaitRetries(t *testing.T) {
 // TestFeatureDevWorkflowReviewerSlotWaitRetries pins the review call site:
 // a reviewer round that never got a slot is retried with the same focus,
 // and the verdict then flows normally. The terminal freshness gate is
-// armed: the slot-busy round is the opener green pass's code gate, and the
-// backoff sleep stamps its re-queue past that pass's suite execution —
-// the approval transition re-enters the test phase before the suite
-// review, and the re-entry's own gate repeats the same-focus re-queue the
-// count pins.
+// armed: under the digest gate the re-queue's approving verdict carries no
+// DiffDigest, so the backoff-delayed completion stamps no edit — the run
+// converges through the suite review without the freshness re-entry the
+// pre-digest unconditional stamp forced.
 func TestFeatureDevWorkflowReviewerSlotWaitRetries(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
@@ -4455,19 +4451,17 @@ func TestFeatureDevWorkflowReviewerSlotWaitRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	// The recorded dispatches: the opener's slot-busy code gate, its
-	// same-focus re-queue (approves), then the approval transition's
-	// freshness re-entry — its code gate and the suite review.
-	if len(rev.inputs) != 4 {
-		t.Fatalf("review calls = %d, want 4 (slot-busy code review, re-queue, the freshness re-entry's code gate, test review)", len(rev.inputs))
+	// Digest-gate counts: this run arms no stamping reviewer (the
+	// reviewer-stamp marker rides DefaultVersion here; the digest gate
+	// refuses a bare approval's stamp regardless), so no re-entry runs —
+	// the slot-busy code gate, its re-queue, and the suite review. The
+	// re-entry leg the pre-digest pin counted rode a stamping approval
+	// this scenario does not carry.
+	if len(rev.inputs) != 3 {
+		t.Fatalf("review calls = %d, want 3 (slot-busy code review, re-queue, test review — the approval stamps nothing, so no re-entry)", len(rev.inputs))
 	}
 	if rev.inputs[1].Focus != rev.inputs[0].Focus {
 		t.Errorf("slot re-queue changed the review focus: %q != %q", rev.inputs[1].Focus, rev.inputs[0].Focus)
-	}
-	// The re-entry's gate re-queues the same focus on a freshly validated
-	// tree — the round the stamp adds before the suite review closes.
-	if rev.inputs[2].Focus != rev.inputs[1].Focus {
-		t.Errorf("the freshness re-entry changed the review focus: %q != %q", rev.inputs[2].Focus, rev.inputs[1].Focus)
 	}
 	env.AssertExpectations(t)
 }
@@ -5221,7 +5215,10 @@ func TestFeatureDevWorkflowSwiftReviewCarriesVerdictOnUnchangedDiff(t *testing.T
 	rev.record()
 	// probeRecorderFor hands the environment's one recorder out; the field
 	// write lands before execution and the mock's closure reads it at each
-	// dispatch — every probe answers the unchanged digest "d1".
+	// dispatch — every probe answers the unchanged digest "d1". The
+	// digest gate's post-suite baseline captures ride the same recorder
+	// and answer "d1" too: inert here, since the park precedes any
+	// approval that could compare a baseline.
 	probe := probeRecorderFor(env)
 	probe.digest = "d1"
 
@@ -5250,8 +5247,12 @@ func TestFeatureDevWorkflowSwiftReviewCarriesVerdictOnUnchangedDiff(t *testing.T
 	if len(rev.inputs) != 1 {
 		t.Errorf("reviewer ran %d times, want 1 (every later round is a carried verdict on an unchanged diff)", len(rev.inputs))
 	}
-	if len(probe.probes) != 2 {
-		t.Errorf("change probe ran %d times, want 2 (rounds two and three)", len(probe.probes))
+	// The recorder cannot tell a swift probe from a post-suite baseline
+	// capture on the wire — one dispatch each — so the total is the
+	// digest-gate reality: 5 baseline captures (one per suite execution)
+	// plus the swift probes of rounds two and three.
+	if len(probe.probes) != 7 {
+		t.Errorf("change probe ran %d times, want 7 (5 baseline captures, one per suite execution, + rounds two and three's swift probes)", len(probe.probes))
 	}
 	// The tests round opens before the code gate, so the real verdict's fix
 	// round is the third input and the carried verdict's fix the fourth.
@@ -5277,8 +5278,10 @@ func TestFeatureDevWorkflowSwiftReviewCarriesVerdictOnUnchangedDiff(t *testing.T
 
 // TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenDiffChanged pins the
 // probe's exit: a changed diff never carries — the round pays the full
-// reviewer, whose fresh verdict supersedes the standing one, and the run
-// completes when it approves.
+// reviewer. Round two's probe answers the standing digest (unchanged) and
+// carries the verdict, whose fix runs; round three's probe answers the
+// changed digest and pays the full reviewer, whose approval converges the
+// run.
 func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenDiffChanged(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -5293,10 +5296,22 @@ func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenDiffChanged(t *testing.T)
 	}}
 	rev.record()
 	// The scripted digests ride the environment's one recorder, consumed
-	// one per probe dispatch.
+	// one per dispatch in activity order — and the digest gate's
+	// post-suite baseline captures dispatch through that same recorder,
+	// ahead of each round's swift probe (the fix round's suite runs
+	// before the next review's probe). A capture answering the standing
+	// verdict's d1 sits inert (nothing compares a bare capture), so every
+	// capture answers "d2"; the round-two probe answers d1 (unchanged —
+	// carry) and round three's answers d2 (the carried fix landed — a
+	// full round that approves and converges).
 	probe := probeRecorderFor(env)
 	probe.script = []digestStep{
+		{digest: "d2"}, // preflight baseline capture — inert against d1.
+		{digest: "d2"}, // opener's pass capture — inert.
+		{digest: "d2"}, // the gate's re-validation capture — inert.
+		{digest: "d2"}, // the round-one fix's baseline capture — inert.
 		{digest: "d1"}, // round two: unchanged — carry.
+		{digest: "d2"}, // the carried fix round's baseline capture — inert.
 		{digest: "d2"}, // round three: the fix landed — a full round.
 	}
 
@@ -5317,14 +5332,15 @@ func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenDiffChanged(t *testing.T)
 	if branch != "daedalus/issue-42-1" {
 		t.Errorf("workflow result = %q, want the preserved branch name", branch)
 	}
-	// Two dev-review rounds — the first and the post-fix full round; the
-	// middle round carried. The recorder also sees phase 2's test review,
-	// which the count answers only through the role filter.
+	// Two full dev-review rounds — the first and the post-fix round; the
+	// middle round carried (its reviewer dispatch rides the swift probe,
+	// never the reviewer recorder). The recorder also sees phase 2's test
+	// review, which the count answers only through the role filter.
 	if got := rev.devReviewCount(); got != 2 {
-		t.Errorf("dev review ran %d times, want 2 (the first round and the post-fix full round; the middle round carried)", got)
+		t.Errorf("dev review ran %d times, want 2 (the first round and the post-fix round; the middle round carried)", got)
 	}
 	if len(rec.inputs) != 4 {
-		t.Errorf("agent ran %d times, want 4 (implement, the carried round's fix, the full round's fix, tests)", len(rec.inputs))
+		t.Errorf("agent ran %d times, want 4 (implement, tests, the round-one verdict's fix, the carried round's fix; the post-fix round approves, no fix after it)", len(rec.inputs))
 	}
 	env.AssertExpectations(t)
 }
@@ -5358,8 +5374,19 @@ func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenReplyChanged(t *testing.T
 	rev.record()
 	// Round two probes a byte-identical diff — only the reply differs from
 	// the one the standing verdict answered, so the carry must be refused.
+	// The post-suite baseline captures ride the same recorder and must not
+	// answer d1 either (a capture answering d1 would sit inert on the
+	// wire, but the discipline keeps captures off the verdict's digest),
+	// so every capture answers "d2" and the round-two probe answers d1 —
+	// the digest matches, and only the reply key refuses.
 	probe := probeRecorderFor(env)
-	probe.script = []digestStep{{digest: "d1"}}
+	probe.script = []digestStep{
+		{digest: "d2"}, // preflight baseline capture — inert against d1.
+		{digest: "d2"}, // opener's pass capture — inert.
+		{digest: "d2"}, // the gate's re-validation capture — inert.
+		{digest: "d2"}, // the dispute round's baseline capture — inert.
+		{digest: "d1"}, // round two: byte-identical diff, changed reply — refuse.
+	}
 
 	stubTestPhase(env)
 	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
@@ -5389,8 +5416,12 @@ func TestFeatureDevWorkflowSwiftReviewRunsFullRoundWhenReplyChanged(t *testing.T
 	if got := rev.inputs[1].AgentReply; got != dispute {
 		t.Errorf("dispute round reply = %q, want the implementer's changed reply", got)
 	}
-	if len(probe.probes) != 1 {
-		t.Errorf("change probe ran %d times, want 1 (the dispute round only — the approval cleared the standing verdict)", len(probe.probes))
+	// One swift probe (the dispute round; the approval cleared the standing
+	// verdict) plus four post-suite baseline captures — one per suite
+	// execution. The recorder cannot tell a capture from a probe on the
+	// wire.
+	if len(probe.probes) != 5 {
+		t.Errorf("change probe ran %d times, want 5 (4 baseline captures, one per suite execution, + the dispute round's swift probe)", len(probe.probes))
 	}
 	if len(rec.inputs) != 3 {
 		t.Errorf("agent ran %d times, want 3 (implement, the dispute fix, tests)", len(rec.inputs))
@@ -5451,8 +5482,12 @@ func TestFeatureDevWorkflowSwiftReviewDisputeParksOnIdenticalCap(t *testing.T) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	// Three dev-review rounds — every round paid the full reviewer; a
-	// carry anywhere would leave the count short.
+	// Three full dev-review rounds — the changed reply never carries: the
+	// carry key's reply is the one the standing verdict FIRST answered (a
+	// repeated verdict body never re-keys it), so the dispute reply differs
+	// from it every round and the carry is refused round after round. The
+	// reviewer re-affirming over disputing replies is the not-acting park
+	// the identical-verdict cap terminates at three.
 	if got := rev.devReviewCount(); got != 3 {
 		t.Errorf("dev review ran %d times, want 3 (a changed reply never carries, even on a frozen diff)", got)
 	}
@@ -5461,8 +5496,12 @@ func TestFeatureDevWorkflowSwiftReviewDisputeParksOnIdenticalCap(t *testing.T) {
 			t.Errorf("dispute round %d reply = %q, want the implementer's changed reply", i, got)
 		}
 	}
-	if len(probe.probes) != 2 {
-		t.Errorf("change probe ran %d times, want 2 (rounds two and three)", len(probe.probes))
+	// The recorder cannot tell a swift probe from a post-suite baseline
+	// capture on the wire — one dispatch each — so the total is the
+	// digest-gate reality: 5 baseline captures (one per suite execution)
+	// plus rounds two and three's swift probes.
+	if len(probe.probes) != 7 {
+		t.Errorf("change probe ran %d times, want 7 (5 baseline captures, one per suite execution, + rounds two and three's swift probes)", len(probe.probes))
 	}
 	// The tests round opens before the code gate: implement, tests, the
 	// verdict round's fix, the first dispute round's fix — the park
@@ -5507,9 +5546,18 @@ func TestFeatureDevWorkflowSwiftCarryRefusedOnFallbackDigest(t *testing.T) {
 	// The probe answers a digest different from the standing verdict's —
 	// the real fallback substrate's shape, whose presented text carries
 	// the provenance label — so the carry must be refused even though the
-	// implementer's reply is unchanged.
+	// implementer's reply is unchanged. The post-suite baseline captures
+	// ride the same recorder, one per suite execution; each answers the
+	// same non-standing digest, inert for the carry's comparison (only a
+	// probe equal to the verdict's d1 would carry).
 	probe := probeRecorderFor(env)
-	probe.script = []digestStep{{digest: "d1-fallback"}}
+	probe.script = []digestStep{
+		{digest: "d1-fallback"}, // preflight baseline capture.
+		{digest: "d1-fallback"}, // opener's pass capture.
+		{digest: "d1-fallback"}, // the gate's re-validation capture.
+		{digest: "d1-fallback"}, // the fix round's baseline capture.
+		{digest: "d1-fallback"}, // round two: the refused carry's swift probe.
+	}
 
 	stubTestPhase(env)
 	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
@@ -5523,11 +5571,20 @@ func TestFeatureDevWorkflowSwiftCarryRefusedOnFallbackDigest(t *testing.T) {
 	if got := rev.devReviewCount(); got != 2 {
 		t.Errorf("dev review ran %d times, want 2 (the verdict round and the refused carry's full round)", got)
 	}
-	// One probe dispatch — the anchor-aware activity's worktree/anchor
-	// pair (the recorder logs every string argument) — and the approval
-	// cleared the standing verdict, so no probe after it.
-	if len(probe.probes) != 2 || probe.probes[0] != "/wt/issue-42" || probe.probes[1] != "anchor999" {
-		t.Errorf("change probe dispatched %v, want exactly one anchor-aware dispatch of (\"/wt/issue-42\", \"anchor999\")", probe.probes)
+	// Five dispatches — the recorder cannot tell a swift probe from a
+	// post-suite baseline capture on the wire, and both ride the same
+	// anchor-aware activity here: 4 baseline captures (one per suite
+	// execution) plus round two's refused-carry swift probe, each the
+	// anchor-aware worktree/anchor pair (the recorder logs every string
+	// argument).
+	if len(probe.probes) != 10 {
+		t.Fatalf("change probe dispatched %v, want 5 anchor-aware dispatch pairs (4 baseline captures + the refused carry's probe)", probe.probes)
+	}
+	for i := 0; i < len(probe.probes); i += 2 {
+		if probe.probes[i] != "/wt/issue-42" || probe.probes[i+1] != "anchor999" {
+			t.Errorf("change probe dispatch %d = (%q, %q), want (\"/wt/issue-42\", \"anchor999\") — every dispatch must carry the recorded anchor",
+				i/2, probe.probes[i], probe.probes[i+1])
+		}
 	}
 	env.AssertExpectations(t)
 }
@@ -7131,7 +7188,9 @@ func TestFeatureDevWorkflowAnchorRunDispatchesAnchorProbe(t *testing.T) {
 	}}
 	rev.record()
 	// Every probe answers the standing verdict's digest: two carried
-	// repeats, then the cap parks.
+	// repeats, then the cap parks. The digest gate's post-suite baseline
+	// captures ride the same recorder and answer "d1" too — inert here,
+	// since the park precedes any approval that could compare a baseline.
 	probe := probeRecorderFor(env)
 	probe.digest = "d1"
 
@@ -7159,11 +7218,13 @@ func TestFeatureDevWorkflowAnchorRunDispatchesAnchorProbe(t *testing.T) {
 	if len(rev.inputs) != 1 {
 		t.Errorf("reviewer ran %d times, want 1 (every later round is a carried verdict)", len(rev.inputs))
 	}
-	// Two probe dispatches (rounds two and three), each riding the
-	// anchor-aware activity's worktree/anchor pair — the recorder logs
-	// every string argument.
-	if len(probe.probes) != 4 {
-		t.Fatalf("probes = %v, want two worktree/anchor dispatch pairs", probe.probes)
+	// Seven dispatches (the recorder cannot tell a swift probe from a
+	// post-suite baseline capture on the wire): 5 baseline captures — one
+	// per suite execution — plus rounds two and three's swift probes, each
+	// riding the anchor-aware activity's worktree/anchor pair (the
+	// recorder logs every string argument).
+	if len(probe.probes) != 14 {
+		t.Fatalf("probes = %v, want 7 worktree/anchor dispatch pairs (5 baseline captures + rounds two and three's swift probes)", probe.probes)
 	}
 	for i := 0; i < len(probe.probes); i += 2 {
 		if probe.probes[i] != "/wt/issue-42" || probe.probes[i+1] != "anchor999" {

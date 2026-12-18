@@ -295,6 +295,17 @@ const unchangedDiffNote = "\n\n---\nDaedalus note: the worktree has not changed 
 // resets its streak) before it could ever park.
 const maxIdenticalVerdicts = 3
 
+// maxIdenticalApprovals caps consecutive approving verdicts over a
+// byte-identical diff, per reviewer key, before the run parks: the
+// approval watchdog behind suiteFreshnessApprovalLoopFixChangeID. An
+// approval resets the identical-verdict streak and ends the reviewer's
+// loop, but the run's loop is not the reviewer's loop — approvals that
+// never lead to finalize (the suite-freshness wedge: green, green,
+// approve, re-enter) are non-convergence, not progress, and this is the
+// runtime net that parks them instead of cycling until a maintainer
+// kills the run.
+const maxIdenticalApprovals = 3
+
 // quotaHeartbeatInterval is how long a run sleeps when the agent API is
 // exhausted (hard cap, rate limit, overload) before retrying the same
 // round unchanged.
@@ -311,6 +322,17 @@ const artifactBackoffInterval = 30 * time.Second
 // maxArtifactRetries caps the short artifact re-runs; past it the run
 // parks instead of looping on a generation that never comes back whole.
 const maxArtifactRetries = 3
+
+// maxSuiteRevalidations caps how many times the terminal freshness gate
+// may re-enter a test phase it just validated: an agent round (a dev
+// fix, a reviewer edit) after the suite stamps lastEdit, so the gate's
+// continue is sound — but a reviewer that edits then approves on every
+// round oscillates edit→approve forever, and every other loop exit in
+// the file is capped while this one was not. Under the digest-gated
+// approval stamp (suiteFreshnessApprovalLoopFixChangeID) only real edits
+// re-enter, so the cap is insurance against an oscillating reviewer, not
+// the loop's normal exit.
+const maxSuiteRevalidations = 3
 
 // poolLiveRetryInterval is the exhausted backoff's short wait when the
 // relay pool still reports live capacity: the relay redirects the retry's
@@ -563,6 +585,28 @@ const reviewerStampChangeID = "reviewer-completion-lastedit-stamp"
 
 func reviewerStampEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, reviewerStampChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// suiteFreshnessApprovalLoopFixChangeID gates the suite-freshness wedge
+// fix behind its own version marker, for the same replay reason as the
+// markers above. Everything it carries feeds branch decisions at or
+// near terminal transitions: the digest-gated approval stamp and the
+// post-suite digest baseline feed suiteStale (the terminal gate and
+// park gate both read it), the re-entry cap turns a recorded continue
+// into a park, and the approval watchdog turns a recorded return into a
+// park — an unmarked behavior change would flip the recorded branch in
+// gate-era replays at the next worker upgrade, wedging them with a
+// nondeterminism failure. Its own marker, not reviewerStampChangeID's:
+// stamp-era histories already carry that marker at 1, and new behavior
+// in their replays would re-create the same class of flip this marker
+// prevents. Old executions replay the old branch byte-identically —
+// including the approval-stamp-then-re-enter loop, which is the
+// documented reason this marker exists; new executions record it and
+// get the fix.
+const suiteFreshnessApprovalLoopFixChangeID = "suite-freshness-approval-loop-fix"
+
+func suiteFreshnessApprovalLoopFixEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, suiteFreshnessApprovalLoopFixChangeID, workflow.DefaultVersion, 1) == 1
 }
 
 func setRunStatus(ctx workflow.Context, s RunStatus) {
@@ -1139,6 +1183,9 @@ testPhase:
 					return "", err
 				}
 				if run.suiteGate && run.suiteStale() {
+					if err := run.suiteRevalidate(); err != nil {
+						return "", err
+					}
 					continue testPhase
 				}
 			}
@@ -1230,6 +1277,9 @@ testPhase:
 					}
 				}
 				if run.suiteGate && run.suiteStale() {
+					if err := run.suiteRevalidate(); err != nil {
+						return "", err
+					}
 					run.logger.Info("Suite stale at approval (agent rounds ran after the last suite execution); re-entering the test phase")
 					continue testPhase
 				}
