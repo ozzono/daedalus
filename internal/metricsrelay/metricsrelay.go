@@ -1345,6 +1345,21 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	// A keyed, inspected round's request body tees into the capture on its
 	// way upstream — the prompt side -cot renders. The tee never errors
 	// the forward: cappedBuffer discards past its bound.
+	//
+	// The forward is full duplex by shape: the upstream transport reads
+	// this request body from its own write goroutine while the response
+	// streams back. Without EnableFullDuplex, the server's chunkWriter
+	// writeHeader — the first flush of the response — discards-and-closes
+	// the not-yet-EOF request body, the write goroutine's next read fails
+	// with "http: invalid Read on closed Body", and the transport closes
+	// its fresh connection mid-response: a clean-truncation tear of the
+	// client's SSE stream with no error surfaced to either side (the
+	// shape the inflight overlay tests' held streams caught). A failure
+	// here leaves the legacy discard behavior in place — the call is
+	// best-effort hardening, never a reason to refuse the round.
+	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+		log.Printf("metricsrelay: full-duplex forward unavailable: %v", err)
+	}
 	var reqCap *cappedBuffer
 	var body io.Reader = req.Body
 	if inspect && keyed {
@@ -1699,6 +1714,16 @@ func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward
 	// forwardContext documents), and the deferred cancel releases the leg
 	// whatever exit this handler takes — forwardManaged answers 502 on
 	// its error exits and streams to completion before the observer runs.
+	// The forward is also full duplex by shape (the legacy path's
+	// EnableFullDuplex comment carries the tear this prevents): without
+	// it the server closes the still-unread request-body remainder at the
+	// response's first flush, the transport's write goroutine dies on the
+	// closed-body read, and the fresh upstream connection tears down
+	// mid-response. A failure leaves the legacy behavior — best-effort
+	// hardening, never a reason to refuse the round.
+	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+		log.Printf("metricsrelay: full-duplex forward unavailable: %v", err)
+	}
 	upCtx, cancelUp := forwardContext(req)
 	defer cancelUp()
 	up, err := http.NewRequestWithContext(upCtx, req.Method, forward, body)
