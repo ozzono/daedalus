@@ -14,7 +14,7 @@ This sub-task — the only work in scope:
 - acceptance criteria:
 {{range .Subtask.AcceptanceCriteria}}  - {{.}}
 {{end}}
-Implement exactly this, touching only its target files (plus a companion file a criterion demands). No later sub-task work; no reworking earlier sub-tasks unless this sub-task's criteria force it. Minimal diff. The diff is the deliverable — no temp, backup, or paste-buffer files left in the worktree; no session logs, changelogs, or progress commentary as source comments.
+Implement exactly this, touching only its target files (plus a companion file a criterion demands). No later sub-task work; no reworking earlier sub-tasks unless this sub-task's criteria force it. Minimal diff. Prefer small code files — many small files over fewer bigger ones — within this sub-task's target files. The diff is the deliverable — no temp, backup, or paste-buffer files left in the worktree; no session logs, changelogs, or progress commentary as source comments.
 
 Zero fluff: reply with a short factual summary of what you changed and how each criterion is met. No prose beyond that.
 

@@ -8,6 +8,7 @@ Task:
 
 Rules:
 - Sub-task = smallest unit of work: at most 1–2 target files (implementation file plus at most one companion — header, test, or doc). Split anything wider.
+- Small writing sessions: one sub-task = one writing session — keep every session small, and prefer many small files over fewer bigger ones, splitting before a target file grows into a sprawl.
 - Dependency order: each sub-task builds only on earlier sub-tasks and the existing repository. Nothing depends on a later sub-task.
 - Each sub-task verifiable alone: acceptance criteria checkable against repository state (build output, test results, file contents) once applied.
 - Acceptance criteria concrete and terminal — a command run or code read decides them, never "the code looks correct". Cover normal behavior and important edge cases.

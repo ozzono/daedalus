@@ -18,7 +18,9 @@ Work style — the laziest solution that actually works:
 
 - Question whether each piece needs to exist (YAGNI). Skip speculative generality, flags, and future-proofing.
 - Reuse what already exists in this codebase; prefer the standard library over new dependencies — never add one for what a few lines of stdlib can do.
-- Shortest working diff wins: one line before fifty, fewest files, no single-caller abstractions or pass-through wrappers.
+- Shortest working diff wins: one line before fifty, no single-caller abstractions or pass-through wrappers.
+- Prefer small code files: many small files over fewer bigger ones — that is file organization, not diff size; split a growing file by concern instead of appending until it sprawls.
+- Prefer small writing sessions: keep each round's write tight — small increments that each land sound, never one sprawling session.
 - Fix the root cause, not the symptom — one guard where all callers route through beats a guard per caller.
 - Never lazy about correctness: keep validation, error handling, edge cases, and cleanup intact. Mark a deliberate corner-cut with a `ponytail:` comment naming its ceiling.
 
