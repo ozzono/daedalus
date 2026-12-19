@@ -630,8 +630,10 @@ ACTIONS
   status        List every worker on record — plus any live stray running without
                 one, shown as "(no config record)" — with worker name, running
                 pid, the binary version that worker is executing (so a daemon
-                started before a CLI upgrade is visible as such), live API
-                probe, config record, and log path. Also the
+                started before a CLI upgrade is visible as such; STALE-prefixed
+                when the daemon's build commit differs from the CLI's own, with
+                the build's commit and time) and its daemon start time, live
+                API probe, config record, and log path. Also the
                 recapture point: a running workflow whose outstanding activity
                 attempt is held by a worker identity with no live poller (a
                 worker that died mid-round) is recovered automatically — the
@@ -707,6 +709,15 @@ the Temporal-wide shared "test" queue with shared_test_queue true (the
 default), or its own derived "<task_queue>-test" otherwise — that executes
 native test suites, bounded by config max_concurrent_tests. ("daedalus
 report" shows the jailed-round slot occupancy, not the suite queue's.)
+
+Landing canary: worker daemons serve the binary loaded at their start, so
+after any pipeline-code landing, restart every configured queue's daemon
+before the next run — "daedalus worker restart all" covers every worker on
+record (each config's task queue and its derived suite queue), not only
+the invoking config's — and run a canary run-health check on the fresh
+build before real work rides it. A daemon still serving the old build
+reads STALE in "worker status" (its build commit differs from the CLI's
+own), next to its start time.
 
 anthropic.key is optional — if unset, the jailed agent authenticates through
 the worker's inherited environment or its own login.
@@ -1130,10 +1141,13 @@ USAGE
   daedalus worker status
 
 Prints, per worker: name, running pid, the binary version that worker is
-executing (so a daemon started before a CLI upgrade is visible as such),
-live API probe, config record, code path (the repo path of each run
-currently executing on the worker's queue, or an idle display value),
-and log path. Also the recapture point: a
+executing (so a daemon started before a CLI upgrade is visible as such) —
+with the build's VCS commit and time when stamped, and STALE-prefixed when
+the daemon's build commit differs from the CLI's own — the daemon start
+time next to that build stamp, so a stale daemon is visible without
+archaeology, live API probe, config record, code path (the repo path of
+each run currently executing on the worker's queue, or an idle display
+value), and log path. Also the recapture point: a
 running workflow whose outstanding activity attempt is held by a worker
 identity with no live poller (a worker that died mid-round) is recovered —
 the stuck attempt is failed so the workflow reschedules it, and a worker

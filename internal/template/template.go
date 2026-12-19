@@ -529,6 +529,32 @@ func TestsForChange(task, bugDir string) (string, error) {
 // anywhere else in the reply is not a hand-off.
 const TestOnlyHandoff = "TEST-ONLY HANDOFF"
 
+// EscalationHandoff is the machine marker a tester ends its reply with
+// when the failure is implementation-caused and no test change can fix it:
+// the exact last non-empty line, the same shape as the reviewer verdict
+// protocol — a marker mentioned anywhere else in the reply is not a
+// hand-off.
+const EscalationHandoff = "TEST-ESCALATION HANDOFF"
+
+// IsTestEscalationHandoff reports whether reply ends with the EscalationHandoff
+// line — the tester session's structured "this failure needs a rebuild, not
+// a test change". The line is compared decoration-tolerant: surrounding
+// markdown bold/italics and whitespace are stripped before the match, because
+// a tester that emits the emphasized form ("**TEST-ESCALATION HANDOFF**")
+// means the hand-off, and a parse that misses it keeps the red round looping
+// back to the tester instead of routing through the rebuild cycle.
+func IsTestEscalationHandoff(reply string) bool {
+	lines := strings.Split(strings.TrimSpace(reply), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		return strings.ReplaceAll(line, "*", "") == EscalationHandoff
+	}
+	return false
+}
+
 // IsTestOnlyHandoff reports whether reply ends with the TestOnlyHandoff
 // line — the dev session's structured "no implementation is needed; take
 // the task to the test phase". The line is compared decoration-tolerant:
@@ -788,7 +814,6 @@ func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir 
 	}
 	return review(d)
 }
-
 // ReviewRepro is Review's bug-fix framing: the diff's own tests are part of
 // its deliverable, and the reviewer must judge whether the repro actually
 // captures the reported bug — something the repro-first gate cannot. No

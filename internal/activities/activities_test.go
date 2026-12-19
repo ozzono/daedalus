@@ -719,6 +719,70 @@ func TestCleanupPreservesAbortedWorkWithWorkflowID(t *testing.T) {
 		"-m", "daedalus: workflow feature-dev/issue-42-1 closed without approval"}, "preserve commit")
 }
 
+// TestCleanupPreservesAbortedWorkApprovedVerdict pins the verdict-aware
+// preserve label (approved-failure): an approved run that died at a
+// bookkeeping step exits through the same failure-path cleanup, and its
+// snapshot commit must state what actually happened — the approved fate,
+// never the false "closed without approval" label a status-or-commit
+// reader would misjudge the run by. The preservation sequence around the
+// message is unchanged.
+func TestCleanupPreservesAbortedWorkApprovedVerdict(t *testing.T) {
+	home := fakeHome(t)
+	log := newStubLog(t)
+	stubBin(t, "git", "exit 0")
+	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
+	fakeGitWorktree(t, worktreePath)
+
+	if err := CleanupWorktreeActivity(context.Background(), WorktreeInput{
+		RepoPath:        "/repo",
+		TaskQueue:       "daedalus",
+		IssueID:         "42",
+		BranchName:      "feat/issue-42-7",
+		WorkflowID:      "feature-dev/issue-42-1",
+		VerdictApproved: true,
+	}); err != nil {
+		t.Fatalf("CleanupWorktreeActivity: %v", err)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) != 9 {
+		t.Fatalf("git called %d times, want 9 (list, add, commit, checkout probe, drop aborted, rename, remove, prune, sweep)", len(calls))
+	}
+	assertArgs(t, calls[1].Args, []string{"-C", worktreePath, "add", "-A"}, "preserve stage")
+	assertArgs(t, calls[2].Args, []string{"-C", worktreePath, "commit",
+		"-m", "daedalus: workflow feature-dev/issue-42-1 approved; preserved after a bookkeeping failure"}, "preserve commit")
+	assertArgs(t, calls[5].Args, []string{"-C", worktreePath, "branch", "-m", "aborted/issue-42"}, "preserve rename")
+}
+
+// TestCleanupPreservesAbortedWorkApprovedVerdictNoWorkflowID pins the
+// id-less approved wording: the same verdict-aware fate composes the
+// fallback message direct calls (and any id-less input) get, mirroring the
+// id-bearing form's "closed without approval" fallback above.
+func TestCleanupPreservesAbortedWorkApprovedVerdictNoWorkflowID(t *testing.T) {
+	home := fakeHome(t)
+	log := newStubLog(t)
+	stubBin(t, "git", "exit 0")
+	worktreePath := filepath.Join(home, ".daedalus", "worktrees", "daedalus", "issue-42")
+	fakeGitWorktree(t, worktreePath)
+
+	if err := CleanupWorktreeActivity(context.Background(), WorktreeInput{
+		RepoPath:        "/repo",
+		TaskQueue:       "daedalus",
+		IssueID:         "42",
+		BranchName:      "feat/issue-42-7",
+		VerdictApproved: true,
+	}); err != nil {
+		t.Fatalf("CleanupWorktreeActivity: %v", err)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) != 9 {
+		t.Fatalf("git called %d times, want 9 (list, add, commit, checkout probe, drop aborted, rename, remove, prune, sweep)", len(calls))
+	}
+	assertArgs(t, calls[2].Args, []string{"-C", worktreePath, "commit",
+		"-m", "daedalus: run approved; preserved after a bookkeeping failure"}, "preserve commit")
+}
+
 // TestCleanupSkipsGitlessHusk pins the stale-husk contract: a worktree
 // directory left without .git (only .daedalus/ litter, say) is stale state
 // itself — there is no git work in it to preserve, and staging there would

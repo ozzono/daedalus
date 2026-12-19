@@ -15,6 +15,7 @@ import (
 
 	"github.com/ozzono/daedalus/internal/config"
 	"github.com/ozzono/daedalus/internal/provider"
+	"github.com/ozzono/daedalus/internal/version"
 )
 
 // workerStatusAll lists every worker this deployment has on record — plus
@@ -38,7 +39,7 @@ func workerStatusAll() error {
 	}
 	sort.Strings(names)
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "WORKER\tSTATE\tVERSION\tAPI\tCONFIG\tCODE PATH\tLOG")
+	fmt.Fprintln(w, "WORKER\tSTATE\tVERSION\tSTARTED\tAPI\tCONFIG\tCODE PATH\tLOG")
 	for _, name := range names {
 		pidFile, logFile, _ := daemonPaths(name)
 		state := "not running"
@@ -63,7 +64,9 @@ func workerStatusAll() error {
 		if conf == "" {
 			shown = "(no config record)"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, state, workerVersion(name, versionPid, versionLive), providerStatus(conf), shown, workerCodePath(conf), logFile)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, state,
+			workerVersion(name, versionPid, versionLive), workerStarted(name, versionPid, versionLive),
+			providerStatus(conf), shown, workerCodePath(conf), logFile)
 	}
 	if err := w.Flush(); err != nil {
 		return err
@@ -86,6 +89,13 @@ func workerStatusAll() error {
 // predecessor's. "(unknown)" when nothing readable confirms it —
 // no file, a pre-version file from a worker started before this field
 // existed, or a pid mismatch. Not running: nothing to report.
+//
+// When the file carries the build's VCS stamp (commit and build time), the
+// cell grows it, and a daemon whose commit differs from this CLI's own is
+// STALE-prefixed — a daemon still serving pre-landing code is visible at a
+// glance, the staleness check the landing canary reads. An unstamped file
+// (pre-stamp worker) or an unstamped CLI keeps the bare version: no
+// comparison is possible, none is faked.
 func workerVersion(name string, pid int, live bool) string {
 	if !live {
 		return "n/a (not running)"
@@ -98,7 +108,45 @@ func workerVersion(name string, pid int, live bool) string {
 	if json.Unmarshal(data, &st) != nil || st.PID != pid || st.Version == "" {
 		return "(unknown)"
 	}
-	return st.Version
+	cell := st.Version
+	if st.Commit != "" {
+		cell += fmt.Sprintf(" (build %s at %s)", shortCommit(st.Commit), st.BuildTime)
+		if own := version.Commit(); own != "" && own != st.Commit {
+			cell = "STALE " + cell
+		}
+	}
+	return cell
+}
+
+// workerStarted reports when the running daemon started, from its status
+// file's started stamp — the daemon-start half of the staleness pair (the
+// VERSION cell carries the binary build stamp), so a daemon whose start
+// predates a landing is visible next to its build without digging through
+// logs. Same trust and ladder as workerVersion: pid match required,
+// "(unknown)" when nothing readable confirms it, "n/a (not running)" when
+// stopped.
+func workerStarted(name string, pid int, live bool) string {
+	if !live {
+		return "n/a (not running)"
+	}
+	data, err := os.ReadFile(filepath.Join(daemonDir, "worker-"+name+".status"))
+	if err != nil {
+		return "(unknown)"
+	}
+	var st workerStatus
+	if json.Unmarshal(data, &st) != nil || st.PID != pid || st.Started.IsZero() {
+		return "(unknown)"
+	}
+	return st.Started.Format(time.RFC3339)
+}
+
+// shortCommit trims a VCS revision to its display form — the first 12 hex
+// characters, long enough to be unambiguous, short enough for a table row.
+func shortCommit(commit string) string {
+	if len(commit) > 12 {
+		return commit[:12]
+	}
+	return commit
 }
 
 // workerBootingPhase reports a worker's boot-retry state from its boot
