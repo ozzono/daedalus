@@ -47,8 +47,33 @@ jobs:
             *) echo "multiple release labels on this PR — keep exactly one of: patch, minor, major" >&2; exit 1 ;;
           esac
 
+  # Second, freshness gate: the PR's head branch must contain master's tip.
+  # PR CI tests the merge-preview ref, which merges master INTO the branch —
+  # so a behind branch still previews green while the merge would land code
+  # never tested in that combination. This job inspects the head ref itself,
+  # not the preview, and fails the PR until it is rebased or updated.
+  fresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Require the head branch to contain master (up to date)
+        # no-op on master pushes: the step is skipped and the job succeeds,
+        # so the downstream needs chain is not broken
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin master "$HEAD_SHA"
+          if ! git merge-base --is-ancestor origin/master "$HEAD_SHA"; then
+            echo "branch is behind master — rebase onto master (or update the branch) before merging" >&2
+            exit 1
+          fi
+
   test:
-    needs: release-label
+    needs: [release-label, fresh]
     runs-on: ubuntu-latest
     outputs:
       coverage: ${{ steps.coverage.outputs.pct }}
