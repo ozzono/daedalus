@@ -2366,10 +2366,14 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		if last := finalOutputLine(out); last != "" && matchesAny(last, integrationFailureMarkers) {
 			return res, apiIntegrationError(selected, out)
 		}
-		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
-			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, redactSecrets(failureTail(out)))
+		tail := failureTail(out)
+		if last := finalOutputLine(out); last != "" {
+			tail = last + ": " + tail
 		}
-		return res, fmt.Errorf("ai-jail agent run: %w: %s", err, redactSecrets(failureTail(out)))
+		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
+			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, redactSecrets(tail))
+		}
+		return res, fmt.Errorf("ai-jail agent run: %w: %s", err, redactSecrets(tail))
 	}
 	// A clean exit can still carry a structured api_error report (pi folds
 	// provider failures and exits 0) — same rescue routing as above.
@@ -2684,6 +2688,7 @@ var apiErrorTextMarkers = []string{
 	"litellm.apitimeouterror",
 	"litellm.ratelimiterror",
 	"api connection error",
+	"provider returned error",
 }
 
 // integrationFailureMarkers are the plain-text faces of a jailed round's

@@ -3754,6 +3754,83 @@ func TestCodexRoundIntegrationClassification(t *testing.T) {
 	})
 }
 
+// TestOpencodeRoundAPIErrorFace pins the bare provider face of the failed
+// (nonzero-exit) round classification: opencode carries no structured
+// report (agentAPIError answers none for it), so its death face is read
+// from the output text — and the recorded live shape, an ANSI-colored bare
+// "Error: Provider returned error" with no status code and no litellm
+// class, joins the provider family through the apiErrorTextMarkers scan:
+// ErrAPIExhausted on the chain with the exhaustion kind on the typed face
+// (failover, quota heartbeats, park past the ceiling — the documented
+// `daedalus continue` contract). The color escapes ride the face verbatim
+// — the match is a lowercased substring they cannot break — and the
+// rendered reason leads with the death line itself, not with ai-jail's
+// access-report banner.
+func TestOpencodeRoundAPIErrorFace(t *testing.T) {
+	scrubBugFilingEnv(t)
+	opencodeTestEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '▸ Landlock: fully enforced'
+printf '%s\n' '- [ERROR] OPEN: host environment variable PATH'
+printf '%s\n' 'User-approved host environment names: none'
+printf '\033[91m\033[1mError: Provider returned error\033[0m\n'
+exit 1`)
+	t.Setenv("DAEDALUS_AGENT", "opencode")
+
+	_, err := runJailed(context.Background(), "opencode", t.TempDir(), "do things")
+	if err == nil {
+		t.Fatal("runJailed = nil error, want the exhaustion classification")
+	}
+	if !errors.Is(err, ErrAPIExhausted) {
+		t.Fatalf("error = %v, want ErrAPIExhausted — the bare provider face joins the family once its marker is listed", err)
+	}
+	if kind, ok := apiErrorKind(err); !ok || kind != APIExhausted {
+		t.Errorf("apiErrorKind = (%d, %v), want (APIExhausted, true) — the kind rides the typed face to the workflow dispatch", kind, ok)
+	}
+	face := "\x1b[91m\x1b[1mError: Provider returned error\x1b[0m"
+	if !strings.Contains(err.Error(), "exit status 1: "+face+": ") {
+		t.Errorf("rendered reason %q should lead with the death face right after the wrap prefix, before any banner content", err.Error())
+	}
+	if !strings.Contains(err.Error(), "[ERROR] OPEN: host environment variable PATH") {
+		t.Errorf("rendered reason %q should keep the banner content below the death face for diagnosis", err.Error())
+	}
+}
+
+// TestJailedRoundFailureLeadsWithDeathLine pins the reason composition of
+// the failed-round wraps on a face matching no marker (the plain wrap, and
+// its exhaustion twin beside it): the rendered failure leads with the
+// round's final output line ahead of the failureTail remainder, so a round
+// that died at its first provider call leads its workflow failure reason
+// with the death face instead of ai-jail's access-report banner — the
+// [ERROR]-tagged advisory lines read as a jail failure when they lead, and
+// the actual cause is the last line. The banner stays in the message below
+// the death line for diagnosis.
+func TestJailedRoundFailureLeadsWithDeathLine(t *testing.T) {
+	scrubBugFilingEnv(t)
+	opencodeTestEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '▸ Landlock: fully enforced'
+printf '%s\n' '- [ERROR] OPEN: host environment variable PATH'
+printf '%s\n' 'User-approved host environment names: none'
+printf '%s\n' 'Error: unrecognized death face'
+exit 1`)
+	t.Setenv("DAEDALUS_AGENT", "opencode")
+
+	_, err := runJailed(context.Background(), "opencode", t.TempDir(), "do things")
+	if err == nil {
+		t.Fatal("runJailed = nil error, want the plain failure wrap")
+	}
+	if errors.Is(err, ErrAPIExhausted) {
+		t.Fatalf("error = %v must carry no ErrAPIExhausted — a face matching no marker stays the plain wrap this pin composes", err)
+	}
+	if !strings.HasPrefix(err.Error(), "ai-jail agent run: exit status 1: Error: unrecognized death face: ") {
+		t.Errorf("plain wrap %q should lead with the death line right after the wrap prefix", err.Error())
+	}
+	if !strings.Contains(err.Error(), "[ERROR] OPEN: host environment variable PATH") {
+		t.Errorf("plain wrap %q should keep the banner content below the death line for diagnosis", err.Error())
+	}
+}
+
 // TestPlainHTTPEgressWarns pins the Q1→B staging warn: a plain-http
 // provider base URL granted through the filtered proxy's allow-host
 // channel is the 405 wall's own staging shape — the CONNECT-only proxy
