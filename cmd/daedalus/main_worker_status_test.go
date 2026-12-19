@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ozzono/daedalus/internal/version"
 )
 
 // reapedChildPid returns the pid of an exited-and-reaped child — the
@@ -179,6 +181,132 @@ func TestWorkerStatusAll(t *testing.T) {
 // remaining budget; a lapsed budget or a dead process — the crash's
 // leftover marker — reports nothing, so a dead worker never shows as
 // booting; a corrupt marker reads as not booting too.
+// TestWorkerStatusBuildStampAndStarted pins the staleness pair's display:
+// a daemon whose status file carries its build stamp shows it in the
+// VERSION cell (the commit trimmed to 12 hex, the build time beside it)
+// with its daemon start time in the STARTED column next to it — the
+// stale-daemon glance the landing canary reads, no archaeology. A daemon
+// whose commit differs from this CLI's own is STALE-prefixed, but only
+// when this CLI carries its own VCS stamp to compare against: an
+// unstamped CLI (every bare `go test` binary) keeps the stamp without the
+// verdict — no comparison is possible, none is faked. A pre-stamp status
+// file (a worker started before the fields existed, zero-decoded) reads a
+// bare version and an unknown start, never a fabricated stamp or zero
+// time.
+func TestWorkerStatusBuildStampAndStarted(t *testing.T) {
+	row := func(t *testing.T, out, name string) string {
+		t.Helper()
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, name) {
+				return line
+			}
+		}
+		t.Fatalf("status output %q has no row for %s", out, name)
+		return ""
+	}
+
+	t.Run("a stamped daemon shows its build and start", func(t *testing.T) {
+		useDaemonDir(t)
+		writeLivePidFile(t, "stamped")
+		// The seeded daemon commit differs from this CLI's own whenever
+		// the CLI carries one (a go build inside a checkout); a bare test
+		// binary carries none, so any seed differs-vacuously — the display
+		// assertions below hold either way, and the STALE expectation
+		// mirrors exactly the comparison the cell makes.
+		own := version.Commit()
+		daemonCommit := own + "f"
+		if own == "" {
+			daemonCommit = "0123456789abcdef0123456789abcdef01234567"
+		}
+		started := time.Date(2026, 12, 19, 11, 18, 0, 0, time.UTC)
+		writeStatusFile(t, "stamped", workerStatus{
+			PID:       os.Getpid(),
+			Updated:   time.Now().UTC(),
+			Version:   "v1.2.3",
+			Commit:    daemonCommit,
+			BuildTime: "2026-12-19T11:18:00Z",
+			Started:   started,
+		})
+
+		out := captureStdout(t, func() {
+			if err := workerStatusAll(); err != nil {
+				t.Errorf("workerStatusAll: %v", err)
+			}
+		})
+
+		if !strings.Contains(out, "STARTED") {
+			t.Errorf("status output %q should carry the STARTED column header", out)
+		}
+		r := row(t, out, "stamped")
+		if want := "v1.2.3 (build " + shortCommit(daemonCommit) + " at 2026-12-19T11:18:00Z)"; !strings.Contains(r, want) {
+			t.Errorf("VERSION cell %q should carry the daemon's build stamp %q", r, want)
+		}
+		if want := started.Format(time.RFC3339); !strings.Contains(r, want) {
+			t.Errorf("row %q should carry the daemon start time %q", r, want)
+		}
+		// The verdict mirrors the comparison: a differing CLI stamp is the
+		// STALE fire, an unstamped CLI degrades to the bare stamp.
+		stale := own != "" && own != daemonCommit
+		if got := strings.Contains(r, "STALE"); got != stale {
+			t.Errorf("row %q STALE = %v, want %v (own commit %q vs daemon %q)", r, got, stale, own, daemonCommit)
+		}
+	})
+
+	t.Run("a pre-stamp status file reads bare version and unknown start", func(t *testing.T) {
+		useDaemonDir(t)
+		writeLivePidFile(t, "pre")
+		writeStatusFile(t, "pre", workerStatus{PID: os.Getpid(), Updated: time.Now().UTC(), Version: "v0.9-pre"})
+
+		out := captureStdout(t, func() {
+			if err := workerStatusAll(); err != nil {
+				t.Errorf("workerStatusAll: %v", err)
+			}
+		})
+
+		r := row(t, out, "pre")
+		if !strings.Contains(r, "v0.9-pre") || strings.Contains(r, "v0.9-pre (build") {
+			t.Errorf("VERSION cell %q should keep the bare pre-stamp version, no fabricated build stamp", r)
+		}
+		if !strings.Contains(r, "(unknown)") {
+			t.Errorf("STARTED cell %q should read unknown for a file with no started stamp", r)
+		}
+	})
+}
+
+// TestPublishWorkerStatusStampsBuildAndStart pins the publish side of the
+// staleness pair: the file a daemon writes carries its pid and version
+// plus the started stamp the STARTED column reads, and its own build
+// stamp fields (empty on a binary built without a VCS stamp — every test
+// binary) so the reader-side comparison only ever sees the daemon's real
+// stamp.
+func TestPublishWorkerStatusStampsBuildAndStart(t *testing.T) {
+	useDaemonDir(t)
+	stop := make(chan struct{})
+	close(stop)
+	publishWorkerStatus("stamp", "q7", stop)
+
+	data, err := os.ReadFile(filepath.Join(daemonDir, "worker-stamp.status"))
+	if err != nil {
+		t.Fatalf("read status file: %v", err)
+	}
+	var st workerStatus
+	if err := json.Unmarshal(data, &st); err != nil {
+		t.Fatalf("unmarshal status file: %v", err)
+	}
+	if st.PID != os.Getpid() {
+		t.Errorf("PID = %d, want this process", st.PID)
+	}
+	if st.Version == "" {
+		t.Errorf("Version = %q, want the binary's version", st.Version)
+	}
+	if st.Started.IsZero() {
+		t.Error("Started = zero, want the daemon's start stamp")
+	}
+	if st.Commit != version.Commit() || st.BuildTime != version.BuildTime() {
+		t.Errorf("Commit/BuildTime = %q/%q, want the binary's own stamp %q/%q", st.Commit, st.BuildTime, version.Commit(), version.BuildTime())
+	}
+}
+
 func TestWorkerBootingPhase(t *testing.T) {
 	useDaemonDir(t)
 	fresh := time.Now().Add(metricsRegistrationRetryWait)

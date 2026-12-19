@@ -853,12 +853,18 @@ func runWorker(cfg config.Config, workerType string) error {
 
 	// The worker log is opened in append mode by workerStart, so this start
 	// record — timestamped, versioned — separates restarts in one file and
-	// says which build served each stretch. Without the version, a worker
-	// running an unidentified local build is indistinguishable from the
-	// checked-out code it should match.
-	fmt.Printf("daedalus worker %s starting %s on task queue %q (temporal %s, UI %s)\n",
+	// says which build served each stretch. The line carries the binary's
+	// VCS build stamp (commit and build time, when built inside a
+	// checkout), so the log names the exact code this daemon serves — a
+	// stale daemon is visible next to what `daedalus version` prints,
+	// without archaeology.
+	build := ""
+	if commit := version.Commit(); commit != "" {
+		build = fmt.Sprintf(" (build %s at %s)", shortCommit(commit), version.BuildTime())
+	}
+	fmt.Printf("daedalus worker %s starting %s on task queue %q (temporal %s, UI %s)%s\n",
 		version.String(), time.Now().Format(time.RFC3339),
-		cfg.Temporal.TaskQueue, cfg.Temporal.Host, cfg.UIURL())
+		cfg.Temporal.TaskQueue, cfg.Temporal.Host, cfg.UIURL(), build)
 	errs := make(chan error, len(workers))
 	for _, wk := range workers {
 		go func(w worker.Worker) { err := w.Run(interrupt); halt(); errs <- err }(wk)
@@ -950,14 +956,19 @@ const statusPublishInterval = 5 * time.Second
 
 // workerStatus is the JSON document published to worker-<name>.status: the
 // worker's live slot state (activities.SlotStats) plus its pid, update
-// time, and the version of the binary it is executing, so a reader
+// time, daemon start time, and the build stamp of the binary it is
+// executing (version plus the VCS commit and build time), so a reader
 // (`daedalus worker report`, `daedalus worker status`) can spot a stale
 // file left
-// by a crashed worker and one running a build older than the CLI.
+// by a crashed worker and one running a build older than the CLI — the
+// started-vs-build pair makes a stale daemon visible without archaeology.
 type workerStatus struct {
 	PID           int       `json:"pid"`
 	Updated       time.Time `json:"updated"`
 	Version       string    `json:"version,omitempty"`
+	Commit        string    `json:"commit,omitempty"`
+	BuildTime     string    `json:"build_time,omitempty"`
+	Started       time.Time `json:"started,omitempty"`
 	TaskQueue     string    `json:"task_queue"`
 	SlotsBusy     int       `json:"slots_busy"`
 	SlotsTotal    int       `json:"slots_total"`
@@ -1012,12 +1023,19 @@ func publishWorkerStatus(name, taskQueue string, stop <-chan struct{}) {
 		return
 	}
 	statusFile := filepath.Join(daemonDir, "worker-"+name+".status")
+	// Constant per process: the binary's build stamp and the daemon's
+	// start time (this publisher boots with the daemon, just before the
+	// pollers run).
+	commit, buildTime, started := version.Commit(), version.BuildTime(), time.Now().UTC()
 	write := func() {
 		busy, total, waiting := activities.SlotStats()
 		data, err := json.Marshal(workerStatus{
 			PID:           os.Getpid(),
 			Updated:       time.Now().UTC(),
 			Version:       version.String(),
+			Commit:        commit,
+			BuildTime:     buildTime,
+			Started:       started,
 			TaskQueue:     taskQueue,
 			SlotsBusy:     busy,
 			SlotsTotal:    total,

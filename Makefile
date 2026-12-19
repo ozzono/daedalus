@@ -1,9 +1,11 @@
 .PHONY: test test-coverage build custom-columns
 
 # build stamps the binary with the most recent release tag (no tags yet →
-# the binary reports "(devel)", same as a plain go build/install).
+# the binary reports "(devel)", same as a plain go build/install) and the
+# build's wall-clock time (version.BuildTime; a plain go build falls back
+# to the VCS stamp's commit time).
 build:
-	go build -ldflags "-X github.com/ozzono/daedalus/internal/version.ldflagsVersion=$$(git describe --tags --abbrev=0 2>/dev/null)" ./cmd/daedalus
+	go build -ldflags "-X github.com/ozzono/daedalus/internal/version.ldflagsVersion=$$(git describe --tags --abbrev=0 2>/dev/null) -X github.com/ozzono/daedalus/internal/version.ldflagsBuildTime=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" ./cmd/daedalus
 
 test: test-coverage 
 

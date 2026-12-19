@@ -56,6 +56,16 @@ type WorktreeInput struct {
 	// made it. Empty on legacy replayed inputs and direct test calls,
 	// which fall back to the id-less message.
 	WorkflowID string
+	// VerdictApproved records the run's final review-verdict state: true
+	// when the last reviewer verdict was an approval. preserveAbortedWork
+	// words the snapshot commit from it — "closed without approval" only
+	// for a real non-approval or a verdict-less run; an approved run that
+	// died at a bookkeeping step preserves under truthful approved wording
+	// instead of a false label. Zero-decodes from every recorded payload
+	// (pre-field histories replay with false, the exact pre-field
+	// behavior), and the workflow re-derives it from recorded review
+	// results, so replays are deterministic.
+	VerdictApproved bool
 }
 
 // WorktreeOutput reports the location of a created worktree.
@@ -105,8 +115,11 @@ func commitAuthorArgs(authorship bool) []string {
 // cleaned up, along with any stale in-flight branches from crashed runs);
 // the preserved prefix (default daedalus/, configurable via branch_prefix /
 // --prefix) marks approved work committed by FinalizeWorktreeActivity,
-// which is kept. aborted/ carries a run that closed without approval —
-// committed and kept so `daedalus continue` can resume it; each abort
+// which is kept. aborted/ carries a run that closed before its finalize —
+// committed and kept so `daedalus continue` can resume it, its snapshot
+// commit naming the run's last verdict truthfully (preserveAbortedWork:
+// "closed without approval" only for a real non-approval, approved wording
+// otherwise — WorktreeInput.VerdictApproved); each abort
 // replaces the previous snapshot (a suffixed name when a checkout elsewhere
 // holds the canonical one).
 const (
@@ -411,9 +424,13 @@ func referencesPath(argv, path string) bool {
 	return false
 }
 
-// preserveAbortedWork keeps a run that closed without approval resumable:
-// the worktree's contents are committed and the in-flight branch renamed to
-// the per-issue aborted/ branch that `daedalus continue` builds on. A
+// preserveAbortedWork keeps a run that closed before its finalize
+// resumable: the worktree's contents are committed and the in-flight
+// branch renamed to the per-issue aborted/ branch that `daedalus continue`
+// builds on, the commit message naming the run's last review verdict
+// truthfully (a non-approval or a verdict-less run reads "closed without
+// approval"; an approved run that died at a bookkeeping step reads
+// approved — WorktreeInput.VerdictApproved). A
 // finalized run (its preserved deliverable exists) deletes the in-flight
 // branch instead — the deliverable already carries the work. Deletion must
 // never outrun preservation: a staging or commit failure here aborts the
@@ -465,9 +482,18 @@ func preserveAbortedWork(ctx context.Context, input WorktreeInput, worktreePath 
 			return fmt.Errorf("preserve aborted work (stage): %w", err)
 		}
 	}
-	commitMsg := "daedalus: run closed without approval"
+	// The snapshot commit tells the truth about the run's last verdict:
+	// "closed without approval" only when the reviews really did not
+	// approve (or no verdict ever landed); an approved run that died at a
+	// bookkeeping step preserves under approved wording instead of a false
+	// label (WorktreeInput.VerdictApproved).
+	fate := "closed without approval"
+	if input.VerdictApproved {
+		fate = "approved; preserved after a bookkeeping failure"
+	}
+	commitMsg := "daedalus: run " + fate
 	if input.WorkflowID != "" {
-		commitMsg = fmt.Sprintf("daedalus: workflow %s closed without approval", input.WorkflowID)
+		commitMsg = fmt.Sprintf("daedalus: workflow %s %s", input.WorkflowID, fate)
 	}
 	if out, err := runGit(ctx, append(commitAuthorArgs(input.Authorship),
 		"-C", worktreePath, "commit",

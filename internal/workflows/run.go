@@ -1293,7 +1293,19 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 		}
 		var digest string
 		if err := workflow.ExecuteActivity(r.reviewCtx, activities.DiffDigestActivity, probeArgs...).Get(r.ctx, &digest); err != nil {
-			return activities.ReviewResult{}, fmt.Errorf("review change probe (focus %q): %w", focus, err)
+			// Best-effort probe: the shortcut's evidence check fails open.
+			// A failed capture logs and leaves the digest empty — absent
+			// evidence is never read as disapproval — and the round falls
+			// through to the full reviewer round below, the same posture
+			// runSuite's post-suite capture holds. The probe is an
+			// optimization, so its worst case is one bounded provider
+			// round, never a fatal error on the approved path. Replay-safe
+			// without a marker: a probe failure was terminal under the old
+			// code (the fatal return made the workflow
+			// WORKFLOW_EXECUTION_FAILED, an end state no replay continues),
+			// so no recorded history re-enters this branch past a failure.
+			r.logger.Warn("Swift review probe failed; taking the full reviewer round",
+				"Focus", focus, "Role", role, "Error", err)
 		}
 		if digest != "" && digest == r.lastVerdictDigest[key] && opts.agentReply == r.lastVerdictReply[key] {
 			body := r.lastVerdictBody[key]
@@ -1312,6 +1324,10 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 				Rebuild:   r.lastVerdictRebuild[key],
 				SessionID: *session,
 			}
+			// A carried verdict is that reviewer's standing changes-requested
+			// re-delivered (never Approved) — it counts as the round's final
+			// verdict for the preserve label's truthfulness too.
+			r.worktreeInput.VerdictApproved = result.Approved
 			if r.identicalVerdicts[key] >= maxIdenticalVerdicts {
 				return result, r.park(fmt.Sprintf("%d consecutive identical review verdicts (focus %q, role %s) — the implementing agent is not acting on the review comments, so the review loop cannot converge; a maintainer must arbitrate",
 					r.identicalVerdicts[key], focus, role))
@@ -1377,6 +1393,13 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			r.quotaHeartbeats = 0
 			r.artifactRetries = 0
 			r.touch()
+			// The run's final review-verdict state rides the worktree input:
+			// the failure-path cleanup preserves the worktree under a commit
+			// message that tells the truth about this verdict
+			// (WorktreeInput.VerdictApproved — "closed without approval"
+			// only for a real non-approval). Derived from recorded activity
+			// results, so replays re-derive the same value.
+			r.worktreeInput.VerdictApproved = result.Approved
 			// A reviewer round may have edited the worktree — this is the
 			// terminal freshness gate's edit timestamp (suiteStale). Plan
 			// reviews are excluded: their rounds iterate on the plan text,
