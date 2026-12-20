@@ -1196,13 +1196,18 @@ func TestValidateSlimQueue(t *testing.T) {
 // TestSlimWorkflowPlanReview pins the plan-review phase: the approved plan
 // is the only plan the parse round ever transcribes, a changes-requested
 // round returns the reviewer's comments to the planner — a re-plan resumed
-// in the plan conversation, re-reviewed once, with no swift-digest carry
-// (the worktree never changes between plan rounds; the re-review must
-// dispatch) — a second non-convergence and a reviewer halt both park, the
-// slim.disable_plan_review opt-out sends the draft straight to parsing with
-// the skip stamped on the run memo, and a pre-marker replay skips the
-// phase and stamps nothing. The planner's pinned hands contract rides this
-// phase's argv: --skip-tool-check on exactly the plan round.
+// in the plan conversation, so it revises its own draft, then a re-review,
+// with no swift-digest carry (the worktree never changes between plan
+// rounds; the re-review must dispatch). Marker-carrying runs iterate that
+// revise-and-re-review lap up to maxSlimPlanReviewLaps times before the
+// phase parks — the lap budget and its truthful exhaustion park are pinned
+// in TestSlimWorkflowPlanReviewLaps — while a DefaultVersion replay keeps
+// the recorded single-lap shape with its park text. A reviewer halt parks
+// immediately at any lap, the slim.disable_plan_review opt-out sends the
+// draft straight to parsing with the skip stamped on the run memo, and a
+// pre-marker replay skips the phase and stamps nothing. The planner's
+// pinned hands contract rides this phase's argv: --skip-tool-check on
+// exactly the plan round.
 func TestSlimWorkflowPlanReview(t *testing.T) {
 	oneSubtaskQueue := `[{"id":1,"type":"implement","target_files":["adder.go"],"description":"add the adder","acceptance_criteria":["adder.go defines Add","Add(2,2) returns 4"]}]`
 	planFocus := "the plan for this run. The task:\n\nimplement the feature\n\nThe plan:\n\n"
@@ -1327,8 +1332,14 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		env.AssertExpectations(t)
 	})
 
-	t.Run("a second non-convergence parks", func(t *testing.T) {
+	t.Run("a DefaultVersion replay keeps the recorded single-lap shape", func(t *testing.T) {
+		// The laps marker gates the counter loop: a history recorded
+		// before slimPlanReviewLapsChangeID replays against DefaultVersion
+		// and must run the recorded unrolled shape — one re-plan lap, park
+		// on the second non-approval, the recorded park text — or the
+		// replay would wedge issuing commands its history does not hold.
 		env, agents, reviews, suites, _ := stubSlimRun(t)
+		env.OnGetVersion(slimPlanReviewLapsChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 		agents.script = []agentStep{
 			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
 			{result: activities.AgentRunResult{Text: "a revised plan"}},
@@ -1343,6 +1354,7 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 			ErrAwaitingMaintainer.Error(),
 			"plan review could not converge after re-planning",
 			"(verdict CHANGES_REQUESTED again)",
+			"the task cannot be completed as stated",
 			"still not atomic",
 		} {
 			if !strings.Contains(err.Error(), want) {
@@ -1350,10 +1362,10 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 			}
 		}
 		if len(agents.inputs) != 2 {
-			t.Errorf("agent ran %d times, want 2 (plan, re-plan — the parse seat never transcribes an unapproved plan)", len(agents.inputs))
+			t.Errorf("agent ran %d times, want 2 (plan, re-plan — the recorded single-lap shape, no second lap)", len(agents.inputs))
 		}
 		if len(reviews.inputs) != 2 {
-			t.Errorf("reviewer ran %d times, want 2 (draft, revision — a third round is not bought)", len(reviews.inputs))
+			t.Errorf("reviewer ran %d times, want 2 (draft, revision — a third round is not bought pre-marker)", len(reviews.inputs))
 		}
 		if len(suites.runs) != 1 {
 			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
@@ -1466,6 +1478,202 @@ func TestSlimWorkflowPlanReview(t *testing.T) {
 		}
 		if got := reviews.inputs[0].Focus; !strings.HasPrefix(got, "subtask 1") {
 			t.Errorf("first review Focus = %q, want the sub-task (no plan round ran)", got)
+		}
+		env.AssertExpectations(t)
+	})
+}
+
+// TestSlimWorkflowPlanReviewLaps pins the plan-review loop's lap budget
+// (maxSlimPlanReviewLaps, gated by slimPlanReviewLapsChangeID): one initial
+// review, then up to four revise-and-re-review laps — each re-ask resumed in
+// the planner conversation and carrying the LATEST verdict's comments beside
+// the original plan prompt — before the phase parks. The two readers of the
+// lap counter each get a sequence: the loop bound check exits by approval on
+// the fifth review (all four laps exercised, then parse), and the
+// exhaustion path parks on the fifth consecutive non-approval with the
+// truthful message — lap exhaustion is not task impossibility, so the
+// "cannot be completed as stated" phrase stays on the NEEDS_MAINTAINER
+// parks alone, which park immediately at any lap. Every sequence here also
+// pins the termination argument: the phase reaches an exit (approval, halt,
+// exhaustion) within maxSlimPlanReviewLaps+1 reviews.
+func TestSlimWorkflowPlanReviewLaps(t *testing.T) {
+	oneSubtaskQueue := `[{"id":1,"type":"implement","target_files":["adder.go"],"description":"add the adder","acceptance_criteria":["adder.go defines Add","Add(2,2) returns 4"]}]`
+
+	// commentLaps are four distinct reviewer comments, one per lap: the
+	// latest-verbatim assertion reads them off the recorded re-ask prompts.
+	commentLaps := []string{
+		"lap one: name the error path",
+		"lap two: make the criteria concrete",
+		"lap three: split the second sub-task",
+		"lap four: declare the write scope",
+	}
+
+	t.Run("four CR laps then approval on the fifth review proceeds", func(t *testing.T) {
+		approvedPlan := "Sub-task 1 (implement, adder.go): add the adder — Add(2,2) returns 4.\nSub-task 2 (implement, mul.go): multiply the adder — Mul(3,2) returns 6."
+		env, agents, reviews, suites, _ := stubSlimRun(t)
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: "revision one", SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: "revision two", SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: "revision three", SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: approvedPlan, SessionID: "dev-1"}},
+			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
+			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+		}
+		reviews.script = []reviewStep{
+			{result: activities.ReviewResult{Approved: false, Comments: commentLaps[0]}},
+			{result: activities.ReviewResult{Approved: false, Comments: commentLaps[1]}},
+			{result: activities.ReviewResult{Approved: false, Comments: commentLaps[2]}},
+			{result: activities.ReviewResult{Approved: false, Comments: commentLaps[3]}},
+			{result: activities.ReviewResult{Approved: true}},
+		}
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("daedalus/issue-42-1", nil).Once()
+
+		branch, err := runSlim(t, env)
+		if err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if branch != "daedalus/issue-42-1" {
+			t.Errorf("branch = %q, want the finalize deliverable", branch)
+		}
+		// The termination bound, exited by approval: initial review + one
+		// per lap = maxSlimPlanReviewLaps+1 plan reviews, then the sub-task
+		// round — every one of the four laps was exercised, and the loop
+		// still converged inside the run.
+		planReviews := maxSlimPlanReviewLaps + 1
+		if len(reviews.inputs) != planReviews+1 {
+			t.Fatalf("reviewer ran %d times, want %d (%d plan reviews — initial + one per lap — plus the sub-task round)", len(reviews.inputs), planReviews+1, planReviews)
+		}
+		if !reviews.inputs[planReviews-1].PlanReview {
+			t.Error("the approving review PlanReview = false, want the plan framing on the fifth review — approval exits the loop, it does not come from a sub-task round")
+		}
+		if reviews.inputs[planReviews].PlanReview {
+			t.Error("the round after the loop PlanReview = true, want the sub-task framing (approval proceeds to parsing)")
+		}
+		// plan + one re-plan per lap + parse + step.
+		if len(agents.inputs) != 2+maxSlimPlanReviewLaps+1 {
+			t.Fatalf("agent ran %d times, want %d (plan, one re-plan per lap, parse, step — all four laps spent their re-plan)", len(agents.inputs), 2+maxSlimPlanReviewLaps+1)
+		}
+		for i := 1; i <= maxSlimPlanReviewLaps; i++ {
+			if got := agents.inputs[i].SessionID; got != "dev-1" {
+				t.Errorf("lap %d re-plan SessionID = %q, want %q (every lap revises the same planner conversation)", i, got, "dev-1")
+			}
+			if got := agents.inputs[i].Role; got != activities.RolePlanner {
+				t.Errorf("lap %d re-plan Role = %v, want %v (the re-plan rides the planner stage)", i, got, activities.RolePlanner)
+			}
+		}
+		// Each lap's re-ask carries the plan prompt with exactly the
+		// LATEST verdict's comments — an earlier lap's comments ride only
+		// the planner conversation's history, never a later lap's prompt.
+		t.Setenv(config.BugDirEnv, "")
+		planPrompt, err := template.SlimPlan("implement the feature", "")
+		if err != nil {
+			t.Fatalf("build SlimPlan: %v", err)
+		}
+		for lap, comment := range commentLaps {
+			prompt := agents.inputs[1+lap].Prompt
+			if !strings.HasPrefix(prompt, planPrompt) ||
+				!strings.Contains(prompt, "The plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:") ||
+				!strings.Contains(prompt, comment) {
+				t.Errorf("lap %d re-ask prompt should carry the plan prompt with that lap's verdict comments (%q), got:\n%s", lap+1, comment, prompt)
+			}
+			for _, earlier := range commentLaps[:lap] {
+				if strings.Contains(prompt, earlier) {
+					t.Errorf("lap %d re-ask prompt carries an earlier lap's comments (%q) — each lap re-asks with the latest verdict alone, got:\n%s", lap+1, earlier, prompt)
+				}
+			}
+		}
+		// The parse seat transcribes the finally approved plan — the
+		// fourth lap's revision, not any earlier draft.
+		if p := agents.inputs[1+maxSlimPlanReviewLaps].Prompt; !strings.Contains(p, approvedPlan) {
+			t.Errorf("parse prompt should transcribe the plan the fifth review approved, got:\n%s", p)
+		}
+		if len(suites.runs) != 2 {
+			t.Errorf("suite ran %d times, want 2 (preflight + the green acceptance round)", len(suites.runs))
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("a fifth consecutive CR parks with the truthful exhaustion message", func(t *testing.T) {
+		env, agents, reviews, suites, _ := stubSlimRun(t)
+		agents.script = make([]agentStep, 1+maxSlimPlanReviewLaps)
+		agents.script[0] = agentStep{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}}
+		for i := 1; i < len(agents.script); i++ {
+			agents.script[i] = agentStep{result: activities.AgentRunResult{Text: fmt.Sprintf("revision %d", i)}}
+		}
+		finalComments := "after four laps the criteria are still vague"
+		reviews.script = make([]reviewStep, maxSlimPlanReviewLaps+1)
+		for i := 0; i < maxSlimPlanReviewLaps; i++ {
+			reviews.script[i] = reviewStep{result: activities.ReviewResult{Approved: false, Comments: commentLaps[i]}}
+		}
+		reviews.script[maxSlimPlanReviewLaps] = reviewStep{result: activities.ReviewResult{Approved: false, Comments: finalComments}}
+
+		err := runSlimErr(t, env)
+		for _, want := range []string{
+			ErrAwaitingMaintainer.Error(),
+			"plan review did not converge after",
+			fmt.Sprintf("%d re-plan laps", maxSlimPlanReviewLaps),
+			"(final verdict CHANGES_REQUESTED)",
+			"maintainer arbitration needed",
+			finalComments,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("park error %q should contain %q", err, want)
+			}
+		}
+		// The exhaustion park says what happened and hands the comments to
+		// a maintainer — it never claims the task is impossible. That
+		// phrase belongs to the NEEDS_MAINTAINER parks alone.
+		if strings.Contains(err.Error(), "the task cannot be completed as stated") {
+			t.Errorf("exhaustion park error %q must not claim the task cannot be completed as stated", err)
+		}
+		if len(agents.inputs) != 1+maxSlimPlanReviewLaps {
+			t.Errorf("agent ran %d times, want %d (plan + one re-plan per lap — the parse seat never transcribes an unapproved plan)", len(agents.inputs), 1+maxSlimPlanReviewLaps)
+		}
+		// The termination bound, exited by the park: the phase never
+		// spends more than maxSlimPlanReviewLaps+1 reviews.
+		if len(reviews.inputs) != maxSlimPlanReviewLaps+1 {
+			t.Errorf("reviewer ran %d times, want %d (initial review + one per lap — the exit lands within maxSlimPlanReviewLaps+1 reviews)", len(reviews.inputs), maxSlimPlanReviewLaps+1)
+		}
+		if len(suites.runs) != 1 {
+			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("a NEEDS_MAINTAINER verdict on a lap's re-review parks immediately", func(t *testing.T) {
+		env, agents, reviews, suites, _ := stubSlimRun(t)
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
+			{result: activities.AgentRunResult{Text: "a revised plan"}},
+		}
+		reviews.script = []reviewStep{
+			{result: activities.ReviewResult{Approved: false, Comments: "name the error path"}},
+			{result: activities.ReviewResult{NeedsMaintainer: true, Comments: "the task contradicts the repository"}},
+		}
+
+		err := runSlimErr(t, env)
+		for _, want := range []string{
+			ErrAwaitingMaintainer.Error(),
+			"plan review halted the run",
+			"(verdict NEEDS_MAINTAINER)",
+			"the task cannot be completed as stated",
+			"the task contradicts the repository",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("park error %q should contain %q", err, want)
+			}
+		}
+		if len(agents.inputs) != 2 {
+			t.Errorf("agent ran %d times, want 2 (plan, re-plan — a halt parks at any lap, nothing proceeds past it)", len(agents.inputs))
+		}
+		if len(reviews.inputs) != 2 {
+			t.Errorf("reviewer ran %d times, want 2 (the draft, the lap's re-review — a third round is not bought)", len(reviews.inputs))
+		}
+		if len(suites.runs) != 1 {
+			t.Errorf("suite ran %d times, want 1 (preflight only)", len(suites.runs))
 		}
 		env.AssertExpectations(t)
 	})

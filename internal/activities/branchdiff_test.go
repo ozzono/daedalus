@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -214,6 +215,14 @@ func TestCollectReviewDiffUncollectableErrors(t *testing.T) {
 	if !strings.Contains(err.Error(), ErrUncollectableDiff.Error()) {
 		t.Errorf("error = %v, want it to carry the ErrUncollectableDiff marker", err)
 	}
+	// The unchanged-base shape — the branch tip IS the base's tip — is the
+	// loop park's primary face: the base carries the branch tip trivially,
+	// so the message must name the satisfaction and read as resolved-by-hand
+	// rather than transient (the full wording's pin is
+	// TestUncollectableDiffNamesBaseSatisfaction below).
+	if !strings.Contains(err.Error(), "already satisfied by the base") {
+		t.Errorf("error = %v, want the base-satisfied wording on the unchanged-base loop shape", err)
+	}
 	// The sentinel path restores the index before returning — the
 	// worktree outlives this round (a park preserves it).
 	remaining, err := runGit(ctx, "-C", wt, "diff")
@@ -223,6 +232,224 @@ func TestCollectReviewDiffUncollectableErrors(t *testing.T) {
 	if remaining != "" {
 		t.Errorf("post-error `git diff` = %q, want empty — the collector's staging must be restored", remaining)
 	}
+}
+
+// handMergedWorktree builds the base-satisfied shape the restart-futility
+// wording serves: the maintainer took the deliverable branch into the
+// repository's base branch by hand — a no-ff merge commit, so the base tip
+// carries the branch tip while standing apart from it — and the continued
+// run's worktree stands on the branch at its old tip, tree clean. The
+// recorded deliverable anchor degenerates to the branch tip (the
+// merge-base of a branch its base already carries), so the whole-branch
+// diff is empty and the collection reaches the sentinel: the exact
+// hand-merged-then-continued park the satisfied message names. Returns the
+// worktree, the repository, and the recorded anchor.
+func handMergedWorktree(t *testing.T, deliverable string) (worktree, repo, anchor string) {
+	t.Helper()
+	repo = gitRepoWithCommit(t, map[string]string{"README.md": "base\n"})
+	base := fixtureBaseBranch(t, repo)
+	fixtureGit(t, repo, "checkout", "-q", "-b", "deliverable-branch")
+	// The deliverable lives wholly in commits, the tree stays clean — the
+	// no-edit round's worktree on the preserved aborted-work snapshot.
+	if err := os.WriteFile(filepath.Join(repo, "feature.go"), []byte(deliverable), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, repo, "add", "-A")
+	fixtureGit(t, repo, "-c", "user.name=daedalus", "-c", "user.email=daedalus@local", "commit", "-q", "-m", "the deliverable, committed")
+	fixtureGit(t, repo, "checkout", "-q", base)
+	// The hand merge: a merge commit on the base branch — no fast-forward,
+	// so the base tip and the branch tip stay distinct commits and the
+	// satisfied message's two shas name genuinely different values.
+	fixtureGit(t, repo, "-c", "user.name=daedalus", "-c", "user.email=daedalus@local", "merge", "--no-ff", "-q", "-m", "hand-merge the deliverable", "deliverable-branch")
+	worktree = t.TempDir()
+	fixtureGit(t, repo, "worktree", "add", "-q", worktree, "deliverable-branch")
+	out, err := runGit(context.Background(), "-C", repo, "merge-base", "deliverable-branch", base)
+	if err != nil {
+		t.Fatalf("merge-base: %v", err)
+	}
+	anchor = strings.TrimSpace(out)
+	// Fixture sanity: the anchor degenerated to the branch tip (the empty
+	// branch diff's precondition — nothing collectable anywhere), and the
+	// merge left the base tip a distinct commit the branch tip sits under.
+	head, err := runGit(context.Background(), "-C", worktree, "rev-parse", "--verify", "-q", "HEAD")
+	if err != nil {
+		t.Fatalf("resolve the worktree HEAD: %v", err)
+	}
+	if anchor != strings.TrimSpace(head) {
+		t.Fatalf("anchor %q is not the worktree HEAD %q — the fixture must leave the branch at its recorded base", anchor, strings.TrimSpace(head))
+	}
+	baseTip, err := runGit(context.Background(), "-C", repo, "rev-parse", "--verify", "-q", base)
+	if err != nil {
+		t.Fatalf("resolve the base tip: %v", err)
+	}
+	if strings.TrimSpace(baseTip) == anchor {
+		t.Fatal("the base tip equals the branch tip — the hand merge must be a merge commit, not a fast-forward")
+	}
+	return worktree, repo, anchor
+}
+
+// legacyUncollectableMessage is the sentinel's pre-satisfied wording, byte
+// for byte — the message the carriage probe must leave untouched whenever
+// it does not confirm (a non-confirming answer, a failed probe). The
+// satisfied wording extends this text; it never replaces it.
+func legacyUncollectableMessage(wt, anchor string) string {
+	return fmt.Sprintf("%s: worktree %s on branch %s: the round collected an empty worktree diff against HEAD and an empty whole-branch diff against the deliverable base %s (steps tried: git add -N -A; git diff HEAD; git diff %s...HEAD) — nothing is collectable for a reviewer round, so the run parks before spending one",
+		ErrUncollectableDiff, wt, "deliverable-branch", anchor, anchor)
+}
+
+// shimMergeBaseAnswer installs a git shim that intercepts exactly the
+// carriage probe's invocation — `merge-base --is-ancestor` — and answers
+// with the forced exit code, passing every other invocation through to the
+// real git binary (resolved before the shim takes over the PATH). It is the
+// satisfied-wording pin's mutation face: on the same base-satisfied
+// fixture, a probe that answers non-confirming must revert the message
+// byte-for-byte — the probe's answer alone decides the wording.
+func shimMergeBaseAnswer(t *testing.T, exitCode int) {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve the real git binary: %v", err)
+	}
+	dir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "-C" ] && [ "$3" = "merge-base" ] && [ "$4" = "--is-ancestor" ]; then
+  exit %d
+fi
+exec %q "$@"
+`, exitCode, realGit)
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write the git shim: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestUncollectableDiffNamesBaseSatisfaction pins the satisfied wording's
+// faces at the branch-diff collection's sentinel. A continued run whose
+// preserved branch tip the repository's base branch already carries — the
+// maintainer hand-merged the aborted snapshot into the base, then ran
+// `daedalus continue` — parks with a message that names the satisfaction:
+// the branch tip, the base branch and its sha, the restart futility (every
+// restart against this base parks identically), and the hand-resolution
+// path. The carriage probe is best-effort: a non-confirming answer or a
+// failed probe leaves the existing message byte-for-byte. The sentinel,
+// its classification, and the park decision are unchanged — the pin rides
+// the same error the workflow already parks on.
+func TestUncollectableDiffNamesBaseSatisfaction(t *testing.T) {
+	ctx := context.Background()
+	deliverable := "package feature\n\nfunc Feature() {}\n"
+
+	t.Run("a base-carried branch tip names the satisfaction", func(t *testing.T) {
+		wt, repo, anchor := handMergedWorktree(t, deliverable)
+		base := fixtureBaseBranch(t, repo)
+		tipOut, err := runGit(ctx, "-C", wt, "rev-parse", "--verify", "-q", "HEAD")
+		if err != nil {
+			t.Fatalf("resolve the worktree tip: %v", err)
+		}
+		tip := strings.TrimSpace(tipOut)
+		baseShaOut, err := runGit(ctx, "-C", repo, "rev-parse", "--verify", "-q", base)
+		if err != nil {
+			t.Fatalf("resolve the base sha: %v", err)
+		}
+		baseSha := strings.TrimSpace(baseShaOut)
+		if tip == baseSha {
+			t.Fatal("the branch tip equals the base sha — the fixture must leave the two shas distinct, or the message's two-sha pin proves nothing")
+		}
+
+		_, err = collectBranchDiff(ctx, wt, anchor)
+		if err == nil {
+			t.Fatal("collection = nil error, want ErrUncollectableDiff over the base-satisfied empty-everywhere state")
+		}
+		if !strings.Contains(err.Error(), ErrUncollectableDiff.Error()) {
+			t.Errorf("error = %v, want it to carry the ErrUncollectableDiff marker — the park's classifier is unchanged", err)
+		}
+		// The legacy story rides byte-for-byte: the satisfaction extends
+		// the park reason, it never replaces it.
+		if !strings.HasPrefix(err.Error(), legacyUncollectableMessage(wt, anchor)) {
+			t.Errorf("error = %v, want the legacy branch/anchor/steps story preserved as the prefix", err)
+		}
+		for _, want := range []string{
+			tip,
+			base,
+			baseSha,
+			"is already carried by the repository's base branch",
+			"the deliverable is already satisfied by the base",
+			"a restart of this issue against this base parks identically",
+			"resolve by hand",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want the satisfied wording to carry %q", err, want)
+			}
+		}
+	})
+
+	t.Run("a non-confirming probe answer reverts the message byte-for-byte", func(t *testing.T) {
+		// The same base-satisfied fixture as the satisfied pin, with the
+		// probe's merge-base forced to answer non-confirming: the message
+		// must come back byte-identical — the probe's answer alone decides
+		// the wording, and the satisfied pin above fails exactly when this
+		// answer is what the probe gives.
+		wt, _, anchor := handMergedWorktree(t, deliverable)
+		shimMergeBaseAnswer(t, 1)
+
+		_, err := collectBranchDiff(ctx, wt, anchor)
+		if err == nil {
+			t.Fatal("collection = nil error, want ErrUncollectableDiff regardless of the probe's answer")
+		}
+		if want := legacyUncollectableMessage(wt, anchor); err.Error() != want {
+			t.Errorf("error = %q, want the unchanged message byte-for-byte %q — a non-confirming probe must not touch the wording", err.Error(), want)
+		}
+	})
+
+	t.Run("a failed probe leaves the message byte-for-byte", func(t *testing.T) {
+		// The main checkout detached: the base branch is unresolvable
+		// through the common dir, the probe's symbolic-ref fails, and the
+		// best-effort contract leaves the message unchanged — a probe
+		// failure must never error the collection nor reword the sentinel.
+		wt, repo, anchor := handMergedWorktree(t, deliverable)
+		fixtureGit(t, repo, "checkout", "--detach", "-q")
+
+		_, err := collectBranchDiff(ctx, wt, anchor)
+		if err == nil {
+			t.Fatal("collection = nil error, want ErrUncollectableDiff regardless of the probe's failure")
+		}
+		if want := legacyUncollectableMessage(wt, anchor); err.Error() != want {
+			t.Errorf("error = %q, want the unchanged message byte-for-byte %q — a failed probe must not touch the wording", err.Error(), want)
+		}
+	})
+
+	t.Run("the satisfied wording collides with no other classifier", func(t *testing.T) {
+		wt, _, anchor := handMergedWorktree(t, deliverable)
+		_, err := collectBranchDiff(ctx, wt, anchor)
+		if err == nil {
+			t.Fatal("collection = nil error, want ErrUncollectableDiff")
+		}
+		// The workflow's park classifiers match these marker phrases by
+		// substring across the worker→workflow boundary
+		// (internal/workflows/pipeline.go), and the sentinel travels as
+		// message text — any phrase inside it would re-route the park. The
+		// sentinels are referenced, not re-literalized; the three provider
+		// overflow literals mirror promptOverflowMarkers, which lives
+		// across the import boundary (workflows imports activities, never
+		// the reverse).
+		for _, marker := range []string{
+			ErrAPIExhausted.Error(),
+			ErrAgentKilled.Error(),
+			ErrAgentStuck.Error(),
+			ErrAgentDetached.Error(),
+			ErrAgentNoDelivery.Error(),
+			ErrAgentSlotsBusy.Error(),
+			ErrNoSuite.Error(),
+			ErrSuiteRunnerMissing.Error(),
+			ErrPromptOverWindow.Error(),
+			"Prompt is too long",
+			"context_length_exceeded",
+			"maximum context length",
+		} {
+			if strings.Contains(err.Error(), marker) {
+				t.Errorf("satisfied message contains the classifier marker %q — the park would re-route", marker)
+			}
+		}
+	})
 }
 
 // TestCollectReviewDiffBranchHandoff pins the oversized contract's
