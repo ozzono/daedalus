@@ -24,6 +24,18 @@ import (
 // sub-task: each atomic step starts with a clean budget.
 const maxSlimStepRounds = 8
 
+// maxSlimPlanReviewLaps caps the plan-review phase's revise-and-re-review
+// loop: one initial review, then at most this many laps of re-plan (in
+// the planner conversation) and re-review, with the exhaustion park
+// firing on the next consecutive non-approval. Like maxSlimStepRounds it
+// is a hard budget, not a config knob — the disable_plan_review opt-out
+// already covers leaving the phase — so a non-converging plan parks for
+// maintainer arbitration instead of spending planner and reviewer rounds
+// forever. The budget rides the slim-plan-review-laps version marker
+// (slimPlanReviewLapsChangeID): pre-marker replays keep the recorded
+// single-lap budget of 1.
+const maxSlimPlanReviewLaps = 4
+
 // SlimWorkflow drives the slim flow — the Micro-Stepped Atomic Loop for
 // context-limited, self-hosted models (target agent: pi). Config-gated:
 // with slim: true a default `daedalus run` starts this flow (an explicit
@@ -149,34 +161,64 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	}
 
 	// Phase 1b — plan review. The plan and reviewer iterate until
-	// approval; only the approved plan proceeds to parsing: one
+	// approval; only the approved plan proceeds to parsing: each
 	// changes-requested round returns the reviewer's comments to the
 	// planner (a re-plan in the same planner conversation, so it revises
-	// its own draft), and a second non-converging round parks — the parse
-	// seat must never transcribe an unapproved plan. The whole phase is
-	// gated by its version marker (it changes which activities the
-	// workflow issues — see slimPlanReviewChangeID) and skipped on the
-	// slim.disable_plan_review opt-out (PipelineInput.DisablePlanReview):
-	// the draft plan goes straight to parsing, and the skip is stamped in
-	// the run memo where a green run can answer "who judged this plan?".
+	// its own draft) and the revised plan is re-reviewed, for at most
+	// maxSlimPlanReviewLaps laps before the phase parks — the parse seat
+	// must never transcribe an unapproved plan, and a non-converging plan
+	// is a shape for maintainer arbitration, not a loop to keep spending
+	// rounds on. The whole phase is gated by its version marker (it
+	// changes which activities the workflow issues — see
+	// slimPlanReviewChangeID) and skipped on the slim.disable_plan_review
+	// opt-out (PipelineInput.DisablePlanReview): the draft plan goes
+	// straight to parsing, and the skip is stamped in the run memo where
+	// a green run can answer "who judged this plan?".
 	if slimPlanReviewEnabled(ctx) && (input.DisablePlanReview == nil || !*input.DisablePlanReview) {
 		verdict, err := run.planReview(planText)
 		if err != nil {
 			return "", fmt.Errorf("plan review: %w", err)
 		}
-		if verdict.NeedsMaintainer {
-			return "", run.park(fmt.Sprintf("plan review halted the run (verdict NEEDS_MAINTAINER) — the task cannot be completed as stated: %s", verdict.Comments))
+		// The lap budget: marker-carrying runs spend up to
+		// maxSlimPlanReviewLaps revise-and-re-review laps and park on the
+		// next consecutive non-approval; pre-marker replays keep the
+		// recorded single-lap shape — one re-plan lap, park on the second
+		// non-approval, park text included. GetVersion is memoized per
+		// execution, so reading the gate once here replays safely.
+		lapsGate := slimPlanReviewLapsEnabled(ctx)
+		lapsBudget := 1
+		if lapsGate {
+			lapsBudget = maxSlimPlanReviewLaps
 		}
-		if !verdict.Approved {
+		// lap counts re-plan laps already spent; every iteration ends in
+		// exactly one of: approval (break), NEEDS_MAINTAINER (immediate
+		// park), lap exhaustion (park), or one re-ask + one re-review that
+		// re-enters the loop. The bound check is the termination
+		// argument: the phase reaches an exit within lapsBudget+1 reviews.
+		for lap := 0; ; lap++ {
+			if verdict.NeedsMaintainer {
+				return "", run.park(fmt.Sprintf("plan review halted the run (verdict NEEDS_MAINTAINER) — the task cannot be completed as stated: %s", verdict.Comments))
+			}
+			if verdict.Approved {
+				break
+			}
+			if lap >= lapsBudget {
+				if !lapsGate {
+					// The pre-marker single-lap exhaustion park, word for
+					// word as the recorded shape produced it.
+					return "", run.park(fmt.Sprintf("plan review could not converge after re-planning (verdict CHANGES_REQUESTED again) — the task cannot be completed as stated: %s", verdict.Comments))
+				}
+				// Lap exhaustion is not task impossibility — the
+				// reviewer's comments stay actionable plan edits; say
+				// what happened and hand them to a maintainer.
+				return "", run.park(fmt.Sprintf("plan review did not converge after %d re-plan laps (final verdict CHANGES_REQUESTED) — maintainer arbitration needed: %s", lapsBudget, verdict.Comments))
+			}
 			// CHANGES_REQUESTED: the reviewer's verdict token rides verbatim
 			// beside its comments — the planner reads the same word the
-			// machine parsed, never only the prose — and the comments return
-			// to the planner with the original plan prompt (task included),
-			// resumed in the plan conversation so the planner revises its
-			// own draft — and the revised plan is re-reviewed once. A
-			// second non-approval parks: two drafts without an approval is
-			// the not-converging shape a maintainer arbitrates, not a loop
-			// to keep spending rounds on.
+			// machine parsed, never only the prose — and the LATEST
+			// verdict's comments return to the planner with the original
+			// plan prompt (task included), resumed in the plan conversation
+			// so the planner revises its own draft.
 			replanPrompt := planPrompt + "\n\nThe plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:\n\n" + verdict.Comments
 			replanReply, err := run.runAgent(replanPrompt, "slim-plan-reask", activities.RolePlanner, &run.plannerSession)
 			if err != nil {
@@ -186,12 +228,6 @@ func SlimWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 			verdict, err = run.planReview(planText)
 			if err != nil {
 				return "", fmt.Errorf("plan re-review: %w", err)
-			}
-			if verdict.NeedsMaintainer {
-				return "", run.park(fmt.Sprintf("plan review halted the run (verdict NEEDS_MAINTAINER) — the task cannot be completed as stated: %s", verdict.Comments))
-			}
-			if !verdict.Approved {
-				return "", run.park(fmt.Sprintf("plan review could not converge after re-planning (verdict CHANGES_REQUESTED again) — the task cannot be completed as stated: %s", verdict.Comments))
 			}
 		}
 	} else if slimPlanReviewEnabled(ctx) {
@@ -587,6 +623,24 @@ const slimPlanReviewChangeID = "slim-plan-review"
 
 func slimPlanReviewEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, slimPlanReviewChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// slimPlanReviewLapsChangeID gates the plan-review phase's counter-loop
+// shape (up to maxSlimPlanReviewLaps revise-and-re-review laps) behind
+// its own version marker, for the same replay reason as
+// slimPlanReviewChangeID: on a non-converging plan the loop issues more
+// slim-plan-reask and reviewer rounds than the single-lap shape
+// pre-marker history recorded, so a run whose history was recorded
+// before this marker and replayed by an upgraded worker would wedge
+// issuing commands its history does not hold. Pre-marker replays keep
+// the recorded single-lap unrolled behavior — one re-plan lap, park on
+// the second non-approval, the recorded park text included.
+// slimPlanReviewChangeID itself is never renamed, reordered, or removed:
+// recorded histories replay against it.
+const slimPlanReviewLapsChangeID = "slim-plan-review-laps"
+
+func slimPlanReviewLapsEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, slimPlanReviewLapsChangeID, workflow.DefaultVersion, 1) == 1
 }
 
 // slimQueueValidationChangeID gates the parse queue's structural
