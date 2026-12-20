@@ -1408,16 +1408,75 @@ var ErrUncollectableDiff = errors.New("review diff uncollectable")
 
 // uncollectableDiffError shapes the sentinel's message: branch name,
 // anchor, and the exact steps tried, so the park record carries the whole
-// collection story the maintainer would otherwise have to re-derive. The
-// caller restores the index before returning this, so a parked run's
-// preserved worktree never carries the collection's own staging.
+// collection story the maintainer would otherwise have to re-derive. When
+// the repository's base branch already carries the branch tip — the
+// hand-merged-then-continued shape, where every restart against the same
+// base parks identically — the message names that satisfaction (the
+// branch tip, the base branch and its sha, the restart futility, and the
+// hand-resolution path), so the park reads as resolved-by-hand rather
+// than transient. The carriage probe is best-effort like its sibling
+// deliverableBaseAnchor: any failure leaves the message byte-for-byte as
+// it was. The caller restores the index before returning this, so a
+// parked run's preserved worktree never carries the collection's own
+// staging.
 func uncollectableDiffError(ctx context.Context, worktreePath, anchor string) error {
 	head := "HEAD"
 	if out, err := runGit(ctx, "-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && strings.TrimSpace(out) != "" {
 		head = strings.TrimSpace(out)
 	}
-	return fmt.Errorf("%w: worktree %s on branch %s: the round collected an empty worktree diff against HEAD and an empty whole-branch diff against the deliverable base %s (steps tried: git add -N -A; git diff HEAD; git diff %s...HEAD) — nothing is collectable for a reviewer round, so the run parks before spending one",
-		ErrUncollectableDiff, worktreePath, head, anchor, anchor)
+	msg := fmt.Sprintf("worktree %s on branch %s: the round collected an empty worktree diff against HEAD and an empty whole-branch diff against the deliverable base %s (steps tried: git add -N -A; git diff HEAD; git diff %s...HEAD) — nothing is collectable for a reviewer round, so the run parks before spending one",
+		worktreePath, head, anchor, anchor)
+	if tip, base, baseSha, carried := baseCarriesBranchTip(ctx, worktreePath); carried {
+		msg += fmt.Sprintf(": the branch tip %s is already carried by the repository's base branch %s %s — the deliverable is already satisfied by the base; a restart of this issue against this base parks identically; resolve by hand (accept the base as the deliverable, or point the run at a base without the work)",
+			tip, base, baseSha)
+	}
+	return fmt.Errorf("%w: %s", ErrUncollectableDiff, msg)
+}
+
+// baseCarriesBranchTip reports, best-effort, whether the repository's
+// base branch — the main checkout's current branch, the same ref the
+// recorded deliverable anchor was taken against — carries the worktree's
+// branch tip. The main checkout's branch is resolvable through the
+// worktree's own repo link: the common dir is the shared .git, whose HEAD
+// is the main checkout's (the worktree's HEAD is per-worktree), so the
+// symbolic-ref runs there and the carriage check
+// (`merge-base --is-ancestor HEAD <base>`) runs from the worktree. Any
+// failure — a detached main checkout, an unborn branch, a broken
+// invocation — reports carried=false: the probe never errors the
+// collection, it only decides which message the sentinel carries.
+func baseCarriesBranchTip(ctx context.Context, worktreePath string) (tip, base, baseSha string, carried bool) {
+	out, err := runGit(ctx, "-C", worktreePath, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", "", "", false
+	}
+	commonDir := strings.TrimSpace(out)
+	if commonDir == "" {
+		return "", "", "", false
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(worktreePath, commonDir)
+	}
+	out, err = runGit(ctx, "--git-dir", commonDir, "symbolic-ref", "-q", "--short", "HEAD")
+	if err != nil {
+		return "", "", "", false
+	}
+	base = strings.TrimSpace(out)
+	if base == "" {
+		return "", "", "", false
+	}
+	out, err = runGit(ctx, "-C", worktreePath, "rev-parse", "--verify", "-q", "HEAD")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return "", "", "", false
+	}
+	tip = strings.TrimSpace(out)
+	if _, err := runGit(ctx, "-C", worktreePath, "merge-base", "--is-ancestor", "HEAD", base); err != nil {
+		return "", "", "", false
+	}
+	out, err = runGit(ctx, "-C", worktreePath, "rev-parse", "--verify", "-q", base)
+	if err != nil || strings.TrimSpace(out) == "" {
+		return "", "", "", false
+	}
+	return tip, base, strings.TrimSpace(out), true
 }
 
 // diffStat is the compact summary the oversized handoff carries, over the
