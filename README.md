@@ -1,4 +1,19 @@
 # Daedalus
+> [!WARNING]
+> **This project has moved.** Daedalus was renamed **Wings** and now lives at [daedalus-garage/wings](https://github.com/daedalus-garage/wings) (cutover 2026-12-20). This repository is kept for historical reference; new issues, PRs, and releases belong to the new repo. Everything created before the cutover — run logs, worktrees, saved sessions, Temporal histories — uses the old names in the table below; everything after uses the new ones.
+>
+> Install the current binary from the new module path:
+>
+> ```sh
+> go install github.com/daedalus-garage/wings/cmd/wings@latest
+> ```
+>
+> | Old name | New name |
+> | --- | --- |
+> | `github.com/ozzono/daedalus` (module and repo) | `github.com/daedalus-garage/wings` |
+> | `slim` (the micro-stepped atomic flow) | `tiny` |
+>
+> Current usage docs: [the new README](https://github.com/daedalus-garage/wings#documentation), plus [USAGE.md](https://github.com/daedalus-garage/wings/blob/master/USAGE.md), [TINY.md](https://github.com/daedalus-garage/wings/blob/master/TINY.md), and [MID.md](https://github.com/daedalus-garage/wings/blob/master/MID.md).
 
 [![CI](https://github.com/ozzono/daedalus/actions/workflows/ci.yml/badge.svg)](https://github.com/ozzono/daedalus/actions/workflows/ci.yml)
 [![version](https://img.shields.io/github/v/tag/ozzono/daedalus)](https://github.com/ozzono/daedalus/tags)
